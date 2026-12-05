@@ -11,10 +11,12 @@ pub(super) const MAX_SHELVES: usize = 12;
 pub(super) use crate::ui::poster_grid::{GridBand, MAX_GRID_BANDS};
 pub(super) const MAX_LETTERS: usize = 64;
 pub(super) const CONTENT_TOP: f32 = crate::ui::consts::GRID_TOP_Y;
+pub(super) const CHIP_H: f32 = 52.0;
+const PIN_Y: f32 = crate::ui::widgets::TOP_BAR_BOTTOM + theme::space::LG;
 pub(super) const LIBRARY_ROW_H: f32 = crate::ui::widgets::StatusOverlay::CTRL_H + crate::ui::consts::CARD_DY + crate::ui::consts::TITLE_DY;
 pub(super) const GRID_HEAD_H: f32 = crate::ui::consts::TITLE_DY
     + crate::ui::consts::CARD_DY
-    + 52.0
+    + CHIP_H
     + crate::ui::consts::CARD_DY;
 #[cfg(test)]
 pub(super) const GRID_PITCH: f32 = CARD_H
@@ -162,6 +164,18 @@ impl Layout {
         self.grid_block_top() + if self.grid_head { GRID_HEAD_H } else { 0.0 }
     }
 
+    pub(super) fn toolbar_y(&self, scroll: f32) -> f32 {
+        (CONTENT_TOP + self.grid_top() - crate::ui::consts::CARD_DY - CHIP_H - scroll).max(PIN_Y)
+    }
+
+    pub(super) fn grid_clip_top(&self) -> f32 {
+        if self.grid_head { PIN_Y + CHIP_H + theme::space::XS } else { CONTENT_TOP }
+    }
+
+    fn row_rest_y(&self) -> f32 {
+        if self.grid_head { self.grid_clip_top() + crate::ui::consts::CARD_DY } else { CONTENT_TOP }
+    }
+
     pub(super) fn row_y(&self, row: usize, scroll: f32) -> f32 {
         CONTENT_TOP + self.row_top(row) - scroll
     }
@@ -185,7 +199,9 @@ impl Layout {
     }
 
     pub(super) fn row_reveal(&self, row: usize) -> f32 {
-        let top = if row == 0 { self.grid_block_top() } else { self.row_top(row) };
+        let top = if row == 0 { self.grid_block_top() } else {
+            self.row_top(row) - (self.row_rest_y() - CONTENT_TOP)
+        };
         top.clamp(0.0, self.max_scroll())
     }
 
@@ -225,7 +241,7 @@ impl Layout {
     /// pushes rows further down, so the document's head shows no more than this either.
     #[cfg(any(test, feature = "devtriggers"))]
     pub(super) fn rows_per_screen(&self) -> usize {
-        ((SCR_H - CONTENT_TOP) / self.grid_pitch()).ceil() as usize
+        ((SCR_H - self.row_rest_y()) / self.grid_pitch()).ceil() as usize
     }
 
     pub(super) fn visible_rows(&self, scroll: f32) -> (usize, usize) {
@@ -406,9 +422,7 @@ mod tests {
         }
     }
 
-    /// Row snapping puts the focused row's OWN TOP EDGE at the viewport, clamped — not the minimal
-    /// reveal `card_row::reveal` performs, which is right for a shelf inside a page and wrong for a
-    /// wall of posters you walk down.
+    /// A focused row rests beneath the pinned controls until the document reaches its end.
     #[test]
     fn row_snapping_targets_the_rows_own_top_edge() {
         let lay = posters(false, 0, 40, true);
@@ -421,7 +435,7 @@ mod tests {
             lay.grid_top(),
             "…which is NOT the row's own top edge — every other row is"
         );
-        assert_eq!(lay.row_reveal(3), lay.grid_top() + 3.0 * GRID_PITCH);
+        assert_eq!(lay.row_y(3, lay.row_reveal(3)), lay.row_rest_y());
         // …and the clamp is the document's, so the last rows share one resting scroll
         assert_eq!(lay.row_reveal(39), lay.max_scroll());
     }
@@ -445,7 +459,7 @@ mod tests {
         assert!((lay.cell_x(lay.cols() - 1) + lay.card_w() - GRID_RIGHT).abs() < 0.01);
         assert!((lay.card_w() / lay.card_h() - RowStyle::EPISODE.w / RowStyle::EPISODE.h).abs() < 0.001);
         assert!(lay.grid_pitch() < GRID_PITCH);
-        assert_eq!(lay.row_reveal(8), lay.grid_top() + 8.0 * lay.grid_pitch());
+        assert_eq!(lay.row_y(8, lay.row_reveal(8)), lay.row_rest_y());
         let last = lay.row_reveal(39);
         assert!(lay.row_y(39, last) + lay.grid_pitch() <= SCR_H - MARGIN_Y + 0.01);
         let (lo, hi) = lay.visible_rows(lay.row_reveal(8));
