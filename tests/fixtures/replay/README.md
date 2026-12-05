@@ -328,3 +328,24 @@ The entry sits beside the old caption's measurement at frame 492. All 10,364 ori
 remain byte-for-byte unchanged when that one new line is removed: no manifest, state hash,
 input, effect, result, landing, present, focus or hit expectation was rebaselined. The alphabet
 adds this exact formatter output with its source, rather than a general metadata pattern.
+
+The subtitle download and playlist screens changed the screen census. All three anchors on shape
+`14910502619651615639` refused to load in Targets and Resolve. Each replacement was recorded
+against the seed-1 mock server and accepted by `tools/nativejelly-rec rerecord` on shape
+`4652184389167944793`. The ARM64 Linux simulator ran in Xvfb with frame-paced remote input.
+For Filmography, a slower SDL clock kept a short OK tap within its ordinary duration on the
+emulated CPU. Replay used the recorded ticks at 1920×1080. Both modes graded every frame with
+zero differences across Home (27 frames), Settings (89), and Filmography (160).
+
+The first-class Jellyfin Playlists page added poster sources, cover fallbacks, playlist item
+metadata, and grid selection and scrolling to the recorded screen state. All three previous
+anchors on shape `4652184389167944793` were refused in Targets and Resolve. The replacements
+were recorded against the seed-1 mock server on shape `2475599605794328534` with the same
+frame-paced capture and Filmography clock described above. Both modes graded every frame
+with zero differences across Home (35 frames), Settings (88), and Filmography (230).
+
+The subtitle download picker now records its language navigation, download progress, and
+the available track. All three anchors on shape `2475599605794328534` were refused in Targets
+and Resolve. The replacements used the seed-1 mock server, frame-paced input, and the
+Filmography capture clock described above. On shape `8056876293957506481`, both modes
+graded all 26 Home frames, 71 Settings frames, and 157 Filmography frames with zero differences.
