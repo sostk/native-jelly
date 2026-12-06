@@ -22,6 +22,13 @@ interface and architecture are his work; see [credits](docs/credits.md).
 - DTS and Dolby TrueHD sent unchanged to an AV receiver or soundbar —
   [lossless audio](docs/lossless-audio.md)
 - Dolby Vision, HDR10, audio and subtitle track choice, styled subtitles, scrub previews, Up Next
+- On a movie’s details page, choose **+ Add to playlist** to pick a custom playlist or create one.
+- Open **Playlists** in the main navigation to browse custom video playlists by cover. Select a
+  playlist to see its titles in order, then highlight a poster for the year, runtime, rating,
+  genres and synopsis supplied by Jellyfin. Press OK to open the individual title.
+- Create and edit playlists on the TV. Hold OK on a movie or episode and choose **Add to
+  playlist**. Inside a playlist, hold OK on a poster to remove that entry. Open **Edit
+  playlist** to rename the playlist or reorder its entries.
 - Type, Sort and Filter stay visible as you scroll through a library grid. Click a control
   with the pointer, or press Left from the first column to reach Filter. Down returns to the grid.
 - English, Spanish, Belarusian and Russian

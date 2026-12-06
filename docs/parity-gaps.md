@@ -22,6 +22,8 @@ bounded optional-image work. It does not download or parse a Plex BIF. Missing t
 ordinary seeking. See [Jellyfin trickplay](jellyfin-trickplay.md) for the implementation contract;
 hardware acceptance is recorded separately when completed.
 
+The playlist findings describe the earlier Plex client. Native Jelly now edits custom video playlists through Jellyfin.
+
 ## Parity means the capability, never the presentation
 
 The reference clients put nearly every action behind a **full-screen modal sheet** — a title, a

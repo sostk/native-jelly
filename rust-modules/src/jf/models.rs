@@ -231,6 +231,10 @@ pub struct BaseItemDto {
     pub server_id: String,
     #[serde(rename = "Type")]
     pub kind: String,
+    /// Audio or Video for media and playlists. An empty playlist may omit this.
+    pub media_type: Option<String>,
+    /// Identifies an occurrence in the playlist items response.
+    pub playlist_item_id: Option<String>,
     /// `movies | tvshows | boxsets | music | homevideos | …` on a library view.
     pub collection_type: Option<String>,
     pub is_folder: bool,

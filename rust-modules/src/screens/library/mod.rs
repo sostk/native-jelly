@@ -698,14 +698,8 @@ impl LibraryScreen {
             return Handled::Yes;
         }
         let strip = crate::ui::dispatch::STRIP_BASE;
-        let req = match elem.checked_sub(strip) {
-            Some(0) => Some(LibraryReq::Tab(HomeTab::Home)),
-            Some(1) => Some(LibraryReq::Tab(HomeTab::Movies)),
-            Some(2) => Some(LibraryReq::Tab(HomeTab::Shows)),
-            Some(3) => Some(LibraryReq::Tab(HomeTab::Search)),
-            Some(4) => Some(LibraryReq::Account),
-            _ => None,
-        };
+        let req = if elem == strip + 4 { Some(LibraryReq::Account) }
+            else { HomeTab::from_strip_elem(elem).map(LibraryReq::Tab) };
         if let Some(req) = req { fx.push(Fx::App(AppFx::Library(req))); return Handled::Yes; }
         if elem == RETRY && self.readout == Readout::Failed
             && super::plaintext_question::asks(self.plaintext.verdict())
