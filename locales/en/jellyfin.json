@@ -1,4 +1,76 @@
 {
+  "jellyfin.subtitles.indexing": {
+    "value": "Waiting for Jellyfin to list the new subtitle…",
+    "description": "Subtitle provider menu while Jellyfin scans for a newly downloaded sidecar"
+  },
+  "jellyfin.subtitles.all_languages": {
+    "value": "All languages",
+    "description": "Action opening the alphabetical language index"
+  },
+  "jellyfin.subtitles.use": {
+    "value": "Use subtitle",
+    "description": "Action selecting the newly downloaded subtitle track"
+  },
+  "jellyfin.subtitles.title": {
+    "value": "Download subtitles",
+    "description": "Subtitle provider menu: title"
+  },
+  "jellyfin.subtitles.language": {
+    "value": "Subtitle language",
+    "description": "Subtitle provider menu: language"
+  },
+  "jellyfin.subtitles.loading": {
+    "value": "Loading subtitle options…",
+    "description": "Subtitle provider menu: loading"
+  },
+  "jellyfin.subtitles.searching": {
+    "value": "Searching subtitle providers…",
+    "description": "Subtitle provider menu: searching"
+  },
+  "jellyfin.subtitles.downloading": {
+    "value": "Downloading and checking for the new track…",
+    "description": "Subtitle provider menu: downloading"
+  },
+  "jellyfin.subtitles.refused": {
+    "value": "Ask your administrator to enable subtitle downloads for your account.",
+    "description": "Subtitle provider menu: refused"
+  },
+  "jellyfin.subtitles.unavailable": {
+    "value": "Could not reach the subtitle service. Try again.",
+    "description": "Subtitle provider menu: unavailable"
+  },
+  "jellyfin.subtitles.empty": {
+    "value": "No matches. Try another language or check the subtitle providers on your Jellyfin server.",
+    "description": "Subtitle provider menu: empty"
+  },
+  "jellyfin.subtitles.ready": {
+    "value": "Subtitle downloaded.",
+    "description": "Subtitle provider menu: ready"
+  },
+  "jellyfin.subtitles.pending": {
+    "value": "Jellyfin has not listed this subtitle yet. Refresh tracks to check again.",
+    "description": "Subtitle provider menu: pending"
+  },
+  "jellyfin.subtitles.refresh": {
+    "value": "Refresh tracks",
+    "description": "Subtitle provider menu: refresh"
+  },
+  "jellyfin.subtitles.refreshed": {
+    "value": "New subtitle tracks are available. Choose one in the track list.",
+    "description": "Subtitle provider menu: refreshed"
+  },
+  "jellyfin.subtitles.match": {
+    "value": "Exact match",
+    "description": "Subtitle provider menu: match"
+  },
+  "jellyfin.subtitles.search_again": {
+    "value": "Search again",
+    "description": "Subtitle provider menu: search again"
+  },
+  "jellyfin.subtitles.back": {
+    "value": "Back to tracks",
+    "description": "Subtitle provider menu: back"
+  },
   "jellyfin.login.title": {
     "value": "Sign in to Jellyfin",
     "description": "Jellyfin sign-in screen title"

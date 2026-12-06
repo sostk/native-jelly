@@ -71,6 +71,7 @@ pub(crate) enum AppFx {
     ItemMenu(ItemMenuReq),
     /// The Jellyfin sign-in screen's network steps and its handoff — see [`JfAuthCmd`].
     JfAuth(JfAuthCmd),
+    RemoteSubtitle(crate::metadata::subtitle_download::Command),
 }
 
 /// **What the Jellyfin sign-in screen asks for.** Every network step runs on a worker
@@ -242,6 +243,8 @@ pub(crate) enum PlayerReq {
     /// take the playback session's `&mut`, which a screen never has (§2.2) — so the panel decides
     /// and the loop performs, exactly as every other request in this enum.
     CommitTrack(crate::appkit::track_menu::TrackCommit),
+    SubtitleDownloads { target: crate::jf::subtitles::Target, anchor: [u32; 4] },
+    UseDownloadedSubtitle { target: crate::jf::subtitles::Target, stream_id: i64 },
     /// **Present one of the player's overlays directly** (restructure phase 12) — the tabs row's OK
     /// (`OverlayKind::Info`/`::Chapters`, the old `key_ok`'s `focus == 2` arm) and the failure
     /// read-out's own recovery escape (`OverlayKind::More { quality: true }`, the old
@@ -1053,7 +1056,7 @@ impl ContentPanel {
                 let (sid, rk) = subject?;
                 (
                     Style::Compact,
-                    AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg { host, sid, rk: rk.to_string(), anchor }),
+                    AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg { host, sid, rk: rk.to_string(), anchor, playing_part: None }),
                 )
             }
             Self::AddToPlaylist => {
@@ -1649,7 +1652,7 @@ pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,S
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool},\
      Versions{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4]}}";
+     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4],playing_part:opt<str>}}";
 
 impl LogicalState for AppArg {
     fn write(&self, c: &mut Canon) {
@@ -2066,6 +2069,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             anchor: [0; 4],
         }),
         AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg {
+            playing_part: None,
             host: nj_machine::machine::InstanceId(1),
             sid: crate::catalog::ServerId::UNSET,
             rk: "1".into(),
@@ -2289,7 +2293,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0xc64a75618ef316c8. Synthetic anchors are rerecorded.
 // The playlist tab, picker and grid add their route and recorded screen state.
 // Previous pin: 0x682dd283a9d69632.
-const SCREEN_SHAPES_PIN: u64 = 0xd0e602baf8cbbcc8;
+// The subtitle picker records the playing file, language selection and download progress.
+// Previous pin: 0xd0e602baf8cbbcc8.
+const SCREEN_SHAPES_PIN: u64 = 0x2be7d8d418ed2778;
 
 #[cfg(test)]
 mod arg_tests {

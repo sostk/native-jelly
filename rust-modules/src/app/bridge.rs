@@ -1577,6 +1577,7 @@ impl Bridge {
             AppFx::Player(req) => self.player_reqs.push(req),
             AppFx::ItemMenu(req) => self.item_menu_reqs.push(req),
             AppFx::JfAuth(command) => super::jf_login::execute(self, command),
+            AppFx::RemoteSubtitle(command) => self.metadata_mut().remote_subtitle(command),
         }
     }
 
@@ -2287,7 +2288,8 @@ pub(crate) fn dismiss_player_overlays(d: &mut Dispatcher<AppHost>) {
         .modals
         .surfaces
         .iter()
-        .filter(|s| matches!(s.entry.arg, AppArg::PlayerOverlay(_)))
+        .filter(|s| matches!(s.entry.arg, AppArg::PlayerOverlay(_))
+            || matches!(&s.entry.arg, AppArg::TrackChoice(arg) if arg.playing_part.is_some()))
         .map(|s| s.entry.id)
         .collect();
     for id in ids {

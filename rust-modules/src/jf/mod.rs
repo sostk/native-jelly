@@ -31,6 +31,7 @@ pub(crate) mod preferences;
 pub mod seat;
 mod signed_in;
 pub mod store;
+pub(crate) mod subtitles;
 pub mod ticks;
 pub(crate) mod trickplay;
 pub(crate) mod url;

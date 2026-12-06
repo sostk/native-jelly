@@ -61,8 +61,8 @@
        "address": "127.0.0.1",
        "machine_id": "",
        "name": "",
-       "origin": "http://127.0.0.1:34412",
-       "port": 34412,
+       "origin": "http://127.0.0.1:34512",
+       "port": 34512,
        "tier": "local",
        "token": "s00000002"
       }
@@ -182,11 +182,11 @@
    ],
    "version": 1
   },
-  "hash": 18256552738511264556,
+  "hash": 15716546573885163547,
   "probe": "controlled=home version=1"
  },
  "schema": 3,
- "state_fp": 1925559991872603357,
+ "state_fp": 8056876293957506481,
  "triggers": [
   "nativejelly-app-init",
   "nativejelly-rec",
