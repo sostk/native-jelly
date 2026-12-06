@@ -129,6 +129,25 @@ fn os_release_info(s: &str) -> Option<Info> {
     Some(Info { release: release.to_string(), major, ..Info::default() })
 }
 
+/// The major release, for `src/main.c`, which has to decide before [`probe`] runs — so it reads
+/// the same two files [`probe`] does, nyx's [`OS_INFO`] first and [`OS_RELEASE`] as the fallback,
+/// and must not log, because it runs before [`probe`]'s one boot line. 0 when neither file proves
+/// a version, which callers must treat as "not proven". Sharing the fallback matters: on the
+/// missing-nyx 6.5.3 set [`OS_RELEASE`] was added for, reading only [`OS_INFO`] here would answer
+/// 0 and silently disable the webOS-6+ relaunch take-over on exactly that set.
+#[no_mangle]
+pub extern "C" fn nj_webos_major() -> std::os::raw::c_int {
+    let info = match std::fs::read_to_string(OS_INFO) {
+        Ok(s) => parse(&s),
+        Err(_) => std::fs::read_to_string(OS_RELEASE)
+            .ok()
+            .as_deref()
+            .and_then(os_release_info)
+            .unwrap_or_default(),
+    };
+    info.major as std::os::raw::c_int
+}
+
 /// Read it once and log it. Called at boot; safe to call when the file does not exist. When
 /// nyx's file cannot be read, `/usr/lib/os-release` is read for the release.
 pub fn probe() {

@@ -22,6 +22,7 @@ interface and architecture are his work; see [credits](docs/credits.md).
 - DTS and Dolby TrueHD sent unchanged to an AV receiver or soundbar —
   [lossless audio](docs/lossless-audio.md)
 - Dolby Vision, HDR10, audio and subtitle track choice, styled subtitles, scrub previews, Up Next
+- Open an item, as a chosen user, from a launcher ([deep link](docs/deep-link.md))
 - English, Spanish, Belarusian and Russian
 
 ## Install
