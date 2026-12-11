@@ -169,6 +169,19 @@ impl Client {
         }
         self.with_token(&q.build())
     }
+
+    /// **The box a built artwork request asked for**, in pixels — the inverse of
+    /// [`Self::image_transcode_path`], read back by the poster worker so a picture a host sent
+    /// larger than that is kept at the size it is drawn (`nj_gfx::img::shrink_to_box`). `None`
+    /// when the request names no complete box.
+    pub(crate) fn artwork_box(&self, request: &str) -> Option<(u32, u32)> {
+        if self.jf().is_some() {
+            return crate::jf::images::artwork_box(request);
+        }
+        let (path, query) = request.split_once('?')?;
+        (path == "/photo/:/transcode").then_some(())?;
+        super::client::query_box(query, "width", "height")
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +252,55 @@ mod tests {
         assert!(super::is_dp_subtitle("dvd_subtitle"));
         assert!(super::is_dp_subtitle("hdmv_pgs_subtitle"));
         assert!(!super::is_dp_subtitle("vplayer"), "obscure aliases stay off the advertised set");
+    }
+
+    fn client_at(url: &str, jellyfin: bool) -> super::Client {
+        let origin = crate::catalog::Origin::parse_server(url).expect("a server url");
+        if jellyfin {
+            crate::jf::seat::register_with(&origin, Default::default());
+        }
+        super::Client::new(crate::catalog::ServerId::from_raw(7), "", origin, "tok", "cid-42")
+    }
+
+    /// A Jellyfin artwork request names the box it was asked for; the worker reads it back so a
+    /// picture a host sent larger than that can be kept at the size it is drawn.
+    #[test]
+    fn a_jellyfin_artwork_request_names_its_box() {
+        let c = client_at("https://jf-box.test/jellyfin", true);
+        let poster = "/Items/abc/Images/Primary?maxWidth=250&maxHeight=375&quality=90&tag=t";
+        assert_eq!(c.artwork_box(poster), Some((250, 375)));
+        let avatar = "/UserImage?userId=u1&maxWidth=96&maxHeight=96&quality=90";
+        assert_eq!(c.artwork_box(avatar), Some((96, 96)));
+    }
+
+    /// A Plex transcode request reads back the box it was built with, token and all.
+    #[test]
+    fn a_plex_transcode_request_reads_back_the_box_it_was_built_with() {
+        let c = client_at("http://10.0.0.9:32400", false);
+        let built = c.image_transcode_path("/library/metadata/42/thumb/1", 1280, 720, false);
+        assert_eq!(c.artwork_box(&built), Some((1280, 720)));
+        let png = c.image_transcode_path("/library/metadata/42/clearLogo", 600, 240, true);
+        assert_eq!(c.artwork_box(&png), Some((600, 240)));
+    }
+
+    /// No box, half a box or a zero box means "keep it as it came", and so does a request that is
+    /// not artwork at all.
+    #[test]
+    fn a_request_without_a_complete_box_names_none() {
+        let jf = client_at("https://jf-nobox.test", true);
+        for request in [
+            "/Items/abc/Images/Primary?quality=90&tag=t",
+            "/Items/abc/Images/Primary?maxWidth=250&quality=90",
+            "/Items/abc/Images/Primary?maxWidth=0&maxHeight=375",
+            "/Items/abc/Images/Primary?maxWidth=wide&maxHeight=375",
+            "/Items/abc/Images/Primary",
+            "/Items/abc/PlaybackInfo?maxWidth=250&maxHeight=375",
+            "/photo/:/transcode?width=250&height=375",
+        ] {
+            assert_eq!(jf.artwork_box(request), None, "{request}");
+        }
+        let plex = client_at("http://10.0.0.10:32400", false);
+        assert_eq!(plex.artwork_box("/photo/:/transcode?width=250&minSize=1"), None);
+        assert_eq!(plex.artwork_box("/Items/abc/Images/Primary?maxWidth=250&maxHeight=375"), None);
     }
 }

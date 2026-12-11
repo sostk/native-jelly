@@ -87,6 +87,7 @@ pub(crate) use client::ArtFetch;
 pub(crate) use client::JsonDeadlineOutcome;
 // The one percent-encoder (RFC 3986 unreserved passthrough) — see its doc.
 pub(crate) use client::urlenc_str;
+pub(crate) use client::query_box;
 // The one link/IP ⇄ u8 encode/decode pair — shared by `Client`'s own atomics and
 // `player::report`'s packed attempt snapshot, so the two never keep a private copy each.
 pub(crate) use client::{decode_ip, decode_link, encode_ip, encode_link};

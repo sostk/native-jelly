@@ -897,6 +897,18 @@ pub(crate) fn urlenc_str(src: &str) -> String {
     out
 }
 
+/// `(width, height)` read from a query's two named size parameters, both present and non-zero.
+pub(crate) fn query_box(query: &str, width: &str, height: &str) -> Option<(u32, u32)> {
+    let param = |name: &str| {
+        query.split('&').find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            (k == name).then(|| v.parse::<u32>().ok()).flatten()
+        })
+    };
+    let (w, h) = (param(width)?, param(height)?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 /// Builds `path?k=enc(v)&k2=42…`. `.str` percent-encodes the value; `.int` does not
 /// (digits are unreserved). No op file ever formats a query by hand. `.query()` returns just
 /// the joined params (no path/`?`) for the transcode endpoints that embed them after a fixed

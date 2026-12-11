@@ -143,6 +143,14 @@ pub fn jf_image_path(src: &str, w: i64, h: i64, png: bool) -> Option<String> {
     Some(q)
 }
 
+/// The `maxWidth`x`maxHeight` box a Jellyfin artwork request ([`jf_image_path`]) asked for.
+pub fn artwork_box(request: &str) -> Option<(u32, u32)> {
+    let (path, query) = request.split_once('?')?;
+    let artwork = path == "/UserImage" || (path.starts_with("/Items/") && path.contains("/Images/"));
+    artwork.then_some(())?;
+    crate::catalog::query_box(query, "maxWidth", "maxHeight")
+}
+
 /// `/Items/{owner}/Images/{type}?…` for an item's artwork slot, without its tag or format.
 fn item_image_path(rk: i64, slot: &str, carried: Option<String>, w: i64, h: i64) -> Option<String> {
     let image_type = match slot {

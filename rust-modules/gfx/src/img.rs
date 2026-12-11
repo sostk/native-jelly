@@ -26,8 +26,8 @@ use nj_base::eventlog::log;
 /// which a 32-bit ARM TV declaring `requiredMemory: 160` in `pkg/appinfo.json` cannot honour and
 /// would abort trying to (see the module doc on why the `catch_unwind` cannot save us there).
 ///
-/// Every image the app fetches is a `/photo/:/transcode?width=W&height=H&minSize=1` request whose
-/// W×H **we** choose, so the legitimate ceiling is knowable rather than guessed:
+/// Every image the app fetches is requested at a W×H **we** choose (a Plex
+/// `/photo/:/transcode?width=W&height=H&minSize=1`, a Jellyfin `maxWidth=W&maxHeight=H`):
 ///
 /// | call site | box requested |
 /// |---|---|
@@ -45,13 +45,17 @@ use nj_base::eventlog::log;
 /// **4096 on each axis** is over twice the requested box, so no legitimate cover-scaled result can
 /// trip it, while the classic decompression bomb (a PNG header declaring 64000×64000) is rejected
 /// from its HEADER — before a single pixel buffer is allocated, which is the whole point of a
-/// strict dimension limit over a byte budget alone.
+/// strict dimension limit over a byte budget alone. **A host may ignore the request** — the
+/// public image hosts behind AIOStreams send TMDB originals, 3840×2160 backdrops among them — so
+/// the box is not a ceiling on what arrives; these limits are, and [`shrink_to_box`] brings a
+/// legitimate oversized picture back to its box before it is kept.
 ///
 /// **32 MiB** is the byte budget and the tighter of the two gates (4096² would need ~50 MiB even at
 /// 3 bytes/px, so a bomb that squeaks under the dimension caps still dies here). It sits against a
 /// largest-legitimate decode of ~21 MiB (1920×2880 RGBA, the cover-scaled poster case) and ~6 MiB
 /// for the common 1920×1080 RGB JPEG, or ~16.5 MiB for a default trickplay sheet. Note it bounds the DECODER's allocations only — the
-/// `to_rgba8()` conversion and the `malloc`'d copy handed back to the caller are ours and sit
+/// `to_rgba8()` conversion, [`shrink_to_box`]'s output (never larger than its input, with two
+/// output rows of working space) and the `malloc`'d copy handed back to the caller are ours and sit
 /// outside it, which is a second reason to keep this well under the device's headroom, not at it.
 fn decode_limits() -> image::Limits {
     // Field assignment rather than a struct literal: `Limits` is `#[non_exhaustive]`.
@@ -268,6 +272,108 @@ impl RgbSheet {
     }
 }
 
+/// How much larger than its box-filling size an image may be and still be kept as it came: a
+/// resample this close to 1:1 softens the picture for almost no memory.
+const SHRINK_SLACK: f64 = 1.05;
+
+/// The size a `w`x`h` image is kept at for a `box_w`x`box_h` request, or `None` to keep it as it
+/// came. The image keeps its proportions and is scaled down until it just FILLS the box (one side
+/// matches, the other overhangs; never cropped, never enlarged) — the "cover" shape a server
+/// asked for a box with `minSize=1` returns, and so the shape every draw of a box is written for.
+pub fn fill_size(w: u32, h: u32, box_w: u32, box_h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || box_w == 0 || box_h == 0 {
+        return None;
+    }
+    let scale = (f64::from(box_w) / f64::from(w)).max(f64::from(box_h) / f64::from(h));
+    if scale * SHRINK_SLACK >= 1.0 {
+        return None;
+    }
+    let fit = |side: u32, floor: u32| ((f64::from(side) * scale).round() as u32).clamp(floor, side);
+    Some((fit(w, box_w), fit(h, box_h)))
+}
+
+/// **Decoded artwork, kept no larger than the box it was requested for** ([`fill_size`]).
+///
+/// Each picture is requested at the size it is drawn, and the texture pool is budgeted on that.
+/// A host that ignores the request would otherwise put several times those bytes into video
+/// memory. Runs on a worker thread, never on the frame thread; see [`area_average`] for why it
+/// is not `image::imageops::resize`.
+pub fn shrink_to_box(w: u32, h: u32, rgba: Vec<u8>, box_w: u32, box_h: u32) -> (u32, u32, Vec<u8>) {
+    let Some((tw, th)) = fill_size(w, h, box_w, box_h) else {
+        return (w, h, rgba);
+    };
+    if rgba.len() != w as usize * h as usize * 4 {
+        return (w, h, rgba);
+    }
+    (tw, th, area_average(w, h, &rgba, tw, th))
+}
+
+/// One axis of an area-average shrink: for each output index, the source indices it covers and
+/// the share of each it covers (a source pixel split between two outputs counts in both).
+fn coverage(from: u32, to: u32) -> Vec<Vec<(usize, f32)>> {
+    let step = f64::from(from) / f64::from(to);
+    (0..to)
+        .map(|o| {
+            let (start, end) = (f64::from(o) * step, f64::from(o + 1) * step);
+            (start.floor() as usize..(end.ceil() as usize).min(from as usize))
+                .filter_map(|i| {
+                    let share = end.min(i as f64 + 1.0) - start.max(i as f64);
+                    (share > 1e-9).then_some((i, share as f32))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// **Shrink `src` (`w`x`h` RGBA) to `tw`x`th` by averaging the exact area of the source each
+/// output pixel covers**, colour weighted by its own coverage (alpha) so a clear neighbour's black
+/// never bleeds into an edge.
+///
+/// Its working memory is two output ROWS, never an image: `image::imageops::resize` holds a
+/// `w`x`th` float image between its passes (16 bytes a pixel — ~44 MiB for a 3840x2160 backdrop
+/// shrunk to 720 rows), an allocation outside [`decode_limits`] that this device's allocator
+/// would answer with an abort, not an error.
+fn area_average(w: u32, h: u32, src: &[u8], tw: u32, th: u32) -> Vec<u8> {
+    let (cols, rows) = (coverage(w, tw), coverage(h, th));
+    let area = (f64::from(w) / f64::from(tw) * f64::from(h) / f64::from(th)) as f32;
+    let width = tw as usize;
+    let mut out = Vec::with_capacity(width * th as usize * 4);
+    let mut line = vec![0f32; width * 4];
+    let mut sum = vec![0f32; width * 4];
+    for row in &rows {
+        sum.fill(0.0);
+        for &(y, row_share) in row {
+            let src_row = &src[y * w as usize * 4..(y + 1) * w as usize * 4];
+            for (x, col) in cols.iter().enumerate() {
+                let mut px = [0f32; 4];
+                for &(sx, share) in col {
+                    let p = &src_row[sx * 4..sx * 4 + 4];
+                    let a = f32::from(p[3]) * share;
+                    px[0] += f32::from(p[0]) * a;
+                    px[1] += f32::from(p[1]) * a;
+                    px[2] += f32::from(p[2]) * a;
+                    px[3] += a;
+                }
+                line[x * 4..x * 4 + 4].copy_from_slice(&px);
+            }
+            for (s, l) in sum.iter_mut().zip(&line) {
+                *s += l * row_share;
+            }
+        }
+        for p in sum.chunks_exact(4) {
+            let alpha = p[3];
+            let colour = |c: f32| if alpha > 0.0 { (c / alpha).round().clamp(0.0, 255.0) as u8 } else { 0 };
+            out.extend_from_slice(&[
+                colour(p[0]),
+                colour(p[1]),
+                colour(p[2]),
+                (alpha / area).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    out
+}
+
 /// Worker-only one-off region decode with the same header and allocation limits.
 pub fn img_decode_region(
     data: &[u8],
@@ -305,5 +411,105 @@ mod preview_region_tests {
         assert!(RgbSheet::decode(&png, 1, 1).is_none());
         assert!(RgbSheet::decode(&png, 4096, 4096).is_none());
         assert!(RgbSheet::decode(b"broken", 2, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        rgba.repeat((w * h) as usize)
+    }
+
+    /// AIOStreams' public image hosts ignore the requested size: a poster asked for at 250x375
+    /// arrives at 300x450 and used to go to video memory at that size, 1.44x its budget.
+    #[test]
+    fn a_larger_poster_shrinks_to_its_requested_box() {
+        let (w, h, px) = shrink_to_box(300, 450, solid(300, 450, [9, 9, 9, 255]), 250, 375);
+        assert_eq!((w, h), (250, 375));
+        assert_eq!(px.len(), 250 * 375 * 4);
+    }
+
+    /// The box is FILLED, never cropped: a side the box does not bind keeps its overhang, the way
+    /// a Plex transcode with `minSize=1` returned it, so draws that crop for themselves still can.
+    #[test]
+    fn an_image_of_another_shape_fills_the_box_and_keeps_its_overhang() {
+        assert_eq!(fill_size(1920, 800, 1280, 720), Some((1728, 720)), "2.4:1 backdrop");
+        assert_eq!(fill_size(1920, 1080, 1280, 720), Some((1280, 720)), "16:9 backdrop");
+        assert_eq!(fill_size(1000, 1426, 250, 375), Some((263, 375)), "a taller-than-2:3 poster");
+        assert_eq!(fill_size(600, 600, 600, 240), None, "a square logo already fills 600x240");
+        assert_eq!(fill_size(1200, 1200, 600, 240), Some((600, 600)), "and keeps its square shape");
+    }
+
+    #[test]
+    fn nothing_is_enlarged_and_a_near_miss_is_left_alone() {
+        assert_eq!(fill_size(200, 300, 250, 375), None, "smaller than the box");
+        assert_eq!(fill_size(250, 375, 250, 375), None, "exactly the box");
+        assert_eq!(fill_size(260, 390, 250, 375), None, "4% over: not worth the softening");
+        assert_eq!(fill_size(265, 398, 250, 375), Some((250, 375)), "6% over: shrunk");
+        assert_eq!(fill_size(0, 10, 250, 375), None);
+        assert_eq!(fill_size(300, 450, 0, 375), None, "no box, no shrink");
+        let (w, h, px) = shrink_to_box(200, 300, solid(200, 300, [1, 2, 3, 4]), 250, 375);
+        assert_eq!((w, h, px.len()), (200, 300, 200 * 300 * 4), "kept as it came");
+    }
+
+    /// A clearLogo is a transparent PNG: its clear surround must stay clear after the shrink.
+    #[test]
+    fn transparency_survives_the_shrink() {
+        let (w, h, px) = shrink_to_box(1200, 480, solid(1200, 480, [255, 255, 255, 0]), 600, 240);
+        assert_eq!((w, h), (600, 240));
+        assert!(px.chunks_exact(4).all(|p| p[3] == 0), "every pixel stays fully transparent");
+    }
+
+    /// A logo's clear surround is transparent BLACK. Averaged as plain colour it bleeds into the
+    /// edge, so a red mark comes out with a dark rim; weighted by coverage it stays red and only
+    /// its coverage falls.
+    #[test]
+    fn a_transparent_neighbour_does_not_darken_an_edge() {
+        let mut px = Vec::new();
+        for _ in 0..4 {
+            px.extend_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        // 4x4 → 2x2 is not a shrink worth making at a 600x240 box, so ask for a 1x2 box: each
+        // output pixel then covers one opaque red pair and one transparent pair.
+        let (w, h, out) = shrink_to_box(4, 4, px, 1, 2);
+        assert_eq!((w, h), (2, 2));
+        let left = &out[..4];
+        let right = &out[4..8];
+        assert_eq!(left, &[255, 0, 0, 255], "fully covered by red");
+        assert_eq!(right, &[0, 0, 0, 0], "fully covered by clear");
+        let (w, h, out) = shrink_to_box(4, 4, solid_halves(), 1, 1);
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(out[0], 255, "the colour stays red, not {}", out[0]);
+        assert!((126..=129).contains(&out[3]), "half covered: alpha {}", out[3]);
+    }
+
+    /// Four columns, the left two opaque red and the right two clear.
+    fn solid_halves() -> Vec<u8> {
+        let mut px = Vec::new();
+        for _ in 0..4 {
+            px.extend_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        px
+    }
+
+    /// A shrink averages exactly the source area each output pixel covers, including a share
+    /// of a pixel split between two outputs (3 → 2 splits the middle one).
+    #[test]
+    fn each_output_pixel_averages_the_area_it_covers() {
+        let gray = |v: u8| [v, v, v, 255];
+        let row: Vec<u8> = [0u8, 90, 180].iter().flat_map(|&v| gray(v)).collect();
+        let px = row.repeat(3);
+        let (w, h, out) = shrink_to_box(3, 3, px, 2, 2);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(out[0], 30, "(0 + 0.5*90) / 1.5");
+        assert_eq!(out[4], 150, "(0.5*90 + 180) / 1.5");
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_match_its_size_is_passed_back_untouched() {
+        let (w, h, px) = shrink_to_box(300, 450, vec![0; 16], 250, 375);
+        assert_eq!((w, h, px.len()), (300, 450, 16));
     }
 }

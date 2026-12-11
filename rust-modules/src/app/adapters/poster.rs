@@ -1704,6 +1704,24 @@ fn disk_namespace(client: &crate::catalog::Client) -> String {
     }
 }
 
+/// The slowest artwork shrink so far, in microseconds: a line reaches the event log only when a
+/// shrink beats it, so a session leaves a handful of lines that bound what shrinking costs a
+/// worker on this device, never one per image.
+static SLOWEST_SHRINK_US: AtomicU64 = AtomicU64::new(0);
+
+fn note_shrink(w: u32, h: u32, tw: u32, th: u32, took: Duration) {
+    if (tw, th) == (w, h) {
+        return;
+    }
+    let us = took.as_micros() as u64;
+    if SLOWEST_SHRINK_US.fetch_max(us, Ordering::Relaxed) < us {
+        nj_base::eventlog::log(&format!(
+            "posters: slowest shrink so far {w}x{h} -> {tw}x{th} in {} ms",
+            us / 1000
+        ));
+    }
+}
+
 /// Diagnostic snapshot only: reading counters must never initialize or scan the disk cache
 /// on the frame thread. The two demand workers are the only callers that open it.
 pub(crate) fn log_cache_stats() {
@@ -1947,10 +1965,23 @@ fn poster_worker() {
                     fan::Got::Transient => transient = true,
                 }
             } else {
+                // Kept no larger than the box it was asked for: a host that ignores the size
+                // (AIOStreams' public image hosts) must not cost the texture pool more than the
+                // drawn size does. The disk keeps the bytes as they came.
+                let asked = client.artwork_box(&key_s);
                 let loaded = load_art(client, srv, &key_s, cache_gen, |b| {
-                    let (mut dw, mut dh) = (0, 0);
-                    let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
-                    (!p.is_null()).then_some((p, dw, dh))
+                    let (iw, ih, rgba) = img::img_decode_owned(b)?;
+                    let (dw, dh, rgba) = match asked {
+                        Some((bw, bh)) => {
+                            let at = std::time::Instant::now();
+                            let shrunk = img::shrink_to_box(iw, ih, rgba, bw, bh);
+                            note_shrink(iw, ih, shrunk.0, shrunk.1, at.elapsed());
+                            shrunk
+                        }
+                        None => (iw, ih, rgba),
+                    };
+                    let p = img::img_malloc_copy(&rgba, || format!("{dw}x{dh} artwork, {} bytes fetched", b.len()));
+                    (!p.is_null()).then_some((p, dw as c_int, dh as c_int))
                 });
                 if let Some((p, dw, dh)) = loaded.art {
                     (px, w, h) = (p, dw, dh);
