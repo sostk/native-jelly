@@ -296,6 +296,45 @@ fn reads_do_not_refresh_fetch_time_and_recency_survives_reopen() {
     assert!(reopened.read_at(0, &poster(0)).unwrap().stale);
 }
 
+/// A request its client says is versioned by what it carries is never re-checked, however old:
+/// a changed picture arrives under a new key, so an old entry is still the right one.
+#[test]
+fn a_never_rechecked_entry_is_not_stale_however_old() {
+    let dir = TestDir::new();
+    let cache = dir.cache(4, MAX_BYTES);
+    let key = classify_request(
+        "https://jf.test/jellyfin",
+        "/Items/abc/Images/Primary",
+        "maxWidth=300&tag=t1",
+        &[],
+        Freshness::Never,
+    )
+    .unwrap();
+    let old = unix_seconds(SystemTime::now()) - REFRESH_AFTER.as_secs() - 1;
+    {
+        let mut index = cache.index.lock().unwrap();
+        cache.initialize(&mut index);
+        assert!(cache.write_locked(&mut index, &key, b"data", old));
+    }
+    assert!(!cache.read_at(0, &key).unwrap().stale);
+    let revalidated = classify_request(
+        "https://jf.test/jellyfin",
+        "/Items/abc/Images/Primary",
+        "maxWidth=300&tag=t2",
+        &[],
+        Freshness::Periodic,
+    )
+    .unwrap();
+    {
+        let mut index = cache.index.lock().unwrap();
+        assert!(cache.write_locked(&mut index, &revalidated, b"data", old));
+    }
+    assert!(
+        cache.read_at(0, &revalidated).unwrap().stale,
+        "the 24-hour rule still holds where asked for"
+    );
+}
+
 #[test]
 fn corrupt_empty_oversized_and_truncated_files_are_misses() {
     let dir = TestDir::new();

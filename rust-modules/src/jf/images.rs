@@ -143,6 +143,36 @@ pub fn jf_image_path(src: &str, w: i64, h: i64, png: bool) -> Option<String> {
     Some(q)
 }
 
+/// **The artwork-cache key of a Jellyfin artwork request** — one [`jf_image_path`] built — or
+/// `None` when it may not be cached. Only a request that carries its image tag is: the tag is the
+/// artwork's version, so a changed picture arrives under a new key, and an untagged request could
+/// change under the one it has. The key is the server's address with its mount
+/// ([`crate::catalog::Origin::server_url`]), the path, and the whole query; an `api_key` never
+/// identifies the artwork, so it is left out. A kept tagged picture is never checked again: its
+/// replacement would carry a new tag.
+pub fn artwork_cache_key(
+    origin: &crate::catalog::Origin,
+    request: &str,
+) -> Option<nj_platform::imgcache::DiskKey> {
+    let (path, query) = request.split_once('?')?;
+    let artwork = path == "/UserImage"
+        || (path.starts_with("/Items/") && path.contains("/Images/"));
+    let tagged = query.split('&').any(|p| {
+        p.split_once('=')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("tag") && !v.is_empty())
+    });
+    if !artwork || !tagged {
+        return None;
+    }
+    nj_platform::imgcache::classify_request(
+        &origin.server_url(),
+        path,
+        query,
+        &["api_key"],
+        nj_platform::imgcache::Freshness::Never,
+    )
+}
+
 /// `/Items/{owner}/Images/{type}?…` for an item's artwork slot, without its tag or format.
 fn item_image_path(rk: i64, slot: &str, carried: Option<String>, w: i64, h: i64) -> Option<String> {
     let image_type = match slot {

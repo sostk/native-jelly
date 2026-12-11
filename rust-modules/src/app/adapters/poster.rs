@@ -1694,16 +1694,6 @@ fn fetch_image(client: &crate::catalog::Client, path: &str) -> Option<Vec<u8>> {
     client.fetch_built(path)
 }
 
-/// Use the persistent PMS identity, never its registration-order slot. An origin is the
-/// conservative fallback for injected/older sessions that have not learned a machine id yet.
-fn disk_namespace(client: &crate::catalog::Client) -> String {
-    if client.machine_id().is_empty() {
-        format!("origin:{}", client.origin().server_url())
-    } else {
-        format!("machine:{}", client.machine_id())
-    }
-}
-
 /// Diagnostic snapshot only: reading counters must never initialize or scan the disk cache
 /// on the frame thread. The two demand workers are the only callers that open it.
 pub(crate) fn log_cache_stats() {
@@ -1740,7 +1730,7 @@ fn load_art<T>(
     let disk = if crate::dev::scenarios::imagecache_bypass_armed() {
         None
     } else {
-        nj_platform::imgcache::classify(&disk_namespace(client), key_s)
+        client.artwork_cache_key(key_s)
     };
     if let Some(k) = &disk {
         if let Some(cached) = nj_platform::imgcache::read_at(cache_gen, k) {
@@ -1885,7 +1875,7 @@ fn bake_fan(
     let disk = if crate::dev::scenarios::imagecache_bypass_armed() {
         None
     } else {
-        let namespace = format!("{}|profile:{profile}", disk_namespace(client));
+        let namespace = format!("{}|profile:{profile}", client.artwork_namespace());
         nj_platform::imgcache::classify_baked(&namespace, fan::FAN_KIND, rk, stamp, fan::FAN_W, fan::FAN_H)
     };
     fan::bake(&mut WorkerFanIo { client, srv, rk, cache_gen, disk, token_gen, profile })

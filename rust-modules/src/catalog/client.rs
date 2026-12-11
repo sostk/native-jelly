@@ -841,6 +841,30 @@ impl Client {
         &self.client_id
     }
 
+    /// **Where a built artwork request is kept in the artwork cache**, or `None` when it may not be
+    /// kept. A Jellyfin server's request is judged by [`crate::jf::images::artwork_cache_key`]; any
+    /// other is a Plex transcode request, filed under the server's persistent identity.
+    pub(crate) fn artwork_cache_key(
+        &self,
+        request: &str,
+    ) -> Option<nj_platform::imgcache::DiskKey> {
+        if self.jf().is_some() {
+            return crate::jf::images::artwork_cache_key(&self.origin, request);
+        }
+        nj_platform::imgcache::classify(&self.artwork_namespace(), request)
+    }
+
+    /// The server's part of an artwork-cache key for a Plex transcode or an image the app bakes:
+    /// its persistent identity, never its registration-order slot. An origin is the conservative
+    /// fallback for injected/older sessions that have not learned a machine id yet.
+    pub(crate) fn artwork_namespace(&self) -> String {
+        if self.machine_id().is_empty() {
+            format!("origin:{}", self.origin.server_url())
+        } else {
+            format!("machine:{}", self.machine_id())
+        }
+    }
+
     /// The Jellyfin operations for this client, when its origin is a Jellyfin seat.
     pub(crate) fn jf(&self) -> Option<crate::jf::Jf<'_>> {
         crate::jf::seat::is_jf(&self.origin).then(|| crate::jf::Jf::new(self))
@@ -1300,6 +1324,105 @@ mod tests {
         assert_eq!(
             StreamUrl::parse("http://192.0.2.10:8020/f.mkv").port(),
             8020
+        );
+    }
+
+    /// A Jellyfin client at `url`, its origin registered as a Jellyfin seat. Each test passes its
+    /// own host: the seat table is process-wide, keyed by origin.
+    fn a_jf_client(url: &str) -> Client {
+        let origin = Origin::parse_server(url).expect("a server url");
+        crate::jf::seat::register_with(&origin, Default::default());
+        Client::new(ServerId::from_raw(5), "", origin, "tok", "cid-42")
+    }
+
+    const JF_ITEM: &str = "/Items/a11101000002b443b0ffffffff000000/Images/Primary";
+    const JF_POSTER: &str = concat!(
+        "/Items/a11101000002b443b0ffffffff000000/Images/Primary",
+        "?maxWidth=300&maxHeight=450&quality=90",
+        "&tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n"
+    );
+
+    /// Jellyfin artwork used to be refetched every time a poster left graphics memory, because
+    /// only Plex's `/photo/:/transcode` requests were given a place in the artwork cache.
+    #[test]
+    fn tagged_jellyfin_artwork_has_an_artwork_cache_key_and_untagged_has_none() {
+        let c = a_jf_client("https://jf-art-tagged.test/jellyfin");
+        assert!(c.artwork_cache_key(JF_POSTER).is_some(), "a tagged poster is cached");
+        let untagged = format!("{JF_ITEM}?maxWidth=300&maxHeight=450&quality=90");
+        assert!(
+            c.artwork_cache_key(&untagged).is_none(),
+            "an untagged poster could change under its key"
+        );
+    }
+
+    /// Anything that changes the picture changes the key; what only re-spells the request does not.
+    #[test]
+    fn a_jellyfin_artwork_key_follows_the_picture_and_not_the_spelling() {
+        let c = a_jf_client("https://jf-art-keys.test/jellyfin");
+        let key = c.artwork_cache_key(JF_POSTER).unwrap();
+        for other in [
+            JF_POSTER.replace("tag=-2EL", "tag=-3EL"),
+            JF_POSTER.replace("maxWidth=300", "maxWidth=301"),
+            JF_POSTER.replace("maxHeight=450", "maxHeight=451"),
+            JF_POSTER.replace("quality=90", "quality=80"),
+            JF_POSTER.replace("/Primary?", "/Backdrop?"),
+            JF_POSTER.replace("a111010", "b111010"),
+            format!("{JF_POSTER}&format=Png"),
+        ] {
+            assert_ne!(key, c.artwork_cache_key(&other).unwrap(), "{other}");
+        }
+        let same = format!(
+            "{JF_ITEM}?tag=-2ELfPLauD51cG9zdGVyL3NtYWxsL3R0NDUzNjgyNDAvaW1n\
+             &quality=90&api_key=secret&maxHeight=450&maxWidth=300"
+        );
+        assert_eq!(
+            key,
+            c.artwork_cache_key(&same).unwrap(),
+            "order and api_key do not name a picture"
+        );
+
+        let at_root = a_jf_client("https://jf-art-keys.test");
+        let elsewhere = a_jf_client("https://jf-art-keys-2.test/jellyfin");
+        assert_ne!(
+            key,
+            at_root.artwork_cache_key(JF_POSTER).unwrap(),
+            "a mount is part of where the server is"
+        );
+        assert_ne!(
+            key,
+            elsewhere.artwork_cache_key(JF_POSTER).unwrap(),
+            "another server's picture is another picture"
+        );
+    }
+
+    /// An avatar is artwork too, under the same rule; a request that is not artwork is never kept.
+    #[test]
+    fn jellyfin_avatars_are_kept_and_other_requests_are_not() {
+        let c = a_jf_client("https://jf-art-avatar.test/jellyfin");
+        let avatar = "/UserImage?userId=u1&maxWidth=96&maxHeight=96&quality=90";
+        assert!(c.artwork_cache_key(&format!("{avatar}&tag=abc")).is_some());
+        assert!(c.artwork_cache_key(avatar).is_none());
+        assert!(c.artwork_cache_key("/Items/abc/PlaybackInfo?tag=x").is_none());
+        assert!(c.artwork_cache_key(JF_ITEM).is_none());
+    }
+
+    /// A Plex server's transcode requests keep the artwork cache they always had.
+    #[test]
+    fn a_plex_servers_transcode_requests_are_still_kept() {
+        let c = a_client("mach-A", "tok-a");
+        let transcode = concat!(
+            "/photo/:/transcode?width=250&height=375&minSize=1",
+            "&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1&X-Plex-Token=t"
+        );
+        assert!(c.artwork_cache_key(transcode).is_some());
+        assert_eq!(
+            c.artwork_cache_key(transcode),
+            c.artwork_cache_key(&transcode.replace("X-Plex-Token=t", "X-Plex-Token=other")),
+            "the token never names a picture"
+        );
+        assert!(
+            c.artwork_cache_key(JF_POSTER).is_none(),
+            "a Plex server is not asked for Jellyfin paths"
         );
     }
 }

@@ -1,11 +1,14 @@
-//! Shared durable tier for all Plex image transcodes and for the images the app bakes from them
-//! (a collection's fan, [`classify_baked`]). The poster workers own fetch/decode/bake;
-//! this module owns canonical identities, bounded disk storage, and sign-out generations.
+//! Shared durable tier for server artwork — Plex image transcodes ([`classify`]) and any request
+//! a server's client has judged cacheable ([`classify_request`], Jellyfin's tagged artwork) — and
+//! for the images the app bakes from them (a collection's fan, [`classify_baked`]). The poster
+//! workers own fetch/decode/bake; this module owns canonical identities, bounded disk storage,
+//! and sign-out generations. It never decides which server software a request belongs to.
 //!
 //! The index is scanned once, lazily on a worker's first access. Steady-state reads/writes use
 //! an in-memory ordered LRU, never a directory scan. Files contain only a versioned timestamp
 //! header and compressed image bytes; names hash the server, source, and transformation.
-//! Fetch time drives refresh independently of recency, which is persisted at most hourly.
+//! Fetch time drives refresh independently of recency, which is persisted at most hourly; a
+//! key whose [`Freshness`] is `Never` is never refreshed.
 //! Limits cover committed files; one atomic-write temporary can additionally occupy MAX_FILE.
 
 use std::collections::{BTreeSet, HashMap};
@@ -28,6 +31,23 @@ const HEADER_LEN: usize = 24;
 pub struct DiskKey {
     name: String,
     legacy: Option<String>,
+    freshness: Freshness,
+}
+
+/// **When a kept image is checked with its server again.** The client that judged a request
+/// cacheable says which: one whose key cannot tell an old picture from a new one is re-checked
+/// after [`REFRESH_AFTER`]; one versioned by what it carries (a Jellyfin image tag) never is,
+/// because a changed picture arrives under a new key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Freshness {
+    Periodic,
+    Never,
+}
+
+impl Freshness {
+    fn is_stale(self, fetched: u64, now: SystemTime) -> bool {
+        self == Freshness::Periodic && stale(fetched, now)
+    }
 }
 
 pub struct CachedImage {
@@ -107,17 +127,44 @@ pub fn classify(server_namespace: &str, built_key: &str) -> Option<DiskKey> {
         None
     };
     params.sort();
-    let mut identity = Vec::new();
-    for field in std::iter::once("plx-image-v2")
-        .chain(std::iter::once(server_namespace))
-        .chain(params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]))
-    {
-        identity.extend_from_slice(&(field.len() as u64).to_le_bytes());
-        identity.extend_from_slice(field.as_bytes());
-    }
+    let fields = params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]);
     Some(DiskKey {
-        name: format!("image-{}.img", hex_digest(&identity)),
+        name: image_name(["plx-image-v2", server_namespace].into_iter().chain(fields)),
         legacy,
+        freshness: Freshness::Periodic,
+    })
+}
+
+/// The durable key of a server's artwork request that its client has already judged cacheable:
+/// `namespace` (the server it was asked of), the request `path`, and every query parameter of
+/// `query` except those named in `ignore`, compared decoded and in any order, kept under the
+/// client's own [`Freshness`]. Nothing here knows which server software made the request; the
+/// client that calls it decides that.
+pub fn classify_request(
+    namespace: &str,
+    path: &str,
+    query: &str,
+    ignore: &[&str],
+    freshness: Freshness,
+) -> Option<DiskKey> {
+    if namespace.is_empty() || path.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(String, String)> = query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .filter(|(k, _)| !ignore.iter().any(|i| k.eq_ignore_ascii_case(i)))
+        .collect();
+    params.sort();
+    let fields = params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]);
+    Some(DiskKey {
+        name: image_name(["plx-request-v1", namespace, path].into_iter().chain(fields)),
+        legacy: None,
+        freshness,
     })
 }
 
@@ -139,15 +186,21 @@ pub fn classify_baked(
         return None;
     }
     let dims = format!("{w}x{h}");
+    Some(DiskKey {
+        name: image_name(["plx-baked-v1", namespace, kind, rating_key, stamp, &dims]),
+        legacy: None,
+        freshness: Freshness::Periodic,
+    })
+}
+
+/// The file name for an identity: each field length-prefixed, so no two field lists collide.
+fn image_name<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
     let mut identity = Vec::new();
-    for field in ["plx-baked-v1", namespace, kind, rating_key, stamp, &dims] {
+    for field in fields {
         identity.extend_from_slice(&(field.len() as u64).to_le_bytes());
         identity.extend_from_slice(field.as_bytes());
     }
-    Some(DiskKey {
-        name: format!("image-{}.img", hex_digest(&identity)),
-        legacy: None,
-    })
+    format!("image-{}.img", hex_digest(&identity))
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -342,7 +395,7 @@ impl Cache {
                     index.touch(&key.name, now);
                     return Some(CachedImage {
                         bytes,
-                        stale: stale(fetched, now),
+                        stale: key.freshness.is_stale(fetched, now),
                     });
                 }
                 None => {
@@ -364,7 +417,7 @@ impl Cache {
         }
         Some(CachedImage {
             bytes,
-            stale: stale(fetched, now),
+            stale: key.freshness.is_stale(fetched, now),
         })
     }
 
