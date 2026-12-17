@@ -156,6 +156,7 @@ pub(crate) enum PreferenceCmd {
     DirectPlay { mode: crate::catalog::session::DirectPlayMode, reply: std::sync::mpsc::Sender<bool> },
     NextEpisode { mode: crate::catalog::session::NextEpisodeMode, reply: std::sync::mpsc::Sender<bool> },
     InstantDpadSeeking { value: crate::catalog::session::InstantDpadSeeking, reply: std::sync::mpsc::Sender<bool> },
+    BackHidesControls { value: crate::catalog::session::BackHidesControls, reply: std::sync::mpsc::Sender<bool> },
     DtsPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
     TruehdPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
     /// Download, verify and install (`true`) or remove the HBR support on a rooted webOS 6 TV

@@ -544,14 +544,19 @@ distinction §6.1 draws.
 | **Rewind / Fast-forward** | the same as LEFT / RIGHT (§1.2) |
 | **UP / DOWN** | move between the HUD's three bands; a press on a hidden HUD is spent raising it |
 | **Stop** | leave the player |
-| **BACK** | leave the player |
+| **BACK** | leave the player — or, with Settings > Playback > Back hides controls On, first hide a visible HUD |
 | **EXIT** | terminate the app (§2.3) |
 
-**Stop and BACK do the same thing here**: both run one teardown ritual — cancel any play still being
+**Stop and BACK do the same thing here** (unless *Back hides controls* is On, below): both run one teardown ritual — cancel any play still being
 resolved, close every panel, stop the buffer feed — and return to **the page playback started
 from**. For an episode that is the **show page, scrolled to the episode that played**, not the
 generic show root. The final position is reported to the server on the way out, so the item resumes
 where it was left, on this client or any other, and Continue Watching is refreshed shortly after.
+
+Settings > Playback > **Back hides controls** (Off by default) spends a BACK pressed over a visible
+HUD on hiding it; the next BACK, over bare video, leaves. It changes BACK alone: Stop always
+leaves, and while the pipeline is loading (the spinner keeps the HUD up) BACK still leaves rather
+than doing nothing visible.
 
 While a playback **failure** owns the frame (§5.10), exactly three keys act and everything else
 is swallowed, because nothing else on that frame is drawn: **OK** opens the shared quality ladder on

@@ -981,9 +981,18 @@ impl PlayerScreen {
             // by `PlayerOverlayScreen::key` before this screen ever sees the press, since the
             // overlay is a SURFACE and owns input while it is up) both perform the same ritual
             // `key_back`/the Stop arm did.
+            //
+            // One exception, by the viewer's choice (Settings → Playback → Back hides controls):
+            // a BACK over a transport they could SEE is spent hiding it, and only a BACK over bare
+            // video leaves. Never STOP, and never while loading — `hud_visible` keeps the spinner
+            // up through a dismissal then, so the hide would change nothing on screen.
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
-                    Self::ask(fx, PlayerReq::Exit);
+                    if matches!(key, Key::Back) && self.back_hides_transport(ps, now) {
+                        self.hide_transport();
+                    } else {
+                        Self::ask(fx, PlayerReq::Exit);
+                    }
                 }
                 Handled::Yes
             }
@@ -1012,6 +1021,26 @@ impl PlayerScreen {
             }
             _ => Handled::No,
         }
+    }
+
+    /// Does this BACK hide the transport rather than leave? Only with the option On, only if the
+    /// transport was on screen when the key went down (`visible_at_press`, sampled before the
+    /// press cleared any dismissal), and only if a dismissal would actually take it down now.
+    fn back_hides_transport(&self, ps: &crate::route::PlaybackSession, now: u32) -> bool {
+        crate::route::back_hides_controls() == crate::route::BackHidesControls::On
+            && self.hud.visible_at_press
+            && !input::hud_visible(ps, now, 0, false, true)
+    }
+
+    /// Take the transport down by hand, as UP off the scrubber does: abandon any scrub preview,
+    /// park the ring on the scrubber, and dismiss until a bound key raises it again.
+    fn hide_transport(&mut self) {
+        self.scrub.ns = -1;
+        self.scrub.disengage();
+        self.hud.nav.focus = 0;
+        self.hud.until = 0;
+        self.hud.dismissed = true;
+        nj_machine::idle::invalidate();
     }
 
     /// **OK, off a panel** — the deferred press for the control row (`PlayerReq::ArmControlRow`,
@@ -2506,6 +2535,53 @@ mod scrub_ownership_tests {
         page.transport_reset(false);
         assert!(seeks(key(&mut page, SDLK_RIGHT, Edge::Down, 2_000).1).is_empty());
         assert!(page.scrub.reveal);
+    }
+
+    /// **BACK over visible controls follows the Playback option** (Settings → Playback → "Back
+    /// hides controls"). Off, the default: BACK leaves even with the transport on screen, as every
+    /// build before the option did. On: the first BACK only hides the transport; the next BACK,
+    /// over bare video, leaves. STOP always leaves, and so does a BACK while the pipeline is
+    /// loading — hiding cannot take then (`hud_visible` keeps the spinner up), and a BACK that did
+    /// nothing visible would trap the viewer in a stall.
+    #[test]
+    fn back_hides_visible_controls_only_when_the_option_is_on() {
+        use crate::route::BackHidesControls;
+        let _g = nj_base::testlock::serial();
+        let _f = Fixture::new(false);
+        struct Restore(BackHidesControls);
+        impl Drop for Restore { fn drop(&mut self) { crate::route::restore_back_hides_controls(self.0); } }
+        let _restore = Restore(crate::route::back_hides_controls());
+        let cx = cx();
+        let ps = TestHost::session(&cx);
+        let shown = || { let mut page = page_on_the_bar(); page.hud.until = 60_000; page };
+
+        crate::route::restore_back_hides_controls(BackHidesControls::Off);
+        let mut page = shown();
+        assert_eq!(key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000).1, vec![PlayerReq::Exit],
+            "Off: BACK leaves over visible controls");
+
+        crate::route::restore_back_hides_controls(BackHidesControls::On);
+        let mut page = shown();
+        assert!(page.hud_up(ps, 1_000));
+        let (handled, reqs) = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty(), "On: the first BACK asks for nothing, got {reqs:?}");
+        assert!(!page.hud_up(ps, 1_000), "…and the transport is down");
+        // The next BACK arrives the way the loop delivers every bound key: `note_fresh_press`
+        // samples what was on screen (nothing) and clears the dismissal, then the screen sees it.
+        page.hud.note_fresh_press(ps, 1_100, false);
+        assert_eq!(key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_100).1, vec![PlayerReq::Exit],
+            "On: BACK over bare video leaves");
+
+        let mut page = shown();
+        assert_eq!(key_w(&mut page, 0, consts::WCODE_STOP, Edge::Down, 1_000).1, vec![PlayerReq::Exit],
+            "STOP leaves whatever the option says");
+
+        let was = crate::player::swap_state_for_test(crate::player::PlaybackState::Buffering);
+        let mut page = shown();
+        let reqs = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000).1;
+        crate::player::restore_state_for_test(was);
+        assert_eq!(reqs, vec![PlayerReq::Exit], "a BACK that cannot hide the loading transport leaves");
     }
 
     #[test]

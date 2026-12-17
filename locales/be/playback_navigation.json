@@ -4,5 +4,7 @@
   "settings.playback.instant_dpad_seeking.off": "Выключана",
   "settings.playback.instant_dpad_seeking.on": "Уключана",
   "settings.playback.episode_navigation": "Кнопкі Папярэдні/Наступны",
-  "settings.playback.episode_navigation.copy": "Паказваць пераход паміж серыямі побач з субцітрамі і гукам, незалежна ад аўтаматычнага прайгравання."
+  "settings.playback.episode_navigation.copy": "Паказваць пераход паміж серыямі побач з субцітрамі і гукам, незалежна ад аўтаматычнага прайгравання.",
+  "settings.playback.back_hides_controls": "Назад хавае кіраванне",
+  "settings.playback.back_hides_controls.copy": "Калі кіраванне на экране, Назад спачатку хавае яго, а другое Назад спыняе прайграванне. Калі выключана, першае Назад спыняе прайграванне."
 }

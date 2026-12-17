@@ -9316,6 +9316,21 @@ pub(crate) fn set_dts_passthrough(value: DtsPassthrough) -> bool {
     if saved { restore_dts_passthrough(value); nj_machine::idle::invalidate(); }
     saved
 }
+/// Cached after durable storage, like [`instant_dpad_seeking`]: the player's BACK reads it.
+static BACK_HIDES_CONTROLS: AtomicU8 = AtomicU8::new(0);
+pub(crate) fn back_hides_controls() -> BackHidesControls { BackHidesControls::from_index(BACK_HIDES_CONTROLS.load(Ordering::Relaxed)) }
+pub(crate) fn restore_back_hides_controls(value: BackHidesControls) {
+    #[cfg(test)]
+    nj_base::testlock::assert_held("playback navigation preference");
+    BACK_HIDES_CONTROLS.store(value.index(), Ordering::Relaxed);
+}
+pub(crate) fn set_back_hides_controls(value: BackHidesControls) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_back_hides_controls(value)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_back_hides_controls(value); nj_machine::idle::invalidate(); }
+    saved
+}
 pub(crate) fn set_instant_dpad_seeking(value: InstantDpadSeeking) -> bool {
     let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_instant_dpad_seeking(value)))
         .is_some_and(|write| matches!(write.classify(),

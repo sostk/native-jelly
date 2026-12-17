@@ -633,6 +633,10 @@ pub struct Session {
     pub(crate) root_back: RootBack,
     #[serde(default, deserialize_with = "de_soft_instant_dpad_seeking", skip_serializing_if = "is_default_instant_dpad_seeking")]
     pub(crate) instant_dpad_seeking: InstantDpadSeeking,
+    /// **What BACK does while the playback controls are on screen** — see [`BackHidesControls`].
+    /// Install-wide, skipped at the default like [`Session::skip_interval`].
+    #[serde(default, deserialize_with = "de_soft_back_hides_controls", skip_serializing_if = "is_default_back_hides_controls")]
+    pub(crate) back_hides_controls: BackHidesControls,
     /// **DTS to a receiver as IEC 61937 bursts** — see [`DtsPassthrough`]. Install-wide, skipped
     /// at the default like [`Session::skip_interval`].
     #[serde(default, deserialize_with = "de_soft_dts_passthrough", skip_serializing_if = "is_default_dts_passthrough")]
@@ -766,6 +770,8 @@ struct CanonicalSessionPreferences {
     root_back: RootBack,
     #[serde(default, deserialize_with = "de_soft_instant_dpad_seeking", skip_serializing_if = "is_default_instant_dpad_seeking")]
     instant_dpad_seeking: InstantDpadSeeking,
+    #[serde(default, deserialize_with = "de_soft_back_hides_controls", skip_serializing_if = "is_default_back_hides_controls")]
+    back_hides_controls: BackHidesControls,
     #[serde(default, deserialize_with = "de_soft_dts_passthrough", skip_serializing_if = "is_default_dts_passthrough")]
     dts_passthrough: DtsPassthrough,
     #[serde(default, deserialize_with = "de_soft_truehd_passthrough", skip_serializing_if = "Option::is_none")]
@@ -813,6 +819,7 @@ impl Default for CanonicalSessionPreferences {
             skip_interval: SkipInterval::Seconds10,
             root_back: RootBack::PlatformHome,
             instant_dpad_seeking: InstantDpadSeeking::Off,
+            back_hides_controls: BackHidesControls::Off,
             dts_passthrough: DtsPassthrough::Off,
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
@@ -880,6 +887,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         skip_interval: session.skip_interval,
         root_back: session.root_back.clone(),
         instant_dpad_seeking: session.instant_dpad_seeking,
+        back_hides_controls: session.back_hides_controls,
         dts_passthrough: session.dts_passthrough,
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
@@ -959,6 +967,7 @@ pub(crate) fn join_canonical(
         skip_interval: preferences.skip_interval,
         root_back: preferences.root_back,
         instant_dpad_seeking: preferences.instant_dpad_seeking,
+        back_hides_controls: preferences.back_hides_controls,
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
@@ -997,6 +1006,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         skip_interval: preferences.skip_interval,
         root_back: preferences.root_back,
         instant_dpad_seeking: preferences.instant_dpad_seeking,
+        back_hides_controls: preferences.back_hides_controls,
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
@@ -1477,6 +1487,27 @@ fn de_soft_instant_dpad_seeking<'de, D: Deserializer<'de>>(d: D) -> Result<Insta
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 fn is_default_instant_dpad_seeking(value: &InstantDpadSeeking) -> bool { *value == InstantDpadSeeking::default() }
+
+/// **BACK over visible playback controls.** Off (the default, and every build before the option)
+/// leaves playback on BACK whatever is on screen; On spends the first BACK hiding the controls and
+/// only a BACK over bare video leaves. Unknown persisted values use the default.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BackHidesControls {
+    #[default]
+    Off,
+    On,
+}
+impl BackHidesControls {
+    pub(crate) const LADDER: [Self; 2] = [Self::Off, Self::On];
+    pub(crate) fn from_index(i: u8) -> Self { Self::LADDER.get(i as usize).copied().unwrap_or_default() }
+    pub(crate) fn index(self) -> u8 { if self == Self::On { 1 } else { 0 } }
+}
+fn de_soft_back_hides_controls<'de, D: Deserializer<'de>>(d: D) -> Result<BackHidesControls, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(BackHidesControls::default()); };
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+fn is_default_back_hides_controls(value: &BackHidesControls) -> bool { *value == BackHidesControls::default() }
 
 /// Send DTS to a receiver as IEC 61937 bursts (`devcaps::set_dts_passthrough`). Off by default:
 /// the bursts are noise to anything but a DTS decoder, and only the owner knows one is attached.
@@ -2735,6 +2766,10 @@ impl Session {
     }
 
     pub(crate) fn instant_dpad_seeking(&self) -> InstantDpadSeeking { self.instant_dpad_seeking }
+    pub(crate) fn back_hides_controls(&self) -> BackHidesControls { self.back_hides_controls }
+    pub(crate) fn with_back_hides_controls(&self, value: BackHidesControls) -> Self {
+        let mut next = self.clone(); next.back_hides_controls = value; next
+    }
     pub(crate) fn dts_passthrough(&self) -> DtsPassthrough { self.dts_passthrough }
     pub(crate) fn with_dts_passthrough(&self, value: DtsPassthrough) -> Self {
         let mut next = self.clone(); next.dts_passthrough = value; next
@@ -6385,13 +6420,15 @@ mod playback_navigation_preferences_tests {
     #[test]
     fn defaults_omit_and_unknown_values_preserve_the_session() {
         for raw in ["null", "42", "\"future\""] {
-            let s: Session = serde_json::from_str(&format!("{{\"instant_dpad_seeking\":{raw},\"episode_navigation\":{raw}}}")).unwrap();
+            let s: Session = serde_json::from_str(&format!("{{\"instant_dpad_seeking\":{raw},\"episode_navigation\":{raw},\"back_hides_controls\":{raw}}}")).unwrap();
             assert_eq!(s.instant_dpad_seeking(), InstantDpadSeeking::Off);
+            assert_eq!(s.back_hides_controls(), BackHidesControls::Off);
             assert_eq!(s.episode_navigation(), EpisodeNavigation::On);
         }
         let s = Session::default();
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("instant_dpad_seeking"));
+        assert!(!json.contains("back_hides_controls"));
         assert!(!json.contains("episode_navigation"));
     }
     #[test]
@@ -6428,11 +6465,13 @@ mod playback_navigation_preferences_tests {
     #[test]
     fn both_options_survive_public_protected_split_and_join() {
         let s = Session::default().with_instant_dpad_seeking(InstantDpadSeeking::On)
+            .with_back_hides_controls(BackHidesControls::On)
             .with_episode_navigation(EpisodeNavigation::Off);
         let (public, protected) = split_canonical(&s).unwrap();
         for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
             assert_eq!(restored.instant_dpad_seeking(), InstantDpadSeeking::On);
+            assert_eq!(restored.back_hides_controls(), BackHidesControls::On);
             assert_eq!(restored.episode_navigation(), EpisodeNavigation::Off);
         }
     }

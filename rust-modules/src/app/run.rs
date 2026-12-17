@@ -4565,6 +4565,70 @@ mod lifecycle_regression_tests {
         );
         assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(origin));
     }
+
+    /// **"Back hides controls", through the real loop.** The screen-level test drives
+    /// `PlayerScreen::step` by hand; this one sends the remote's own BACK key-down through
+    /// `ingest_sdl_event` and a dispatcher frame, the path a press takes on the television, and
+    /// reads what the player page asked the app for.
+    #[test]
+    fn back_over_visible_controls_hides_them_through_the_real_loop() {
+        use crate::route::BackHidesControls;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED back_over_visible_controls_hides_them_through_the_real_loop: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        struct Restore(BackHidesControls, u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::route::restore_back_hides_controls(self.0);
+                crate::player::restore_state_for_test(self.1);
+            }
+        }
+        let _restore = Restore(crate::route::back_hides_controls(),
+            crate::player::swap_state_for_test(crate::player::PlaybackState::Playing));
+        crate::route::restore_back_hides_controls(BackHidesControls::On);
+        rig.request();
+        rig.resolve();
+        rig.accept_start();
+        frame(&mut rig.app, 16);
+        crate::player::swap_state_for_test(crate::player::PlaybackState::Playing);
+        assert!(super::super::bridge::player(&rig.app.pages).is_some(), "premise: the player is mounted");
+        let _ = rig.app.bridge.take_player_reqs();
+
+        let press = |app: &mut App, now: u32| -> Vec<crate::screens::registry::PlayerReq> {
+            clock::set_replay(now);
+            let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+            fr.now = now;
+            app.ev = crate::app::events::encode_key(0, crate::ui::consts::WCODE_BACK, true);
+            event(app, &mut fr, SDL_KEYDOWN);
+            let inputs = std::mem::take(&mut app.inputs);
+            super::super::bridge::frame(&mut app.pages, &mut app.bridge,
+                nj_machine::machine::Tick { ms: now, dt_us: 16_000 }, inputs);
+            app.ev = crate::app::events::encode_key(0, crate::ui::consts::WCODE_BACK, false);
+            event(app, &mut fr, SDL_KEYUP);
+            let inputs = std::mem::take(&mut app.inputs);
+            super::super::bridge::frame(&mut app.pages, &mut app.bridge,
+                nj_machine::machine::Tick { ms: now + 16, dt_us: 16_000 }, inputs);
+            app.bridge.take_player_reqs()
+        };
+
+        let now = 10_000;
+        {
+            let player = super::super::bridge::player_mut(&mut rig.app.pages).unwrap();
+            player.hud.extend(now, HUD_LINGER_MS);
+        }
+        assert!(super::super::bridge::player(&rig.app.pages).unwrap().hud_up(&rig.app.player.session, now),
+            "premise: the controls are on screen");
+        let first = press(&mut rig.app, now);
+        assert!(first.is_empty(), "the first BACK only hides the controls, asked for {first:?}");
+        assert!(!super::super::bridge::player(&rig.app.pages).unwrap().hud_up(&rig.app.player.session, now + 32),
+            "…and they are down");
+        let second = press(&mut rig.app, now + 500);
+        assert!(second.contains(&crate::screens::registry::PlayerReq::Exit),
+            "a BACK over bare video leaves, asked for {second:?}");
+    }
 }
 
 #[cfg(test)]
