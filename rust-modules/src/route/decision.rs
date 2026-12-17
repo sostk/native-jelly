@@ -39,6 +39,9 @@ struct PlaybackRequest {
     /// The audio/subtitle the viewer chose on the Detail page before pressing Play
     /// ([`request_play_with`]); `None` for every other way into playback.
     tracks: Option<crate::metadata::TrackChoice>,
+    /// The shuffle this item plays in ([`request_play_shuffled`]), carried to every queue
+    /// neighbour started from it, and to a retry. `None` plays in the series' order.
+    order: Option<std::sync::Arc<[String]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6145,13 +6148,14 @@ pub(super) fn resolve_playqueue(
     rk: &str,
     cached: &str,
     continuous: bool,
+    order: &[String],
 ) -> QueueInfo {
     let mid = if c.machine_id().is_empty() && cached.is_empty() {
         c.machine_identity().unwrap_or_default()
     } else {
         String::new()
     };
-    match c.create_play_queue(rk, continuous) {
+    match c.create_play_queue(rk, continuous, order) {
         Some(q) => {
             let up_next = q.next.as_ref().and_then(up_next_of);
             crate::player::log(&format!(
@@ -6227,6 +6231,7 @@ impl ResolveEnv {
             direct_play_mode: direct_play_mode(),
             src_kbps: resolve_src_kbps(meta.current(), sid, rk),
             omit_queue_continuous: false,
+            queue_order: None,
             preview: false,
             start_ns: 0,
             audio_enhancements: crate::player::audio_enhancements(),
@@ -6483,6 +6488,7 @@ pub(crate) fn request_play_with(
             ctx: ctx.to_owned(),
             preview: false,
             tracks: tracks.filter(|t| !t.is_unset()),
+            order: None,
         },
         resume_ns,
         None,
@@ -6519,6 +6525,7 @@ pub(crate) fn request_preview(
             ctx: ctx.to_owned(),
             preview: true,
             tracks: None,
+            order: None,
         },
         0,
         None,
@@ -6647,6 +6654,7 @@ fn request_play_inner(
     env.cached_item = meta.view().cached_playing(sid, rk, part);
     env.start_ns = resume_ns;
     env.omit_queue_continuous = crate::metadata::context_omits_queue_continuous(ctx);
+    env.queue_order = request.order.clone();
     env.set_preview(request.preview);
     if let Some(retry) = retry {
         apply_retry_enhancement(&mut env, retry);
@@ -7016,11 +7024,6 @@ pub(crate) fn item_sid(sid: ServerId) -> ServerId {
 /// episode kicker (`ui::fmt::episode_kicker(u.season, u.index, &u.ep_title)`): the caller formats it
 /// before handing `u` over, because `route` sits below `ui`.
 pub(crate) fn request_play_up_next(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, u: UpNext, ctx: &str, resume_ns: i64) -> bool {
-    let title = if u.show_title.is_empty() {
-        &u.ep_title
-    } else {
-        &u.show_title
-    };
     // The successor comes out of the PlayQueue of the item now playing, so its server is that
     // item's — [`cur_sid`], not whatever surface is behind the player. Falls back to the browsing
     // surface only if nothing is playing, which the Up Next control cannot actually reach.
@@ -7029,7 +7032,53 @@ pub(crate) fn request_play_up_next(ps: &mut PlaybackSession, meta: &mut crate::s
     } else {
         surface_sid()
     };
-    request_play(ps, meta, sid, &u.rk, &u.part, &u.vcodec, &u.acodec, title, ctx, resume_ns)
+    // A neighbour of a shuffled episode is the shuffle's next one, so the order travels on.
+    let order = ps.request.as_ref().and_then(|r| r.order.clone());
+    request_play_ordered(ps, meta, sid, u, ctx, resume_ns, order)
+}
+
+/// Start a drawn shuffle's first episode. Every Previous, Next and Up Next from it walks the
+/// shuffle's order ([`ResolveEnv::queue_order`]) instead of the series'.
+pub(crate) fn request_play_shuffled(
+    ps: &mut PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    s: &super::shuffle::Shuffle,
+    ctx: &str,
+    resume_ns: i64,
+) -> bool {
+    request_play_ordered(ps, meta, item_sid(s.sid), s.first.clone(), ctx, resume_ns, Some(s.order.clone()))
+}
+
+fn request_play_ordered(
+    ps: &mut PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    sid: ServerId,
+    u: UpNext,
+    ctx: &str,
+    resume_ns: i64,
+    order: Option<std::sync::Arc<[String]>>,
+) -> bool {
+    let title = if u.show_title.is_empty() { u.ep_title } else { u.show_title };
+    request_play_inner(
+        ps,
+        meta,
+        PlaybackRequest {
+            sid,
+            rk: u.rk,
+            part: u.part,
+            vcodec: u.vcodec,
+            acodec: u.acodec,
+            title,
+            ctx: ctx.to_owned(),
+            preview: false,
+            tracks: None,
+            order,
+        },
+        resume_ns,
+        None,
+        None,
+        false,
+    )
 }
 
 /// Supersede an in-flight resolve (BACK during a load). The landing is dropped by generation.
@@ -9379,7 +9428,7 @@ pub(crate) fn live_session_for_test(channels: &[(&str, &str)], playing: &str) ->
     let mut ps = PlaybackSession::IDLE;
     ps.request = Some(PlaybackRequest { sid: ServerId::from_raw(0), rk: playing.into(), part: part(playing),
         vcodec: String::new(), acodec: String::new(), title: String::new(), ctx: String::new(), preview: false,
-        tracks: None });
+        tracks: None, order: None });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = playing.into();
     ps.queue = channels.iter().map(|(rk, number)| crate::catalog::QueueRow {

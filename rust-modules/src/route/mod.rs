@@ -14,6 +14,7 @@
 pub(crate) mod open_recovery;
 mod decision;
 mod plan;
+pub(crate) mod shuffle;
 
 pub(crate) use decision::*;
 pub(crate) use plan::*;

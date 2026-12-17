@@ -127,7 +127,7 @@ fn bare(_guard: &nj_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailSc
         tabs: TabStrip::new(),
         season_pop: CtlPop::new(),
         ctl_pop: CtlPop::new(),
-        disc_unfurl: [Spring::at(0.0); 3],
+        disc_unfurl: [Spring::at(0.0); hero::DISC_SLOTS],
         season_metrics: season::Metrics::new(),
         about_rows: about::Rows::new(),
         ground: AmbientWash::flat(theme::SURFACE_APP),
@@ -553,7 +553,8 @@ fn a_spot_round_trips_through_the_page_it_describes() {
     let measure = crate::ui::fixture::FixtureMeasure;
     for (elem, section, col, text) in [
         (hero::ELEM_PLAY, 0, 0, false),
-        (hero::ELEM_MARK_WATCHED, 0, 1, false),
+        (hero::ELEM_SHUFFLE, 0, 1, false),
+        (hero::ELEM_MARK_WATCHED, 0, 2, false),
         (season::elem(1).unwrap(), 1, 1, false),
         (
             episodes::elem(1, episodes::Row::Still).unwrap(),
@@ -1046,6 +1047,7 @@ fn hero_focus_follows_its_control_when_the_set_grows_under_it() {
 fn hero_focus_survives_a_control_appearing_in_the_middle_of_the_row() {
     let before = hero::HeroSet {
         restart: true,
+        shuffle: false,
         trailer: false,
         version: false,
         tracks: false,
@@ -1211,6 +1213,7 @@ fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let y = 812.0;
     let set = hero::HeroSet {
         restart: true,
+        shuffle: false,
         trailer: false,
         version: false,
         tracks: false,
@@ -1221,7 +1224,7 @@ fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let index = hero::watch_index(set).unwrap();
     assert_eq!(hero::ctl_at(set, index - 1), Some(hero::HeroCtl::Restart));
     for unfurl in [0.2, 0.6, 1.0] {
-        let disc = hero::disc_caps_at(set, 230.0, 0.0, 0.0, [0.0, 0.0, unfurl], [201.0, 0.0, 267.0]);
+        let disc = hero::disc_caps_at(set, 230.0, 0.0, 0.0, [0.0, 0.0, unfurl, 0.0], [201.0, 0.0, 267.0, 0.0]);
         let widths = hero::HeroWidths {
             pill: 230.0,
             version: 0.0,
@@ -1250,12 +1253,14 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
     let context = cx(&measure, None);
     let mut sizes = std::collections::BTreeSet::new();
     let mut cases = 0;
-    for restart in [false, true] {
+    // A series adds the Shuffle disc and its fourth unfurl slot.
+    for (show, restart) in [(false, false), (false, true), (true, false), (true, true)] {
         for alt in [false, true] {
             for watched in [false, true] {
                 for trailer in [false, true] {
                     crate::metadata::set_current_for_test(test_store().state_mut(), Some(Detail {
-                        sid, rk: "hero-hit".into(), kind: "movie".into(), watched,
+                        sid, rk: "hero-hit".into(), kind: if show { "show" } else { "movie" }.into(),
+                        is_show: show, watched,
                         resume_ms: if restart { 30_000 } else { 0 }, dur_ms: 120_000,
                         extras: trailer
                             .then(|| crate::metadata::Extra {
@@ -1287,25 +1292,27 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                     let mut screen = bare(&_guard, sid, "hero-hit");
                     let set = screen.hero_set(test_store().view());
                     assert_eq!(
-                        (set.restart, set.alt, set.trailer),
-                        (restart, alt, false),
+                        (set.restart || show, set.alt, set.trailer, set.shuffle),
+                        (restart || show, alt, false, show),
                         "the preview path replaced the Trailer disc"
                     );
                     let (controls, n) = hero::hero_ctls(set);
-                    assert_eq!(n, 2 + usize::from(restart) + usize::from(alt));
+                    assert_eq!(n, 2 + usize::from(set.restart) + usize::from(alt) + usize::from(show));
                     sizes.insert(n);
                     for unfurl in [
-                        [0.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                        [0.0, 1.0, 0.0],
-                        [0.3, 0.0, 0.7],
-                        [1.0, 0.0, 0.0],
-                        [0.0, 1.0, 1.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.3, 0.0, 0.7, 0.0],
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [0.4, 0.0, 0.0, 0.6],
                     ] {
                         screen.disc_unfurl = unfurl.map(Spring::at);
                         for scroll in [0.0, 48.0] {
                             screen.scroll = Spring::at(scroll);
-                            let widths = hero::hero_widths(&measure, set, restart, unfurl, false);
+                            let widths = hero::hero_widths(&measure, set, set.restart, unfurl, screen.named_show(test_store().view()));
                             let mut stops = Vec::new();
                             let mut drawn = Vec::new();
                             for (i, control) in controls[..n].iter().enumerate() {
@@ -1347,7 +1354,7 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
         }
     }
     assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![2, 3, 4]);
-    assert_eq!(cases, 192);
+    assert_eq!(cases, 512);
     clear();
     crate::catalog::reset_servers_for_test();
 }
@@ -2361,6 +2368,36 @@ fn play_item(effects: &[nj_machine::machine::Stamped<TestHost>]) -> Option<(&Pla
     })
 }
 
+fn shuffle_req(effects: &[nj_machine::machine::Stamped<TestHost>]) -> Option<(ServerId, &str)> {
+    effects.iter().find_map(|effect| match &effect.fx {
+        Fx::App(AppFx::Content(ContentReq::Shuffle { sid, rk })) => Some((*sid, rk.as_str())),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_series_shuffle_disc_asks_the_loop_to_shuffle_the_series() {
+    let sid = ServerId::from_raw(3);
+    let _guard = install(Detail { sid, rk: "show".into(), kind: "show".into(), title: "Show".into(), is_show: true, ..Default::default() });
+    let mut screen = bare(&_guard, sid, "show");
+    let set = screen.hero_set(test_store().view());
+    assert!(set.shuffle, "a series offers Shuffle");
+    assert_eq!(hero::ctl_at(set, 1), Some(hero::HeroCtl::Shuffle), "Shuffle sits beside Play");
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_SHUFFLE), Some(hero::ELEM_SHUFFLE));
+    assert_eq!(shuffle_req(&effects), Some((sid, "show")));
+    assert!(play_item(&effects).is_none(), "the loop starts the episode once the order is drawn");
+}
+
+#[test]
+fn a_movie_offers_no_shuffle_and_ignores_a_stray_press() {
+    let _guard = install(Detail { sid: ServerId::UNSET, rk: "movie".into(), kind: "movie".into(), title: "Movie".into(),
+        part: "/library/parts/movie".into(), ..Default::default() });
+    let mut screen = bare(&_guard, ServerId::UNSET, "movie");
+    assert!(!screen.hero_set(test_store().view()).shuffle);
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_SHUFFLE), Some(hero::ELEM_SHUFFLE));
+    assert!(shuffle_req(&effects).is_none());
+}
+
 #[test]
 fn a_movie_trailer_disc_plays_the_extra_from_the_start() {
     let extra = trailer_extra();
@@ -2469,7 +2506,7 @@ fn a_show_trailer_disc_plays_the_extra_not_the_on_deck_episode() {
             assert_ne!(part.as_str(), "/library/parts/trailer");
             assert_ne!(context.as_str(), crate::metadata::TRAILER_CONTEXT);
         }
-        (PlayIntent::Movie(_), _) => {}
+        (PlayIntent::Movie(_) | PlayIntent::Shuffle(_), _) => {}
     }
     clear();
 }
@@ -3605,6 +3642,7 @@ fn play_from_a_shelf_card_without_a_part_plays_the_loaded_items_file() {
     let (part, vcodec, acodec) = match play_item(&fx).expect("Play must request playback") {
         (PlayIntent::Movie(m), _) => (m.part.clone(), m.vcodec.clone(), m.acodec.clone()),
         (PlayIntent::Item { part, vcodec, acodec, .. }, _) => (part.clone(), vcodec.clone(), acodec.clone()),
+        (PlayIntent::Shuffle(_), _) => panic!("a movie's Play is not a shuffle"),
     };
     assert_eq!(part, "/Videos/movie/stream.mkv?static=true&MediaSourceId=v2");
     assert_eq!((vcodec.as_str(), acodec.as_str()), ("hevc", "eac3"));

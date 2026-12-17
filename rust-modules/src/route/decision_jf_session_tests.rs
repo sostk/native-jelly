@@ -742,6 +742,7 @@ fn stopping_a_live_preview_closes_its_live_stream_and_reports_nothing() {
         ctx: String::new(),
         preview: true,
         tracks: None,
+        order: None,
     });
     scrobble_stop(&mut ps, None, None, false);
     assert!(lb.await_line("/LiveStreams/Close"), "the preview's stop closed nothing");

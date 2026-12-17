@@ -1446,6 +1446,7 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
         ctx: "S01 E02".into(),
         preview: false,
         tracks: None,
+        order: None,
     };
     { let s = &mut ps; {
         s.request = Some(request.clone());

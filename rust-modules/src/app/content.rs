@@ -41,8 +41,40 @@ struct HeldFeature {
     tracks: Option<crate::metadata::TrackChoice>,
 }
 
+/// A Shuffle press whose order is still being drawn, and the page it plays for.
+struct PendingShuffle {
+    instance: nj_machine::machine::InstanceId,
+    ticket: u64,
+    ret: ReturnState<u32, PageMemory>,
+}
+
 std::thread_local! {
     static HELD_FEATURE: std::cell::RefCell<Option<HeldFeature>> = const { std::cell::RefCell::new(None) };
+    static PENDING_SHUFFLE: std::cell::RefCell<Option<PendingShuffle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Play a landed shuffle as a page Play: only while the page that pressed it still holds the
+/// input, since a draw takes a server round trip the viewer may have walked away during.
+fn drain_shuffle(app: &mut App) {
+    let Some(pending) = PENDING_SHUFFLE.with(|slot| slot.borrow_mut().take()) else { return };
+    let Some(landed) = crate::route::shuffle::take(pending.ticket) else {
+        PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = Some(pending));
+        return;
+    };
+    let Some(shuffle) = landed else { return };
+    let Some(entry) = app.pages.nav.entry_of_instance(pending.instance) else { return };
+    if app.pages.nav.input_owner() != Some(InputOwner::Entry(entry)) {
+        return;
+    }
+    let first = &shuffle.first;
+    let resume_ns = crate::metadata::resume_ns(first.resume_ms, first.dur_ms);
+    hold_feature(crate::screens::registry::PlayIntent::Shuffle(shuffle), resume_ns, Some(pending.ret));
+}
+
+/// Does `request` start or open something else, so a Shuffle still being drawn must not play
+/// over it when it lands?
+fn supersedes_pending_shuffle(request: &ContentReq) -> bool {
+    matches!(request, ContentReq::Play { .. } | ContentReq::Push(_) | ContentReq::Present(_))
 }
 
 fn halt_preview(app: &mut App) {
@@ -178,6 +210,15 @@ fn request_play_intent_with(
         }
         crate::screens::registry::PlayIntent::Movie(m) =>
             crate::route::request_play_movie_with(session, meta, m, &super::playback::movie_ctx(m), resume_ns, tracks),
+        crate::screens::registry::PlayIntent::Shuffle(shuffle) => {
+            let first = &shuffle.first;
+            let ctx = crate::ui::fmt::episode_kicker(first.season, first.index, &first.ep_title);
+            let ok = crate::route::request_play_shuffled(session, meta, shuffle, &ctx, resume_ns);
+            if ok {
+                super::playback::follow_new_playing(meta, shuffle.sid, first.rk.clone());
+            }
+            ok
+        }
     }
 }
 
@@ -494,6 +535,7 @@ mod held_feature_tests {
 
 pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     halt_preview_off_its_page(app);
+    drain_shuffle(app);
     drain_held_feature(app);
     home_requests(app, fr.now);
     library_requests(app, fr.now);
@@ -526,6 +568,9 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     drain_item_menu_requests(&mut app.player.session, &mut app.adapters.player,
         &mut app.pages, &mut app.bridge, &mut super::playback::LivePlaybackResources);
     for (source, request, ret) in app.bridge.take_content_reqs() {
+        if supersedes_pending_shuffle(&request) {
+            PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = None);
+        }
         let MachineId::Instance(instance) = source else { continue };
         let Some(entry) = app.pages.nav.entry_of_instance(instance) else { continue };
         // A delayed effect cannot navigate for an instance that has already been covered.
@@ -565,6 +610,10 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container
             // answers it itself, over the entry a `Pop` would reveal (`NavStack::continuous_for`).
             ContentReq::Back => bridge::nav_pop_with_return(&mut app.pages, ret),
+            ContentReq::Shuffle { sid, rk } => {
+                let ticket = crate::route::shuffle::request(sid, &rk);
+                PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = Some(PendingShuffle { instance, ticket, ret }));
+            }
             ContentReq::Play { play, resume_ns, tracks } => {
                 let mounted = bridge::player(&app.pages).is_some();
                 if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
@@ -2072,5 +2121,30 @@ mod repair_replay_tests {
         let mut live = vec![PlayerReq::RepairSandbox, PlayerReq::Exit];
         assert!(!remove_replayed_repairs(&mut live, false, false));
         assert_eq!(live, vec![PlayerReq::RepairSandbox, PlayerReq::Exit]);
+    }
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::*;
+
+    fn drawn() -> crate::route::shuffle::Shuffle {
+        crate::route::shuffle::Shuffle {
+            sid: crate::catalog::ServerId::UNSET,
+            first: Default::default(),
+            order: std::sync::Arc::from(vec!["1".to_owned()]),
+        }
+    }
+
+    #[test]
+    fn starting_or_opening_anything_else_drops_a_shuffle_still_drawing() {
+        let play = ContentReq::Play {
+            play: crate::screens::registry::PlayIntent::Shuffle(drawn()),
+            resume_ns: 0,
+            tracks: None,
+        };
+        assert!(supersedes_pending_shuffle(&play));
+        assert!(!supersedes_pending_shuffle(&ContentReq::PreviewStop), "an idle trailer preview is not the viewer's choice");
+        assert!(!supersedes_pending_shuffle(&ContentReq::ItemMenu));
     }
 }

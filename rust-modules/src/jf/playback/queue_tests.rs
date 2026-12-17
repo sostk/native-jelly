@@ -3,6 +3,8 @@ use super::*;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+/// The order the fixture's server "randomly" returns the series in.
+const SHUFFLED: [usize; 4] = [3, 1, 4, 2];
 fn guid(index: usize) -> String { format!("9aab{index:09x}0000000000000000000") }
 fn episode(index: usize) -> serde_json::Value {
     serde_json::json!({"Id": guid(index), "Type": "Episode", "Name": "Synthetic episode",
@@ -33,6 +35,16 @@ impl Server {
                     let body = if path.starts_with("/Items/") {
                         let id = path.split('/').nth(2).unwrap().split('?').next().unwrap();
                         episode((1..=4).find(|&i| guid(i) == id).unwrap())
+                    } else if path.starts_with("/Items?") {
+                        // Answered out of request order, as the server is free to.
+                        let ids = path.split("Ids=").nth(1).unwrap().split('&').next().unwrap();
+                        let mut asked: Vec<usize> = ids.split("%2C").map(|id| (1..=4).find(|&i| guid(i) == id).unwrap()).collect();
+                        asked.sort_unstable();
+                        serde_json::json!({"Items": asked.into_iter().map(episode).collect::<Vec<_>>()})
+                    } else if path.contains("SortBy=Random") {
+                        assert!(path.starts_with(&format!("/Shows/{}/Episodes", guid(100))));
+                        assert!(path.contains("IsMissing=false") && !path.contains("Limit="), "the whole series is shuffled");
+                        serde_json::json!({"Items": SHUFFLED.iter().map(|&i| episode(i)).collect::<Vec<_>>()})
                     } else {
                         assert!(path.contains("AdjacentTo="), "bounded neighbour query");
                         assert!(path.contains("Limit=3") && path.contains("IsMissing=false"));
@@ -62,29 +74,53 @@ fn refreshed_neighbourhood_keeps_previous_after_next_and_marks_the_selected_row(
     let client = crate::catalog::client_for(sid).unwrap();
     super::super::seat::register_with(client.origin(), super::super::seat::Seat { user_id: guid(99), ..Default::default() });
     let rk2 = ids::intern(&guid(2)).to_string();
-    let q = client.create_play_queue(&rk2, true).unwrap();
+    let q = client.create_play_queue(&rk2, true, &[]).unwrap();
     assert_eq!(q.items.len(), 3);
     let at = crate::catalog::queue_index_of(&q.items, q.selected_item_id, sid, &rk2).unwrap();
     assert_eq!(at, 1, "middle episode remains selected");
     assert_eq!(q.items[0].index, 1);
     let next = q.next.unwrap();
     assert_eq!(next.index, 3);
-    let q3 = client.create_play_queue(&next.rk, true).unwrap();
+    let q3 = client.create_play_queue(&next.rk, true, &[]).unwrap();
     let at3 = crate::catalog::queue_index_of(&q3.items, q3.selected_item_id, sid, &next.rk).unwrap();
     assert_eq!(q3.items[at3-1].rk, rk2, "Previous returns to the outgoing episode");
     assert_eq!(q3.items[at3-1].item_id, q.selected_item_id, "stable client queue identity");
-    let lone = client.create_play_queue(&rk2, false).unwrap();
+    let lone = client.create_play_queue(&rk2, false, &[]).unwrap();
     assert_eq!(lone.items.len(), 1, "extras do not acquire neighbours");
-    let first = client.create_play_queue(&ids::intern(&guid(1)).to_string(), true).unwrap();
+    let first = client.create_play_queue(&ids::intern(&guid(1)).to_string(), true, &[]).unwrap();
     assert_eq!(first.items.len(), 2);
     assert_eq!(first.items[0].item_id, first.selected_item_id);
-    let last = client.create_play_queue(&ids::intern(&guid(4)).to_string(), true).unwrap();
+    let last = client.create_play_queue(&ids::intern(&guid(4)).to_string(), true, &[]).unwrap();
     assert!(last.next.is_none());
     assert_eq!(last.items[1].item_id, last.selected_item_id);
     server.invalid.store(true, Ordering::Relaxed);
-    let missing = client.create_play_queue(&rk2, true).unwrap();
+    let missing = client.create_play_queue(&rk2, true, &[]).unwrap();
     assert_eq!(missing.items.len(), 1, "a missing selection cannot become a different episode");
     assert_eq!(missing.items[0].rk, rk2);
     assert!(missing.next.is_none());
+    super::super::seat::forget(client.origin());
+}
+
+#[test]
+fn a_shuffled_series_queues_its_neighbours_in_the_shuffled_order() {
+    let _g = nj_base::testlock::serial();
+    let server = Server::new();
+    let sid = crate::catalog::register_for_test("shuffle-fixture", "127.0.0.1", server.port, "fixture", "fixture");
+    let client = crate::catalog::client_for(sid).unwrap();
+    super::super::seat::register_with(client.origin(), super::super::seat::Seat { user_id: guid(99), ..Default::default() });
+    let rk = |i: usize| ids::intern(&guid(i)).to_string();
+    let order = client.shuffled_episodes(&rk(100)).unwrap();
+    assert_eq!(order, SHUFFLED.map(rk), "the server's random order, unchanged");
+    let q = client.create_play_queue(&rk(1), true, &order).unwrap();
+    let indexes: Vec<i64> = q.items.iter().map(|r| r.index).collect();
+    assert_eq!(indexes, [3, 1, 4], "neighbours come from the order, not the series");
+    assert_eq!(crate::catalog::queue_index_of(&q.items, q.selected_item_id, sid, &rk(1)), Some(1));
+    assert_eq!(q.next.unwrap().index, 4);
+    assert!(!q.items[0].part.is_empty(), "every row can be started without another read");
+    let last = client.create_play_queue(&rk(2), true, &order).unwrap();
+    assert!(last.next.is_none(), "the shuffle ends with its last episode");
+    let elsewhere = client.create_play_queue(&rk(2), true, &[rk(3)]).unwrap();
+    assert_eq!(elsewhere.items.iter().map(|r| r.index).collect::<Vec<_>>(), [1, 2, 3],
+        "an episode outside the order falls back to series order");
     super::super::seat::forget(client.origin());
 }

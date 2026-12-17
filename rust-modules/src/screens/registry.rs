@@ -1001,6 +1001,9 @@ pub(crate) enum ContentReq {
     /// `MainThread`/`&mut PlaybackSession` reason [`ContentReq::PreviewTransport`] is a request at
     /// all.
     PreviewSeek(i64),
+    /// Play a series in a random order. The loop draws the order (`route::shuffle`), then plays
+    /// it as [`PlayIntent::Shuffle`] for the page that asked, if that page still holds the input.
+    Shuffle { sid: crate::catalog::ServerId, rk: String },
     ItemMenu,
     /// **Present one of the Detail page's own panels** on the container tree (spec §6.2's
     /// "page-owned panels"). The page names WHICH and supplies whatever the panel needs to place
@@ -1133,6 +1136,8 @@ pub(crate) enum PlayIntent {
     /// boundary, and once Detail's `selected` becomes an owned per-page snapshot (rather than a
     /// process-wide catalog read) there is no `'static` row left to borrow.
     Movie(crate::catalog_fetch::PmsMovie),
+    /// A series' drawn shuffle (`route::shuffle`): its first episode, then the rest in its order.
+    Shuffle(crate::route::shuffle::Shuffle),
 }
 
 pub(crate) trait ContentLike: AppLike<Memory = PageMemory> {}

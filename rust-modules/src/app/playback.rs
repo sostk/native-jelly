@@ -933,8 +933,7 @@ fn play_queue_episode(
     let sid = bridge.metadata_view().playing()
         .map(|p| p.sid)
         .unwrap_or_else(crate::catalog::current_server);
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RetirePlaying);
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RequestDetail { sid: sid, rk: rk.to_string() });
+    follow_new_playing(bridge.metadata_mut(), sid, rk.to_string());
     start_playback(
         ps,
         pa,
@@ -1772,4 +1771,11 @@ mod context_line_tests {
         let film = PmsMovie { year: 2019, rating: "PG-13".into(), dur_ns: 8_100_000_000_000, ..Default::default() };
         assert!(movie_ctx(&film).starts_with("2019 \u{b7} PG-13 \u{b7} "), "{}", movie_ctx(&film));
     }
+}
+
+/// Name a playback started from a queue by its own leaf: retire the item that was playing, so the
+/// HUD caption and Info card stop naming it, and fetch `rk`'s detail off the loop.
+pub(super) fn follow_new_playing(meta: &mut crate::stores::metadata::MetadataStore, sid: crate::catalog::ServerId, rk: String) {
+    meta.run(crate::stores::metadata::MetadataCmd::RetirePlaying);
+    meta.run(crate::stores::metadata::MetadataCmd::RequestDetail { sid, rk });
 }
