@@ -554,9 +554,11 @@ generic show root. The final position is reported to the server on the way out, 
 where it was left, on this client or any other, and Continue Watching is refreshed shortly after.
 
 Settings > Playback > **Back hides controls** (Off by default) spends a BACK pressed over a visible
-HUD on hiding it; the next BACK, over bare video, leaves. It changes BACK alone: Stop always
-leaves, and while the pipeline is loading (the spinner keeps the HUD up) BACK still leaves rather
-than doing nothing visible.
+HUD on hiding it; the next BACK, over bare video, leaves. A released LEFT/RIGHT tap that is still
+waiting to commit lands first, so the hide never discards a chosen seek. It changes BACK alone:
+Stop always leaves, and while a load spinner holds the HUD up (connecting, buffering) BACK still
+leaves rather than doing nothing visible. A seek's spinner yields to a dismissal, so there BACK
+hides the HUD like anywhere else.
 
 While a playback **failure** owns the frame (§5.10), exactly three keys act and everything else
 is swallowed, because nothing else on that frame is drawn: **OK** opens the shared quality ladder on

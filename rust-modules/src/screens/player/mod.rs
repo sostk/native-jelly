@@ -984,12 +984,14 @@ impl PlayerScreen {
             //
             // One exception, by the viewer's choice (Settings → Playback → Back hides controls):
             // a BACK over a transport they could SEE is spent hiding it, and only a BACK over bare
-            // video leaves. Never STOP, and never while loading — `hud_visible` keeps the spinner
-            // up through a dismissal then, so the hide would change nothing on screen.
+            // video leaves. Never STOP, and never when the hide could not take: while a load
+            // spinner holds the transport up through a dismissal (`hud_visible`), a BACK that hid
+            // nothing would look like a dead key. A seek's spinner does yield to a dismissal
+            // (`seek_jump::seek_stays_hidden`), so there the BACK hides like anywhere else.
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
                     if matches!(key, Key::Back) && self.back_hides_transport(ps, now) {
-                        self.hide_transport();
+                        self.hide_on_back(fx);
                     } else {
                         Self::ask(fx, PlayerReq::Exit);
                     }
@@ -1032,11 +1034,27 @@ impl PlayerScreen {
             && !input::hud_visible(ps, now, 0, false, true)
     }
 
-    /// Take the transport down by hand, as UP off the scrubber does: abandon any scrub preview,
-    /// park the ring on the scrubber, and dismiss until a bound key raises it again.
-    fn hide_transport(&mut self) {
+    /// BACK's hide: a released tap still inside its debounce is a seek the viewer already chose,
+    /// so it lands now rather than leaving with the transport; then the transport goes down. A
+    /// preview whose key is still held was never chosen and is abandoned with it.
+    fn hide_on_back<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.scrub.commit_at != 0 && self.scrub.ns >= 0 {
+            nj_base::eventlog::log(&format!("scrub: tap commit on hide {}s", self.scrub.ns / 1_000_000_000));
+            self.commit_scrub(fx);
+        }
+        self.dismiss_transport();
+    }
+
+    /// **The one spelling of "take the transport down by hand"** — UP off the control row, BACK
+    /// (with the option On) and an immediate jump all end here. Retire the whole scrub gesture
+    /// (preview, ramp and any pending tap commit: a caller that wants a pending tap to land, as
+    /// BACK does, commits it first), park the ring on the scrubber, drop the linger, and dismiss
+    /// until a bound key raises it again. One body so the sites cannot drift: they had, three
+    /// copies disagreeing about whether a pending tap commit survived.
+    pub(super) fn dismiss_transport(&mut self) {
         self.scrub.ns = -1;
         self.scrub.disengage();
+        self.scrub.commit_at = 0;
         self.hud.nav.focus = 0;
         self.hud.until = 0;
         self.hud.dismissed = true;
@@ -1092,15 +1110,15 @@ impl PlayerScreen {
                 _ => {}
             }
         }
-        if self.hud.nav.focus != 0 || hide {
+        if hide {
+            self.dismiss_transport();
+            return;
+        }
+        if self.hud.nav.focus != 0 {
             self.scrub.ns = -1;
             self.scrub.disengage();
         }
-        if hide {
-            self.hud.dismissed = true;
-        } else {
-            self.hud.extend(now, input::HUD_LINGER_MS);
-        }
+        self.hud.extend(now, input::HUD_LINGER_MS);
     }
 
     /// A FRESH LEFT/RIGHT press: port of `key_scrub`'s `ScrubPress` dispatch. It commits NOTHING —
@@ -2540,9 +2558,9 @@ mod scrub_ownership_tests {
     /// **BACK over visible controls follows the Playback option** (Settings → Playback → "Back
     /// hides controls"). Off, the default: BACK leaves even with the transport on screen, as every
     /// build before the option did. On: the first BACK only hides the transport; the next BACK,
-    /// over bare video, leaves. STOP always leaves, and so does a BACK while the pipeline is
-    /// loading — hiding cannot take then (`hud_visible` keeps the spinner up), and a BACK that did
-    /// nothing visible would trap the viewer in a stall.
+    /// over bare video, leaves. STOP always leaves, and so does a BACK while a load spinner holds
+    /// the transport up (here, Buffering with no seek in flight) — hiding cannot take then
+    /// (`hud_visible`), and a BACK that did nothing visible would trap the viewer in a stall.
     #[test]
     fn back_hides_visible_controls_only_when_the_option_is_on() {
         use crate::route::BackHidesControls;
@@ -2582,6 +2600,44 @@ mod scrub_ownership_tests {
         let reqs = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000).1;
         crate::player::restore_state_for_test(was);
         assert_eq!(reqs, vec![PlayerReq::Exit], "a BACK that cannot hide the loading transport leaves");
+
+        // A seek's spinner yields to a dismissal (`seek_stays_hidden`), so there BACK hides.
+        let was = crate::player::swap_state_for_test(crate::player::PlaybackState::Seeking);
+        let mut page = shown();
+        let reqs = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000).1;
+        let hidden = !page.hud_up(ps, 1_000);
+        crate::player::restore_state_for_test(was);
+        assert!(reqs.is_empty() && hidden, "BACK over a seek's spinner hides the transport, asked for {reqs:?}");
+    }
+
+    /// **A BACK that hides the controls keeps the seek the viewer already chose.** A released
+    /// LEFT/RIGHT tap on the visible scrubber leaves its target as the preview and arms the
+    /// `TAP_COMMIT_MS` debounce; a BACK inside that window (option On) must land that seek, not
+    /// throw the preview away with the transport (ultrareview finding on the first cut).
+    #[test]
+    fn back_hiding_the_controls_lands_a_pending_tap_seek() {
+        use crate::route::BackHidesControls;
+        let _g = nj_base::testlock::serial();
+        let _f = Fixture::new(false);
+        let _i = player_hud::SkipIntervalGuard::set(crate::catalog::session::SkipInterval::Seconds10);
+        struct Restore(BackHidesControls);
+        impl Drop for Restore { fn drop(&mut self) { crate::route::restore_back_hides_controls(self.0); } }
+        let _restore = Restore(crate::route::back_hides_controls());
+        crate::route::restore_back_hides_controls(BackHidesControls::On);
+        let cx = cx();
+        let ps = TestHost::session(&cx);
+        let mut page = page_on_the_bar();
+        page.hud.until = 60_000;
+        let mut asked = Vec::new();
+        asked.extend(key(&mut page, SDLK_RIGHT, Edge::Down, 1_000).1);
+        asked.extend(key(&mut page, SDLK_RIGHT, Edge::Up, 1_050).1);
+        assert!(seeks(std::mem::take(&mut asked)).is_empty(), "premise: the tap is still debouncing");
+        asked.extend(key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_200).1);
+        asked.extend(tick(&mut page, 1_200 + input::TAP_COMMIT_MS + 100).1);
+        assert!(!asked.contains(&PlayerReq::Exit), "the BACK hides, it does not leave");
+        assert_eq!(seeks(asked), vec![PlayerReq::CommitSeek(DEFAULT_HOP)],
+            "the tapped seek lands exactly once");
+        assert!(!page.hud_up(ps, 2_000), "…and the controls are down");
     }
 
     #[test]

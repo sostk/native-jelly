@@ -49,11 +49,7 @@ impl PlayerScreen {
         let step = input::scrub_step_ns() * if forward { 1 } else { -1 };
         let position = self.jump_position(ps);
         let target = self.seek_burst.jump(now, position, step, duration);
-        self.scrub.ns = -1;
-        self.scrub.disengage();
-        self.scrub.commit_at = 0;
-        self.hud.until = 0;
-        self.hud.dismissed = true;
+        self.dismiss_transport();
         // A second av_seek while the first keyframe is still queued can anchor stale packets.
         // Keep only the latest destination until both the seek and paused-frame prime finish.
         if crate::player::loading(ps) || crate::player::seek_preroll_active() {
