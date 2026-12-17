@@ -955,10 +955,17 @@ pub(super) fn request_cinema_item(
     if !crate::route::request_play_movie_with(ps, bridge.metadata_mut(), item, &context, 0, tracks) {
         return false;
     }
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RetirePlaying);
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RequestDetail { sid, rk: item.rk.clone() });
+    follow_new_playing(bridge.metadata_mut(), sid, item.rk.clone());
     ps.cinema = (cinema.index < cinema.clips.len()).then_some(cinema);
     true
+}
+
+/// Name a playback that replaces the one playing by its own item: retire the old descriptor, so
+/// the HUD caption and Info card stop naming it during the pre-roll, and fetch `rk`'s detail off
+/// the loop.
+pub(super) fn follow_new_playing(meta: &mut crate::stores::metadata::MetadataStore, sid: crate::catalog::ServerId, rk: String) {
+    meta.run(crate::stores::metadata::MetadataCmd::RetirePlaying);
+    meta.run(crate::stores::metadata::MetadataCmd::RequestDetail { sid, rk });
 }
 
 /// Shared hand-off for automatic Up Next and explicit episode navigation. The owned descriptor
@@ -986,16 +993,12 @@ fn play_queue_episode(
     if !crate::route::request_play_up_next(ps, bridge.metadata_mut(), u, &ctx, resume) {
         return false;
     }
-    // Same ritual as `play_item_now`: retire the finished episode's descriptor so the HUD
-    // caption and Info card don't label the new playback with the old one's title for the
-    // whole pre-roll, and fetch the new leaf off the loop.
     // Read BEFORE `retire_playing` drops the store: the successor is a row of the queue
     // the finished episode created, so it lives on that episode's server.
     let sid = bridge.metadata_view().playing()
         .map(|p| p.sid)
         .unwrap_or_else(crate::catalog::current_server);
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RetirePlaying);
-    bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RequestDetail { sid: sid, rk: rk.to_string() });
+    follow_new_playing(bridge.metadata_mut(), sid, rk.to_string());
     start_playback(
         ps,
         pa,
