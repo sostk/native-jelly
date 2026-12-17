@@ -138,8 +138,93 @@ struct HeldFeature {
     tracks: Option<crate::metadata::TrackChoice>,
 }
 
+/// A Shuffle press whose order is still being drawn, and the page it plays for. Dropping it
+/// discards a draw that lands later.
+struct PendingShuffle {
+    instance: nj_machine::machine::InstanceId,
+    profile: u32,
+    ret: ReturnState<u32, PageMemory>,
+    result: std::sync::mpsc::Receiver<Option<crate::route::Shuffle>>,
+}
+
+impl PendingShuffle {
+    fn begin(instance: nj_machine::machine::InstanceId, ret: ReturnState<u32, PageMemory>,
+        sid: crate::catalog::ServerId, rk: String) -> Option<Self> {
+        let (send, result) = std::sync::mpsc::channel();
+        let profile = crate::catalog::session::current_gen();
+        nj_base::task::spawn_small("shuffle", move || {
+            let _ = send.send(crate::route::draw_shuffle(sid, &rk));
+        }).then_some(Self { instance, profile, ret, result })
+    }
+}
+
+/// What a pending Shuffle does this frame.
+enum ShuffleStep {
+    Drop,
+    Wait,
+    Play(crate::route::Shuffle),
+}
+
+/// `on_its_page` is whether the page that pressed Shuffle still holds the input, on the same
+/// profile. The engine is cleared before the draw is read, so a landed draw that must wait for a
+/// preview to let go stays in the channel.
+fn shuffle_step(
+    on_its_page: bool,
+    engine_clear: impl FnOnce() -> bool,
+    result: &std::sync::mpsc::Receiver<Option<crate::route::Shuffle>>,
+) -> ShuffleStep {
+    if !on_its_page {
+        return ShuffleStep::Drop;
+    }
+    if !engine_clear() {
+        return ShuffleStep::Wait;
+    }
+    match result.try_recv() {
+        Ok(Some(shuffle)) => ShuffleStep::Play(shuffle),
+        Err(std::sync::mpsc::TryRecvError::Empty) => ShuffleStep::Wait,
+        Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => ShuffleStep::Drop,
+    }
+}
+
 std::thread_local! {
     static HELD_FEATURE: std::cell::RefCell<Option<HeldFeature>> = const { std::cell::RefCell::new(None) };
+    static PENDING_SHUFFLE: std::cell::RefCell<Option<PendingShuffle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Play a landed shuffle as a page Play: only while the page that pressed it still holds the
+/// input, since a draw takes a server round trip the viewer may have walked away during.
+fn drain_shuffle(app: &mut App) {
+    let Some(pending) = PENDING_SHUFFLE.with(|slot| slot.borrow_mut().take()) else { return };
+    let on_its_page = !app.pages.has_pending_navigation()
+        && crate::catalog::session::current_gen() == pending.profile
+        && app.pages.nav.entry_of_instance(pending.instance)
+            .is_some_and(|entry| app.pages.nav.input_owner() == Some(InputOwner::Entry(entry)));
+    let mounted = bridge::player(&app.pages).is_some();
+    let step = shuffle_step(on_its_page,
+        || clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted), &pending.result);
+    let shuffle = match step {
+        ShuffleStep::Play(shuffle) => shuffle,
+        ShuffleStep::Wait => {
+            PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = Some(pending));
+            return;
+        }
+        ShuffleStep::Drop => return,
+    };
+    let first = &shuffle.first;
+    let ctx = crate::ui::fmt::episode_kicker(first.season, first.index, &first.ep_title);
+    let resume_ns = crate::metadata::resume_ns(first.resume_ms, first.dur_ms);
+    if !crate::route::request_play_shuffled(&mut app.player.session, app.bridge.metadata_mut(), &shuffle, &ctx, resume_ns) {
+        return;
+    }
+    super::playback::follow_new_playing(app.bridge.metadata_mut(), shuffle.sid, first.rk.clone());
+    start_playback(&mut app.player.session, &mut app.adapters.player, resume_ns,
+        super::playback::Origin::Here, page_play_hud_ms(), Some(pending.ret), &mut app.pages, &mut app.bridge);
+}
+
+/// Does `request` start or open something else, so a Shuffle still being drawn must not play
+/// over it when it lands?
+fn supersedes_pending_shuffle(request: &ContentReq) -> bool {
+    matches!(request, ContentReq::Play { .. } | ContentReq::Push(_) | ContentReq::Present(_))
 }
 
 fn halt_preview(app: &mut App) {
@@ -211,6 +296,11 @@ pub(super) fn hold_feature(
     hold_feature_with(None, play, resume_ns, ret, None);
 }
 
+/// How long the HUD lingers over a play a page started.
+fn page_play_hud_ms() -> u32 {
+    if crate::dev::scenarios::detailplay_forces_headless_hud() { HUD_HEADLESS_MS } else { HUD_LINGER_MS }
+}
+
 /// [`hold_feature`] carrying the Detail page's pre-play track choice.
 fn hold_feature_with(
     intros: Option<IntroLookup>,
@@ -226,11 +316,7 @@ fn hold_feature_with(
             resume_ns,
             ret,
             tracks,
-            hud_ms: if crate::dev::scenarios::detailplay_forces_headless_hud() {
-                HUD_HEADLESS_MS
-            } else {
-                HUD_LINGER_MS
-            },
+            hud_ms: page_play_hud_ms(),
         });
     });
 }
@@ -617,6 +703,7 @@ mod held_feature_tests {
 
 pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     halt_preview_off_its_page(app);
+    drain_shuffle(app);
     drain_held_feature(app);
     home_requests(app, fr.now);
     library_requests(app, fr.now);
@@ -649,6 +736,9 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     drain_item_menu_requests(&mut app.player.session, &mut app.adapters.player,
         &mut app.pages, &mut app.bridge, &mut super::playback::LivePlaybackResources);
     for (source, request, ret) in app.bridge.take_content_reqs() {
+        if supersedes_pending_shuffle(&request) {
+            PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = None);
+        }
         let MachineId::Instance(instance) = source else { continue };
         let Some(entry) = app.pages.nav.entry_of_instance(instance) else { continue };
         // A delayed effect cannot navigate for an instance that has already been covered.
@@ -691,6 +781,10 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container
             // answers it itself, over the entry a `Pop` would reveal (`NavStack::continuous_for`).
             ContentReq::Back => bridge::nav_pop_with_return(&mut app.pages, ret),
+            ContentReq::Shuffle { sid, rk } => {
+                let pending = PendingShuffle::begin(instance, ret, sid, rk);
+                PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = pending);
+            }
             ContentReq::Play { play, resume_ns, tracks } => {
                 let mounted = bridge::player(&app.pages).is_some();
                 HELD_FEATURE.with(|slot| *slot.borrow_mut() = None);
@@ -712,7 +806,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 // second, hand-written `NavOp::Push` after the fact.
                 start_playback(&mut app.player.session, &mut app.adapters.player, resume_ns,
                     super::playback::Origin::Here,
-                    if crate::dev::scenarios::detailplay_forces_headless_hud() { HUD_HEADLESS_MS } else { HUD_LINGER_MS },
+                    page_play_hud_ms(),
                     Some(ret), &mut app.pages, &mut app.bridge);
             }
             ContentReq::PreviewStart { sid, rk, part, vcodec, acodec, title } => {

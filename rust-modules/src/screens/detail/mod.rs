@@ -219,7 +219,7 @@ pub(crate) struct DetailScreen {
     tabs: TabStrip,
     season_pop: CtlPop<1>,
     ctl_pop: CtlPop<{ hero::MAX_CONTROLS }>,
-    disc_unfurl: [Spring; 3],
+    disc_unfurl: [Spring; hero::DISC_SLOTS],
     /// The page item's Jellyfin favourite mark, behind the hero's Favourite disc. Read when the
     /// page is entered; not logical state (see [`FavouriteMark`](crate::screens::registry::FavouriteMark)).
     favourite: crate::screens::registry::FavouriteMark,
@@ -444,7 +444,7 @@ impl DetailScreen {
             tabs: TabStrip::new(),
             season_pop: CtlPop::new(),
             ctl_pop: CtlPop::new(),
-            disc_unfurl: [Spring::at(0.0); 3],
+            disc_unfurl: [Spring::at(0.0); hero::DISC_SLOTS],
             favourite: Default::default(),
             favourite_room: false,
             season_metrics: season::Metrics::new(),
@@ -2752,6 +2752,7 @@ impl DetailScreen {
                     let icon = match ctl {
                         hero::HeroCtl::AddToPlaylist => crate::ui::icons::Icon::Plus,
                         hero::HeroCtl::Restart => crate::ui::icons::Icon::Restart,
+                        hero::HeroCtl::Shuffle => crate::ui::icons::Icon::Shuffle,
                         hero::HeroCtl::Trailer => crate::ui::icons::Icon::Trailer,
                         hero::HeroCtl::MarkWatched => crate::ui::icons::Icon::Check,
                         hero::HeroCtl::MarkUnwatched => crate::ui::icons::Icon::Minus,
@@ -3786,11 +3787,12 @@ impl DetailScreen {
     }
 
     fn hero_set(&self, meta: crate::metadata::MetadataView<'_>) -> hero::HeroSet {
-        let (restart, mark, version, tracks, playlist) = self
+        let (restart, shuffle, mark, version, tracks, playlist) = self
             .detail(meta)
             .map(|d| {
                 (
                     hero::has_restart(hero::hero_resume_ns(d)),
+                    hero::offers_shuffle(d),
                     hero::hero_mark(d),
                     d.versions.len() > 1,
                     d.has_track_choice(),
@@ -3801,7 +3803,7 @@ impl DetailScreen {
                             || (d.part.is_empty() && crate::catalog::client_for(d.sid).is_some_and(|c| c.jf().is_some()))),
                 )
             })
-            .unwrap_or((false, PosterMark::None, false, false, false));
+            .unwrap_or((false, false, PosterMark::None, false, false, false));
         // The preview path replaced the disc. Play Trailer stays in the item menu. (Confirmed as
         // the shipped decision by `screens::detail::tests` — see
         // `a_movie_trailer_disc_plays_the_extra_from_the_start` et al., which explicitly assert
@@ -3809,6 +3811,7 @@ impl DetailScreen {
         // handling stays correct even though the disc itself is never shown.)
         hero::HeroSet {
             restart,
+            shuffle,
             trailer: false,
             version,
             tracks,
@@ -3976,6 +3979,11 @@ impl DetailScreen {
             }
             hero::HeroCtl::Restart => {
                 self.play_hero(true, fx, meta);
+            }
+            hero::HeroCtl::Shuffle => {
+                if let Some(d) = self.detail(meta).filter(|d| hero::offers_shuffle(d)) {
+                    self.content(fx, ContentReq::Shuffle { sid: crate::route::item_sid(d.sid), rk: d.rk.clone() });
+                }
             }
             hero::HeroCtl::Trailer => {
                 // Do not touch `NowPlaying` here. Extra/Detail live in `current()`, and a

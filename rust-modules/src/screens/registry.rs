@@ -1105,6 +1105,9 @@ pub(crate) enum ContentReq {
     /// `MainThread`/`&mut PlaybackSession` reason [`ContentReq::PreviewTransport`] is a request at
     /// all.
     PreviewSeek(i64),
+    /// Play a series in a random order. The loop draws the order (`route::draw_shuffle`) and
+    /// plays it for the page that asked, if that page still holds the input when it lands.
+    Shuffle { sid: crate::catalog::ServerId, rk: String },
     ItemMenu,
     /// **Present one of the Detail page's own panels** on the container tree (spec §6.2's
     /// "page-owned panels"). The page names WHICH and supplies whatever the panel needs to place

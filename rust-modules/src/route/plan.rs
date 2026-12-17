@@ -837,6 +837,9 @@ pub(crate) struct ResolveEnv {
     pub src_kbps: i64,
     /// Trailer sessions omit `continuous=1` so EOS cannot Up-Next into a sibling extra.
     pub omit_queue_continuous: bool,
+    /// A shuffle's episode keys, when this play is one of them: the queue takes its Previous and
+    /// Up Next from this order instead of the series'.
+    pub queue_order: Option<std::sync::Arc<[String]>>,
     /// Hero preview. Skip the PlayQueue entirely, and refuse anything that is not a direct play.
     pub preview: bool,
     /// Where the viewer resumes, known at the press (`0` = the start). A conversion is negotiated
@@ -1076,7 +1079,8 @@ fn queue_and_playing(
     std::thread::scope(|s| {
         let queue = (!rk.is_empty() && !env.preview).then(|| {
             nj_base::task::beside(s, "play-queue", || {
-                resolve_playqueue(client, rk, &env.machine_id, !env.omit_queue_continuous)
+                resolve_playqueue(client, rk, &env.machine_id, !env.omit_queue_continuous,
+                    env.queue_order.as_deref().unwrap_or_default())
             })
         });
         let playing = env.cached_item.clone().or_else(|| crate::metadata::fetch_playing_item(env.sid, rk, part));

@@ -203,7 +203,7 @@ fn live_playback_decisions_reports_and_watched_state() {
     assert!(first.is_some_and(|(s, n)| s.contains(" 200 ") && n > 0));
     assert!(c.transcode_stop("live-test-encode"));
 
-    let pq = c.create_play_queue(&rk, true).expect("queue");
+    let pq = c.create_play_queue(&rk, true, &[]).expect("queue");
     assert_eq!(pq.items.len(), 1, "a movie's queue is itself");
 
     assert!(c.scrobble(&rk));

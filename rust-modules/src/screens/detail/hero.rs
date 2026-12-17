@@ -44,9 +44,13 @@ pub(crate) const ELEM_VERSION: u32 = 6;
 pub(crate) const ELEM_TRACKS: u32 = 7;
 pub(crate) const ELEM_PLAYLIST: u32 = 8;
 pub(crate) const ELEM_FAVOURITE: u32 = 9;
-/// Every control the row can hold at once: Play, Restart, Playlist, Trailer, Version, Tracks, Alt,
-/// the watched toggle and Favourite.
-pub(crate) const MAX_CONTROLS: usize = 9;
+pub(crate) const ELEM_SHUFFLE: u32 = 10;
+/// Every control the row can hold at once: Play, Restart, Shuffle, Playlist, Trailer, Version,
+/// Tracks, Alt, the watched toggle and Favourite.
+pub(crate) const MAX_CONTROLS: usize = 10;
+/// The discs that unfurl to a verb, in [`disc_verb`]'s slot order: Restart, Trailer, the watched
+/// toggle, Shuffle.
+pub(crate) const DISC_SLOTS: usize = 4;
 
 /// The hero's one focus group. Local to this screen — nothing outside `screens::detail` ever names
 /// it — so, like `screens::profiles`'s `ROSTER_GROUP`/`FOOTER_GROUP`, any small integer would do;
@@ -92,6 +96,7 @@ fn mark_show_watched_label() -> &'static CStr { nj_platform::i18n::msg::browse_d
 fn mark_show_unwatched_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_mark_show_unwatched_c() }
 fn play_from_start_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_play_start_c() }
 fn trailer_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_trailer_c() }
+fn shuffle_label() -> &'static CStr { nj_platform::i18n::msg::browse_detail_shuffle_c() }
 
 /// A control in the hero action row, named rather than numbered — ported verbatim from
 /// `ui/detail.rs::HeroCtl`.
@@ -101,6 +106,8 @@ pub(crate) enum HeroCtl {
     Play,
     /// the ↺ disc, present only while there is a resume point for it to ignore
     Restart,
+    /// the Shuffle disc, present only on a series: its episodes in a random order
+    Shuffle,
     /// the Trailer disc, present only while the loaded item has a playable extra
     Trailer,
     /// the *Version* pill, present only while the item has more than one version
@@ -127,6 +134,7 @@ impl HeroCtl {
         match self {
             HeroCtl::Play => ELEM_PLAY,
             HeroCtl::Restart => ELEM_RESTART,
+            HeroCtl::Shuffle => ELEM_SHUFFLE,
             HeroCtl::Trailer => ELEM_TRAILER,
             HeroCtl::Version => ELEM_VERSION,
             HeroCtl::Tracks => ELEM_TRACKS,
@@ -144,6 +152,7 @@ impl HeroCtl {
         match e {
             ELEM_PLAY => Some(HeroCtl::Play),
             ELEM_RESTART => Some(HeroCtl::Restart),
+            ELEM_SHUFFLE => Some(HeroCtl::Shuffle),
             ELEM_TRAILER => Some(HeroCtl::Trailer),
             ELEM_VERSION => Some(HeroCtl::Version),
             ELEM_TRACKS => Some(HeroCtl::Tracks),
@@ -165,6 +174,7 @@ impl HeroCtl {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct HeroSet {
     pub(crate) restart: bool,
+    pub(crate) shuffle: bool,
     pub(crate) trailer: bool,
     pub(crate) version: bool,
     /// the *Audio & Subtitles* pill
@@ -182,6 +192,10 @@ pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; MAX_CONTROLS], usize) {
     let mut n = 1;
     if set.restart {
         v[n] = HeroCtl::Restart;
+        n += 1;
+    }
+    if set.shuffle {
+        v[n] = HeroCtl::Shuffle;
         n += 1;
     }
     if set.playlist {
@@ -310,6 +324,11 @@ pub(crate) fn hero_resume_ns(d: &Detail) -> i64 {
     }
 }
 
+/// Does the page offer Shuffle? Every series: the server draws its order (`route::draw_shuffle`).
+pub(crate) fn offers_shuffle(d: &Detail) -> bool {
+    d.is_show
+}
+
 /// Is there a resume point for the restart disc to ignore?
 pub(crate) fn has_restart(resume_ns: i64) -> bool {
     resume_ns > 0
@@ -345,11 +364,12 @@ pub(crate) fn watch_names_show(d: &Detail) -> bool {
     hero_episode(d).is_some()
 }
 
-/// A disc's slot (`[restart, trailer, watch]`) and the verb it unfurls to — `None` for the two PILLS.
+/// A disc's slot (`[restart, trailer, watch, shuffle]`) and the verb it unfurls to, or `None` for the PILLS.
 pub(crate) fn disc_verb(ctl: HeroCtl, name_show: bool) -> Option<(usize, &'static CStr)> {
     match (ctl, name_show) {
         (HeroCtl::Restart, _) => Some((0, play_from_start_label())),
         (HeroCtl::Trailer, _) => Some((1, trailer_label())),
+        (HeroCtl::Shuffle, _) => Some((3, shuffle_label())),
         (HeroCtl::MarkWatched, false) => Some((2, mark_watched_label())),
         (HeroCtl::MarkWatched, true) => Some((2, mark_show_watched_label())),
         (HeroCtl::MarkUnwatched, false) => Some((2, mark_unwatched_label())),
@@ -424,8 +444,8 @@ pub(crate) struct HeroWidths {
     pub(crate) tracks: f32,
     pub(crate) playlist: f32,
     pub(crate) alt: f32,
-    /// the three discs, in [`disc_verb`]'s slot order, each already unfurled
-    pub(crate) disc: [f32; 3],
+    /// one width per disc slot ([`DISC_SLOTS`]), in [`disc_verb`]'s slot order, each already unfurled
+    pub(crate) disc: [f32; DISC_SLOTS],
 }
 
 /// The accumulation itself, PURE: the drawn frame of control `i` in `set`, given both pills'
@@ -445,6 +465,7 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
             HeroCtl::Trailer => cw.disc[1],
             HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => cw.disc[2],
             HeroCtl::Favourite => CD,
+            HeroCtl::Shuffle => cw.disc[3],
         };
         if k >= i {
             break;
@@ -459,25 +480,22 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
 ///
 /// The widest verb must fit wholly before the People column as a single extra, and the last
 /// control of the trial layout must still sit at or before [`FACTS_R`] — otherwise every disc
-/// remains a circle. Three discs can unfurl at once (Restart + Trailer + Watch), so a pair-wide
-/// budget is not enough: two extras that each fit can still push Watch across the People column.
+/// remains a circle. Every disc can unfurl at once (on a resumable series: Restart + Shuffle +
+/// Watch), so a pair-wide budget is not enough: extras that each fit alone can still push the last
+/// control across the People column.
 fn disc_caps(
     set: HeroSet,
     closed: HeroWidths,
-    unfurl: [f32; 3],
-    label_w: [f32; 3],
-) -> [f32; 3] {
+    unfurl: [f32; DISC_SLOTS],
+    label_w: [f32; DISC_SLOTS],
+) -> [f32; DISC_SLOTS] {
     let (_, n) = hero_ctls(set);
     let last = hero_btn_rect_at(set, n - 1, 0.0, closed);
     let budget = CircleButton::label_budget(CD, FACTS_R - (last.x + last.w));
     if label_w.iter().copied().fold(0.0f32, f32::max) > budget {
-        return [CD; 3];
+        return [CD; DISC_SLOTS];
     }
-    let open = [
-        CircleButton::cap_w(CD, unfurl[0], label_w[0]),
-        CircleButton::cap_w(CD, unfurl[1], label_w[1]),
-        CircleButton::cap_w(CD, unfurl[2], label_w[2]),
-    ];
+    let open: [f32; DISC_SLOTS] = std::array::from_fn(|i| CircleButton::cap_w(CD, unfurl[i], label_w[i]));
     let last_open = hero_btn_rect_at(
         set,
         n.saturating_sub(1),
@@ -485,14 +503,21 @@ fn disc_caps(
         HeroWidths { disc: open, ..closed },
     );
     if last_open.x + last_open.w > FACTS_R + 0.01 {
-        return [CD; 3];
+        return [CD; DISC_SLOTS];
     }
     open
 }
 
 #[cfg(test)]
-pub(super) fn disc_caps_at(set: HeroSet, pill: f32, alt: f32, version: f32, unfurl: [f32; 3], labels: [f32; 3]) -> [f32; 3] {
-    let closed = HeroWidths { pill, alt, version, tracks: 0.0, playlist: CD, disc: [CD; 3] };
+pub(super) fn disc_caps_at(
+    set: HeroSet,
+    pill: f32,
+    alt: f32,
+    version: f32,
+    unfurl: [f32; DISC_SLOTS],
+    labels: [f32; DISC_SLOTS],
+) -> [f32; DISC_SLOTS] {
+    let closed = HeroWidths { pill, alt, version, tracks: 0.0, playlist: CD, disc: [CD; DISC_SLOTS] };
     disc_caps(set, closed, unfurl, labels)
 }
 
@@ -503,7 +528,7 @@ pub(crate) fn hero_widths(
     measure: &dyn Measure,
     set: HeroSet,
     has_restart: bool,
-    unfurl: [f32; 3],
+    unfurl: [f32; DISC_SLOTS],
     named_show: bool,
 ) -> HeroWidths {
     let mut widths = HeroWidths {
@@ -512,7 +537,7 @@ pub(crate) fn hero_widths(
         tracks: tracks_pill_w(measure),
         playlist: CD,
         alt: alt_pill_w(measure),
-        disc: [CD; 3],
+        disc: [CD; DISC_SLOTS],
     };
     let (controls, n) = hero_ctls(set);
     if set.playlist {
@@ -523,7 +548,7 @@ pub(crate) fn hero_widths(
             widths.playlist = full;
         }
     }
-    let mut labels = [0.0; 3];
+    let mut labels = [0.0; DISC_SLOTS];
     for &ctl in &controls[..n] {
         if let Some((slot, label)) = disc_verb(ctl, named_show) {
             labels[slot] = measure.width(label, theme::size::BODY, true);
@@ -539,7 +564,7 @@ pub(crate) fn hero_widths(
 /// without, rather than running into the People column.
 pub(crate) fn favourite_fits(measure: &dyn Measure, set: HeroSet, named_show: bool) -> bool {
     let set = HeroSet { favourite: true, ..set };
-    let widths = hero_widths(measure, set, set.restart, [0.0; 3], named_show);
+    let widths = hero_widths(measure, set, set.restart, [0.0; DISC_SLOTS], named_show);
     let last = hero_btn_rect_at(set, hero_ctls(set).1 - 1, 0.0, widths);
     last.x + last.w <= FACTS_R + 0.01
 }
@@ -912,6 +937,7 @@ mod tests {
     fn set_fav(restart: bool, alt: bool, mark: PosterMark, trailer: bool, favourite: bool) -> HeroSet {
         HeroSet {
             restart,
+            shuffle: false,
             trailer,
             version: false,
             tracks: false,
@@ -1103,7 +1129,7 @@ mod tests {
             tracks: 0.0,
             playlist: CD,
             alt: 260.0,
-            disc: [CD, CD, CD],
+            disc: [CD; DISC_SLOTS],
         };
         for restart in [false, true] {
             for alt in [false, true] {
@@ -1329,6 +1355,7 @@ mod tests {
     fn restart_and_the_watch_tail_are_independent() {
         let set = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: false,
             version: false,
             tracks: false,
@@ -1348,6 +1375,7 @@ mod tests {
     fn the_actions_row_grows_an_also_available_control_only_for_a_second_source() {
         let without = HeroSet {
             restart: false,
+            shuffle: false,
             trailer: false,
             version: false,
             tracks: false,
@@ -1374,6 +1402,7 @@ mod tests {
                 for tracks in [false, true] {
                     let set = HeroSet {
                         restart: true,
+                        shuffle: false,
                         trailer,
                         version: false,
                         tracks,
@@ -1501,6 +1530,7 @@ mod tests {
     fn hero_indices_mean_different_actions_in_the_two_control_sets() {
         let compact = HeroSet {
             restart: false,
+            shuffle: false,
             trailer: false,
             version: false,
             tracks: false,
@@ -1511,6 +1541,7 @@ mod tests {
         };
         let wide = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: false,
             version: false,
             tracks: false,
@@ -1528,6 +1559,7 @@ mod tests {
     fn the_actions_row_accumulates_around_a_variable_width_control() {
         let set = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: false,
             version: false,
             tracks: false,
@@ -1542,7 +1574,7 @@ mod tests {
             tracks: 0.0,
             playlist: CD,
             alt: 300.0,
-            disc: [90.0, 120.0, 120.0],
+            disc: [90.0, 120.0, 120.0, 120.0],
         };
         let (controls, n) = hero_ctls(set);
         for i in 1..n {
@@ -1572,17 +1604,17 @@ mod tests {
                         let set = set_fav(restart, alt, mark, trailer, favourite);
                         let (_, n) = hero_ctls(set);
                         for labels in [
-                            [10.0, 12.0, 12.0],
-                            [201.0, 80.0, 316.0],
-                            [400.0, 400.0, 400.0],
-                            [900.0, 40.0, 40.0],
+                            [10.0, 12.0, 12.0, 14.0],
+                            [201.0, 80.0, 316.0, 120.0],
+                            [400.0, 400.0, 400.0, 400.0],
+                            [900.0, 40.0, 40.0, 40.0],
                         ] {
                             for e in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
                                 for unfurl in [
-                                    [e, 0.0, 1.0 - e],
-                                    [1.0 - e, 0.0, e],
-                                    [e, e, 0.0],
-                                    [0.0, e, e],
+                                    [e, 0.0, 1.0 - e, 0.0],
+                                    [1.0 - e, 0.0, e, 0.0],
+                                    [e, e, 0.0, 0.0],
+                                    [0.0, e, e, 0.0],
                                 ] {
                                     let disc = disc_caps_at(set, PW + 62.0, 340.0, 0.0, unfurl, labels);
                                     let last = hero_btn_rect_at(
@@ -1616,6 +1648,7 @@ mod tests {
         let measure = crate::ui::fixture::FixtureMeasure;
         let wide = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: true,
             version: false,
             tracks: false,
@@ -1624,7 +1657,7 @@ mod tests {
             mark: PosterMark::Watched,
             favourite: true,
         };
-        let caps = hero_widths(&measure, wide, wide.restart, [1.0, 1.0, 1.0], true).disc;
+        let caps = hero_widths(&measure, wide, wide.restart, [1.0; DISC_SLOTS], true).disc;
         let (_, n) = hero_ctls(wide);
         let last = hero_btn_rect_at(
             wide,
@@ -1646,6 +1679,7 @@ mod tests {
 
         let roomy = HeroSet {
             restart: false,
+            shuffle: false,
             trailer: true,
             version: false,
             tracks: false,
@@ -1654,7 +1688,7 @@ mod tests {
             mark: PosterMark::Watched,
             favourite: false,
         };
-        let caps = hero_widths(&measure, roomy, roomy.restart, [1.0, 1.0, 1.0], false).disc;
+        let caps = hero_widths(&measure, roomy, roomy.restart, [1.0; DISC_SLOTS], false).disc;
         assert!(caps[1] > CD, "Trailer unfurls when the row has room");
         assert!(caps[2] > CD, "Watch unfurls when the row has room");
     }
@@ -1662,11 +1696,11 @@ mod tests {
     #[test]
     fn the_playlist_label_fits_the_normal_movie_row_and_compacts_under_pressure() {
         let set = HeroSet { tracks: true, playlist: true, ..Default::default() };
-        let widths = hero_widths(&crate::ui::fixture::FixtureMeasure, set, false, [0.0; 3], false);
+        let widths = hero_widths(&crate::ui::fixture::FixtureMeasure, set, false, [0.0; DISC_SLOTS], false);
         let index = index_of(set, HeroCtl::AddToPlaylist).unwrap();
         assert!(hero_btn_rect_at(set, index, 0.0, widths).w > CD);
         assert_eq!(HeroCtl::of_elem(ELEM_PLAYLIST), Some(HeroCtl::AddToPlaylist));
-        let widths = hero_widths(&HugeMeasure, set, false, [0.0; 3], false);
+        let widths = hero_widths(&HugeMeasure, set, false, [0.0; DISC_SLOTS], false);
         assert_eq!(hero_btn_rect_at(set, index, 0.0, widths).w, CD);
     }
 
@@ -1687,6 +1721,7 @@ mod tests {
     fn a_verb_that_does_not_fit_is_dropped_whole() {
         let set = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: true,
             version: false,
             tracks: false,
@@ -1695,7 +1730,7 @@ mod tests {
             mark: PosterMark::Watched,
             favourite: false,
         };
-        assert_eq!(hero_widths(&HugeMeasure, set, set.restart, [1.0, 1.0, 1.0], true).disc, [CD; 3]);
+        assert_eq!(hero_widths(&HugeMeasure, set, set.restart, [1.0; DISC_SLOTS], true).disc, [CD; DISC_SLOTS]);
     }
 
     #[test]
@@ -1730,6 +1765,7 @@ mod tests {
     fn the_widest_action_row_clears_the_people_column() {
         let set = HeroSet {
             restart: true,
+            shuffle: false,
             trailer: true,
             version: false,
             tracks: false,
@@ -1749,7 +1785,7 @@ mod tests {
                 tracks: 0.0,
                 playlist: CD,
                 alt: 340.0,
-                disc: [CD; 3],
+                disc: [CD; DISC_SLOTS],
             },
         );
         assert!(last.x + last.w < FACTS_R);
@@ -1764,20 +1800,20 @@ mod tests {
     fn the_favourite_disc_never_pushes_a_row_across_the_people_column() {
         let measure = crate::ui::fixture::FixtureMeasure;
         let (mut offered, mut withheld) = (0, 0);
-        for bits in 0..(1u32 << 6) {
+        for bits in 0..(1u32 << 7) {
             for mark in [PosterMark::None, PosterMark::InProgress, PosterMark::Watched] {
                 let on = |b: u32| bits & (1 << b) != 0;
                 let base = HeroSet { restart: on(0), trailer: on(1), version: on(2), tracks: on(3), playlist: on(4),
-                    alt: on(5), mark, favourite: false };
+                    alt: on(5), shuffle: on(6), mark, favourite: false };
                 for named_show in [false, true] {
-                    let end = |set: HeroSet, unfurl: [f32; 3]| {
+                    let end = |set: HeroSet, unfurl: [f32; DISC_SLOTS]| {
                         let widths = hero_widths(&measure, set, set.restart, unfurl, named_show);
                         let last = hero_btn_rect_at(set, hero_ctls(set).1 - 1, 0.0, widths);
                         last.x + last.w
                     };
                     let set = HeroSet { favourite: favourite_fits(&measure, base, named_show), ..base };
                     if set.favourite { offered += 1 } else { withheld += 1 }
-                    for unfurl in [[0.0; 3], [1.0; 3]] {
+                    for unfurl in [[0.0; DISC_SLOTS], [1.0; DISC_SLOTS]] {
                         if end(base, unfurl) <= FACTS_R + 0.01 || set.favourite {
                             assert!(end(set, unfurl) <= FACTS_R + 0.01, "set={set:?} ends at {}", end(set, unfurl));
                         }
@@ -1802,7 +1838,7 @@ mod tests {
         assert_eq!(disc_verb(HeroCtl::Favourite, false), None, "no verb to unfurl");
         assert_eq!(watch_index(set), Some(2));
         assert_eq!(index_of(set_fav(true, false, PosterMark::Watched, false, false), HeroCtl::Favourite), None);
-        let full = HeroSet { restart: true, trailer: true, version: true, tracks: true, playlist: true, alt: true,
+        let full = HeroSet { restart: true, shuffle: true, trailer: true, version: true, tracks: true, playlist: true, alt: true,
             mark: PosterMark::None, favourite: true };
         assert_eq!(hero_ctls(full).1, MAX_CONTROLS, "the fullest row fills the array");
     }

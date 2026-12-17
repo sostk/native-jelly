@@ -1314,13 +1314,37 @@ impl Jf<'_> {
         }).collect()
     }
 
-    /// A bounded episode neighbourhood in the server's series order. Every episode start
-    /// refreshes it, so Previous survives Next/Up Next without retaining a stale Plex queue.
+    /// Every episode of a series in a random order the server draws (`SortBy=Random`, as the web
+    /// client's Shuffle asks): the keys only, so a long series costs no media sources.
+    pub fn shuffled_episodes(&self, series_rk: &str) -> Option<Vec<String>> {
+        let series = self.guid(series_rk)?;
+        let uid = self.user_id()?;
+        let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
+            .s("userId", &uid).s("SortBy", "Random").b("IsMissing", false)
+            .b("EnableImages", false).b("EnableUserData", false).build())?;
+        Some(r.items.iter().filter(|e| e.kind == "Episode").map(|e| ids::intern(&e.id).to_string()).collect())
+    }
+
+    /// `rk` and the episodes either side of it in `order`, with their media sources, in that order.
+    /// `None` when `rk` is not in `order` or the server does not return all of them.
+    fn order_neighbourhood(&self, uid: &str, rk: &str, order: &[String]) -> Option<Vec<crate::catalog::Metadata>> {
+        let at = order.iter().position(|o| o == rk)?;
+        let keys = &order[at.saturating_sub(1)..(at + 2).min(order.len())];
+        let guids: Vec<String> = keys.iter().map(|k| self.guid(k)).collect::<Option<_>>()?;
+        let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new("/Items").s("userId", uid)
+            .s("Ids", &guids.join(",")).s("Fields", "MediaSources").build())?;
+        guids.iter().map(|g| r.items.iter().find(|e| ids::normalize(&e.id) == *g && e.kind == "Episode")
+            .map(|e| convert::item(e, 0))).collect()
+    }
+
+    /// A bounded episode neighbourhood in the server's series order, or in `order` when the
+    /// episode is one of a shuffle's. Every episode start refreshes it, so Previous survives
+    /// Next/Up Next without retaining a stale Plex queue.
     /// A Live TV channel's queue is the server's whole channel lineup, in its order
     /// ([`channel_queue`]): CH▲ / CH▼ tune its neighbours and the player's number entry types any
     /// channel in it, whatever `continuous` says.
     /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
-    pub fn create_play_queue(&self, rk: &str, continuous: bool) -> Option<MediaContainer> {
+    pub fn create_play_queue(&self, rk: &str, continuous: bool, order: &[String]) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
         let it: BaseItemDto = self.get(&super::api::Q::new(format!("/Items/{guid}")).s("userId", &uid)
@@ -1341,7 +1365,9 @@ impl Jf<'_> {
                 }).collect();
             }
         } else if continuous && it.kind == "Episode" {
-            if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
+            if let Some(shuffled) = self.order_neighbourhood(&uid, rk, order) {
+                rows = shuffled;
+            } else if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
                 let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
                     .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build());
                 if let Some(r) = r.filter(|r| r.items.len() <= 3

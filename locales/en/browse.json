@@ -171,6 +171,10 @@
     "value": "Play from Start",
     "description": "browse detail play_start"
   },
+  "browse.detail.shuffle": {
+    "value": "Shuffle",
+    "description": "browse detail shuffle"
+  },
   "browse.detail.trailer": {
     "value": "Trailer",
     "description": "browse detail trailer"

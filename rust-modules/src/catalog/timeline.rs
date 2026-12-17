@@ -38,9 +38,15 @@ impl Client {
     /// without queue positions (and the player without an Up Next). `continuous` asks Jellyfin
     /// for the preceding/current/following episodes; trailer extras omit it so EOS never advances
     /// into a featurette. Each start refreshes this bounded window, retained as [`QueueRow`]s.
-    pub fn create_play_queue(&self, rating_key: &str, continuous: bool) -> Option<PlayQueueResult> {
+    /// `order` is a shuffle's episode keys: an episode in it takes its neighbours from it.
+    pub fn create_play_queue(&self, rating_key: &str, continuous: bool, order: &[String]) -> Option<PlayQueueResult> {
         let j = self.jf()?;
-        Some(PlayQueueResult::of(j.create_play_queue(rating_key, continuous)?, self.id(), rating_key))
+        Some(PlayQueueResult::of(j.create_play_queue(rating_key, continuous, order)?, self.id(), rating_key))
+    }
+
+    /// A series' episode keys in a random order (`jf::Jf::shuffled_episodes`). None on failure.
+    pub fn shuffled_episodes(&self, series_rk: &str) -> Option<Vec<String>> {
+        self.jf()?.shuffled_episodes(series_rk)
     }
 }
 

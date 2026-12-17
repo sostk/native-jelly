@@ -82,7 +82,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         related: CardRow::new(), collection: CardRow::new(),
         extras: CardRow::new(),
         cast: CardRow::new(), tabs: TabStrip::new(), season_pop: CtlPop::new(),
-        ctl_pop: CtlPop::new(), disc_unfurl: [Spring::at(0.0); 3], favourite: Default::default(), favourite_room: false,
+        ctl_pop: CtlPop::new(), disc_unfurl: [Spring::at(0.0); hero::DISC_SLOTS], favourite: Default::default(), favourite_room: false,
         season_metrics: season::Metrics::new(), about_rows: about::Rows::new(),
         ground: AmbientWash::flat(theme::SURFACE_APP), selected: None, spin_ms: 0.0,
         spin_phase: nj_machine::motion::Phase::default(),
