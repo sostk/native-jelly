@@ -2296,3 +2296,60 @@ mod repair_replay_tests {
         assert_eq!(live, vec![PlayerReq::RepairSandbox, PlayerReq::Exit]);
     }
 }
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn drawn() -> crate::route::Shuffle {
+        crate::route::Shuffle {
+            sid: crate::catalog::ServerId::UNSET,
+            first: Default::default(),
+            order: std::sync::Arc::from(vec!["1".to_owned()]),
+        }
+    }
+
+    #[test]
+    fn starting_or_opening_anything_else_drops_a_shuffle_still_drawing() {
+        let play = ContentReq::Play {
+            play: crate::screens::registry::PlayIntent::Movie(Default::default()),
+            resume_ns: 0,
+            tracks: None,
+        };
+        assert!(supersedes_pending_shuffle(&play));
+        assert!(!supersedes_pending_shuffle(&ContentReq::PreviewStop), "an idle trailer preview is not the viewer's choice");
+        assert!(!supersedes_pending_shuffle(&ContentReq::ItemMenu));
+    }
+
+    #[test]
+    fn a_landed_shuffle_plays_only_on_the_page_that_pressed_it() {
+        let (send, result) = channel();
+        send.send(Some(drawn())).unwrap();
+        let mut asked = false;
+        let step = shuffle_step(false, || { asked = true; true }, &result);
+        assert!(matches!(step, ShuffleStep::Drop), "the viewer walked away while it was drawn");
+        assert!(!asked, "a dropped shuffle leaves the engine alone");
+        assert!(matches!(shuffle_step(true, || true, &result), ShuffleStep::Play(s) if s.order.len() == 1));
+    }
+
+    #[test]
+    fn a_shuffle_waits_for_its_draw_and_for_a_preview_to_let_go() {
+        let (send, result) = channel();
+        assert!(matches!(shuffle_step(true, || true, &result), ShuffleStep::Wait), "still drawing");
+        send.send(Some(drawn())).unwrap();
+        assert!(matches!(shuffle_step(true, || false, &result), ShuffleStep::Wait), "a preview still holds the engine");
+        assert!(matches!(shuffle_step(true, || true, &result), ShuffleStep::Play(_)), "the draw outlived the wait");
+    }
+
+    #[test]
+    fn a_failed_or_lost_draw_plays_nothing() {
+        let (send, result) = channel();
+        send.send(None).unwrap();
+        assert!(matches!(shuffle_step(true, || true, &result), ShuffleStep::Drop));
+        drop(send);
+        let (send, result) = channel();
+        drop(send);
+        assert!(matches!(shuffle_step(true, || true, &result), ShuffleStep::Drop), "a worker that died sends nothing");
+    }
+}

@@ -423,6 +423,31 @@ fn a_play_request_clears_a_stale_finished_flag() {
     reset_session(&mut ps);
 }
 
+/// **A shuffle's neighbour stays in the shuffle**: Up Next (and Next/Previous, which take the same
+/// door) from a shuffled episode carries its order on, and a play from a page starts a fresh one.
+#[test]
+fn a_shuffled_episodes_up_next_keeps_the_shuffle() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    reset_session(&mut ps);
+    let mut meta = crate::stores::metadata::MetadataStore::default();
+    let order: std::sync::Arc<[String]> = ["3".to_string(), "1".into(), "2".into()].into();
+    let row = |rk: &str| UpNext { rk: rk.into(), part: format!("/p/{rk}"), ..Default::default() };
+    let shuffle = crate::route::Shuffle { sid: ServerId::from_raw(0), first: row("3"), order: order.clone() };
+    assert!(request_play_shuffled(&mut ps, &mut meta, &shuffle, "", 0));
+    assert_eq!(ps.request.as_ref().and_then(|r| r.order.clone()), Some(order.clone()));
+    cancel_play(&mut ps);
+    assert!(request_play_up_next(&mut ps, &mut meta, row("1"), "", 0));
+    assert_eq!(ps.request.as_ref().map(|r| r.rk.as_str()), Some("1"));
+    assert_eq!(ps.request.as_ref().and_then(|r| r.order.clone()), Some(order), "the order travels to the neighbour");
+    cancel_play(&mut ps);
+    assert!(request_play(&mut ps, &mut meta, ServerId::from_raw(0), "2", "/p/2", "", "", "", "", 0));
+    assert!(ps.request.as_ref().is_some_and(|r| r.order.is_none()), "a page's play is not part of the shuffle");
+    cancel_play(&mut ps);
+    assert!(!play_pending());
+    reset_session(&mut ps);
+}
+
 /// **Only a Live TV channel's session is live.** The transport draws a live one full at the live
 /// edge, with a LIVE label for its clocks (`appkit::player_hud::Playbar::live_edge`); a film is not.
 #[test]

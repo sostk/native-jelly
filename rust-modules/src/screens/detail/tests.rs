@@ -1257,12 +1257,15 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
     let context = cx(&measure, None);
     let mut sizes = std::collections::BTreeSet::new();
     let mut cases = 0;
-    for restart in [false, true] {
+    // A series adds the Shuffle disc and its fourth unfurl slot. Its Restart follows an on-deck
+    // episode, and this page has none.
+    for (show, restart) in [(false, false), (false, true), (true, false)] {
         for alt in [false, true] {
             for watched in [false, true] {
                 for trailer in [false, true] {
                     crate::metadata::set_current_for_test(test_store().state_mut(), Some(Detail {
-                        sid, rk: "hero-hit".into(), kind: "movie".into(), watched,
+                        sid, rk: "hero-hit".into(), kind: if show { "show" } else { "movie" }.into(),
+                        is_show: show, watched,
                         resume_ms: if restart { 30_000 } else { 0 }, dur_ms: 120_000,
                         extras: trailer
                             .then(|| crate::metadata::Extra {
@@ -1294,12 +1297,12 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                     let mut screen = bare(&_guard, sid, "hero-hit");
                     let set = screen.hero_set(test_store().view());
                     assert_eq!(
-                        (set.restart, set.alt, set.trailer),
-                        (restart, alt, false),
+                        (set.restart, set.alt, set.trailer, set.shuffle),
+                        (restart, alt, false, show),
                         "the preview path replaced the Trailer disc"
                     );
                     let (controls, n) = hero::hero_ctls(set);
-                    assert_eq!(n, 2 + usize::from(restart) + usize::from(alt));
+                    assert_eq!(n, 2 + usize::from(restart) + usize::from(alt) + usize::from(show));
                     sizes.insert(n);
                     for unfurl in [
                         [0.0, 0.0, 0.0, 0.0],
@@ -1308,11 +1311,13 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                         [0.3, 0.0, 0.7, 0.0],
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [0.4, 0.0, 0.0, 0.6],
                     ] {
                         screen.disc_unfurl = unfurl.map(Spring::at);
                         for scroll in [0.0, 48.0] {
                             screen.scroll = Spring::at(scroll);
-                            let widths = hero::hero_widths(&measure, set, restart, unfurl, false);
+                            let widths = hero::hero_widths(&measure, set, set.restart, unfurl, screen.named_show(test_store().view()));
                             let mut stops = Vec::new();
                             let mut drawn = Vec::new();
                             for (i, control) in controls[..n].iter().enumerate() {
@@ -1354,7 +1359,7 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
         }
     }
     assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![2, 3, 4]);
-    assert_eq!(cases, 192);
+    assert_eq!(cases, 384);
     clear();
     crate::catalog::reset_servers_for_test();
 }
@@ -2366,6 +2371,36 @@ fn play_item(effects: &[nj_machine::machine::Stamped<TestHost>]) -> Option<(&Pla
         Fx::App(AppFx::Content(ContentReq::Play { play, resume_ns, .. })) => Some((play, *resume_ns)),
         _ => None,
     })
+}
+
+fn shuffle_req(effects: &[nj_machine::machine::Stamped<TestHost>]) -> Option<(ServerId, &str)> {
+    effects.iter().find_map(|effect| match &effect.fx {
+        Fx::App(AppFx::Content(ContentReq::Shuffle { sid, rk })) => Some((*sid, rk.as_str())),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_series_shuffle_disc_asks_the_loop_to_shuffle_the_series() {
+    let sid = ServerId::from_raw(3);
+    let _guard = install(Detail { sid, rk: "show".into(), kind: "show".into(), title: "Show".into(), is_show: true, ..Default::default() });
+    let mut screen = bare(&_guard, sid, "show");
+    let set = screen.hero_set(test_store().view());
+    assert!(set.shuffle, "a series offers Shuffle");
+    assert_eq!(hero::ctl_at(set, 1), Some(hero::HeroCtl::Shuffle), "Shuffle sits beside Play");
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_SHUFFLE), Some(hero::ELEM_SHUFFLE));
+    assert_eq!(shuffle_req(&effects), Some((sid, "show")));
+    assert!(play_item(&effects).is_none(), "the loop starts the episode once the order is drawn");
+}
+
+#[test]
+fn a_movie_offers_no_shuffle_and_ignores_a_stray_press() {
+    let _guard = install(Detail { sid: ServerId::UNSET, rk: "movie".into(), kind: "movie".into(), title: "Movie".into(),
+        part: "/library/parts/movie".into(), ..Default::default() });
+    let mut screen = bare(&_guard, ServerId::UNSET, "movie");
+    assert!(!screen.hero_set(test_store().view()).shuffle);
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_SHUFFLE), Some(hero::ELEM_SHUFFLE));
+    assert!(shuffle_req(&effects).is_none());
 }
 
 #[test]

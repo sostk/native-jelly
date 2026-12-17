@@ -1591,7 +1591,7 @@ mod tests {
 
     #[test]
     fn an_unfurling_disc_never_crosses_the_people_column() {
-        let mut opened = false;
+        let (mut opened, mut shuffled) = (false, false);
         for restart in [false, true] {
             for alt in [false, true] {
                 for trailer in [false, true] {
@@ -1600,38 +1600,42 @@ mod tests {
                         PosterMark::InProgress,
                         PosterMark::Watched,
                     ] {
-                        for favourite in [false, true] {
-                        let set = set_fav(restart, alt, mark, trailer, favourite);
-                        let (_, n) = hero_ctls(set);
-                        for labels in [
-                            [10.0, 12.0, 12.0, 14.0],
-                            [201.0, 80.0, 316.0, 120.0],
-                            [400.0, 400.0, 400.0, 400.0],
-                            [900.0, 40.0, 40.0, 40.0],
-                        ] {
-                            for e in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-                                for unfurl in [
-                                    [e, 0.0, 1.0 - e, 0.0],
-                                    [1.0 - e, 0.0, e, 0.0],
-                                    [e, e, 0.0, 0.0],
-                                    [0.0, e, e, 0.0],
-                                ] {
-                                    let disc = disc_caps_at(set, PW + 62.0, 340.0, 0.0, unfurl, labels);
-                                    let last = hero_btn_rect_at(
-                                        set,
-                                        n - 1,
-                                        0.0,
-                                        HeroWidths {
-                                            pill: PW + 62.0,
-                                            version: 0.0,
-                                            tracks: 0.0,
-                                            playlist: CD,
-                                            alt: 340.0,
-                                            disc,
-                                        },
-                                    );
-                                    assert!(last.x + last.w <= FACTS_R + 0.01);
-                                    opened |= disc.iter().any(|width| *width > CD);
+                        for (favourite, shuffle) in [(false, false), (false, true), (true, false), (true, true)] {
+                            let set = HeroSet { shuffle, ..set_fav(restart, alt, mark, trailer, favourite) };
+                            let (_, n) = hero_ctls(set);
+                            for labels in [
+                                [10.0, 12.0, 12.0, 14.0],
+                                [201.0, 80.0, 316.0, 120.0],
+                                [400.0, 400.0, 400.0, 400.0],
+                                [900.0, 40.0, 40.0, 40.0],
+                            ] {
+                                for e in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+                                    for unfurl in [
+                                        [e, 0.0, 1.0 - e, 0.0],
+                                        [1.0 - e, 0.0, e, 0.0],
+                                        [e, e, 0.0, 0.0],
+                                        [0.0, e, e, 0.0],
+                                        [0.0, 0.0, e, 1.0 - e],
+                                        [1.0 - e, 0.0, 0.0, e],
+                                    ] {
+                                        let disc = disc_caps_at(set, PW + 62.0, 340.0, 0.0, unfurl, labels);
+                                        let last = hero_btn_rect_at(
+                                            set,
+                                            n - 1,
+                                            0.0,
+                                            HeroWidths {
+                                                pill: PW + 62.0,
+                                                version: 0.0,
+                                                tracks: 0.0,
+                                                playlist: CD,
+                                                alt: 340.0,
+                                                disc,
+                                            },
+                                        );
+                                        assert!(last.x + last.w <= FACTS_R + 0.01);
+                                        opened |= disc.iter().any(|width| *width > CD);
+                                        shuffled |= shuffle && disc[3] > CD;
+                                    }
                                 }
                             }
                         }
@@ -1639,8 +1643,8 @@ mod tests {
                 }
             }
         }
-        }
         assert!(opened, "the sweep must exercise a real open capsule");
+        assert!(shuffled, "the sweep must open the Shuffle capsule");
     }
 
     #[test]
