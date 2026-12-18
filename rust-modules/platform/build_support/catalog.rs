@@ -203,7 +203,7 @@ fn read_locale(root: &Path, locale: &str) -> Result<BTreeMap<String, Value>, Str
     }
     Ok(all)
 }
-pub fn compile(catalogs: &[BTreeMap<String, Value>; 6]) -> Result<String, String> {
+pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String> {
     let keys: BTreeSet<_> = catalogs[0].keys().collect();
     for (i, c) in catalogs.iter().enumerate() {
         if c.keys().collect::<BTreeSet<_>>() != keys {
@@ -268,6 +268,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 6]) -> Result<String, String
             forms(&catalogs[3][key])?,
             forms(&catalogs[4][key])?,
             forms(&catalogs[5][key])?,
+            forms(&catalogs[6][key])?,
         ];
         let plural = !values[0].contains_key("");
         if plural && args.get("count").map(String::as_str) != Some("i64") {
@@ -286,6 +287,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 6]) -> Result<String, String
                     vec!["one", "few", "many", "other"],
                     vec!["other"],
                     vec!["other"],
+                    vec!["one", "many", "other"],
                 ][i]
                     .iter()
                 {
@@ -329,8 +331,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 6]) -> Result<String, String
             params.trim_start_matches(", ")
         ));
         out.push_str(&format!("pub fn {name}_in(cx: &LocaleContext{params}) -> {result} {{ match cx.language() {{\n"));
-        for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "Pseudo"].iter().enumerate() {
-            let vals = if i == 6 {
+        for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Pseudo"].iter().enumerate() {
+            let vals = if i == 7 {
                 values[0]
                     .iter()
                     .map(|(k, v)| (k.clone(), pseudo(v)))
@@ -379,8 +381,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 6]) -> Result<String, String
         out.push_str("} }\n");
         if args.is_empty() {
             out.push_str(&format!("pub fn {name}_c() -> &'static std::ffi::CStr {{ {name}_c_in(super::current()) }}\npub fn {name}_c_in(cx: &LocaleContext) -> &'static std::ffi::CStr {{ match cx.language() {{\n"));
-            for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "Pseudo"].iter().enumerate() {
-                let v = if i == 6 {
+            for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Pseudo"].iter().enumerate() {
+                let v = if i == 7 {
                     pseudo(&values[0][""])
                 } else {
                     values[i][""].clone()
@@ -412,13 +414,14 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         read_locale(root, "ru")?,
         read_locale(root, "zh-Hans")?,
         read_locale(root, "zh-Hant")?,
+        read_locale(root, "pt-BR")?,
     ];
     std::fs::write(out.join("messages.rs"), compile(&catalogs)?).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn catalogs() -> [BTreeMap<String, Value>; 6] {
+    fn catalogs() -> [BTreeMap<String, Value>; 7] {
         [
             BTreeMap::from([(
                 "test.label".into(),
@@ -428,7 +431,7 @@ mod tests {
             BTreeMap::from([("test.label".into(), serde_json::json!("Вітаем, {name}"))]),
             BTreeMap::from([("test.label".into(), serde_json::json!("Здравствуй, {name}"))]),
             BTreeMap::from([("test.label".into(), serde_json::json!("你好，{name}"))]),
-            BTreeMap::from([("test.label".into(), serde_json::json!("你好，{name}"))]),
+            BTreeMap::from([("test.label".into(), serde_json::json!("你好，{name}"))]),            BTreeMap::from([("test.label".into(), serde_json::json!("Olá, {name}"))]),
         ]
     }
     #[test]
@@ -489,6 +492,10 @@ mod tests {
         );
         cs[4].insert("test.label".into(), serde_json::json!({"other":"{count} 项"}));
         cs[5].insert("test.label".into(), serde_json::json!({"other":"{count} 項"}));
+        cs[6].insert(
+            "test.label".into(),
+            serde_json::json!({"one":"{count} item","many":"{count} itens","other":"{count} itens"}),
+        );
         assert!(compile(&cs).is_ok());
         // Chinese has one cardinal category; `other` alone is complete, and its absence is not.
         let mut no_other = cs.clone();

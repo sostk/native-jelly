@@ -24,16 +24,19 @@ pub enum Preference {
     ZhHans,
     #[serde(rename = "zh-Hant")]
     ZhHant,
+    #[serde(rename = "pt-BR")]
+    PtBr,
 }
 /// Every language the app ships, `System` excluded — the grid a text-fit test sums over.
 #[cfg(any(test, feature = "test-support"))]
-pub const SHIPPED: [Preference; 6] = [
+pub const SHIPPED: [Preference; 7] = [
     Preference::En,
     Preference::Es,
     Preference::Be,
     Preference::Ru,
     Preference::ZhHans,
     Preference::ZhHant,
+    Preference::PtBr,
 ];
 impl<'de> Deserialize<'de> for Preference {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -50,6 +53,7 @@ impl Preference {
             "ru" => Self::Ru,
             "zh-Hans" => Self::ZhHans,
             "zh-Hant" => Self::ZhHant,
+            "pt-BR" => Self::PtBr,
             _ => Self::System,
         }
     }
@@ -62,6 +66,7 @@ impl Preference {
             Self::Ru => "ru",
             Self::ZhHans => "zh-Hans",
             Self::ZhHant => "zh-Hant",
+            Self::PtBr => "pt-BR",
         }
     }
     /// Serde's `skip_serializing_if`: System is what an absent preference already means.
@@ -77,6 +82,7 @@ impl Preference {
             Self::Ru => "Русский",
             Self::ZhHans => "简体中文",
             Self::ZhHant => "繁體中文",
+            Self::PtBr => "Português (Brasil)",
         }
     }
 }
@@ -88,6 +94,7 @@ pub enum Language {
     Ru,
     ZhHans,
     ZhHant,
+    PtBr,
     /// Generated expanded labels; selectable only by the host simulator.
     #[cfg_attr(not(any(test, feature = "test-support", feature = "hostsim")), allow(dead_code))]
     Pseudo,
@@ -101,6 +108,7 @@ impl Language {
             Self::Ru => "ru",
             Self::ZhHans => "zh-Hans",
             Self::ZhHant => "zh-Hant",
+            Self::PtBr => "pt-BR",
         }
     }
     /// The bare ISO 639 language subtag — what a TV or process locale such as `zh-CN` shares
@@ -108,6 +116,7 @@ impl Language {
     fn language_subtag(self) -> &'static str {
         match self {
             Self::ZhHans | Self::ZhHant => "zh",
+            Self::PtBr => "pt",
             other => other.tag(),
         }
     }
@@ -117,6 +126,7 @@ impl Language {
         match self {
             Self::ZhHans => "zh_Hans",
             Self::ZhHant => "zh_Hant",
+            Self::PtBr => "pt",
             other => other.tag(),
         }
     }
@@ -128,6 +138,7 @@ impl Language {
             Self::Ru => "ru-RU",
             Self::ZhHans => "zh-CN",
             Self::ZhHant => "zh-TW",
+            Self::PtBr => "pt-BR",
         }
     }
     fn parse(s: &str) -> Self {
@@ -138,6 +149,8 @@ impl Language {
             "es" if l.id.script.is_none_or(|s| s.as_str() == "Latn") => Self::Es,
             "be" if l.id.script.is_none_or(|s| s.as_str() == "Cyrl") => Self::Be,
             "ru" if l.id.script.is_none_or(|s| s.as_str() == "Cyrl") => Self::Ru,
+            // The one Portuguese catalog is Brazilian; it serves every Portuguese region.
+            "pt" if l.id.script.is_none_or(|s| s.as_str() == "Latn") => Self::PtBr,
             // The script decides; with no script, the region does: Taiwan, Hong Kong and Macau
             // write Traditional, every other region (and none) Simplified.
             "zh" => match l.id.script.as_ref().map(|s| s.as_str()) {
@@ -337,6 +350,7 @@ pub fn saved_preference() -> Preference {
         4 => Preference::Ru,
         5 => Preference::ZhHans,
         6 => Preference::ZhHant,
+        7 => Preference::PtBr,
         _ => Preference::System,
     }
 }
@@ -350,6 +364,7 @@ pub fn set_saved_preference(value: Preference) {
         Preference::Ru => 4,
         Preference::ZhHans => 5,
         Preference::ZhHant => 6,
+        Preference::PtBr => 7,
     };
     SAVED_PREFERENCE.store(value, std::sync::atomic::Ordering::Release);
 }
@@ -387,12 +402,14 @@ pub fn language_on_this_thread_for_test(preference: Preference) -> ThreadLocaleG
     static RU: OnceLock<LocaleContext> = OnceLock::new();
     static ZH_HANS: OnceLock<LocaleContext> = OnceLock::new();
     static ZH_HANT: OnceLock<LocaleContext> = OnceLock::new();
+    static PT_BR: OnceLock<LocaleContext> = OnceLock::new();
     let slot = match preference {
         Preference::Es => &ES,
         Preference::Be => &BE,
         Preference::Ru => &RU,
         Preference::ZhHans => &ZH_HANS,
         Preference::ZhHant => &ZH_HANT,
+        Preference::PtBr => &PT_BR,
         Preference::En | Preference::System => &EN,
     };
     let cx = slot.get_or_init(|| LocaleContext::resolve(preference, None, None, None, None));

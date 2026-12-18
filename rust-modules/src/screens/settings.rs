@@ -1686,11 +1686,11 @@ fn preference_name(preference: nj_platform::i18n::Preference) -> &'static str {
     }
 }
 
-const LANGUAGES: [nj_platform::i18n::Preference; 7] = [
+const LANGUAGES: [nj_platform::i18n::Preference; 8] = [
     nj_platform::i18n::Preference::System, nj_platform::i18n::Preference::En,
     nj_platform::i18n::Preference::Es, nj_platform::i18n::Preference::Be,
     nj_platform::i18n::Preference::Ru, nj_platform::i18n::Preference::ZhHans,
-    nj_platform::i18n::Preference::ZhHant,
+    nj_platform::i18n::Preference::ZhHant, nj_platform::i18n::Preference::PtBr,
 ];
 
 /// A Language row's identity: the preference a `Choice` row saves, or the contribution guide.
@@ -1712,6 +1712,7 @@ impl FormId for LangId {
             LangId::Contribute => 5,
             LangId::Choice(P::ZhHans) => 6,
             LangId::Choice(P::ZhHant) => 7,
+            LangId::Choice(P::PtBr) => 8,
         })
     }
 }

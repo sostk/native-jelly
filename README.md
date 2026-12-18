@@ -47,7 +47,7 @@ interface and architecture are his work; see [credits](docs/credits.md).
 - Type, Sort and Filter stay visible as you scroll through a library grid. Click a control
   with the pointer, or press Left from the first column to reach Filter. Down returns to the grid.
 - Open an item, as a chosen user, from a launcher ([deep link](docs/deep-link.md))
-- English, Spanish, Belarusian, Russian, Simplified Chinese and Traditional Chinese
+- English, Spanish, Belarusian, Russian, Simplified Chinese, Traditional Chinese and Portuguese (Brazil)
 
 ## Install
 

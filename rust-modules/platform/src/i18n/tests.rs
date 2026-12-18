@@ -170,6 +170,23 @@ fn chinese_resolves_by_script_then_by_region() {
 }
 
 #[test]
+fn portuguese_resolves_to_the_brazilian_catalog() {
+    for tag in ["pt-BR", "pt_BR.UTF-8", "pt", "pt-PT", "pt-Latn-BR"] {
+        let cx = LocaleContext::resolve(Preference::System, Some(tag), None, None, None);
+        assert_eq!(cx.language(), Language::PtBr, "{tag}");
+    }
+    let cx = LocaleContext::resolve(Preference::PtBr, None, None, None, None);
+    assert_eq!(cx.format_locale(), "pt-BR");
+    assert_eq!(cx.plural(1), PluralCategory::One);
+    assert_eq!(cx.plural(2), PluralCategory::Other);
+    assert_eq!(cx.plural(1_000_000), PluralCategory::Many);
+    let p = Preference::PtBr;
+    assert_eq!(Preference::from_tag(p.tag()), p);
+    assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!("pt-BR"));
+    assert_eq!(serde_json::from_value::<Preference>(serde_json::json!("pt-BR")).unwrap(), p);
+}
+
+#[test]
 fn pseudo_locale_exercises_expansion_without_changing_arguments() {
     let mut cx = LocaleContext::resolve(Preference::En, None, None, None, None);
     cx.language = Language::Pseudo;
