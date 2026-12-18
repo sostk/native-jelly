@@ -290,6 +290,54 @@ fn the_local_subtitle_pickers_never_touch_the_jellyfin_preferences() {
     }
 }
 
+#[test]
+fn a_greyed_out_option_keeps_its_line_and_cannot_be_picked() {
+    // Building a table asks for a redraw (`nj_machine::idle`): serial, like every picker test.
+    let _serial = nj_base::testlock::serial();
+    let grey = Value::AudioRoute(AudioRow::Truehd, AudioRoute::GstPassthrough);
+    let options = field_options(PickerKind::AudioTruehd, Quality::Original, DirectPlayMode::Auto, None);
+    let unavailable = |v: &Value| (*v == grey).then_some("no");
+    let mut table: FormTable<OptionId, PickAction, SettingsPage> = FormTable::new(BAND);
+    let checked = |v: &Value| *v == Value::AudioRoute(AudioRow::Truehd, AudioRoute::ConvertAc3);
+    table.set(option_form(options, &checked, false, false, &unavailable, &|v: &Value| option_detail(v).map(str::to_owned)), None);
+    let at = table.index_of(&OptionId::Choice(grey.clone())).expect("a greyed-out option is still listed");
+    assert!(table.activate(at).is_none(), "OK on it picks nothing");
+    let row = &table.table.sections[0].rows[at];
+    assert!(row.dim, "drawn greyed out");
+    assert_eq!(row.detail, option_detail(&grey).unwrap(), "what it does stays under it");
+    let auto = table.index_of(&OptionId::Choice(Value::AudioRoute(AudioRow::Truehd, AudioRoute::ConvertAc3))).unwrap();
+    assert!(table.activate(auto).is_some(), "the others still pick");
+}
+
+#[test]
+fn the_earc_rates_picker_lists_every_rate_and_ticks_the_set() {
+    // Building a table asks for a redraw (`nj_machine::idle`): serial, like every picker test.
+    let _serial = nj_base::testlock::serial();
+    let options = field_options(PickerKind::EarcRates, Quality::Original, DirectPlayMode::Auto, None);
+    let rates: Vec<Value> = options.iter().map(|(_, v)| v.clone()).collect();
+    assert_eq!(rates, [32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000].map(Value::EarcRate).to_vec());
+    let ticked = nj_platform::devcaps::rate_bits(&[48_000, 192_000]);
+    let checked = |v: &Value| matches!(v, Value::EarcRate(r) if nj_platform::devcaps::rate_bits(&[*r]) & ticked != 0);
+    let mut table: FormTable<OptionId, PickAction, SettingsPage> = FormTable::new(BAND);
+    table.set(option_form(options, &checked, false, false, &|_: &Value| None, &|_: &Value| None), None);
+    assert_eq!(earc_rate_note(44_100, ticked), nj_platform::i18n::msg::settings_audio_rate_resampled("48"));
+    assert_eq!(earc_rate_note(192_000, ticked), nj_platform::i18n::msg::settings_audio_rate_sent());
+    assert_eq!(earc_rate_note(48_000, 0), nj_platform::i18n::msg::settings_audio_rate_none());
+    let ticks: Vec<bool> = table.table.sections[0].rows.iter().map(|r| r.checked).collect();
+    assert_eq!(ticks, vec![false, false, true, false, false, false, true]);
+    assert_eq!(crate::appkit::track_menu::khz_label(&[48_000, 96_000, 192_000]), "48, 96, 192 kHz");
+    assert_eq!(crate::appkit::track_menu::khz_label(&[44_100]), "44.1 kHz");
+}
+
+#[test]
+fn every_audio_option_says_what_it_does_under_it() {
+    for field in [PickerKind::AudioDolby, PickerKind::AudioTruehd, PickerKind::AudioDts, PickerKind::AudioDtshd, PickerKind::AudioLpcm] {
+        for (label, value) in field_options(field, Quality::Original, DirectPlayMode::Auto, None) {
+            assert!(option_detail(&value).is_some_and(|d| !d.is_empty()), "{field:?} {label}");
+        }
+    }
+}
+
 /// **The language picker's on-demand rows are the rows the eager form declared**: the same labels,
 /// checks, dims, text origins, ids, keys and actions, in the same order — with the server's list,
 /// with a stored code it no longer lists, and with "No preference" checked.
@@ -307,7 +355,9 @@ fn the_language_rows_built_on_demand_are_the_declared_rows() {
         let options = field_options(PickerKind::AudioLanguage, Quality::P480, DirectPlayMode::Auto, Some(&prefs));
         let checked = options.iter().position(|(_, v)| *v == current).map_or(u32::MAX, |i| i as u32);
         let mut eager = FormTable::<OptionId, PickAction, SettingsPage>::new(BAND);
-        eager.set(option_form(options, &current, busy, true), None);
+        let is_current = |v: &Value| *v == current;
+        eager.set(option_form(options, &is_current, busy, true, &|v: &Value| option_unavailable(v),
+                              &|v: &Value| option_detail(v).map(str::to_owned)), None);
         let (form, lazy_checked) = language_form(Some(&prefs), &current, busy, true);
         let mut lazy = FormTable::<OptionId, PickAction, SettingsPage>::new(BAND);
         lazy.set(form, None);
@@ -325,6 +375,29 @@ fn the_language_rows_built_on_demand_are_the_declared_rows() {
             assert_eq!(a.map(|b| (&b.id, b.key, &b.kind, action(b))), b.map(|b| (&b.id, b.key, &b.kind, action(b))), "{stored:?}: binding {i}");
         }
     }
+}
+
+/// The eARC rates page follows the set's answers without the cursor moving: one round brings the
+/// receiver's link and the output together, and the receiver's PCM line appears; a round whose link
+/// was not read (eARC unknown) shows no line rather than "plain ARC".
+#[test]
+fn the_earc_rates_panel_follows_each_round_of_readings() {
+    use nj_platform::devcaps::sound_output::{self, Link, Sad, SoundOutput};
+    let _serial = nj_base::testlock::serial();
+    let mut page = PickerPage::new(EntryId(0), PickerKind::EarcRates);
+    let body = |page: &PickerPage| page.panel.as_ref().map(|p| p.body.clone()).unwrap_or_default();
+    let round = |link: Link, output: &str| {
+        sound_output::publish_link(link);
+        sound_output::publish(SoundOutput::named(output));
+    };
+    round(Link { earc: Some(true), sads: vec![Sad { format: "PCM".into(), channels: 8, rates: 0x7f }], ..Default::default() }, "external_arc");
+    page.follow_readings();
+    assert_eq!(body(&page), nj_platform::i18n::msg::settings_audio_earc_receiver(8, "32–192"));
+    round(Link::default(), "external_arc");
+    page.follow_readings();
+    assert_eq!(body(&page), "", "getARCState did not answer: eARC unknown, no line");
+    sound_output::publish_link(Link::default());
+    sound_output::publish(SoundOutput::default());
 }
 
 /// **An idle language picker builds nothing on a Tick**: the checked value is all a Tick compares;

@@ -1008,8 +1008,25 @@ pub(crate) unsafe fn construct(
     crate::route::restore_root_back(session.root_back());
     crate::route::restore_instant_dpad_seeking(session.instant_dpad_seeking());
     crate::route::restore_back_hides_controls(session.back_hides_controls());
-    crate::route::restore_dts_passthrough(session.dts_passthrough());
-    crate::route::restore_truehd_passthrough(session.truehd_passthrough());
+    // liblxa and the HBR Plugin, as the player finds them: two of the TV abilities the audio routes
+    // need, and what the earlier receiver settings migrate by.
+    nj_platform::devcaps::note_liblxa(crate::player::es_carrier::available(), crate::player::es_carrier::hbr_available());
+    crate::player::hbr_support::refresh_root();
+    crate::route::restore_audio_routes(&session);
+    // dev: /tmp/nativejelly-passthrough=truehd=gst_passthrough,dts=liblxa,eac3_rate=standard,… — those
+    // audio settings for this boot only, never saved (`dev::passthrough_override`).
+    for (row, route) in crate::dev::passthrough_override() {
+        crate::route::restore_audio_route(row, route);
+        nj_base::eventlog::log(&format!("dev: audio route override {row:?} = {route:?} (not saved)"));
+    }
+    if let Some(rates) = crate::dev::earc_rates_override() {
+        nj_platform::devcaps::set_earc_rates(&rates);
+        nj_base::eventlog::log(&format!("dev: eARC multichannel rates override {:?} (not saved)", nj_platform::devcaps::earc_rates()));
+    }
+    if let Some(rate) = crate::dev::eac3_rate_override() {
+        nj_platform::devcaps::set_eac3_rate(rate);
+        nj_base::eventlog::log(&format!("dev: E-AC-3 bitrate override {rate:?} (not saved)"));
+    }
     crate::route::restore_episode_navigation(session.episode_navigation());
     // The subtitle tone rides the same file and the same moment: a preference, restored once.
     crate::player::restore_subtitle_tone(session.subtitle_tone());
@@ -1081,6 +1098,9 @@ pub(crate) unsafe fn construct(
     if !controlled {
         crate::player::acb_init(&mt);
         crate::ff::boot(); // Live playback resource boot; controlled Home cannot invoke ABI probes.
+        // What this set's GStreamer audio routes and DTS decoding can do, on a thread of its own so
+        // the start does not wait for it (Settings greys out what it cannot, and a row set to it goes to the server).
+        nj_platform::devcaps::readiness::start(crate::player::bypass::gst_facts);
     }
     // dev: the animation-diagnostic overlay is OFF by default; /tmp/nativejelly-anim enables it (its
     // trace goes to /tmp/nativejelly-anim.log, a separate stream from the main event log)

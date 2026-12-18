@@ -251,6 +251,7 @@ pub fn stream(s: &MediaStream, item_guid: &str, source_id: &str) -> Stream {
         profile: s.profile.clone().unwrap_or_default().to_ascii_lowercase(),
         bit_depth: s.bit_depth.unwrap_or(0),
         channels: s.channels.unwrap_or(0),
+        sampling_rate: s.sample_rate.unwrap_or(0),
         audio_channel_layout: s.channel_layout.clone().unwrap_or_default(),
         display_title: s.display_title.clone().unwrap_or_default(),
         title: s.title.clone().unwrap_or_default(),

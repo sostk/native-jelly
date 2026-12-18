@@ -70,6 +70,8 @@ pub(crate) enum SettingsPage {
     Contribute,
     /// Install-wide playback defaults.
     Playback,
+    /// Settings → Video & playback → Audio output: the audio route rows and their settings.
+    AdvancedAudio,
     /// Plex account audio and subtitle preferences.
     AudioSubtitles,
     /// Favorite libraries — the onboard screen in Settings mode.
@@ -111,8 +113,17 @@ pub(crate) enum PickerKind {
     InstantDpadSeeking,
     BackHidesControls,
     EpisodeNavigation,
-    DtsPassthrough,
-    TruehdPassthrough,
+    /// Settings → Audio output: Dolby Digital / Digital Plus (a note, the TV handles them), then a
+    /// route per format.
+    AudioDolby,
+    AudioTruehd,
+    AudioDts,
+    AudioDtshd,
+    AudioLpcm,
+    /// Settings → eARC multichannel sample rates: a multi-select, saved on Back.
+    EarcRates,
+    /// Settings → E-AC-3 bitrate, for Convert to E-AC-3.
+    Eac3Rate,
     HbrSupport,
     SubtitleFont,
     PlayerTitle,
@@ -124,7 +135,10 @@ impl SettingsPage {
     /// visit would. Every other page is booted as the surface's root.
     pub(crate) fn boot_trail(self) -> Vec<SettingsPage> {
         match self {
+            SettingsPage::Picker(kind) if kind.parent() == SettingsPage::AdvancedAudio =>
+                vec![SettingsPage::Root, SettingsPage::Playback, SettingsPage::AdvancedAudio, self],
             SettingsPage::Picker(kind) => vec![SettingsPage::Root, kind.parent(), self],
+            SettingsPage::AdvancedAudio => vec![SettingsPage::Root, SettingsPage::Playback, self],
             page => vec![page],
         }
     }
@@ -134,7 +148,8 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub(crate) fn parent(self) -> SettingsPage {
         match self {
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::NextEpisode | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::BackHidesControls | PickerKind::EpisodeNavigation | PickerKind::DtsPassthrough | PickerKind::TruehdPassthrough | PickerKind::HbrSupport | PickerKind::SubtitleFont | PickerKind::PlayerTitle => SettingsPage::Playback,
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleFont | PickerKind::PlayerTitle | PickerKind::NextEpisode | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::BackHidesControls | PickerKind::EpisodeNavigation => SettingsPage::Playback,
+            PickerKind::AudioDolby | PickerKind::AudioTruehd | PickerKind::AudioDts | PickerKind::AudioDtshd | PickerKind::AudioLpcm | PickerKind::EarcRates | PickerKind::Eac3Rate | PickerKind::HbrSupport => SettingsPage::AdvancedAudio,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::DefaultAudioTrack => SettingsPage::AudioSubtitles,
         }
     }
@@ -160,6 +175,7 @@ impl ScreenArg for SettingsPage {
             SettingsPage::ConsentStage(_) => 107,
             SettingsPage::Picker(_) => 112,
             SettingsPage::RootBack => 113,
+            SettingsPage::AdvancedAudio => 114,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -191,6 +207,7 @@ impl LogicalState for SettingsPage {
             | SettingsPage::Language
             | SettingsPage::Contribute
             | SettingsPage::Playback
+            | SettingsPage::AdvancedAudio
             | SettingsPage::AudioSubtitles
             | SettingsPage::Favourites
             | SettingsPage::Privacy
@@ -207,6 +224,7 @@ impl LogicalState for SettingsPage {
             SettingsPage::Language => "language",
             SettingsPage::Contribute => "contribute",
             SettingsPage::Playback => "playback",
+            SettingsPage::AdvancedAudio => "advanced-audio",
             SettingsPage::AudioSubtitles => "audio-subtitles",
             SettingsPage::Favourites => "favourites",
             SettingsPage::Privacy => "privacy",
@@ -366,6 +384,7 @@ mod tests {
             SettingsPage::Language,
             SettingsPage::Contribute,
             SettingsPage::Playback,
+            SettingsPage::AdvancedAudio,
             SettingsPage::AudioSubtitles,
             SettingsPage::Favourites,
             SettingsPage::Privacy,

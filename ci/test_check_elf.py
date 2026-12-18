@@ -38,13 +38,18 @@ sys.exit(record.get("exit", 0))
 '''
 
 
+BYPASS_HOOKS = ("4: 00000100 64 FUNC GLOBAL DEFAULT 1 gst_pipeline_new\n"
+                "5: 00000140 64 FUNC GLOBAL DEFAULT 1 module_appsrc_push_event\n")
+
+
 def defaults():
     return {key: {"output": value} for key, value in {
         "readelf:-h": "Class: ELF32\nMachine: ARM\nFlags: soft-float\nType: EXEC\n",
         "readelf:-A": "Tag_CPU_arch: v7\n",
         "readelf:--dyn-syms": f"1: 00000000 16 FUNC GLOBAL DEFAULT 1 {HOOK}\n"
                               "2: 00000010 64 FUNC GLOBAL DEFAULT 1 ioctl\n"
-                              "3: 00000050 96 FUNC GLOBAL DEFAULT 1 access\n",
+                              "3: 00000050 96 FUNC GLOBAL DEFAULT 1 access\n"
+                              + BYPASS_HOOKS,
         "readelf:-rW": "No relocations\n",
         "readelf:-l": "  LOAD 0x000000 0x00010000 0x00010000\n",
         "readelf:-n": "Build ID: " + "a" * 40 + "\n",
@@ -199,6 +204,21 @@ class ElfGateTests(unittest.TestCase):
                 result = self.run_gate(spec)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("access interposer", result.stdout)
+
+    def test_the_audio_bypass_hooks_must_be_exported_and_defined(self):
+        head = (f"1: 00000000 16 FUNC GLOBAL DEFAULT 1 {HOOK}\n2: 00000010 64 FUNC GLOBAL DEFAULT 1 ioctl\n"
+                "3: 00000050 96 FUNC GLOBAL DEFAULT 1 access\n")
+        for rows, why in [(head, "missing"),
+                          (head + "4: 00000000 0 FUNC GLOBAL DEFAULT UND gst_pipeline_new\n"
+                                  "5: 00000140 64 FUNC GLOBAL DEFAULT 1 module_appsrc_push_event\n", "only imported"),
+                          (head + "4: 00000100 64 FUNC GLOBAL DEFAULT 1 gst_pipeline_new\n"
+                                  "5: 00000140 64 FUNC GLOBAL HIDDEN 1 module_appsrc_push_event\n", "hidden")]:
+            with self.subTest(why):
+                spec = defaults()
+                spec["readelf:--dyn-syms"]["output"] = rows
+                result = self.run_gate(spec)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("hook", result.stdout)
 
     def test_early_forbidden_relocation_with_large_tail(self):
         spec = defaults()

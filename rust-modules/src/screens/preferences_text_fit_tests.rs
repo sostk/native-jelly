@@ -1,5 +1,6 @@
-//! **Every Playback / Audio & subtitle languages field row, and every picker level it opens onto, fits its
-//! column in every shipped language.** Lives beside the page (not in `settings_text_fit_tests.rs`)
+//! **Every Playback / Audio & subtitle languages / Audio output field row, every picker level it
+//! opens onto, and every Audio output cursor panel, fits its column in every shipped language.**
+//! Lives beside the page (not in `settings_text_fit_tests.rs`)
 //! because `ci/check-deps.sh` forbids a screen from naming a sibling screen.
 //!
 //! The sweeps are a SUM over each field's own readouts and details, never a product of fields:
@@ -18,13 +19,20 @@ fn frame_w() -> f32 {
 }
 
 fn playback(quality: Quality, direct_play: DirectPlayMode) -> FieldListInputs<'static> {
-    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, busy: false, show_retry: false, hbr_row: true }
+    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, busy: false, show_retry: false, hbr_row: true, hbr_installed: false }
 }
 
 fn audio(prefs: Option<&AudioPreferences>) -> FieldListInputs<'_> {
     FieldListInputs {
         kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs, busy: false, show_retry: false, hbr_row: true,
+        prefs, busy: false, show_retry: false, hbr_row: true, hbr_installed: false,
+    }
+}
+
+fn advanced(hbr_installed: bool) -> FieldListInputs<'static> {
+    FieldListInputs {
+        kind: Kind::AdvancedAudio, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
+        prefs: None, busy: false, show_retry: false, hbr_row: true, hbr_installed,
     }
 }
 
@@ -109,6 +117,75 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
             prefs.play_default_audio_track = on;
             check_field_section(&format!("{tag} default_track={on}"), &audio(Some(&prefs)), &mut out);
         }
+
+        // Audio output: every route of every row, every set of eARC rates, both E-AC-3
+        // bitrates, the HBR row both ways.
+        for row in AudioRow::ALL {
+            let saved = crate::route::audio_route(row);
+            for &route in row.choices() {
+                crate::route::restore_audio_route(row, route);
+                check_field_section(&format!("{tag} {row:?}={route:?}"), &advanced(false), &mut out);
+            }
+            crate::route::restore_audio_route(row, saved);
+        }
+        let saved = crate::route::earc_rates();
+        for bits in 0..1u8 << nj_platform::devcaps::sound_output::SAD_RATES.len() {
+            let rates = nj_platform::devcaps::rates_of(bits);
+            nj_platform::devcaps::set_earc_rates(&rates);
+            check_field_section(&format!("{tag} earc_rates={rates:?}"), &advanced(false), &mut out);
+        }
+        nj_platform::devcaps::set_earc_rates(&saved);
+        let saved = crate::route::eac3_rate();
+        for rate in [nj_platform::devcaps::Eac3Rate::High, nj_platform::devcaps::Eac3Rate::Standard] {
+            nj_platform::devcaps::set_eac3_rate(rate);
+            check_field_section(&format!("{tag} eac3_rate={rate:?}"), &advanced(false), &mut out);
+        }
+        nj_platform::devcaps::set_eac3_rate(saved);
+        for installed in [false, true] {
+            check_field_section(&format!("{tag} hbr_installed={installed}"), &advanced(installed), &mut out);
+        }
+    }
+    crate::ui::table::assert_no_fit_failures(&out);
+}
+
+/// Every audio output choice, with every reason a greyed-out choice can show under it, fits in
+/// every language.
+#[test]
+fn every_audio_choice_and_greyed_out_reason_fits_in_every_language() {
+    use nj_platform::devcaps::Need;
+    let _serial = nj_base::testlock::serial();
+    let mut out = Vec::new();
+    for language in SHIPPED {
+        let _guard = language_on_this_thread_for_test(language);
+        for field in [PickerKind::AudioDolby, PickerKind::AudioTruehd, PickerKind::AudioDts, PickerKind::AudioDtshd, PickerKind::AudioLpcm] {
+            let mut section = Section::new("");
+            for (label, value) in field_options(field, Quality::Original, DirectPlayMode::Auto, None) {
+                // What it does, under it.
+                if let Some(detail) = option_detail(&value) {
+                    section = section.row(Row::new(&label).detail(detail).checked(true));
+                }
+                for need in [Need::Gstreamer, Need::Liblxa, Need::HbrPlugin, Need::DtsDecoder] {
+                    section = section.row(Row::new(need_label(need)).checked(true));
+                }
+            }
+            out.extend(table_of(section).app_fit_failures(frame_w(), &format!("{} {field:?} picker", language.tag())));
+        }
+        let mut section = Section::new("");
+        for (label, _) in field_options(PickerKind::EarcRates, Quality::Original, DirectPlayMode::Auto, None) {
+            section = section.row(Row::new(&label).detail(nj_platform::i18n::msg::settings_audio_rate_sent()).checked(true));
+            section = section.row(Row::new(&label).detail(nj_platform::i18n::msg::settings_audio_rate_resampled("192")));
+            section = section.row(Row::new(&label).detail(nj_platform::i18n::msg::settings_audio_rate_none()));
+        }
+        out.extend(table_of(section).app_fit_failures(frame_w(), &format!("{} EarcRates picker", language.tag())));
+        // The HBR row's options under either note (the removal note shows once it is installed),
+        // and the condition installing needs.
+        let mut section = Section::new("").row(Row::new(nj_platform::i18n::msg::settings_audio_need_root()).checked(true));
+        for (label, _) in field_options(PickerKind::HbrSupport, Quality::Original, DirectPlayMode::Auto, None) {
+            for note in [nj_platform::i18n::msg::settings_audio_hbr_note_install(), nj_platform::i18n::msg::settings_audio_hbr_note_remove()] {
+                section = section.row(Row::new(&label).detail(note).checked(true));
+            }
+        }
+        out.extend(table_of(section).app_fit_failures(frame_w(), &format!("{} HbrSupport picker", language.tag())));
     }
     crate::ui::table::assert_no_fit_failures(&out);
 }
@@ -123,11 +200,13 @@ fn every_picker_level_fits_its_column_in_every_language() {
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();
-        for kind in [Kind::Playback, Kind::AudioSubtitles] {
+        for kind in [Kind::Playback, Kind::AudioSubtitles, Kind::AdvancedAudio] {
             let prefs = AudioPreferences::default();
             let fields: &[PickerKind] = match kind {
                 Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::SkipInterval],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
+                Kind::AdvancedAudio => &[PickerKind::AudioDolby, PickerKind::AudioTruehd, PickerKind::AudioDts, PickerKind::AudioDtshd,
+                    PickerKind::AudioLpcm, PickerKind::Eac3Rate, PickerKind::EarcRates, PickerKind::HbrSupport],
             };
             for &field in fields {
                 let current = resolve_value(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs));
@@ -185,7 +264,7 @@ fn the_subtitle_mode_readouts_are_pinned_in_every_language() {
         let mut prefs = AudioPreferences::default();
         let readouts: Vec<String> = SubtitleMode::ALL.into_iter().map(|mode| {
             prefs.subtitle_mode = mode;
-            field_readout(PickerKind::SubtitleMode, Quality::Original, DirectPlayMode::Auto, Some(&prefs))
+            field_readout(PickerKind::SubtitleMode, Quality::Original, DirectPlayMode::Auto, Some(&prefs), false)
         }).collect();
         assert_eq!(readouts, [
             nj_platform::i18n::msg::settings_audio_mode_default_short(),
@@ -217,7 +296,8 @@ fn copy_view<'a>(copy: &'a str) -> crate::ui::text_view::TextView<'a> {
 /// COMPLETE in every shipped language: never cut at the line cap, never taller than the room
 /// between the title and the action band, and short enough to read as a note (at most
 /// [`MAX_COPY_LINES`] lines). A picker's own explanation, the Force note that replaces it while
-/// Force Direct Play is on, and a status line with the Force note appended are all covered.
+/// Force Direct Play is on, and a status line with the Force note appended are all covered, the
+/// Audio output pickers included: the DTS help was once cut mid-sentence on an LG G6.
 #[test]
 fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     const MAX_COPY_LINES: usize = 5;
@@ -225,12 +305,14 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     let layout = RouteLayout::screen();
     let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
         PickerKind::NextEpisode, PickerKind::SkipInterval, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
-        PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack];
+        PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack,
+        PickerKind::AudioDolby, PickerKind::AudioTruehd, PickerKind::AudioDts, PickerKind::AudioDtshd, PickerKind::AudioLpcm,
+        PickerKind::EarcRates, PickerKind::Eac3Rate, PickerKind::HbrSupport];
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();
-        let mut subjects = vec![Subject::Page(Kind::Playback), Subject::Page(Kind::AudioSubtitles)];
+        let mut subjects = vec![Subject::Page(Kind::Playback), Subject::Page(Kind::AudioSubtitles), Subject::Page(Kind::AdvancedAudio)];
         subjects.extend(all_fields.map(Subject::Picker));
         for subject in subjects {
             let title = match subject {
@@ -295,4 +377,53 @@ fn each_local_picker_has_its_own_explanation_in_every_language() {
             format!("{status}\n\n{}", nj_platform::i18n::msg::settings_playback_force_note()), "{tag}");
         assert_eq!(copy_text(Subject::Picker(PickerKind::DirectPlay), status, DirectPlayMode::Auto), status, "{tag}");
     }
+}
+
+/// Every Audio output cursor panel (`field_panel` for a row, `option_panel` for an option) reads
+/// whole beside the list in every shipped language: no block cut at its line cap or by the room
+/// above the action band, no condition dropped. The receiver line's three readings and the HBR
+/// row's installed state, which a host test cannot reach through the sound output or the plugin,
+/// are put into the built panels.
+#[test]
+fn every_advanced_audio_panel_reads_whole_in_every_language() {
+    use crate::ui::route_screen::CursorPanel;
+    use nj_platform::i18n::msg;
+    let _serial = nj_base::testlock::serial();
+    let layout = RouteLayout::screen();
+    let fields = [PickerKind::AudioDolby, PickerKind::AudioTruehd, PickerKind::AudioDts, PickerKind::AudioDtshd,
+        PickerKind::AudioLpcm, PickerKind::Eac3Rate, PickerKind::EarcRates, PickerKind::HbrSupport];
+    let mut out = Vec::new();
+    for language in SHIPPED {
+        let _guard = language_on_this_thread_for_test(language);
+        let tag = language.tag();
+        let receiver = [msg::settings_audio_earc_no_receiver().to_owned(), msg::settings_audio_earc_plain_arc().to_owned(),
+            msg::settings_audio_earc_receiver(8, "32\u{2013}192")];
+        let mut panels: Vec<(String, &str, CursorPanel)> = Vec::new();
+        for field in fields {
+            panels.push((format!("{field:?} row"), Kind::AdvancedAudio.title(), field_panel(field)));
+            for (label, value) in field_options(field, Quality::Original, DirectPlayMode::Auto, None) {
+                panels.push((format!("{field:?} {label:?}"), field.title(), option_panel(field, &label, &value)));
+            }
+        }
+        // What the sound output and the installed plugin would put in.
+        let mut more = Vec::new();
+        for (at, title, panel) in &panels {
+            if at.starts_with("EarcRates") {
+                for body in &receiver {
+                    more.push((format!("{at} receiver {body:?}"), *title, CursorPanel { body: body.clone(), ..panel.clone() }));
+                }
+            }
+        }
+        let skip = msg::settings_audio_hbr_option_skip();
+        more.push((format!("HbrSupport {skip:?} installed"), PickerKind::HbrSupport.title(), CursorPanel {
+            lead: PickerKind::HbrSupport.copy().into(), heading: skip.into(), body: msg::settings_audio_hbr_panel_removed().into(),
+            group: None, keys: vec![msg::settings_audio_hbr_key_remove().into()] }));
+        panels.extend(more);
+        for (at, title, panel) in panels {
+            for failure in layout.panel_fit_failures(true, title, &panel, &M) {
+                out.push(format!("{tag} {at}: {failure}"));
+            }
+        }
+    }
+    assert!(out.is_empty(), "{}", out.join("\n"));
 }

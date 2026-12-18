@@ -1885,6 +1885,112 @@ fn tone_label(tone: SubtitleTone) -> &'static str {
     }
 }
 
+/// The name of an audio route on its row — the one place Settings → Audio output and the
+/// player's Info card read it. Sent as it is, a route is named by its path (GStreamer, liblxa,
+/// System, Passthrough); changed first, by what the track becomes ("PCM via …", "Core via …",
+/// "Convert to …").
+pub(crate) fn audio_route_label(row: nj_platform::devcaps::AudioRow, route: nj_platform::devcaps::AudioRoute) -> &'static str {
+    use nj_platform::devcaps::{AudioRoute, AudioRow};
+    use nj_platform::i18n::msg;
+    let pcm = row == AudioRow::Lpcm;
+    let core = row == AudioRow::Dtshd;
+    match route {
+        AudioRoute::GstPassthrough => msg::settings_audio_route_gstreamer(),
+        AudioRoute::LiblxaHbr => msg::settings_audio_route_liblxa_hbr(),
+        AudioRoute::Liblxa if core => msg::settings_audio_route_core_liblxa(),
+        AudioRoute::Liblxa => msg::settings_audio_route_liblxa(),
+        AudioRoute::DecodeOnTv if core => msg::settings_audio_route_core_system(),
+        AudioRoute::DecodeOnTv => msg::settings_audio_route_system(),
+        AudioRoute::Passthrough if core => msg::settings_audio_route_core_passthrough(),
+        AudioRoute::Passthrough => msg::settings_audio_route_passthrough(),
+        AudioRoute::GstLpcm if pcm => msg::settings_audio_route_gstreamer(),
+        AudioRoute::GstLpcm => msg::settings_audio_route_pcm_gstreamer(),
+        AudioRoute::TvPcm if pcm => msg::settings_audio_route_system(),
+        AudioRoute::TvPcm => msg::settings_audio_route_pcm_system(),
+        AudioRoute::ConvertEac3 => msg::settings_audio_route_convert_eac3(),
+        AudioRoute::ConvertAc3 => msg::settings_audio_route_convert_ac3(),
+        AudioRoute::ServerTranscode => msg::settings_audio_route_server_transcode(),
+    }
+}
+
+/// The line under a route in its picker: what the app does with the track on this row.
+pub(crate) fn audio_route_note(row: nj_platform::devcaps::AudioRow, route: nj_platform::devcaps::AudioRoute) -> &'static str {
+    use nj_platform::devcaps::{AudioRoute, AudioRow};
+    use nj_platform::i18n::msg;
+    let pcm = row == AudioRow::Lpcm;
+    let core = row == AudioRow::Dtshd;
+    match route {
+        AudioRoute::GstPassthrough => msg::settings_audio_note_gstreamer(),
+        AudioRoute::LiblxaHbr => msg::settings_audio_note_liblxa_hbr(),
+        AudioRoute::Liblxa if core => msg::settings_audio_note_core_liblxa(),
+        AudioRoute::Liblxa => msg::settings_audio_note_liblxa(),
+        AudioRoute::DecodeOnTv if core => msg::settings_audio_note_core_system(),
+        AudioRoute::DecodeOnTv => msg::settings_audio_note_system(),
+        AudioRoute::Passthrough if core => msg::settings_audio_note_core_passthrough(),
+        AudioRoute::Passthrough => msg::settings_audio_note_passthrough(),
+        AudioRoute::GstLpcm if pcm => msg::settings_audio_note_gstreamer_pcm(),
+        AudioRoute::GstLpcm => msg::settings_audio_note_pcm_gstreamer(),
+        AudioRoute::TvPcm if pcm => msg::settings_audio_note_system_pcm(),
+        AudioRoute::TvPcm => msg::settings_audio_note_pcm_system(),
+        AudioRoute::ConvertEac3 => msg::settings_audio_note_convert_eac3(),
+        AudioRoute::ConvertAc3 => msg::settings_audio_note_convert_ac3(),
+        AudioRoute::ServerTranscode => msg::settings_audio_note_server_transcode(),
+    }
+}
+
+/// The Info card's *Audio output*: the route this playback took, by its row's name, or "System"
+/// for a track no Audio output row covers (the TV decodes it, as Dolby Digital's only choice).
+pub(crate) fn audio_output_label(out: Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)>) -> &'static str {
+    match out {
+        Some((row, route)) => audio_route_label(row, route),
+        None => nj_platform::i18n::msg::settings_audio_route_system(),
+    }
+}
+
+/// One of the Info card's audio values: "Dolby TrueHD Atmos · 8 ch · 48 kHz". The track and the
+/// output are written the same way, so the two lines show any decode or conversion. A channel
+/// count or rate not known is left out.
+pub(crate) fn audio_format_label(codec: &str, channels: u32, rate: u32) -> String {
+    let mut out = codec.to_owned();
+    if channels > 0 {
+        out.push_str(" \u{b7} ");
+        out.push_str(&nj_platform::i18n::msg::widgets_tracks_channels(i64::from(channels)));
+    }
+    if rate > 0 {
+        out.push_str(" \u{b7} ");
+        out.push_str(&khz_label(&[rate]));
+    }
+    out
+}
+
+/// A sample rate's number in kilohertz: "48", "44.1".
+pub(crate) fn khz_number(rate: u32) -> String {
+    let k = f64::from(rate) / 1000.0;
+    if k.fract() == 0.0 { format!("{}", k as u32) } else { format!("{k:.1}") }
+}
+
+/// Sample rates in kilohertz, "48, 96, 192 kHz", or *None* for none: Settings → eARC
+/// multichannel rates and the info panel's *Audio output*.
+pub(crate) fn khz_label(rates: &[u32]) -> String {
+    if rates.is_empty() {
+        return nj_platform::i18n::msg::settings_playback_earc_rates_none().into();
+    }
+    let khz: Vec<String> = rates.iter().map(|r| khz_number(*r)).collect();
+    nj_platform::i18n::msg::settings_playback_earc_rates_khz(&khz.join(", "))
+}
+
+/// Settings → Audio output's eARC rates row read-out: up to three rates listed ([`khz_label`]),
+/// more as the lowest to the highest with how many ("32–192 kHz (7)"), which the row has room for
+/// beside its title in every shipped language.
+pub(crate) fn earc_rates_readout(rates: &[u32]) -> String {
+    match (rates.len(), rates.first(), rates.last()) {
+        (0..=3, _, _) => khz_label(rates),
+        (count, Some(lo), Some(hi)) => nj_platform::i18n::msg::settings_playback_earc_rates_span(
+            count as i64, &format!("{}\u{2013}{}", khz_number(*lo), khz_number(*hi))),
+        _ => khz_label(rates),
+    }
+}
+
 /// The localized name of a caption size rung — the one place both the player's Style pages and
 /// Settings' Playback read it.
 pub(crate) fn subtitle_size_label(size: SubtitleSize) -> &'static str {
@@ -2112,6 +2218,36 @@ mod tests {
     use super::*;
     use crate::player::TrackNames;
     use crate::ui::table::TableView;
+
+    #[test]
+    fn the_info_card_names_the_track_the_route_and_what_goes_out_the_same_way() {
+        use nj_platform::devcaps::{AudioRoute, AudioRow};
+        let ch = |n| nj_platform::i18n::msg::widgets_tracks_channels(n);
+        assert_eq!(audio_format_label(&crate::player::audio_codec_name("truehd", true, false), 8, 48_000),
+            format!("Dolby TrueHD Atmos \u{b7} {} \u{b7} 48 kHz", ch(8)));
+        // The values the converter, the DTS core and the stream as it is give.
+        assert_eq!(audio_format_label(&crate::player::audio_codec_name("pcm_s24le", false, false), 6, 44_100),
+            format!("PCM \u{b7} {} \u{b7} 44.1 kHz", ch(6)));
+        assert_eq!(crate::player::audio_codec_name("ac3", false, false), "AC-3");
+        assert_eq!(crate::player::audio_codec_name("eac3", false, false), "E-AC-3");
+        assert_eq!(crate::player::audio_codec_name("dca", false, false), "DTS");
+        assert_eq!(crate::player::audio_codec_name("dts", false, true), "DTS-HD");
+        assert_eq!(crate::player::audio_codec_name("flac", false, false), "FLAC");
+        assert_eq!(audio_format_label("AC-3", 0, 0), "AC-3", "nothing unknown is shown");
+        assert_eq!(audio_output_label(Some((AudioRow::Truehd, AudioRoute::ServerTranscode))),
+            audio_route_label(AudioRow::Truehd, AudioRoute::ServerTranscode));
+        assert_eq!(audio_output_label(None), nj_platform::i18n::msg::settings_audio_route_system(), "a track no row covers");
+        // The same way under its own name on each row.
+        assert_eq!(audio_route_label(AudioRow::Lpcm, AudioRoute::GstLpcm), audio_route_label(AudioRow::Truehd, AudioRoute::GstPassthrough));
+        assert_ne!(audio_route_label(AudioRow::Truehd, AudioRoute::GstLpcm), audio_route_label(AudioRow::Lpcm, AudioRoute::GstLpcm));
+        assert_ne!(audio_route_label(AudioRow::Dts, AudioRoute::Liblxa), audio_route_label(AudioRow::Dtshd, AudioRoute::Liblxa));
+        assert_eq!(khz_label(&[48_000, 96_000, 192_000]), "48, 96, 192 kHz");
+        assert_eq!(khz_label(&[44_100]), "44.1 kHz");
+        assert_eq!(earc_rates_readout(&[44_100, 88_200, 176_400]), "44.1, 88.2, 176.4 kHz", "three are listed");
+        assert_eq!(earc_rates_readout(&[32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000]), "32\u{2013}192 kHz (7)");
+        assert_eq!(earc_rates_readout(&[44_100, 48_000, 96_000, 176_400]), "44.1\u{2013}176.4 kHz (4)");
+        assert_eq!(earc_rates_readout(&[]), nj_platform::i18n::msg::settings_playback_earc_rates_none());
+    }
 
     /// The focus element of the `i`-th Audio row — a test names a row by its identity, never by
     /// where it happens to sit.
@@ -2697,8 +2833,10 @@ mod tests {
                     ordinal: 1,
                     codec: "eac3".into(),
                     channels: 8,
+                    rate: 0,
                     can_normalize_loudness: true,
                     immersive: true,
+                    dts_hd: false,
                 }),
                 keep_open: false,
             }

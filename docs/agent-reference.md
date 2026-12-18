@@ -478,7 +478,8 @@ its own and PINS it.** This doc used to file FFmpeg beside curl and ACB as "SONA
 55→57→58→59→60", which is the wrong mental model to carry into any FFmpeg change today.
 `ci/build-ffmpeg.sh` cross-compiles FFmpeg **9.0** with the NDK — shared, LGPL-clean (no
 `--enable-gpl`), under a `-plx` build suffix: `libavutil-plx.so.61`, `libavcodec-plx.so.63`,
-`libavformat-plx.so.63`, plus `libswscale-plx.so.10` in dev builds only. `make deploy`/`make ipk`
+`libavformat-plx.so.63`, `libswresample-plx.so.7` (the audio converter's resampler, every build),
+plus `libswscale-plx.so.10` in dev builds only. `make deploy`/`make ipk`
 ship those `.so` files **beside the binary**, and `ff.rs::load_libraries` opens them by **absolute
 path out of `paths::app_dir()`**, in dependency order under `RTLD_GLOBAL` (they carry no rpath —
 FFmpeg's configure evals its flags and `$ORIGIN` does not survive), after which `boot()` refuses to
@@ -1492,7 +1493,7 @@ sharing — so it is the only tier a stranger can run, and it is what separates 
 broken" from "the library layer is broken" when a server case fails. **What it covers, precisely:**
 the player feeds `{h264,hevc}` (plus `av1` / `vp9` on a set whose codec table lists that decoder's row) × `{aac,ac3,eac3,dts}` in mkv/webm/mp4/m4v. Auto intersects this
 software set with the device table and per-codec channel ceilings; DTS requires a measured
-DTS row and feeds only the DTS core when an HD extension is present. With **DTS to receiver** / **Dolby TrueHD to receiver** on (one setting each since issue #50) and a receiver as the sound output, that format goes out unconverted: inside LG's own Dolby Digital Plus pass-through (`player/es_carrier.rs`, an exported `ioctl` in `src/es_swap.c` swaps LG's IEC 61937 bursts), on HBR when a separate package on a rooted TV provides the `earc_route` lease node, else the DTS core as IEC 61937 bursts declared `PCM` (`docs/playback-settings.md`). The implemented Load
+DTS row and feeds only the DTS core when an HD extension is present. With that format's row in **Audio output** (TrueHD, DTS, DTS-HD, PCM / FLAC / ALAC) set to *GStreamer*, it goes out unconverted through the app's own LG audiosink pipeline with no audio in the Load (`player/bypass.rs`, `src/audio_bypass.c`); on *liblxa* or *liblxa + HBR Plugin* it goes out inside LG's own Dolby Digital Plus pass-through (`player/es_carrier.rs`, an exported `ioctl` in `src/es_swap.c` swaps LG's IEC 61937 bursts; HBR when the `earc_route` lease node is present); on *Passthrough* the DTS core goes as IEC 61937 bursts declared `PCM`; the PCM and encoder routes decode it in the app (FFmpeg's `dca` for DTS). A route the TV lacks the ability for plays through the server's transcode (`docs/playback-settings.md`). The implemented Load
 strings are `H264`/`H265`/`AV1`/`VP9` (AV1 and VP9 only on a set whose table lists that decoder; elsewhere the Load is refused) and `AC3`/`AC3 PLUS`/`AAC`/`DTS`, plus a staged `OPUS` declaration (normal mono/stereo, wider layouts only through an explicit debug fixture); these are not the firmware's whole
 vocabulary. Firmware restrictions are implemented; Opus remains excluded from Auto/Force routing and Jellyfin profiles; the per-play capability
 snapshot, refusal records and audio-conversion recovery are in place, and enabling waits on
