@@ -502,6 +502,24 @@ pub(crate) fn device_profile(caps: &crate::catalog::capabilities::Capabilities, 
             }));
         }
     }
+    // A codec declared in part (one DTS row on the server, the other kept: they share `dts`) stays
+    // listed, and its declared format's profiles are named, for direct play and transcode alike,
+    // so the server converts the other format's tracks from the start instead of after the first
+    // Load is refused (`audio_plan`'s `to_server`, which stays as the fallback). The form is
+    // jellyfin-web's for HE-AAC: a `VideoAudio` profile on `AudioProfile`. A format that takes only
+    // some profiles accepts those, required, so a track with no profile is not one of them; one
+    // that takes all but some refuses each of those.
+    for (name, profiles) in caps.partly_declared_audio() {
+        use nj_platform::devcaps::Profiles;
+        let conditions = match profiles {
+            Profiles::Only(names) => vec![json!({
+                "Condition": "EqualsAny", "Property": "AudioProfile", "Value": names.join("|"), "IsRequired": true,
+            })],
+            Profiles::Except(names) => names.iter().map(|p| cond("NotEquals", "AudioProfile", p)).collect(),
+            Profiles::Any => continue,
+        };
+        codec.push(json!({ "Type": "VideoAudio", "Codec": name, "Conditions": conditions }));
+    }
     // `SubtitleProfiles` is how the server is told which deliveries are available, and it picks
     // `Encode` (a burn, re-encoding video nobody asked to re-encode) only when nothing else fits.
     // So an EMPTY list is not "no subtitles" — it is a request to burn whichever track the item
@@ -1572,13 +1590,57 @@ mod tests {
         assert_eq!(dp["AudioCodec"], "aac,ac3,eac3,dts");
         assert_eq!(p["TranscodingProfiles"][0]["Container"], "mkv");
         assert_eq!(p["TranscodingProfiles"][0]["VideoCodec"], "h264,hevc");
-        assert_eq!(p["TranscodingProfiles"][0]["AudioCodec"], "ac3,eac3,aac,dts");
+        assert_eq!(p["TranscodingProfiles"][0]["AudioCodec"], "ac3,eac3,aac",
+            "AC-3 first, the codec the server encodes; E-AC-3 copied, never DTS: a DTS-HD MA track is not copied back");
         let video = &p["CodecProfiles"][0]["Conditions"];
         assert_eq!(video[0]["Value"], "3840");
         assert_eq!(video[1]["Value"], "2176");
         let dts = p["CodecProfiles"].as_array().unwrap().iter().find(|c| c["Codec"] == "dts").unwrap();
         assert_eq!(dts["Conditions"][0]["Value"], "8", "a 5.1 core decoder takes DTS-HD 7.1");
         assert!(p["SubtitleProfiles"].as_array().unwrap().iter().any(|s| s["Format"] == "pgssub" && s["Method"] == "Embed"));
+    }
+
+    /// One DTS row alone on the server: `dts` stays declared for the other row, so a CodecProfile
+    /// names the profiles that row takes, for direct play and transcode alike, and the server
+    /// converts the other row's tracks at once instead of the first Load being refused. The DTS-HD
+    /// row on the server refuses each DTS-HD profile (`NotEquals`); the DTS row on the server takes
+    /// only them (`EqualsAny`, required, so a track with no profile counts as the core). With both
+    /// rows there `dts` itself is gone and neither is sent.
+    #[test]
+    fn one_dts_row_on_the_server_names_the_profiles_the_other_row_takes() {
+        use nj_platform::devcaps::{AudioRoute, AudioRow};
+        let ask = |direct| ProfileAsk { direct, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
+        let with = |dts: AudioRoute, dtshd: AudioRoute| {
+            let mut routes = AudioRow::ALL.map(AudioRow::default_route);
+            routes[AudioRow::Dts.index()] = dts;
+            routes[AudioRow::Dtshd.index()] = dtshd;
+            let mut d = device().without_server_formats(&routes);
+            d.audio_routes = routes;
+            d
+        };
+        // Each AudioProfile condition on `dts`: (condition, value, required).
+        let profile_conditions = |d: &nj_platform::devcaps::Caps, direct: bool| -> Vec<(String, String, bool)> {
+            let p = device_profile(&crate::catalog::capabilities::Capabilities::of(d, nj_platform::devcaps::dv::DvCapability::Unknown), &ask(direct));
+            p["CodecProfiles"].as_array().unwrap().iter()
+                .filter(|c| c["Codec"] == "dts")
+                .flat_map(|c| c["Conditions"].as_array().unwrap().iter())
+                .filter(|c| c["Property"] == "AudioProfile")
+                .map(|c| (c["Condition"].as_str().unwrap().into(), c["Value"].as_str().unwrap().into(), c["IsRequired"].as_bool().unwrap()))
+                .collect()
+        };
+        let hd = nj_platform::devcaps::DTS_HD_PROFILES;
+        let refuse_hd: Vec<(String, String, bool)> = hd.iter().map(|p| ("NotEquals".into(), p.to_string(), false)).collect();
+        let only_hd = vec![("EqualsAny".to_string(), hd.join("|"), true)];
+        let hd_only = with(AudioRoute::DecodeOnTv, AudioRoute::ServerTranscode);
+        let dts_only = with(AudioRoute::ServerTranscode, AudioRoute::DecodeOnTv);
+        let both = with(AudioRoute::ServerTranscode, AudioRoute::ServerTranscode);
+        assert!(hd_only.audio_has("dts") && dts_only.audio_has("dts") && !both.audio_has("dts"));
+        for direct in [true, false] {
+            assert_eq!(profile_conditions(&hd_only, direct), refuse_hd, "DTS-HD alone, direct={direct}");
+            assert_eq!(profile_conditions(&dts_only, direct), only_hd, "DTS alone, direct={direct}");
+            assert!(profile_conditions(&both, direct).is_empty(), "both, direct={direct}");
+            assert!(profile_conditions(&device(), direct).is_empty(), "neither, direct={direct}");
+        }
     }
 
     fn range_condition(p: &Value, codec: &str) -> Option<String> {
@@ -1741,7 +1803,7 @@ mod tests {
         assert_eq!(t["MinSegments"], 1);
         assert_eq!(t["Context"], "Streaming");
         assert_eq!(t["VideoCodec"], "h264,hevc");
-        assert_eq!(t["AudioCodec"], "ac3,eac3,aac,dts");
+        assert_eq!(t["AudioCodec"], "ac3,eac3,aac");
     }
 
     #[test]

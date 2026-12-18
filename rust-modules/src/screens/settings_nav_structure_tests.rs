@@ -125,8 +125,20 @@ fn every_playback_field_pushes_its_picker() {
          SettingsPage::Picker(PickerKind::SubtitleSize), SettingsPage::Picker(PickerKind::SubtitlePosition), SettingsPage::Picker(PickerKind::SubtitleFont), SettingsPage::Picker(PickerKind::PlayerTitle),
          SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::SkipInterval),
          SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::BackHidesControls), SettingsPage::Picker(PickerKind::EpisodeNavigation),
-         SettingsPage::Picker(PickerKind::DtsPassthrough), SettingsPage::Picker(PickerKind::TruehdPassthrough)]);
+         SettingsPage::AdvancedAudio]);
     assert_every_nav_item_pushes_exactly_its_dest("playback", &items, &|| consent_opened(SettingsPage::Playback));
+}
+
+#[test]
+fn every_advanced_audio_field_pushes_its_picker() {
+    let _g = nj_base::testlock::serial();
+    let _sess = scratch_session("nav-structure-advanced-audio");
+    let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AdvancedAudio, None);
+    assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
+        [SettingsPage::Picker(PickerKind::AudioDolby), SettingsPage::Picker(PickerKind::AudioTruehd),
+         SettingsPage::Picker(PickerKind::AudioDts), SettingsPage::Picker(PickerKind::AudioDtshd),
+         SettingsPage::Picker(PickerKind::AudioLpcm), SettingsPage::Picker(PickerKind::Eac3Rate), SettingsPage::Picker(PickerKind::EarcRates)]);
+    assert_every_nav_item_pushes_exactly_its_dest("advanced audio", &items, &|| consent_opened(SettingsPage::AdvancedAudio));
 }
 
 #[test]

@@ -6,9 +6,9 @@
       "what": "Size in bytes of the STRIPPED ARM nativejelly binary that `make ipk FLAVOR=debug` stages into the package (ipkroot/data/usr/palm/applications/<appid>/nativejelly), as the CI cross-build job builds it (default features, dev flavour). The shipped release binary is built with --no-default-features and is smaller; this is the number CI can measure on every PR.",
       "unit": "bytes",
       "mode": "fail",
-      "limit": 15470000,
-      "measured": 14062644,
-      "measured_on": "2026-12-04",
+      "limit": 17080000,
+      "measured": 15525908,
+      "measured_on": "2026-12-18",
       "headroom": "10%"
     },
     "packages_default": {

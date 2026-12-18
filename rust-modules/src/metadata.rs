@@ -782,6 +782,10 @@ pub(crate) struct Stream {
     pub(crate) language_tag: String,
     pub(crate) codec: String,
     pub(crate) channels: i64,
+    /// Audio track only: the sample rate in Hz, 0 when the server did not say. Kept off the wire
+    /// when 0 for the same round-trip reason as `language_tag`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) sample_rate: i64,
     pub(crate) layout: String, // audioChannelLayout, e.g. "5.1(side)"
     /// Per-STREAM bitrate in kbps (0 = the server did not say) — NOT the file's. It is what tells
     /// seven same-language AC3 tracks apart in `screens::tracks_panel`, where language and codec alone
@@ -827,6 +831,10 @@ pub(crate) struct Stream {
     pub(crate) can_normalize_loudness: bool,
 }
 
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -870,6 +878,13 @@ impl Stream {
     /// but TrueHD and AC-4 compose the same way). "atmos" is the part that means Atmos.
     pub(crate) fn has_atmos(&self) -> bool {
         self.profile.to_ascii_lowercase().contains("atmos")
+    }
+
+    /// A DTS track with an HD extension, by its profile (`DTS-HD MA`, `DTS-HD HRA`, `DTS:X`), as
+    /// Jellyfin's probe names it: Settings → Audio output's DTS-HD row. A bare `DTS` (or no profile)
+    /// is the core alone.
+    pub(crate) fn is_dts_hd(&self) -> bool {
+        nj_platform::devcaps::is_dts_hd_profile(&self.profile)
     }
 }
 
@@ -2323,6 +2338,7 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
             language_tag: s.language_tag.clone(),
             codec: s.codec.clone(),
             channels: s.channels,
+            sample_rate: s.sampling_rate,
             layout: s.audio_channel_layout.clone(),
             bitrate: s.bitrate,
             profile: s.profile.clone(),

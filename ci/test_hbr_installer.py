@@ -118,5 +118,41 @@ class Installer(unittest.TestCase):
         self.assertEqual(tv.status()['ours'], '0')
 
 
+    def _appdir(self, loader: str) -> Path:
+        """What Native Jelly's download stages: hbr/ with the module, its loader and this script."""
+        app = Path(self._d.name) / 'app'
+        (app / 'hbr').mkdir(parents=True)
+        (app / 'hbr/earc_route-4.4.ko').write_bytes(b'module')
+        (app / 'hbr/earc-route-load.sh').write_text(loader)
+        (app / 'hbr/nativejelly-hbr.sh').write_text(SCRIPT.read_text())
+        return app
+
+    def _as_root(self):
+        """`install` asks `id -u`; the fake one answers root."""
+        fake = self.tv.bin / 'id'
+        fake.write_text('#!/bin/sh\necho 0\n')
+        fake.chmod(0o755)
+
+    def test_an_install_the_loader_refuses_leaves_nothing_on_the_tv(self):
+        tv = self.tv
+        self._as_root()
+        app = self._appdir('#!/bin/sh\necho "earc-route: REFUSED: vermagic 5.4.268 is not the module\'s 4.4.84"\nexit 1\n')
+        self.assertEqual(tv.run('install', str(app)), "hbr: REFUSED: earc-route: REFUSED: vermagic 5.4.268 is not the module's 4.4.84")
+        self.assertFalse(tv.state.exists(), 'no files')
+        self.assertFalse((tv.root / 'var/lib/webosbrew/init.d/nativejelly-hbr').exists(), 'no boot hook')
+        self.assertFalse((tv.root / 'sys/module/earc_route').exists())
+
+    def test_an_install_the_loader_accepts_is_hooked_into_every_boot(self):
+        tv = self.tv
+        self._as_root()
+        loader = (tv.state / 'earc-route-load.sh').read_text()
+        app = self._appdir(loader)
+        self.assertEqual(tv.run('install', str(app)), 'hbr: active')
+        self.assertTrue(os.access(tv.root / 'var/lib/webosbrew/init.d/nativejelly-hbr', os.X_OK))
+        self.assertEqual(tv.param('es_ch'), '8')
+        self.assertEqual(tv.run('remove'), 'hbr: removed')
+        self.assertFalse((tv.root / 'var/lib/webosbrew/init.d/nativejelly-hbr').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

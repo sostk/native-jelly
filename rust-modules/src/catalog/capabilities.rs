@@ -76,6 +76,12 @@ pub(crate) fn start_caps() -> std::sync::Arc<Caps> {
     devcaps::effective_caps(&crate::catalog::session::peek().applied_refusals())
 }
 
+/// This TV's abilities under the same stored refusals [`start_caps`] applies
+/// (`devcaps::tv_abilities`): what Settings greys out and playback follows.
+pub(crate) fn tv_abilities() -> devcaps::TvAbilities {
+    devcaps::tv_abilities(&crate::catalog::session::peek().applied_refusals())
+}
+
 impl<'a> Capabilities<'a> {
     /// One attempt's measured capabilities: `device` is the attempt's own snapshot, the Dolby
     /// Vision and HDR10 answers are the platform's.
@@ -244,9 +250,26 @@ impl<'a> Capabilities<'a> {
         codecs
     }
 
-    /// Audio codecs a re-encode may target, preferred first: the surround codecs before AAC.
+    /// Audio codecs a re-encode may target, preferred first. The server encodes the first one it
+    /// can (AC-3 5.1, measured) and copies a track already in one of them, so an E-AC-3 bitstream
+    /// is copied when the video is re-encoded rather than re-encoded to AC-3 (a transcode's Load
+    /// does not declare Atmos). Never DTS: with `dts` here the server copied a DTS-HD MA track
+    /// back as it was rather than converting it. AC-3 stays first while the progressive lane reads
+    /// the arriving codec off the head of this list (`jf::playback::lane_codec`); the HLS work
+    /// that reads it from the stream instead puts E-AC-3 first.
     pub(crate) fn transcode_audio_codecs(&self) -> Vec<&'static str> {
-        ["ac3", "eac3", "aac", "dts"].into_iter().filter(|c| self.device.audio_has(c)).collect()
+        let mut targets: Vec<(u8, &'static str)> = nj_platform::devcaps::AUDIO_FORMATS.iter()
+            .filter_map(|f| Some((f.transcode_rank?, f.codecs[0])))
+            .filter(|(_, c)| self.device.audio_has(c))
+            .collect();
+        targets.sort_unstable();
+        targets.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// Each audio codec declared in part (`devcaps::Caps::partly_declared_audio`), with the profiles
+    /// of its declared format: the device profile names those tracks by `AudioProfile`.
+    pub(crate) fn partly_declared_audio(&self) -> Vec<(&'static str, nj_platform::devcaps::Profiles)> {
+        self.device.partly_declared_audio()
     }
 
     /// Whether the panel takes Dolby Vision, as the webOS port probed it.

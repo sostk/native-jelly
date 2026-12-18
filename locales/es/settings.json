@@ -160,7 +160,7 @@
   "settings.profiles.failed": "No se puede cambiar de perfil",
   "settings.playback.section": "Reproducción",
   "settings.playback.title": "Vídeo y reproducción",
-  "settings.playback.detail": "Calidad predeterminada y reproducción directa.",
+  "settings.playback.detail": "Calidad, reproducción directa y salida de audio.",
   "settings.audio.title": "Idiomas de audio y subtítulos",
   "settings.audio.detail": "Preferencias de idioma de tu cuenta.",
   "settings.playback.quality": "Calidad predeterminada",

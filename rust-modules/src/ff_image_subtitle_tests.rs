@@ -16,21 +16,14 @@ fn host_ffmpeg_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pkg"))
 }
 
-/// Bind the three libraries exactly as `load_libraries` does — dependency order, one directory —
-/// and hold the build to the ABI table this file's offsets were checked against.
+/// Bind the staged host FFmpeg through the app's own loader (`load_libraries`: dependency order,
+/// one directory, libswresample after the three), and hold the build to the ABI table this file's
+/// offsets were checked against. libswresample is required here: it ships in every build, and a
+/// staged FFmpeg without it would leave the converter's resampling untested.
 pub(super) fn bind_host_ffmpeg() {
     let dir = host_ffmpeg_dir();
-    for (what, verdict) in [
-        ("avutil", avutil::load(Some(&dir))),
-        ("avcodec", avcodec::load(Some(&dir))),
-        ("avformat", avformat::load(Some(&dir))),
-    ] {
-        assert!(
-            matches!(verdict, nj_base::dynlib::Loaded::Ok(_)),
-            "{what}: no host FFmpeg in {} — run `make check-ffmpeg`",
-            dir.display()
-        );
-    }
+    assert!(load_libraries(Some(&dir)), "no host FFmpeg in {} — run `make check-ffmpeg`", dir.display());
+    assert!(swresample_ready(), "no libswresample in {} — run `make check-ffmpeg`", dir.display());
     let majors = unsafe {
         (
             avformat_version() >> 16,
