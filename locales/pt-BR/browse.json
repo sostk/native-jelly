@@ -300,7 +300,7 @@
     "other": "{count} callbacks · ERRO {error} no #{ordinal}"
   },
   "browse.diagnostics.queues": "vídeo {video}/{video_cap} MB · áudio {audio}/{audio_cap} MB",
-  "browse.detail.unrated": "L",
+  "browse.detail.unrated": "Sem classificação",
   "browse.diagnostics.frames_none": "nenhum em {seconds} s",
   "browse.diagnostics.frames_frozen": "{frames} · congelado há {seconds} s",
   "browse.diagnostics.manual_quality": "Manual · {quality}",
