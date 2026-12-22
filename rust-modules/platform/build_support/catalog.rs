@@ -203,7 +203,7 @@ fn read_locale(root: &Path, locale: &str) -> Result<BTreeMap<String, Value>, Str
     }
     Ok(all)
 }
-pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String> {
+pub fn compile(catalogs: &[BTreeMap<String, Value>; 8]) -> Result<String, String> {
     let keys: BTreeSet<_> = catalogs[0].keys().collect();
     for (i, c) in catalogs.iter().enumerate() {
         if c.keys().collect::<BTreeSet<_>>() != keys {
@@ -269,6 +269,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String
             forms(&catalogs[4][key])?,
             forms(&catalogs[5][key])?,
             forms(&catalogs[6][key])?,
+            forms(&catalogs[7][key])?,
         ];
         let plural = !values[0].contains_key("");
         if plural && args.get("count").map(String::as_str) != Some("i64") {
@@ -288,6 +289,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String
                     vec!["other"],
                     vec!["other"],
                     vec!["one", "many", "other"],
+                    vec!["one", "few", "many", "other"],
                 ][i]
                     .iter()
                 {
@@ -331,8 +333,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String
             params.trim_start_matches(", ")
         ));
         out.push_str(&format!("pub fn {name}_in(cx: &LocaleContext{params}) -> {result} {{ match cx.language() {{\n"));
-        for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Pseudo"].iter().enumerate() {
-            let vals = if i == 7 {
+        for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Cs", "Pseudo"].iter().enumerate() {
+            let vals = if i == 8 {
                 values[0]
                     .iter()
                     .map(|(k, v)| (k.clone(), pseudo(v)))
@@ -381,8 +383,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 7]) -> Result<String, String
         out.push_str("} }\n");
         if args.is_empty() {
             out.push_str(&format!("pub fn {name}_c() -> &'static std::ffi::CStr {{ {name}_c_in(super::current()) }}\npub fn {name}_c_in(cx: &LocaleContext) -> &'static std::ffi::CStr {{ match cx.language() {{\n"));
-            for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Pseudo"].iter().enumerate() {
-                let v = if i == 7 {
+            for (i, lang) in ["En", "Es", "Be", "Ru", "ZhHans", "ZhHant", "PtBr", "Cs", "Pseudo"].iter().enumerate() {
+                let v = if i == 8 {
                     pseudo(&values[0][""])
                 } else {
                     values[i][""].clone()
@@ -415,13 +417,14 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         read_locale(root, "zh-Hans")?,
         read_locale(root, "zh-Hant")?,
         read_locale(root, "pt-BR")?,
+        read_locale(root, "cs")?,
     ];
     std::fs::write(out.join("messages.rs"), compile(&catalogs)?).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn catalogs() -> [BTreeMap<String, Value>; 7] {
+    fn catalogs() -> [BTreeMap<String, Value>; 8] {
         [
             BTreeMap::from([(
                 "test.label".into(),
@@ -432,6 +435,7 @@ mod tests {
             BTreeMap::from([("test.label".into(), serde_json::json!("Здравствуй, {name}"))]),
             BTreeMap::from([("test.label".into(), serde_json::json!("你好，{name}"))]),
             BTreeMap::from([("test.label".into(), serde_json::json!("你好，{name}"))]),            BTreeMap::from([("test.label".into(), serde_json::json!("Olá, {name}"))]),
+            BTreeMap::from([("test.label".into(), serde_json::json!("Ahoj, {name}"))]),
         ]
     }
     #[test]
@@ -495,6 +499,10 @@ mod tests {
         cs[6].insert(
             "test.label".into(),
             serde_json::json!({"one":"{count} item","many":"{count} itens","other":"{count} itens"}),
+        );
+        cs[7].insert(
+            "test.label".into(),
+            serde_json::json!({"one":"{count} položka","few":"{count} položky","many":"{count} položky","other":"{count} položek"}),
         );
         assert!(compile(&cs).is_ok());
         // Chinese has one cardinal category; `other` alone is complete, and its absence is not.

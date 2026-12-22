@@ -1,13 +1,13 @@
 # Help translate PlxNative
 
 PlxNative's interface is available in English, Spanish, Belarusian (official Cyrillic
-orthography), Russian, Simplified Chinese, Traditional Chinese and Portuguese (Brazil). Help improve a translation or contribute another language through a pull request
+orthography), Russian, Simplified Chinese, Traditional Chinese, Portuguese (Brazil) and Czech. Help improve a translation or contribute another language through a pull request
 at https://github.com/GLinnik21/plx-native.
 
 ## Translate a message
 
 Catalogs live in `locales/en`, `locales/es`, `locales/be`, `locales/ru`, `locales/zh-Hans`,
-`locales/zh-Hant` (Taiwan usage) and `locales/pt-BR` (which serves every Portuguese locale),
+`locales/zh-Hant` (Taiwan usage), `locales/pt-BR` (which serves every Portuguese locale) and `locales/cs`,
 split by UI area. English is the
 source: each scoped, stable key has a `value`, translator `description`, and optional typed
 `args`. The other languages contain the same keys with translated string or plural values.
@@ -40,7 +40,7 @@ phrase. Never translate protocol identifiers, URLs, brand names or server-return
 Double braces (`{{` and `}}`) render literal braces. A placeholder accepts `str` or `i64`;
 integers are formatted with the TV's regional settings. A plural message's `count` selects a
 CLDR cardinal category for the UI language. Other arguments must appear in every form; count
-may be omitted when the form spells it out. Belarusian and Russian need `one`, `few`, `many`, and `other`;
+may be omitted when the form spells it out. Belarusian, Russian and Czech need `one`, `few`, `many`, and `other`;
 Spanish and Portuguese (Brazil) need `one`, `many`, and `other`; English needs `one` and `other`; Simplified and
 Traditional Chinese have only `other`.
 
@@ -65,7 +65,7 @@ the Library's TYPE menu, and the
 collection page's meta line and season marks. When one of these tests fails, shorten
 the wording; do not abbreviate it past readability.
 
-Review the affected screens with the desktop simulator. `NJ_LOCALE=es`, `be`, `ru`, `zh-Hans`, `zh-Hant`, `pt-BR`
+Review the affected screens with the desktop simulator. `NJ_LOCALE=es`, `be`, `ru`, `zh-Hans`, `zh-Hant`, `pt-BR`, `cs`
 or `en` selects a language for a simulator launch; `NJ_FORMAT_LOCALE=de-DE` exercises separate
 regional formatting. `NJ_LOCALE=qps-ploc` expands and accents text to reveal cramped
 layouts. These environment overrides do not operate in the shipping TV build.
@@ -100,7 +100,7 @@ shaping or bidirectional layout need renderer work before being offered.
 ## Runtime behavior
 
 Settings → Language defaults to the television's UI language. Explicit English, Spanish,
-Belarusian, Russian, Simplified Chinese, Traditional Chinese and Portuguese (Brazil) choices apply the next time the
+Belarusian, Russian, Simplified Chinese, Traditional Chinese, Portuguese (Brazil) and Czech choices apply the next time the
 app starts, or at once through the restart prompt. The UI language stays fixed for the life of a
 process: the running UI and Plex request language remain unchanged until the next start, and
 playback is not interrupted. Once a choice that differs from the running language preference is

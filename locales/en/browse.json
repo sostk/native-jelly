@@ -2036,6 +2036,10 @@
     "value": "On Deck",
     "description": "Home shelf heading, client-localized override for PMS hubIdentifier home.ondeck"
   },
+  "browse.home.hub.on_now": {
+    "value": "On Now",
+    "description": "Home shelf heading: the Live TV channels with what each is airing now"
+  },
   "browse.home.hub.recent_playlists": {
     "value": "Recent Playlists",
     "description": "Home shelf heading, client-localized override for PMS hubIdentifier home.playlists"
@@ -2070,6 +2074,10 @@
   "browse.library.hub.recently_added": {
     "value": "Recently Added",
     "description": "A library's own shelf heading (Route::Library, /hubs/sections/{id}), client-localized override for the same Recently Added hubIdentifier family as browse.home.hub.recently_added_in (movie.recentlyadded.<id>/show.recentlyadded.<id>/tv.recentlyadded.<id>) — PMS itself titles this hub plain \"Recently Added\" at this scope, with no library qualifier, because the section page is already that library"
+  },
+  "browse.library.hub.next_up": {
+    "value": "Next Up",
+    "description": "A TV library's own shelf heading: the next episode to watch of each show in progress"
   },
   "browse.collection.items": {
     "value": "Items",

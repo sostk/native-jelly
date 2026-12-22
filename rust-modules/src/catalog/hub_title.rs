@@ -121,6 +121,43 @@ pub(crate) fn localized_hub_title(scope: Scope<'_>, hub_identifier: &str, pms_ti
     match (scope, hub_identifier) {
         (Scope::Home { .. }, "home.ondeck" | "home.onDeck") => msg::browse_home_hub_on_deck().to_string(),
         (Scope::Home { .. }, "home.playlists") => msg::browse_home_hub_recent_playlists().to_string(),
+        (Scope::Home { .. }, crate::jf::LIVE_SHELF) => msg::browse_home_hub_on_now().to_string(),
+        // One library's own shelves, whose titles `jf::api::library_shelves` writes in English.
+        (Scope::Section, id) if id.starts_with("movie.inprogress.") || id.starts_with("tv.inprogress.") =>
+            msg::browse_home_continue_watching().to_string(),
+        (Scope::Section, id) if id.starts_with("tv.ondeck.") => msg::browse_library_hub_next_up().to_string(),
         _ => pms_title.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nj_platform::i18n::{language_on_this_thread_for_test, Preference, SHIPPED};
+
+    /// `jf::api` names its shelves in English; every one must follow the interface language.
+    #[test]
+    fn jellyfin_shelf_headings_follow_the_interface_language() {
+        let home = Scope::Home { library: "", identifier_is_unique: true };
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            for (scope, id, english, want) in [
+                (Scope::Section, "movie.inprogress.1", "Continue Watching", msg::browse_home_continue_watching()),
+                (Scope::Section, "tv.inprogress.2", "Continue Watching", msg::browse_home_continue_watching()),
+                (Scope::Section, "tv.ondeck.2", "Next Up", msg::browse_library_hub_next_up()),
+                (home, crate::jf::LIVE_SHELF, "On Now", msg::browse_home_hub_on_now()),
+            ] {
+                let got = localized_hub_title(scope, id, english);
+                assert_eq!(got, want, "{} {id}", language.tag());
+                if language != Preference::En {
+                    assert_ne!(got, english, "{} {id}", language.tag());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_shelf_keeps_the_servers_title() {
+        assert_eq!(localized_hub_title(Scope::Section, "tv.recentlyreleased.1", "Fresh"), "Fresh");
     }
 }

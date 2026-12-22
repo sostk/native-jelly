@@ -270,8 +270,10 @@ mod tests {
                 assert!(!view.truncates(frame.w), "combined {preference:?} job must remain complete");
                 assert!(view.measure_h(frame.w) <= frame.h);
                 // The premise only holds where the combined job is longer than one line; the
-                // Chinese ones ("导演、编剧") fit a single line, which the asserts above still grade.
-                if !matches!(preference, nj_platform::i18n::Preference::ZhHans | nj_platform::i18n::Preference::ZhHant) {
+                // Chinese ones ("导演、编剧") and the Czech one ("Režie, scénář") fit a single line,
+                // which the asserts above still grade.
+                if !matches!(preference, nj_platform::i18n::Preference::ZhHans | nj_platform::i18n::Preference::ZhHant
+                    | nj_platform::i18n::Preference::Cs) {
                     assert!(view.measure_h(frame.w) > ROLE_LEADING, "exercise the old one-line truncation");
                 }
             }

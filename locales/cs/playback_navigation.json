@@ -1,0 +1,10 @@
+{
+  "settings.playback.instant_dpad_seeking": "Okamžité přetáčení šipkami",
+  "settings.playback.instant_dpad_seeking.copy": "Když jsou ovládací prvky skryté, šipky doleva a doprava skočí o nastavený interval. Při vypnutí se nejdřív zobrazí ovládací prvky. Se zobrazenými ovládacími prvky funguje přetáčení jako obvykle.",
+  "settings.playback.instant_dpad_seeking.off": "Vypnuto",
+  "settings.playback.instant_dpad_seeking.on": "Zapnuto",
+  "settings.playback.episode_navigation": "Tlačítka Předchozí/Další",
+  "settings.playback.episode_navigation.copy": "Zobrazí přepínání epizod vedle voleb Titulky a Zvuk. Toto nastavení nezávisí na automatickém přehrávání další epizody.",
+  "settings.playback.back_hides_controls": "Zpět skryje ovládání",
+  "settings.playback.back_hides_controls.copy": "Když jsou na obrazovce ovládací prvky, tlačítko Zpět je nejdřív skryje a druhým stisknutím ukončí přehrávání. Při vypnutí ukončí přehrávání hned první stisknutí."
+}

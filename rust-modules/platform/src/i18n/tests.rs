@@ -187,6 +187,26 @@ fn portuguese_resolves_to_the_brazilian_catalog() {
 }
 
 #[test]
+fn czech_resolves_with_four_plural_forms() {
+    for tag in ["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"] {
+        let cx = LocaleContext::resolve(Preference::System, Some(tag), None, None, None);
+        assert_eq!(cx.language(), Language::Cs, "{tag}");
+    }
+    let cx = LocaleContext::resolve(Preference::Cs, None, None, None, None);
+    assert_eq!(cx.format_locale(), "cs-CZ");
+    for (n, category) in [
+        (0, PluralCategory::Other), (1, PluralCategory::One), (2, PluralCategory::Few),
+        (4, PluralCategory::Few), (5, PluralCategory::Other), (22, PluralCategory::Other),
+    ] {
+        assert_eq!(cx.plural(n), category, "{n}");
+    }
+    let p = Preference::Cs;
+    assert_eq!(Preference::from_tag(p.tag()), p);
+    assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!("cs"));
+    assert_eq!(serde_json::from_value::<Preference>(serde_json::json!("cs")).unwrap(), p);
+}
+
+#[test]
 fn pseudo_locale_exercises_expansion_without_changing_arguments() {
     let mut cx = LocaleContext::resolve(Preference::En, None, None, None, None);
     cx.language = Language::Pseudo;

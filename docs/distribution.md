@@ -1638,7 +1638,7 @@ is *implemented and gated* rather than *verified*, and the checklist should say 
 
 ### 12.2 What ships
 
-`pkg/resources/<locale path>/appinfo.json`, fifteen of them — `de es fr it ja ko nl pl pt ru sv tr`,
+`pkg/resources/<locale path>/appinfo.json`, sixteen of them — `cs de es fr it ja ko nl pl pt ru sv tr`,
 `zh/Hans/CN`, `zh/Hant/TW` and `zh/Hant/HK` — each carrying exactly two properties, UTF-8 without BOM:
 
 ```json

@@ -26,10 +26,11 @@ pub enum Preference {
     ZhHant,
     #[serde(rename = "pt-BR")]
     PtBr,
+    Cs,
 }
 /// Every language the app ships, `System` excluded — the grid a text-fit test sums over.
 #[cfg(any(test, feature = "test-support"))]
-pub const SHIPPED: [Preference; 7] = [
+pub const SHIPPED: [Preference; 8] = [
     Preference::En,
     Preference::Es,
     Preference::Be,
@@ -37,6 +38,7 @@ pub const SHIPPED: [Preference; 7] = [
     Preference::ZhHans,
     Preference::ZhHant,
     Preference::PtBr,
+    Preference::Cs,
 ];
 impl<'de> Deserialize<'de> for Preference {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -54,6 +56,7 @@ impl Preference {
             "zh-Hans" => Self::ZhHans,
             "zh-Hant" => Self::ZhHant,
             "pt-BR" => Self::PtBr,
+            "cs" => Self::Cs,
             _ => Self::System,
         }
     }
@@ -67,6 +70,7 @@ impl Preference {
             Self::ZhHans => "zh-Hans",
             Self::ZhHant => "zh-Hant",
             Self::PtBr => "pt-BR",
+            Self::Cs => "cs",
         }
     }
     /// Serde's `skip_serializing_if`: System is what an absent preference already means.
@@ -83,6 +87,7 @@ impl Preference {
             Self::ZhHans => "简体中文",
             Self::ZhHant => "繁體中文",
             Self::PtBr => "Português (Brasil)",
+            Self::Cs => "Čeština",
         }
     }
 }
@@ -95,6 +100,7 @@ pub enum Language {
     ZhHans,
     ZhHant,
     PtBr,
+    Cs,
     /// Generated expanded labels; selectable only by the host simulator.
     #[cfg_attr(not(any(test, feature = "test-support", feature = "hostsim")), allow(dead_code))]
     Pseudo,
@@ -109,6 +115,7 @@ impl Language {
             Self::ZhHans => "zh-Hans",
             Self::ZhHant => "zh-Hant",
             Self::PtBr => "pt-BR",
+            Self::Cs => "cs",
         }
     }
     /// The bare ISO 639 language subtag — what a TV or process locale such as `zh-CN` shares
@@ -139,6 +146,7 @@ impl Language {
             Self::ZhHans => "zh-CN",
             Self::ZhHant => "zh-TW",
             Self::PtBr => "pt-BR",
+            Self::Cs => "cs-CZ",
         }
     }
     fn parse(s: &str) -> Self {
@@ -151,6 +159,7 @@ impl Language {
             "ru" if l.id.script.is_none_or(|s| s.as_str() == "Cyrl") => Self::Ru,
             // The one Portuguese catalog is Brazilian; it serves every Portuguese region.
             "pt" if l.id.script.is_none_or(|s| s.as_str() == "Latn") => Self::PtBr,
+            "cs" if l.id.script.is_none_or(|s| s.as_str() == "Latn") => Self::Cs,
             // The script decides; with no script, the region does: Taiwan, Hong Kong and Macau
             // write Traditional, every other region (and none) Simplified.
             "zh" => match l.id.script.as_ref().map(|s| s.as_str()) {
@@ -351,6 +360,7 @@ pub fn saved_preference() -> Preference {
         5 => Preference::ZhHans,
         6 => Preference::ZhHant,
         7 => Preference::PtBr,
+        8 => Preference::Cs,
         _ => Preference::System,
     }
 }
@@ -365,6 +375,7 @@ pub fn set_saved_preference(value: Preference) {
         Preference::ZhHans => 5,
         Preference::ZhHant => 6,
         Preference::PtBr => 7,
+        Preference::Cs => 8,
     };
     SAVED_PREFERENCE.store(value, std::sync::atomic::Ordering::Release);
 }
@@ -403,6 +414,7 @@ pub fn language_on_this_thread_for_test(preference: Preference) -> ThreadLocaleG
     static ZH_HANS: OnceLock<LocaleContext> = OnceLock::new();
     static ZH_HANT: OnceLock<LocaleContext> = OnceLock::new();
     static PT_BR: OnceLock<LocaleContext> = OnceLock::new();
+    static CS: OnceLock<LocaleContext> = OnceLock::new();
     let slot = match preference {
         Preference::Es => &ES,
         Preference::Be => &BE,
@@ -410,6 +422,7 @@ pub fn language_on_this_thread_for_test(preference: Preference) -> ThreadLocaleG
         Preference::ZhHans => &ZH_HANS,
         Preference::ZhHant => &ZH_HANT,
         Preference::PtBr => &PT_BR,
+        Preference::Cs => &CS,
         Preference::En | Preference::System => &EN,
     };
     let cx = slot.get_or_init(|| LocaleContext::resolve(preference, None, None, None, None));
