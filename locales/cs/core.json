@@ -11,6 +11,7 @@
   "core.season": "S{season}",
   "core.episode": "E{episode}",
   "core.episode_ordinal": "S{season}, E{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Náhradní hlášení o chybě v C",
   "core.preview_panic": "Náhradní hlášení o panice v Rustu",
   "core.preview_domains": "Uzavřené domény ošetřených chyb přehrávání:",
@@ -37,5 +38,7 @@
   "core.unit_kb": "{value} kB",
   "core.percent": "{value} %",
   "core.unit_b": "{value} B",
-  "core.ends_at": "Končí v {time}"
+  "core.ends_at": "Končí v {time}",
+  "core.time_am": "{time} dop.",
+  "core.time_pm": "{time} odp."
 }

@@ -368,8 +368,6 @@ fn sort_draft(sorts: &[SortEntry], sort_index: usize, sort_desc: bool) -> MenuDr
             sort.default_desc
         };
         let mut row = Row::new(&sort.title).checked(active);
-        // The server advertises every sort's title; the client-side Plays entry is the app's own.
-        if sort.key != crate::browse::PLAYS_SORT_KEY { row = row.server_label(); }
         if active {
             row = row.ticon(if sort_desc {
                 crate::ui::icons::Icon::ChevronDown
@@ -1813,22 +1811,24 @@ mod tests {
     }
 
     /// **The Sort, Filter and Genre popovers' app text fits the popover, in every shipped language**
-    /// — through the real drafts, with server sort/genre titles marked and exempt. Sort covers the
-    /// client-side Plays entry (app text); Filter covers both the "All" value and a chosen genre.
+    /// — through the real drafts, with server genre titles marked and exempt. Sort covers every sort
+    /// `jf::api` offers and the client-side Plays entry; Filter covers both the "All" value and a
+    /// chosen genre.
     #[test]
     fn every_sort_filter_and_genre_row_fits_the_popover_in_every_language() {
         use nj_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
-        let sorts = vec![
-            SortEntry { key: "titleSort".into(), desc_key: String::new(), title: "Title".into(), default_desc: false },
-            SortEntry { key: crate::browse::PLAYS_SORT_KEY.into(), desc_key: String::new(),
-                title: nj_platform::i18n::msg::browse_library_plays().into(), default_desc: true },
-        ];
         let genres = vec![GenreEntry { id: "1".into(), title: "Drama".into() }];
         let measure = nj_base::fontcov::advances::ShippedMeasure;
         let mut out = Vec::new();
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             let tag = language.tag();
+            use nj_platform::i18n::msg;
+            let sorts: Vec<SortEntry> = [msg::browse_kind_show(), msg::browse_library_title(), msg::browse_library_sort_added(),
+                msg::browse_library_sort_released(), msg::browse_library_sort_rating(), msg::browse_library_sort_last_played(),
+                msg::widgets_tracks_duration(), msg::browse_library_plays()].into_iter()
+                .map(|title| SortEntry { key: title.into(), desc_key: String::new(), title: title.into(), default_desc: true })
+                .collect();
             let drafts = [
                 ("sort asc", lay(sort_draft(&sorts, 1, false))),
                 ("sort desc", lay(sort_draft(&sorts, 0, true))),

@@ -302,7 +302,7 @@ pub(crate) fn movie_ctx(m: &crate::catalog_fetch::PmsMovie) -> String {
         let live = nj_platform::i18n::msg::widgets_player_live_tv();
         return if m.summary.is_empty() { live.to_string() } else { format!("{live} \u{b7} {}", m.summary) };
     }
-    let rating = if m.rating.is_empty() { "NR" } else { &m.rating };
+    let rating = if m.rating.is_empty() { nj_platform::i18n::msg::browse_detail_unrated() } else { &m.rating };
     format!(
         "{} \u{b7} {} \u{b7} {}",
         m.year,
@@ -1871,5 +1871,8 @@ mod context_line_tests {
         assert_eq!(movie_ctx(&channel("")), "Live TV");
         let film = PmsMovie { year: 2019, rating: "PG-13".into(), dur_ns: 8_100_000_000_000, ..Default::default() };
         assert!(movie_ctx(&film).starts_with("2019 \u{b7} PG-13 \u{b7} "), "{}", movie_ctx(&film));
+        let _zh = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::ZhHans);
+        let unrated = PmsMovie { rating: String::new(), ..film };
+        assert!(movie_ctx(&unrated).starts_with("2019 \u{b7} 未分级 \u{b7} "), "{}", movie_ctx(&unrated));
     }
 }

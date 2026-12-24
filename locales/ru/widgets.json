@@ -186,7 +186,7 @@
   "widgets.tracks.tone_grey": "Серый",
   "widgets.tracks.tone_dark_grey": "Тёмно-серый",
   "widgets.tracks.tone_charcoal": "Угольный",
-  "widgets.runtime.main_thread": "MAIN THREAD {kind} {milliseconds}ms · {label}",
+  "widgets.runtime.main_thread": "ГЛАВНЫЙ ПОТОК {kind} {milliseconds} мс · {label}",
   "widgets.verdict.direct_play_disabled": "Прямое воспроизведение отключено. Этот поток только в оригинале требует режим «Авто» для прямого воспроизведения.",
   "widgets.verdict.forced_no_original": "Включён режим «Всегда напрямую», а у этого элемента нет исходного файла для воспроизведения.",
   "widgets.verdict.forced_container": "Включён режим «Всегда напрямую», а контейнер этого файла не воспроизводится без конвертирования.",

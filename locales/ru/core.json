@@ -11,6 +11,7 @@
   "core.season": "С{season}",
   "core.episode": "Э{episode}",
   "core.episode_ordinal": "С{season}, Э{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Резервный отчёт о сбое C",
   "core.preview_panic": "Резервный отчёт о панике Rust",
   "core.preview_domains": "Возможные значения ошибок воспроизведения:",
@@ -37,5 +38,7 @@
   "core.unit_kb": "{value} КБ",
   "core.percent": "{value} %",
   "core.unit_b": "{value} Б",
-  "core.ends_at": "Закончится в {time}"
+  "core.ends_at": "Закончится в {time}",
+  "core.time_am": "{time} AM",
+  "core.time_pm": "{time} PM"
 }

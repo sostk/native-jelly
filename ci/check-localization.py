@@ -13,6 +13,8 @@ the playback verdict (`.verdict =`), subtitle-engine faults (`error_frame`, and 
 `player/ass.rs`), the HUD kicker and busy read-out, tile labels, linked shelf headings, poster marks, and `title:` alongside the
 `caption:`/`readout:`/`panel:` field initialisers. A prose `const` is followed
 across files: a boundary that names another module's `const X: &str = "…"` is a finding here.
+
+It also rejects a catalog text that one language still has in English (`untranslated`).
 """
 from __future__ import annotations
 
@@ -346,6 +348,29 @@ def const_table(root: Path) -> dict[str, str]:
     return table
 
 
+# Texts of two words that a language rightly shares with English while another writes them its own way.
+SHARED_WITH_ENGLISH = {'Hong Kong', 'Auto · Original', 'Auto · HLS', 'ELF debug id', 'ELF build id', 'ELF code id'}
+
+
+def untranslated(root: Path) -> list[str]:
+    """Catalog texts of two words or more that are still the English one while another language has
+    translated them. One the same in every language is a name ("Dolby Vision"), and single words are
+    left out because languages share many of them ("Audio")."""
+    catalogs = {}
+    for path in sorted((root / 'locales').glob('*/*.json')):
+        for key, entry in json.loads(path.read_text(encoding='utf-8')).items():
+            text = entry.get('value', entry) if isinstance(entry, dict) else entry
+            catalogs.setdefault(path.parent.name, {})[key] = set(text.values()) if isinstance(text, dict) else {text}
+    english, failures = catalogs.pop('en', {}), []
+    for key, texts in english.items():
+        for text in texts - SHARED_WITH_ENGLISH:
+            same = [language for language, catalog in catalogs.items() if text in catalog.get(key, ())]
+            words = re.findall(r'[^\W\d_]{2,}', re.sub(r'\{[^{}]*\}', '', text))
+            if len(words) > 1 and same and len(same) < len(catalogs):
+                failures.append(f'locales: {key} is still English in {", ".join(same)}: {text!r}')
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=ROOT)
@@ -367,8 +392,12 @@ def main() -> int:
     if failures:
         print('Localization inventory: move app-owned text to a scoped catalog key:', file=sys.stderr)
         print('\n'.join(failures), file=sys.stderr)
-        return 1
-    print('Localization inventory: product text boundaries passed')
+    english = untranslated(args.root)
+    if english:
+        print('Localization inventory: translate these, or add a name to SHARED_WITH_ENGLISH:', file=sys.stderr)
+        print('\n'.join(english), file=sys.stderr)
+    if failures or english: return 1
+    print('Localization inventory: product text boundaries and translations passed')
     return 0
 
 

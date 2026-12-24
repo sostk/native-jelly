@@ -659,7 +659,7 @@ fn join(names: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [a, b] => nj_platform::i18n::msg::browse_search_join(a, b),
-        _ => nj_platform::i18n::msg::browse_search_join(&names[..names.len() - 1].join(", "), names.last().unwrap()),
+        _ => nj_platform::i18n::msg::browse_search_join(&crate::ui::fmt::list(&names[..names.len() - 1]), names.last().unwrap()),
     }
 }
 fn name_set(sources: &[&ScopeSource]) -> String {
@@ -723,11 +723,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn translated_count_messages_follow_belarusian_grammar_with_separate_number_formatting() {
+    fn translated_count_messages_follow_belarusian_grammar_and_number_format() {
         use nj_platform::i18n::{LocaleContext, Preference, msg};
-        let be = LocaleContext::resolve(Preference::Be, None, Some("en-US"), None, None);
+        let be = LocaleContext::resolve(Preference::Be, None, None, None, None);
         for (count, expected) in [(0, "0 вынікаў"), (1, "1 вынік"), (2, "2 вынікі"),
-            (11, "11 вынікаў"), (21, "21 вынік"), (22, "22 вынікі"), (12345, "12,345 вынікаў")] {
+            (11, "11 вынікаў"), (21, "21 вынік"), (22, "22 вынікі"), (12345, "12\u{a0}345 вынікаў")] {
             assert_eq!(msg::browse_search_count_in(&be, count), expected);
         }
         assert_eq!(msg::browse_search_people_in(&be, 2), "2 асобы");

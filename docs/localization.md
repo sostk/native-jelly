@@ -37,12 +37,16 @@ Spanish would provide:
 
 Keep placeholder names unchanged, but reorder them to suit the language. Translate the complete
 phrase. Never translate protocol identifiers, URLs, brand names or server-returned media titles.
-Double braces (`{{` and `}}`) render literal braces. A placeholder accepts `str` or `i64`;
-integers are formatted with the TV's regional settings. A plural message's `count` selects a
+Double braces (`{{` and `}}`) render literal braces. A placeholder accepts `str`, `i64` or
+`ordinal`. An `i64` is a quantity, written with the format locale's thousands separator; an `ordinal`
+is a number that names something, such as a season or an episode, and its digits stand ungrouped
+(season 2024 is not "2,024"). A plural message's `count` selects a
 CLDR cardinal category for the UI language. Other arguments must appear in every form; count
 may be omitted when the form spells it out. Belarusian, Russian and Czech need `one`, `few`, `many`, and `other`;
 Spanish and Portuguese (Brazil) need `one`, `many`, and `other`; English needs `one` and `other`; Simplified and
 Traditional Chinese have only `other`.
+
+`core.list_separator` stands between the items of every list the app writes (`ui::fmt::list`).
 
 Use readable, natural wording. Belarusian switch labels use `Укл.` and `Выкл.`. Preserve the meaning of consent and privacy disclosures exactly.
 Third-party license texts stay verbatim. Screenshots of the affected screen help reviewers assess
@@ -53,8 +57,10 @@ context and wrapping; do not include tokens, private server addresses or persona
 Run `make check` to validate catalogs and run the host checks. Let it finish before starting
 another build in the same checkout: its structure-gate tests temporarily modify source files. Every build rejects duplicate,
 missing or unknown keys, invalid placeholders, and incomplete plural forms. The generated
-accessors also make unknown message keys and wrong argument types compilation errors. Source
-wording can change without renaming its key; change a key only when its meaning changes.
+accessors also make unknown message keys and wrong argument types compilation errors.
+`make check-localization` rejects a text of two words or more that a language still has in English
+while another has translated it. Source wording can change without renaming its key; change a key only
+when its meaning changes.
 
 Some slots have a fixed width and line count, and a translation that overflows one ends in `…`.
 Host tests measure each shipped language with the TV's own glyph widths and fail when such a line
@@ -66,8 +72,8 @@ collection page's meta line and season marks. When one of these tests fails, sho
 the wording; do not abbreviate it past readability.
 
 Review the affected screens with the desktop simulator. `NJ_LOCALE=es`, `be`, `ru`, `zh-Hans`, `zh-Hant`, `pt-BR`, `cs`
-or `en` selects a language for a simulator launch; `NJ_FORMAT_LOCALE=de-DE` exercises separate
-regional formatting. `NJ_LOCALE=qps-ploc` expands and accents text to reveal cramped
+or `en` selects a language for a simulator launch; `NJ_FORMAT_LOCALE=en-GB` exercises the formats of
+another region of that language. `NJ_LOCALE=qps-ploc` expands and accents text to reveal cramped
 layouts. These environment overrides do not operate in the shipping TV build.
 
 Open a pull request describing which language and screens changed, and how you checked the
@@ -116,9 +122,26 @@ on another device.
 At boot, the native Settings Service supplies `localeInfo.locales.UI`, `locales.FMT` and `clock`.
 UI resolution is saved override, TV UI language, process locale, then English. Unsupported UI
 languages use English. Chinese resolves by script: `Hans` is Simplified and `Hant` Traditional; `zh`
-without a script is Traditional in TW, HK and MO and Simplified elsewhere. Missing formatting settings use the resolved UI language's regional
-default. Numeric Gregorian dates and numbers use the formatting locale; playback clocks remain
-durations. Locale data and catalogs are bundled, so translating the UI requires no network.
+without a script is Traditional in TW, HK and MO and Simplified elsewhere.
+
+With *System*, the viewer leaves the choice to the television, so numeric Gregorian dates and
+numbers use its formatting region (`locales.FMT`) as it is, also when its language has no catalog
+and the UI falls back to English. Only the digits are always Latin and direction marks are left out,
+because the bundled faces have no glyph for either. A language chosen here decides their format too,
+because they are part of the text around them: the television's region counts while it names that
+language, so a Spanish UI on a set with Mexican formats writes them as Mexico does. A region of
+another language does not: British formats under a chosen Chinese UI would put 「生于2/1/1921」 on a
+page that reads its dates from the year down, and leave the viewer to guess which number is the
+month. The language's own default (`Language::regional`) applies there. It applies as well on a set
+that reports no formatting region, unless *System* chose the language and the television's UI locale
+names a region of it. Playback clocks remain durations.
+
+A time of day (the clock, "Ends at", Live TV) follows the television's clock setting: 12 hours, 24
+hours, or by locale, which leaves it to that same format locale. The day period is the catalog's
+(`core.time_am`, `core.time_pm`). The clock at the top right leaves it out: the time now needs none,
+and the widest tab strip has no room for one.
+
+Locale data and catalogs are bundled, so translating the UI requires no network.
 
 Whole lists shown by name whose order carries no meaning — the library's genres, the playlists,
 the audio and subtitle language pickers, the subtitle download languages and the subtitle menu's
@@ -128,16 +151,21 @@ firmware), with numbers compared by value and case and accents ignored. Where no
 compare case-insensitively by code point. Paged lists (library grids, the alphabet rail), ranked
 lists (search), arranged lists (playlist entries, cast, tracks) keep their own order.
 
+The same ICU names the languages of audio and subtitle tracks and of the pickers
+(`LocaleContext::language_name`): a file names its language by code and Jellyfin in English, whatever
+the client speaks. Where ICU has no name, the English one stays.
+
 Requests to the Jellyfin server do not carry the UI language: the server returns its metadata in the
 language it stored it in. This preference does not change media audio/subtitle selection or library
-sorting. Launcher metadata follows webOS's system language independently of the app override. Its
+sorting. A subtitle download without a subtitle language chosen on the server starts in the UI
+language. Launcher metadata follows webOS's system language independently of the app override. Its
 Chinese descriptions live in `pkg/resources/zh/Hans/CN/`, `zh/Hant/TW/` and `zh/Hant/HK/`
 (`docs/distribution.md` §12.2).
 
 Controlled record/replay runs use the captured session's language preference; System resolves to
-English and regional formatting is pinned to en-US/24-hour in both modes. They do not read live
-TV settings or simulator language environment variables. Use ordinary simulator launches for
-language screenshots.
+English with en-US formats, any other language to its own default region, and the clock is pinned to
+24 hours in both modes. They do not read live TV settings or simulator language environment variables.
+Use ordinary simulator launches for language screenshots.
 
 ## Verification of the initial implementation
 

@@ -1428,6 +1428,23 @@ mod tests {
         assert_eq!((r.title.as_str(), r.meta), ("Seven", format!("7  ·  {}", msg::jellyfin_livetv_nothing_on())));
     }
 
+    /// On the 12-hour clock, the wider one, a half-hour programme's cell holds both its times and a
+    /// mark of the axis its own, in every language.
+    #[test]
+    fn the_guides_times_fit_in_every_language() {
+        let width = |text: &str| nj_base::fontcov::advances::ShippedMeasure.width_str(text, size::CAPTION, false);
+        let cell = HALF_HOUR_MS as f32 * PX_PER_MS - SEAM - 2.0 * CELL_PAD;
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::clock_on_this_thread_for_test(language, "12");
+            for half_hour in 0..48 {
+                let time = |at: i64| crate::ui::fmt::time_of_day(at * HALF_HOUR_MS / 1000, 0);
+                for (text, room) in [(format!("{} – {}", time(half_hour), time(half_hour + 1)), cell), (time(half_hour), MARK_W)] {
+                    assert!(width(&text) <= room * crate::ui::fit::HEADROOM, "{}: {text:?} is {} of {room}", language.tag(), width(&text));
+                }
+            }
+        }
+    }
+
     /// The axis starts on the half hour of the TV's own clock: a zone off UTC by a quarter hour
     /// moves it.
     #[test]

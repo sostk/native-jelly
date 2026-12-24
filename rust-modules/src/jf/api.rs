@@ -183,25 +183,27 @@ fn sort_option(key: &str, title: &str, default_direction: &str) -> SortOption {
 }
 
 /// The sort menu a section advertises for `jf_type` — the server-driven `Meta` PMS sends with
-/// `includeMeta=1`, synthesized from what `/Items` can actually order by.
+/// `includeMeta=1`, synthesized from what `/Items` can actually order by. Jellyfin sends no such
+/// menu, so the names come from the catalog.
 fn sort_menu(jf_type: &str) -> Meta {
+    use nj_platform::i18n::msg;
     let mut sort = match jf_type {
         "Episode" => vec![SortOption {
             key: "showOrder".into(),
             desc_key: "showOrder:desc".into(),
             default_direction: "asc".into(),
-            title: "Show".into(),
+            title: msg::browse_kind_show().into(),
         }],
-        "Season" => vec![sort_option("seasonOrder", "Show", "asc")],
+        "Season" => vec![sort_option("seasonOrder", msg::browse_kind_show(), "asc")],
         _ => Vec::new(),
     };
     sort.extend([
-        sort_option("titleSort", "Title", "asc"),
-        sort_option("addedAt", "Date Added", "desc"),
-        sort_option("originallyAvailableAt", "Release Date", "desc"),
-        sort_option("audienceRating", "Rating", "desc"),
-        sort_option("lastViewedAt", "Last Played", "desc"),
-        sort_option("duration", "Duration", "desc"),
+        sort_option("titleSort", msg::browse_library_title(), "asc"),
+        sort_option("addedAt", msg::browse_library_sort_added(), "desc"),
+        sort_option("originallyAvailableAt", msg::browse_library_sort_released(), "desc"),
+        sort_option("audienceRating", msg::browse_library_sort_rating(), "desc"),
+        sort_option("lastViewedAt", msg::browse_library_sort_last_played(), "desc"),
+        sort_option("duration", msg::widgets_tracks_duration(), "desc"),
     ]);
     Meta { types: vec![MetaType { active: 1, sort }] }
 }
@@ -1269,6 +1271,25 @@ mod tests {
         assert_eq!(Q::new("/Items").s("searchTerm", "tom & jerry").s("ParentId", "").i("Limit", 5).build(),
             "/Items?searchTerm=tom%20%26%20jerry&Limit=5");
         assert_eq!(Q::new("/x?a=1").b("Recursive", true).build(), "/x?a=1&Recursive=true");
+    }
+
+    /// The sort menu is the client's own, so its names follow the interface language.
+    #[test]
+    fn the_sort_menu_is_named_in_the_interface_language() {
+        use nj_platform::i18n::{language_on_this_thread_for_test, Preference, SHIPPED};
+        let titles = |t: &str| sort_menu(t).types[0].sort.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        let _en = language_on_this_thread_for_test(Preference::En);
+        let english = titles("Episode");
+        assert_eq!(english, ["Show", "Title", "Date Added", "Release Date", "Rating", "Last Played", "Duration"]);
+        for language in SHIPPED.into_iter().filter(|l| *l != Preference::En) {
+            let _guard = language_on_this_thread_for_test(language);
+            for (name, english) in titles("Episode").iter().zip(&english) {
+                assert_ne!(name, english, "{}", language.tag());
+            }
+        }
+        let _zh = language_on_this_thread_for_test(Preference::ZhHans);
+        assert_eq!(titles("Episode"), ["剧集", "名称", "添加日期", "上映日期", "评分", "最近播放", "时长"]);
+        assert_eq!(titles("Season")[0], "剧集");
     }
 
     #[test]

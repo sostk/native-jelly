@@ -32,6 +32,33 @@ fn cultures_body() -> Vec<u8> {
     ])).unwrap()
 }
 
+/// The server names its languages in English whatever the client speaks. The client names them in
+/// the interface language, and a region or a script stays in the name.
+#[test]
+fn the_servers_languages_are_named_in_the_interface_language() {
+    use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
+    let body = serde_json::to_vec(&json!([
+        { "DisplayName": "French", "TwoLetterISOLanguageName": "fr", "ThreeLetterISOLanguageName": "fre" },
+        { "DisplayName": "Portuguese", "TwoLetterISOLanguageName": "pt", "ThreeLetterISOLanguageName": "por" },
+        { "DisplayName": "Portuguese (Brazil)", "TwoLetterISOLanguageName": "pt-br", "ThreeLetterISOLanguageName": "pt-br" },
+        { "DisplayName": "Chinese (Simplified)", "TwoLetterISOLanguageName": "zh-hans", "ThreeLetterISOLanguageName": "zh-hans" },
+        { "DisplayName": "Chinese (Traditional)", "TwoLetterISOLanguageName": "zh-hant", "ThreeLetterISOLanguageName": "zh-hant" },
+        { "DisplayName": "Chinese (Bilingual)", "TwoLetterISOLanguageName": "ze", "ThreeLetterISOLanguageName": "ze" },
+        { "DisplayName": "Zuni", "TwoLetterISOLanguageName": "", "ThreeLetterISOLanguageName": "zun" },
+    ])).unwrap();
+    let names = || parse_cultures(&body).unwrap().into_iter().map(|c| c.name).collect::<Vec<_>>();
+    assert_eq!(names(), ["French", "Portuguese", "Portuguese (Brazil)", "Chinese (Simplified)",
+        "Chinese (Traditional)", "Chinese (Bilingual)", "Zuni"]);
+    let _zh = language_on_this_thread_for_test(Preference::ZhHans);
+    let zh = names();
+    let name = |tag| nj_platform::i18n::current().language_name(tag, "no name");
+    assert_eq!(zh[..2], [name("fr"), name("pt")]);
+    assert!(zh[2].starts_with(&zh[1]) && zh[2].contains("巴西"), "{zh:?}");
+    assert!(zh[3].contains("简体") && zh[4].contains("繁体"), "{zh:?}");
+    assert_eq!(zh[5..], ["Chinese (Bilingual)".to_string(), name("zun")]);
+    assert!(!zh.contains(&"no name".to_string()), "{zh:?}");
+}
+
 /// A fake server: answers by path, records every request.
 struct Server {
     me: Answer,

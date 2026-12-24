@@ -257,6 +257,16 @@ fn fold_kind(prev: Option<Kind>, next: Kind) -> Kind {
     }
 }
 
+/// Whether a title only names the language the row already shows as `lang`: in the same words, or in
+/// English ("English" under 「英语」), which is how most files write it whatever the interface speaks.
+/// A full Unicode case fold, since a title is often Cyrillic.
+fn repeats(title: &str, lang: &str) -> bool {
+    let (title, lang) = (title.trim(), lang.trim());
+    let english = || crate::jf::convert::language(title)
+        .is_some_and(|(tag, english)| nj_platform::i18n::current().language_name(tag, english) == lang);
+    !title.is_empty() && !lang.is_empty() && (title.to_lowercase() == lang.to_lowercase() || english())
+}
+
 /// Parse a MERGED track title (see [`track_name`] for what "merged" means) into its [`SubLabel`],
 /// folding in the structured `Stream.forced`/`Stream.sdh` flags — set on 2 of 164 real-world
 /// Russian subtitle parts probed live, so the text is still the primary signal, but a server flag
@@ -265,7 +275,7 @@ fn fold_kind(prev: Option<Kind>, next: Kind) -> Kind {
 /// `lang` is the track's display language. A source that only repeats it ("English SDH" on an
 /// English track, "Русский форсированные" on a Russian one) is dropped once the kind words are
 /// gone — the row already says its language, the same rule [`track_name`] applies to a whole
-/// title, but compared with a full Unicode case fold, since the source is often Cyrillic.
+/// title ([`repeats`]).
 pub(crate) fn parse(name: &str, lang: &str, forced_flag: bool, sdh_flag: bool) -> SubLabel {
     let commentary = {
         let lower = name.to_lowercase();
@@ -281,7 +291,7 @@ pub(crate) fn parse(name: &str, lang: &str, forced_flag: bool, sdh_flag: bool) -
         (None, None) => None,
     };
     let mut source = reslice(name, &words);
-    if !lang.trim().is_empty() && source.to_lowercase() == lang.trim().to_lowercase() {
+    if repeats(&source, lang) {
         source.clear();
     }
 
@@ -326,12 +336,10 @@ pub(crate) fn flags(label: &SubLabel, forced: bool, sdh: bool) -> (bool, bool) {
 ///
 /// **A name equal to the language is discarded**, from either source, because a row already says
 /// its language in the label above: a sub-line reading `English` under `English` spends the row's
-/// second line to repeat it. `eq_ignore_ascii_case` is deliberately ASCII-only and stays that way —
-/// it is a cheap guard against `English`/`english`, not a Unicode fold, and the case it must not
-/// get wrong is the one where the two differ.
+/// second line to repeat it ([`repeats`]).
 pub(crate) fn track_name(pms: &str, container: &str, lang: &str) -> String {
     for cand in [pms.trim(), container.trim()] {
-        if !cand.is_empty() && !cand.eq_ignore_ascii_case(lang) {
+        if !cand.is_empty() && !repeats(cand, lang) {
             return cand.to_string();
         }
     }
@@ -432,6 +440,20 @@ mod tests {
             "a useless PMS title falls through to the container's"
         );
         assert_eq!(track_name("  ", " Full ", "English"), "Full", "both sides are trimmed");
+    }
+
+    /// The row says 「英语」 and the file "English": the same language, in the words of the file.
+    #[test]
+    fn a_name_that_repeats_the_language_in_english_is_not_shown_under_a_translated_one() {
+        let _zh = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::ZhHans);
+        let shown = nj_platform::i18n::current().language_name("en", "English");
+        assert_ne!(shown, "English");
+        for name in ["English", "english", &shown] {
+            assert_eq!(track_name(name, "", &shown), "", "{name}");
+        }
+        assert_eq!(track_name("French", "", &shown), "French");
+        assert_eq!(parse("English SDH", &shown, false, false), SubLabel { source: String::new(), kind: Kind::Sdh });
+        assert_eq!(parse("French SDH", &shown, false, false).source, "French");
     }
 
     // ---- leading/trailing stripping, not mid-phrase ------------------------------------------

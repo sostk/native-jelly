@@ -3932,3 +3932,22 @@ fn the_sideways_glide_moves_the_related_shelf_and_the_episode_strip() {
     assert!(screen.episode_scroll.pos < 1.0, "a key's move brings the strip back to its focus: {}", screen.episode_scroll.pos);
     clear();
 }
+
+/// A show's description opens with the episode it is about, punctuated as the interface language does.
+#[test]
+fn the_episode_before_a_shows_description_is_punctuated_in_the_interface_language() {
+    use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
+    let show = |title: &str| Detail {
+        is_show: true,
+        seasons: vec![crate::metadata::Season { viewed_leaf_count: 1, ..season(1) }],
+        on_deck: Some(crate::metadata::Episode { season: 1, index: 2, title: title.into(), ..Default::default() }),
+        ..Default::default()
+    };
+    for (language, titled, untitled) in [
+        (Preference::En, "S1, E2 \u{b7} Pilot: ", "S1, E2: "),
+        (Preference::ZhHans, "第1季第2集 \u{b7} Pilot：", "第1季第2集："),
+    ] {
+        let _guard = language_on_this_thread_for_test(language);
+        assert_eq!([hero_blurb(Some(&show("Pilot")), None).0, hero_blurb(Some(&show("")), None).0], [titled, untitled]);
+    }
+}

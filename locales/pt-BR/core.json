@@ -11,6 +11,7 @@
   "core.season": "T{season}",
   "core.episode": "E{episode}",
   "core.episode_ordinal": "T{season}, E{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Relatório alternativo de falha em C",
   "core.preview_panic": "Relatório alternativo de pânico do Rust",
   "core.preview_domains": "Valores possíveis de erros de reprodução:",
@@ -37,5 +38,7 @@
   "core.unit_kb": "{value} kB",
   "core.percent": "{value}%",
   "core.unit_b": "{value} B",
-  "core.ends_at": "Termina às {time}"
+  "core.ends_at": "Termina às {time}",
+  "core.time_am": "{time} AM",
+  "core.time_pm": "{time} PM"
 }

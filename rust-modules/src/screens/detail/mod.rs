@@ -2985,13 +2985,12 @@ fn hero_blurb<'a>(
     if let Some(d) = d {
         if d.is_show {
             if let Some(ep) = hero::hero_episode(d) {
-                let ordinal = crate::ui::fmt::episode_ordinal(ep.season, ep.index);
-                let lead = if ep.title.is_empty() {
-                    format!("{ordinal}: ")
+                let episode = if ep.title.is_empty() {
+                    crate::ui::fmt::episode_ordinal(ep.season, ep.index)
                 } else {
-                    format!("{ordinal} \u{b7} {}: ", ep.title)
+                    crate::ui::fmt::episode_kicker(ep.season, ep.index, &ep.title)
                 };
-                return (lead, ep.summary.clone());
+                return (nj_platform::i18n::msg::browse_detail_episode_lead(&episode), ep.summary.clone());
             }
         }
         return (String::new(), d.summary.clone());

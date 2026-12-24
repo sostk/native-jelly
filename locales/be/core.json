@@ -11,6 +11,7 @@
   "core.season": "С{season}",
   "core.episode": "Э{episode}",
   "core.episode_ordinal": "С{season}, Э{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Рэзервовая справаздача пра збой C",
   "core.preview_panic": "Рэзервовая справаздача пра паніку Rust",
   "core.preview_domains": "Магчымыя значэнні памылак прайгравання:",
@@ -37,5 +38,7 @@
   "core.unit_kb": "{value} КБ",
   "core.percent": "{value} %",
   "core.unit_b": "{value} Б",
-  "core.ends_at": "Скончыцца ў {time}"
+  "core.ends_at": "Скончыцца ў {time}",
+  "core.time_am": "{time} AM",
+  "core.time_pm": "{time} PM"
 }

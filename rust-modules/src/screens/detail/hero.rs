@@ -640,8 +640,8 @@ fn people_line(p: Painter, label: &str, names: &[&str], x: f32, bottom: f32, mea
     let names = names
         .iter()
         .map(|name| name.replace(' ', "\u{a0}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    let names = crate::ui::fmt::list(&names);
     let view = TextView::new(&names, theme::size::CAPTION, PEOPLE_INK).with_measure(measure)
         .leading(PEOPLE_LEAD)
         .max_lines(PEOPLE_MAX_LINES)

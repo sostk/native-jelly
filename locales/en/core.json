@@ -63,24 +63,28 @@
   "core.season": {
     "value": "S{season}",
     "args": {
-      "season": "i64"
+      "season": "ordinal"
     },
     "description": "Shared display formatter: season"
   },
   "core.episode": {
     "value": "E{episode}",
     "args": {
-      "episode": "i64"
+      "episode": "ordinal"
     },
     "description": "Shared display formatter: episode"
   },
   "core.episode_ordinal": {
     "value": "S{season}, E{episode}",
     "args": {
-      "season": "i64",
-      "episode": "i64"
+      "season": "ordinal",
+      "episode": "ordinal"
     },
     "description": "Shared display formatter: episode_ordinal"
+  },
+  "core.list_separator": {
+    "value": ", ",
+    "description": "Stands between the items of a list of names, languages or countries; ends in a space where the language writes one"
   },
   "core.preview_fault": {
     "value": "C fault fallback",
@@ -210,6 +214,20 @@
     "args": {
       "time": "str"
     },
-    "description": "The player bar's \"ends at\" label: the local time of day the title will finish if playback continues now (24-hour, e.g. 21:45)."
+    "description": "The player bar's \"ends at\" label: the local time of day the title will finish if playback continues now (21:45, or 9:45 PM on the 12-hour clock)."
+  },
+  "core.time_am": {
+    "value": "{time} AM",
+    "args": {
+      "time": "str"
+    },
+    "description": "A time of day before noon on the 12-hour clock, such as 6:30; a no-break space keeps the day period on the line"
+  },
+  "core.time_pm": {
+    "value": "{time} PM",
+    "args": {
+      "time": "str"
+    },
+    "description": "A time of day from noon on the 12-hour clock, such as 6:30; a no-break space keeps the day period on the line"
   }
 }

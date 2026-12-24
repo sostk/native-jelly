@@ -73,8 +73,7 @@ fn ends_at_unix_s(now_ms: i64, dur_ns: i64, pos_ns: i64) -> i64 {
     (now_ms + (dur_ns - pos_ns.max(0)) / 1_000_000) / 1000
 }
 
-/// The label for [`ends_at_unix_s`]'s answer: "Ends at 21:45", on the 24-hour clock in the TV's
-/// own zone.
+/// The label for [`ends_at_unix_s`]'s answer: "Ends at 21:45", in the TV's own zone.
 fn ends_at_text(end_unix_s: i64) -> String {
     nj_platform::i18n::msg::core_ends_at(&crate::ui::fmt::local_time_of_day(end_unix_s))
 }

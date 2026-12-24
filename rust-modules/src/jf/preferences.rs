@@ -64,7 +64,7 @@ impl SubtitleMode {
     }
 }
 
-/// A language the server offers: its stored code and the name it gives it.
+/// A language the server offers: its stored code and its name in the interface language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Culture {
     pub code: String,
@@ -270,6 +270,9 @@ pub(super) fn parse_cultures(body: &[u8]) -> Result<Vec<Culture>, PreferenceErro
     struct CultureDto {
         #[serde(default)]
         display_name: String,
+        /// `fr`, or a variant's tag: `pt-br`.
+        #[serde(default, rename = "TwoLetterISOLanguageName")]
+        two_letter: Option<String>,
         #[serde(default, rename = "ThreeLetterISOLanguageName")]
         three_letter: Option<String>,
     }
@@ -279,7 +282,10 @@ pub(super) fn parse_cultures(body: &[u8]) -> Result<Vec<Culture>, PreferenceErro
         let Some(code) = c.three_letter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { continue };
         let name = c.display_name.trim();
         if name.is_empty() || out.iter().any(|o| o.code == code) { continue; }
-        out.push(Culture { code, name: name.to_string() });
+        // The server's own name is English whatever the client speaks.
+        let tag = c.two_letter.as_deref().filter(|tag| !tag.is_empty()).unwrap_or(&code);
+        let name = nj_platform::i18n::current().language_name(tag, name);
+        out.push(Culture { code, name });
     }
     Ok(out)
 }

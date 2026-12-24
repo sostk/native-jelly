@@ -48,7 +48,7 @@ pub(crate) fn draw_on_scrim(p: Painter) {
 
 /// The digits on the shared bar's centre line, aligned on `x` as `Painter::text` spells it.
 fn text(p: Painter, x: f32, align: i32) {
-    let Ok(text) = CString::new(crate::ui::fmt::local_time_of_day(nj_base::wallclock::unix_s())) else { return };
+    let Ok(text) = CString::new(crate::ui::fmt::local_clock_digits(nj_base::wallclock::unix_s())) else { return };
     let y = nj_gfx::text::text_vcenter_y(size::BODY, 1, CHIP_FRAME.cy());
     p.text(text.as_ptr(), x, y, size::BODY, theme::TEXT_PRIMARY, align, 1);
 }

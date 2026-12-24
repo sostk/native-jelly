@@ -629,7 +629,7 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
     for &field in fields_of(inputs) {
         let value = field_readout(field, inputs.quality, inputs.direct_play, inputs.prefs);
         let mut row = Row::new(field.title()).value(&value).chevron(true).dim(inputs.busy);
-        // A language's name is the server's text, not the app's.
+        // A language's name is ICU's or the server's text, not the app's.
         if matches!(resolve_value(field, inputs.quality, inputs.direct_play, inputs.prefs), Value::Language(code) if !code.is_empty()) {
             row = row.server_value();
         }

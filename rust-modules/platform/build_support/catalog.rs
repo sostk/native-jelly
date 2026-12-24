@@ -145,7 +145,7 @@ fn expression(s: &str, args: &BTreeMap<String, String>) -> Result<String, String
                 values.push(if args.get(&k).map(String::as_str) == Some("i64") {
                     format!("cx.number({k})")
                 } else {
-                    k
+                    k // `str`, and `ordinal`, whose digits stand ungrouped
                 });
             }
         }
@@ -235,7 +235,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 8]) -> Result<String, String
                     .map(|(k, v)| {
                         Ok((
                             k.clone(),
-                            v.as_str().ok_or("argument type must be str or i64")?.into(),
+                            v.as_str().ok_or("argument type must be str, i64 or ordinal")?.into(),
                         ))
                     })
                     .collect::<Result<_, String>>()
@@ -245,7 +245,7 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 8]) -> Result<String, String
         for (k, v) in &args {
             if !ident(k)
                 || ["cx", "self", "type", "match", "ref"].contains(&k.as_str())
-                || !["str", "i64"].contains(&v.as_str())
+                || !["str", "i64", "ordinal"].contains(&v.as_str())
             {
                 return Err(format!("invalid argument {k}: {v}"));
             }
@@ -477,6 +477,12 @@ mod tests {
         for s in ["{", "}", "{x:?}", "{0}"] {
             assert!(parts(s).is_err());
         }
+    }
+    #[test]
+    fn a_quantity_is_grouped_and_an_ordinal_is_not() {
+        let args = |kind: &str| BTreeMap::from([("n".to_string(), kind.to_string())]);
+        assert_eq!(expression("S{n}", &args("i64")).unwrap(), r#"format!("S{}", cx.number(n))"#);
+        assert_eq!(expression("S{n}", &args("ordinal")).unwrap(), r#"format!("S{}", n)"#);
     }
     #[test]
     fn plural_categories_are_complete() {

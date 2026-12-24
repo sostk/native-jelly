@@ -143,8 +143,9 @@ fn day_with(value: &str, offset_s: impl Fn(i64) -> i64) -> String {
     }
 }
 
-/// ISO 639-2 (bibliographic or terminology) → (ISO 639-1, English name).
-pub(super) fn language(code: &str) -> Option<(&'static str, &'static str)> {
+/// A language by its ISO 639 code (639-1, 639-2 bibliographic or terminology) or its English name →
+/// (ISO 639-1, English name).
+pub(crate) fn language(code: &str) -> Option<(&'static str, &'static str)> {
     const T: &[(&str, &str, &str, &str)] = &[
         ("eng", "eng", "en", "English"), ("fre", "fra", "fr", "French"), ("ger", "deu", "de", "German"),
         ("spa", "spa", "es", "Spanish"), ("ita", "ita", "it", "Italian"), ("por", "por", "pt", "Portuguese"),
@@ -166,10 +167,11 @@ pub(super) fn language(code: &str) -> Option<(&'static str, &'static str)> {
         ("kir", "kir", "ky", "Kyrgyz"), ("sin", "sin", "si", "Sinhala"), ("urd", "urd", "ur", "Urdu"),
         ("afr", "afr", "af", "Afrikaans"), ("alb", "sqi", "sq", "Albanian"), ("arm", "hye", "hy", "Armenian"),
         ("geo", "kat", "ka", "Georgian"), ("mac", "mkd", "mk", "Macedonian"), ("bos", "bos", "bs", "Bosnian"),
-        ("wel", "cym", "cy", "Welsh"), ("gle", "gle", "ga", "Irish"), ("lat", "lat", "la", "Latin"),
+        ("bel", "bel", "be", "Belarusian"), ("wel", "cym", "cy", "Welsh"), ("gle", "gle", "ga", "Irish"), ("lat", "lat", "la", "Latin"),
     ];
     let c = code.trim().to_ascii_lowercase();
-    T.iter().find(|(b, t, one, _)| *b == c || *t == c || *one == c).map(|(_, _, one, name)| (*one, *name))
+    T.iter().find(|(b, t, one, name)| *b == c || *t == c || *one == c || name.eq_ignore_ascii_case(&c))
+        .map(|(_, _, one, name)| (*one, *name))
 }
 
 /// Jellyfin codec spellings → the PMS ones the routing and track UI were written against.
@@ -233,7 +235,8 @@ fn dovi_layering(s: &MediaStream, range: &str) -> (i64, i64, bool) {
 pub fn stream(s: &MediaStream, item_guid: &str, source_id: &str) -> Stream {
     let st = stream_type(&s.kind);
     let lang = s.language.as_deref().unwrap_or("");
-    let (one, name) = language(lang).unwrap_or(("", ""));
+    let known = language(lang);
+    let (tag, english) = known.unwrap_or((lang, lang));
     let range = s.video_range_type.as_deref().unwrap_or("");
     let dovi = range.starts_with("DOVI");
     let (dovi_profile, dovi_bl_compat_id, dovi_el_present) = dovi_layering(s, range);
@@ -254,9 +257,9 @@ pub fn stream(s: &MediaStream, item_guid: &str, source_id: &str) -> Stream {
         index: s.index,
         key,
         codec: codec(s.codec.as_deref().unwrap_or("")),
-        language: if name.is_empty() { lang.to_string() } else { name.to_string() },
+        language: nj_platform::i18n::current().language_name(tag, english),
         language_code: if lang.is_empty() { String::new() } else { lang.to_ascii_lowercase() },
-        language_tag: one.to_string(),
+        language_tag: known.map_or("", |(tag, _)| tag).to_string(),
         frame_rate: s.real_frame_rate.or(s.average_frame_rate).unwrap_or(0.0),
         color_trc: s.color_transfer.clone().unwrap_or_default(),
         dovi_present: dovi as i64,
@@ -745,6 +748,27 @@ mod tests {
         assert_eq!(s[3].forced, 1);
         assert!(s[3].key.is_empty(), "embedded subtitles carry no key");
         assert!(s[4].key.ends_with("/Subtitles/4/0/Stream.srt"), "{}", s[4].key);
+    }
+
+    /// A track names its language in the interface language, whichever of its codes the file carries;
+    /// under an English interface, and for a code nothing names, the text is what it was.
+    #[test]
+    fn a_track_names_its_language_in_the_interface_language() {
+        use nj_platform::i18n::{current, language_on_this_thread_for_test, Preference, SHIPPED};
+        let named = |code: &str| stream(&MediaStream { language: Some(code.into()), ..Default::default() }, "", "").language;
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            for (codes, tag, english) in [
+                (["fre", "fra", "fr"], "fr", "French"),
+                (["jpn", "ja", "JPN"], "ja", "Japanese"),
+                (["bel", "be", "Bel"], "be", "Belarusian"),
+            ] {
+                let name = current().language_name(tag, english);
+                assert_eq!(name == english, language == Preference::En, "{language:?} {name}");
+                assert_eq!(codes.map(named), [&name; 3].map(String::as_str), "{language:?}");
+            }
+            assert_eq!((named("").as_str(), named("qzz").as_str()), ("", "qzz"), "{language:?}");
+        }
     }
 
     #[test]

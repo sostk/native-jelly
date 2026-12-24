@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Regression tests for the source inventory's lexical and scope boundaries."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location('localization_inventory', Path(__file__).with_name('check-localization.py'))
@@ -147,6 +149,21 @@ class InventoryTests(unittest.TestCase):
             widgets::poster_label(p, rect, radius, &msg::browse_collection_season_mark(n), measure);
         }'''
         self.assertEqual(self.texts(source), {'Collections', 'SEASON {}'})
+
+    def test_a_text_one_language_left_in_english_is_rejected(self):
+        catalogs = {
+            'en': {'exit': {'value': 'Exit the app'}, 'dv': {'value': 'Dolby Vision'}, 'hk': {'value': 'Hong Kong'},
+                   'audio': {'value': 'Audio'}, 'rate': {'value': '{rate} fps {codec}'}},
+            'es': {'exit': 'Exit the app', 'dv': 'Dolby Vision', 'hk': 'Hong Kong', 'audio': 'Audio', 'rate': '{rate} fps {codec}'},
+            'cs': {'exit': 'Ukončit aplikaci', 'dv': 'Dolby Vision', 'hk': 'Hongkong', 'audio': 'Zvuk', 'rate': '{rate} sn./s {codec}'},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            for language, catalog in catalogs.items():
+                folder = Path(root, 'locales', language)
+                folder.mkdir(parents=True)
+                (folder / 'core.json').write_text(json.dumps(catalog), encoding='utf-8')
+            found = checker.untranslated(Path(root))
+        self.assertEqual(found, ["locales: exit is still English in es: 'Exit the app'"])
 
 if __name__ == '__main__':
     unittest.main()

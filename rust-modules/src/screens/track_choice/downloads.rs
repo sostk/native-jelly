@@ -113,10 +113,30 @@ impl Downloads {
         self.languages.iter().position(|l| same_language(&l.code, code))
     }
 
+    /// The interface language as the server lists it: its variant (`zh-hant`) where there is one, or the
+    /// language (`chi`).
+    fn interface_language(&self) -> Option<usize> {
+        let ui = nj_platform::i18n::current().language();
+        self.language_index(ui.tag()).or_else(|| self.language_index(ui.language_subtag()))
+    }
+
+    /// Take the server's `languages` and choose the one to search in: the viewer's subtitle language,
+    /// or else the interface's.
+    fn set_languages(&mut self, languages: Vec<Culture>, preferred: Option<String>) {
+        self.languages = languages;
+        if self.language_index("eng").is_none() {
+            let name = nj_platform::i18n::current().language_name("en", "English");
+            self.languages.push(Culture { code: "eng".into(), name });
+        }
+        sort_languages(&mut self.languages);
+        self.preferred = preferred.and_then(|code| self.language_index(&code));
+        self.selected = self.preferred.or_else(|| self.interface_language()).or_else(|| self.language_index("eng")).unwrap_or(0);
+    }
+
     fn quick_languages(&self) -> Vec<usize> {
         let mut quick = Vec::new();
         let common = ["eng", "spa", "fra", "deu", "ita", "por"];
-        for i in self.preferred.into_iter().chain(common.into_iter().filter_map(|c| self.language_index(c)))
+        for i in self.preferred.into_iter().chain(self.interface_language()).chain(common.into_iter().filter_map(|c| self.language_index(c)))
             .chain([self.selected]) {
             if i < self.languages.len() && !quick.contains(&i) { quick.push(i); }
         }
@@ -230,13 +250,7 @@ impl Downloads {
                 preferred,
             }) => {
                 self.subject = Some(subject);
-                self.languages = languages;
-                if self.language_index("eng").is_none() {
-                    self.languages.push(Culture { code: "eng".into(), name: "English".into() });
-                }
-                sort_languages(&mut self.languages);
-                self.preferred = preferred.and_then(|code| self.language_index(&code));
-                self.selected = self.preferred.or_else(|| self.language_index("eng")).unwrap_or(0);
+                self.set_languages(languages, preferred);
                 self.search(fx);
             }
             Ok(Outcome::Results(results)) => {
@@ -421,6 +435,24 @@ mod tests {
         let mut han = vec![culture("中文"), culture("粤语"), culture("阿拉伯语")];
         sort_languages(&mut han);
         assert_eq!(names(&han), ["阿拉伯语", "粤语", "中文"]);
+    }
+
+    /// With no subtitle language chosen on the server, a search starts in the interface language,
+    /// and the short list offers it first.
+    #[test]
+    fn a_search_starts_in_the_interface_language() {
+        use nj_platform::i18n::Preference;
+        for (language, code) in [(Preference::En, "eng"), (Preference::Be, "bel"), (Preference::ZhHant, "chi"), (Preference::PtBr, "por"), (Preference::Cs, "cze")] {
+            let _guard = language_on_this_thread_for_test(language);
+            let culture = |code: &str| Culture { code: code.into(), name: code.into() };
+            let listed = |preferred: Option<&str>| {
+                let mut page = Downloads::default();
+                page.set_languages(["eng", "spa", "bel", "chi", "por", "cze"].map(culture).into(), preferred.map(String::from));
+                (page.languages[page.selected].code.clone(), page.languages[page.quick_languages()[0]].code.clone())
+            };
+            assert_eq!(listed(None), (code.to_string(), code.to_string()), "{language:?}");
+            assert_eq!(listed(Some("spa")), ("spa".to_string(), "spa".to_string()), "{language:?}");
+        }
     }
 
     #[test]

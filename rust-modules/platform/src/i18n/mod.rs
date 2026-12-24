@@ -1,6 +1,7 @@
 //! Immutable per-launch localization. Catalog source is JSON; generated accessors are typed.
 use icu_decimal::{input::Decimal, DecimalFormatter};
 use std::cmp::Ordering;
+use icu_locale::extensions::unicode::{key, value};
 use icu_locale::Locale;
 use icu_plurals::{PluralCategory, PluralRules};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -8,6 +9,7 @@ use std::sync::OnceLock;
 
 mod collate;
 pub mod initials;
+mod language_names;
 
 pub const CONTRIBUTE_URL: &str =
     "https://github.com/sostk/native-jelly/blob/main/docs/localization.md";
@@ -121,16 +123,16 @@ impl Language {
     }
     /// The bare ISO 639 language subtag — what a TV or process locale such as `zh-CN` shares
     /// with [`Self::tag`] when it may also supply the regional formatting.
-    fn language_subtag(self) -> &'static str {
+    pub fn language_subtag(self) -> &'static str {
         match self {
             Self::ZhHans | Self::ZhHant => "zh",
             Self::PtBr => "pt",
             other => other.tag(),
         }
     }
-    /// The ICU locale ID whose default collation orders this language's names; ICU's own CLDR
-    /// data decides the order.
-    fn icu_collation_locale(self) -> &'static str {
+    /// The ICU locale ID whose CLDR data orders this language's names ([`collate`]) and names other
+    /// languages in it ([`language_names`]).
+    fn icu_locale(self) -> &'static str {
         match self {
             Self::ZhHans => "zh_Hans",
             Self::ZhHant => "zh_Hant",
@@ -192,6 +194,7 @@ pub struct LocaleContext {
     ui_region: Option<String>,
     format_locale: String,
     clock: Clock,
+    twelve_hour: bool,
     plural: PluralRules,
     decimal: DecimalFormatter,
     date: icu_datetime::FixedCalendarDateTimeFormatter<
@@ -228,20 +231,46 @@ impl LocaleContext {
             tag.parse::<Locale>().ok().and_then(|l| l.id.region.map(|r| r.as_str().to_string()))
         };
         let ui_region = region_of(&selected).or_else(|| ui.and_then(normalize).and_then(|t| region_of(&t)));
+        // "System" leaves the choice to the television, its formats included. A language chosen here
+        // writes the dates and numbers itself, and takes the television's format region only while that
+        // names the language. Without one, the region of the tag the language came from decides, or
+        // the language's default.
+        let region_of_ui_language = |tag: &String| {
+            tag.parse::<Locale>().is_ok_and(|l| l.id.language.as_str() == language.language_subtag() && l.id.region.is_some())
+        };
         let format_locale = fmt
             .and_then(normalize)
-            .or_else(|| {
-                let selected = selected.parse::<Locale>().ok()?;
-                (selected.id.language.as_str() == language.language_subtag() && selected.id.region.is_some())
-                    .then(|| selected.to_string())
-            })
+            .filter(|tag| preference == Preference::System || region_of_ui_language(tag))
+            .or_else(|| Some(selected).filter(region_of_ui_language))
             .unwrap_or_else(|| language.regional().into());
-        let locale = format_locale.parse::<Locale>().expect("validated locale");
+        let mut locale = format_locale.parse::<Locale>().expect("validated locale");
+        // The app's faces have no other digits. The order and the separators stay the locale's.
+        locale.extensions.unicode.keywords.set(key!("nu"), value!("latn"));
         let decimal = DecimalFormatter::try_new(locale.clone().into(), Default::default())
             .unwrap_or_else(|_| {
                 DecimalFormatter::try_new(Default::default(), Default::default())
                     .expect("compiled English number data")
             });
+        let clock = match clock {
+            Some("12") => Clock::H12,
+            Some("24") => Clock::H24,
+            _ => Clock::Locale,
+        };
+        let twelve_hour = match clock {
+            Clock::H12 => true,
+            Clock::H24 => false,
+            // The format locale's own pattern tells: does it write ten at night as on the 24-hour clock?
+            Clock::Locale => {
+                let ten_at_night = |hour_cycle| {
+                    let mut prefs = icu_datetime::DateTimeFormatterPreferences::from(&locale);
+                    prefs.hour_cycle = hour_cycle;
+                    let time = icu_datetime::input::Time::try_new(22, 0, 0, 0).expect("a time of day");
+                    icu_datetime::NoCalendarFormatter::try_new(prefs, icu_datetime::fieldsets::T::hm())
+                        .ok().map(|formatter| formatter.format(&time).to_string())
+                };
+                ten_at_night(None) != ten_at_night(Some(icu_datetime::preferences::HourCycle::H23))
+            }
+        };
         let date = icu_datetime::FixedCalendarDateTimeFormatter::try_new(
             locale.into(),
             icu_datetime::fieldsets::YMD::short()
@@ -258,17 +287,14 @@ impl LocaleContext {
         let plural =
             PluralRules::try_new_cardinal(language.tag().parse::<Locale>().unwrap().into())
                 .expect("compiled catalog plural data");
-        let collator = collate::Collation::new(language.icu_collation_locale());
+        let collator = collate::Collation::new(language.icu_locale());
         Self {
             preference,
             language,
             ui_region,
             format_locale,
-            clock: match clock {
-                Some("12") => Clock::H12,
-                Some("24") => Clock::H24,
-                _ => Clock::Locale,
-            },
+            clock,
+            twelve_hour,
             plural,
             decimal,
             date,
@@ -290,17 +316,22 @@ impl LocaleContext {
     pub fn clock(&self) -> Clock {
         self.clock
     }
+    /// Whether a time of day counts to 12: the television's clock setting, or by locale the habit of
+    /// the format locale.
+    pub fn twelve_hour(&self) -> bool {
+        self.twelve_hour
+    }
     pub fn plural(&self, n: i64) -> PluralCategory {
         self.plural.category_for(n.unsigned_abs())
     }
     pub fn number(&self, n: i64) -> String {
-        self.decimal.format(&Decimal::from(n)).to_string()
+        drawable(self.decimal.format(&Decimal::from(n)).to_string())
     }
     pub fn decimal(&self, n: i64, scale: i16) -> String {
         let mut d = Decimal::from(n);
         d.multiply_pow10(-scale);
         d.pad_end(-scale);
-        self.decimal.format(&d).to_string()
+        drawable(self.decimal.format(&d).to_string())
     }
     /// Compare two names in this UI language's collation order (see [`collate`]).
     pub fn collate(&self, a: &str, b: &str) -> Ordering {
@@ -310,10 +341,21 @@ impl LocaleContext {
     pub fn collates_by_locale(&self) -> bool {
         self.collator.is_system()
     }
+    /// The name of the language `tag` in the UI language (see [`language_names`]); `english`, the name
+    /// it is known by in English, under an English interface and where the system's ICU has none.
+    pub fn language_name(&self, tag: &str, english: &str) -> String {
+        let named = (self.language.tag() != "en").then(|| language_names::name(tag, self.language.icu_locale()));
+        named.flatten().unwrap_or_else(|| english.into())
+    }
     pub fn date(&self, year: i32, month: u8, day: u8) -> Option<String> {
         let d = icu_calendar::Date::try_new_gregorian(year, month, day).ok()?;
-        Some(self.date.format(&d).to_string())
+        Some(drawable(self.date.format(&d).to_string()))
     }
+}
+/// A date or number without the direction marks that Arabic, Hebrew, Persian and Urdu formats carry:
+/// the renderer sets one direction only, and the faces draw such a mark as a box.
+fn drawable(text: String) -> String {
+    text.replace(['\u{200e}', '\u{200f}', '\u{61c}'], "")
 }
 /// Sort a complete list of names the way the UI language orders them. For lists the client holds
 /// whole and shows by name, whose order carries no meaning of its own — never a page of a server
@@ -427,6 +469,14 @@ pub fn language_on_this_thread_for_test(preference: Preference) -> ThreadLocaleG
         Preference::En | Preference::System => &EN,
     };
     let cx = slot.get_or_init(|| LocaleContext::resolve(preference, None, None, None, None));
+    ThreadLocaleGuard(THREAD_LOCALE.with(|slot| slot.replace(Some(cx))))
+}
+
+/// [`language_on_this_thread_for_test`] on a television whose clock setting is `clock`: `12`, `24`
+/// or `locale`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clock_on_this_thread_for_test(preference: Preference, clock: &str) -> ThreadLocaleGuard {
+    let cx = Box::leak(Box::new(LocaleContext::resolve(preference, None, None, Some(clock), None)));
     ThreadLocaleGuard(THREAD_LOCALE.with(|slot| slot.replace(Some(cx))))
 }
 

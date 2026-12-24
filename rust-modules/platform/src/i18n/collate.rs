@@ -21,7 +21,7 @@ const UCOL_NUMERIC_COLLATION: c_int = 7;
 const UCOL_ON: c_int = 17;
 const UCOL_PRIMARY: c_int = 0;
 
-struct Icu {
+pub(super) struct Icu {
     version: u32,
     open: unsafe extern "C" fn(*const c_char, *mut UErrorCode) -> *mut UCollator,
     close: unsafe extern "C" fn(*mut UCollator),
@@ -29,12 +29,16 @@ struct Icu {
     set_attribute: unsafe extern "C" fn(*mut UCollator, c_int, c_int, *mut UErrorCode),
     strcoll_utf8:
         unsafe extern "C" fn(*mut UCollator, *const c_char, i32, *const c_char, i32, *mut UErrorCode) -> c_int,
+    /// `uloc_getDisplayName` ([`super::language_names`]). It is `libicuuc`'s: `libicui18n` needs that
+    /// library, so its handle finds the symbol there.
+    pub(super) display_name:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut u16, i32, *mut UErrorCode) -> i32>,
 }
 
 /// The newest ICU this process can open, once. Versions are tried from the top down so a firmware
 /// newer than the inventories still resolves; macOS (the desktop simulator) carries ICU as
 /// `libicucore` with unsuffixed symbols.
-fn icu() -> Option<&'static Icu> {
+pub(super) fn icu() -> Option<&'static Icu> {
     static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     ICU.get_or_init(|| {
         let mut candidates: Vec<(String, String, u32)> = (50..=99)
@@ -48,7 +52,7 @@ fn icu() -> Option<&'static Icu> {
             let (handle, _) = Handle::open(&[soname.as_str()])?;
             // A null address is refused here: transmuting it into a fn pointer would be UB.
             let sym = |name: &str| handle.sym(&format!("{name}{suffix}")).filter(|p| !p.is_null());
-            // SAFETY: the five signatures are ICU's C API (`ucol.h`), unchanged since ICU 50.
+            // SAFETY: the signatures are ICU's C API (`ucol.h`, `uloc.h`), unchanged since ICU 50.
             unsafe {
                 Some(Icu {
                     version: *version,
@@ -57,6 +61,7 @@ fn icu() -> Option<&'static Icu> {
                     set_strength: std::mem::transmute(sym("ucol_setStrength")?),
                     set_attribute: std::mem::transmute(sym("ucol_setAttribute")?),
                     strcoll_utf8: std::mem::transmute(sym("ucol_strcollUTF8")?),
+                    display_name: sym("uloc_getDisplayName").map(|p| std::mem::transmute(p)),
                 })
             }
         });

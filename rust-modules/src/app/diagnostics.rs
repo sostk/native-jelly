@@ -699,10 +699,12 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     // say nothing was provably added to this stream, so the row must not claim it.
     let applied = crate::route::applied_audio_enhancements(ps);
     if applied.boost_dialog {
-        audio.push_str(" · dialog boost");
+        audio.push_str(" · ");
+        audio.push_str(nj_platform::i18n::msg::widgets_tracks_boost_dialog());
     }
     if applied.normalize_loudness {
-        audio.push_str(" · loudness");
+        audio.push_str(" · ");
+        audio.push_str(nj_platform::i18n::msg::widgets_tracks_normalize_loudness());
     }
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_audio(), audio).fault(d.load_a == 0 && d.load_v != 0));
 
@@ -1667,11 +1669,9 @@ pub(crate) fn draw(&self) {
 
     let top = frame.y + layout.fields_y;
     if self.idle {
-        if let Ok(cs) = CString::new("DEVICE / SERVER") {
-            Label::new(cs.as_ptr(), theme::size::DIAGNOSTIC, theme::TEXT_SECONDARY)
-                .bold()
-                .draw(p, Rect::new(inner, frame.y + layout.sections_y, FIELD_COL_W, 24.0));
-        }
+        Label::new(nj_platform::i18n::msg::browse_diagnostics_section_device_c().as_ptr(), theme::size::DIAGNOSTIC, theme::TEXT_SECONDARY)
+            .bold()
+            .draw(p, Rect::new(inner, frame.y + layout.sections_y, FIELD_COL_W, 24.0));
         FieldList::new(
             &self.rows,
             Rect::new(inner, top, FIELD_COL_W, frame.h - layout.fields_y - PAD),
@@ -1681,12 +1681,13 @@ pub(crate) fn draw(&self) {
     }
 
     let right_x = inner + FIELD_COL_W + COL_GAP;
-    for (title, x) in [("STREAM / OUTPUT", inner), ("DELIVERY / CONTROL", right_x)] {
-        if let Ok(cs) = CString::new(title) {
-            Label::new(cs.as_ptr(), theme::size::DIAGNOSTIC, theme::TEXT_SECONDARY)
-                .bold()
-                .draw(p, Rect::new(x, frame.y + layout.sections_y, FIELD_COL_W, 24.0));
-        }
+    for (title, x) in [
+        (nj_platform::i18n::msg::browse_diagnostics_section_stream_c(), inner),
+        (nj_platform::i18n::msg::browse_diagnostics_section_delivery_c(), right_x),
+    ] {
+        Label::new(title.as_ptr(), theme::size::DIAGNOSTIC, theme::TEXT_SECONDARY)
+            .bold()
+            .draw(p, Rect::new(x, frame.y + layout.sections_y, FIELD_COL_W, 24.0));
     }
 
     let cols = &self.columns;
@@ -1909,7 +1910,24 @@ mod tests {
         }
     }
 
-    /// Issue #266 PR 4: the Audio row's " · dialog boost"/" · loudness" suffix names what the
+    /// The three headings are the catalog's, and fit their column in every language.
+    #[test]
+    fn the_section_headings_follow_the_interface_language() {
+        use nj_platform::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
+        let headings = || [msg::browse_diagnostics_section_device(), msg::browse_diagnostics_section_stream(),
+            msg::browse_diagnostics_section_delivery()];
+        let english = headings();
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            for (text, english) in headings().into_iter().zip(english) {
+                assert!(language == Preference::En || text != english, "{}: {text}", language.tag());
+                let w = nj_base::fontcov::advances::ShippedMeasure.width_str(text, theme::size::DIAGNOSTIC, true);
+                assert!(w <= FIELD_COL_W * crate::ui::fit::HEADROOM, "{}: {text} is {w}", language.tag());
+            }
+        }
+    }
+
+    /// Issue #266 PR 4: the Audio row's " · Boost dialog"/" · Normalize loudness" suffix names what the
     /// server DEMONSTRABLY did with the ask (`EnhancementOutcome::Applied`), never merely what the
     /// viewer requested — `Unverified`/`Refused`/`Off` all say nothing was provably added, so the
     /// suffix must be silent for every one of them.
@@ -1930,7 +1948,7 @@ mod tests {
                 .expect("an Audio row is always drawn");
             let val = audio_row.val.unwrap_or_default();
             assert_eq!(
-                val.contains("dialog boost") || val.contains("loudness"),
+                val.contains("Boost dialog") || val.contains("Normalize loudness"),
                 expect_suffix,
                 "applied={applied:?} refused={refused} -> {val:?}",
             );

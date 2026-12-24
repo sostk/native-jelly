@@ -430,7 +430,7 @@ fn join_names(who: &[String]) -> Option<String> {
     match who {
         [] => None,
         [a] => Some(a.clone()),
-        [rest @ .., last] => Some(nj_platform::i18n::msg::settings_onboard_names(last, &rest.join(", "))),
+        [rest @ .., last] => Some(nj_platform::i18n::msg::settings_onboard_names(last, &crate::ui::fmt::list(rest))),
     }
 }
 

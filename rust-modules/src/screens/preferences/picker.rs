@@ -90,7 +90,7 @@ impl RowSource for CultureRows {
             None => (self.extra.as_deref().unwrap_or_default(), self.extra.as_deref().unwrap_or_default()),
         };
         let row = Row::new(label).checked(self.value(i) == self.current).dim(self.busy);
-        // a language's name is the server's text, not the app's
+        // a language's name is ICU's or the server's text, not the app's
         if code.is_empty() { row } else { row.server_label() }
     }
 }
@@ -129,7 +129,7 @@ fn option_form(options: Vec<(String, Value)>, current: &Value, busy: bool, retry
     let mut choices = FormSection::new("");
     for (i, (label, value)) in options.into_iter().enumerate() {
         let mut row = Row::new(&label).checked(value == *current).dim(busy);
-        // A language's name is the server's text, not the app's.
+        // A language's name is ICU's or the server's text, not the app's.
         if matches!(&value, Value::Language(v) | Value::SubtitleFont(v) if !v.is_empty()) { row = row.server_label(); }
         choices = choices.item_keyed(OptionId::Choice(value.clone()), RowKey(i as u32), RowKind::Choice, PickAction::Pick(value), row);
     }

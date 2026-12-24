@@ -149,7 +149,7 @@
     "value": "Chapter {number}",
     "description": "Fallback chapter name when the server supplies no title.",
     "args": {
-      "number": "i64"
+      "number": "ordinal"
     }
   },
   "widgets.skip.intro": {
@@ -234,15 +234,15 @@
     "value": "S{season} • E{episode}",
     "description": "Secondary caption beneath a focused media card.",
     "args": {
-      "episode": "i64",
-      "season": "i64"
+      "episode": "ordinal",
+      "season": "ordinal"
     }
   },
   "widgets.card.episode": {
     "value": "E{episode}",
     "description": "Secondary caption beneath a focused media card.",
     "args": {
-      "episode": "i64"
+      "episode": "ordinal"
     }
   },
   "widgets.failure.jail": {
@@ -909,7 +909,7 @@
     "value": "Track {number}",
     "description": "Subtitles panel of the player's track selector. Tells apart subtitle tracks that are otherwise identical; the number is the track's position among them.",
     "args": {
-      "number": "i64"
+      "number": "ordinal"
     }
   },
   "widgets.tracks.kind_full": {

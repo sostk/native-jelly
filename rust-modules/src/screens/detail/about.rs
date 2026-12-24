@@ -126,7 +126,7 @@ impl Rows {
         ));
         if !d.countries.is_empty() {
             self.info
-                .push((nj_platform::i18n::msg::browse_detail_origins(), d.countries.join(", ")));
+                .push((nj_platform::i18n::msg::browse_detail_origins(), crate::ui::fmt::list(&d.countries)));
         }
         self.orig_audio = d.audio.first().map(|a| {
             if a.lang.is_empty() {
@@ -135,7 +135,7 @@ impl Rows {
                 a.lang.clone()
             }
         });
-        self.audio_list = d
+        let audio: Vec<String> = d
             .audio
             .iter()
             .take(8)
@@ -145,10 +145,10 @@ impl Rows {
                 } else {
                     &a.lang
                 };
-                format!("{} ({})", lang, a.codec.to_uppercase())
+                nj_platform::i18n::msg::browse_detail_audio_track(&a.codec.to_uppercase(), lang)
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        self.audio_list = crate::ui::fmt::list(&audio);
         self.access.clear();
         if !d.subs.is_empty() {
             self.access.push((
@@ -252,7 +252,7 @@ impl Rows {
                     theme::size::CAPTION,
                     theme::TEXT_TERTIARY,
                     0,
-                    &nj_gfx::text::elide_by(&d.genres.join(", "), card.w - 2.0 * CARD_PAD, false, |t| {
+                    &nj_gfx::text::elide_by(&crate::ui::fmt::list(&d.genres), card.w - 2.0 * CARD_PAD, false, |t| {
                         measure.width_str(t, theme::size::CAPTION, false)
                     }),
                 );
@@ -493,6 +493,26 @@ mod tests {
             .collect();
         assert_eq!(without_tracks, vec![CARD_ELEM]);
         assert_eq!(with_tracks, vec![CARD_ELEM, LANGUAGES_ELEM]);
+    }
+
+    /// A list reads with the interface language's own separator.
+    #[test]
+    fn origins_and_audio_languages_are_listed_as_the_interface_language_writes_a_list() {
+        use nj_platform::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            let audio = |lang: &str, codec: &str| crate::metadata::Stream { lang: lang.into(), codec: codec.into(), ..Default::default() };
+            let mut rows = Rows::new();
+            rows.update(&Detail {
+                countries: vec!["A".into(), "B".into(), "C".into()],
+                audio: vec![audio("X", "aac"), audio("Y", "ac3")],
+                ..Default::default()
+            });
+            let origins = &rows.info.iter().find(|(label, _)| *label == msg::browse_detail_origins()).unwrap().1;
+            let chinese = matches!(language, Preference::ZhHans | Preference::ZhHant);
+            assert_eq!(origins, if chinese { "A、B、C" } else { "A, B, C" }, "{}", language.tag());
+            assert_eq!(rows.audio_list, if chinese { "X（AAC）、Y（AC3）" } else { "X (AAC), Y (AC3)" }, "{}", language.tag());
+        }
     }
 
     #[test]

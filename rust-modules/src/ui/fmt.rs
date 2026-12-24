@@ -4,6 +4,11 @@
 
 pub(crate) fn converts_on_server() -> &'static str { nj_platform::i18n::msg::core_converts_on_server() }
 
+/// Names in a row, as the interface language writes a list — "A, B, C", and 「A、B、C」 in Chinese.
+pub(crate) fn list<S: std::borrow::Borrow<str>>(items: &[S]) -> String {
+    items.join(nj_platform::i18n::msg::core_list_separator())
+}
+
 /// Compact duration for meta lines — "2h 15m" / "45m" (Info card tags, player HUD context).
 pub(crate) fn dur_short(ms: i64) -> String {
     let mins = (ms / 60_000).max(0);
@@ -67,17 +72,46 @@ pub(crate) fn time_left(remaining_ms: i64) -> String {
 
 pub(crate) use nj_base::wallclock::local_offset_s;
 
-/// The local time of day at `unix_s` (UTC seconds) under `offset_s` ([`local_offset_s`]) — "18:30",
-/// on the 24-hour clock.
+/// The local time of day at `unix_s` (UTC seconds) under `offset_s` ([`local_offset_s`]) — "18:30" or
+/// "6:30 PM", as the television's clock is set.
 pub(crate) fn time_of_day(unix_s: i64, offset_s: i64) -> String {
-    let s = (unix_s + offset_s).rem_euclid(86_400);
-    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+    use nj_platform::i18n::{current, msg};
+    let digits = clock_digits(unix_s, offset_s);
+    if !current().twelve_hour() {
+        digits
+    } else if (unix_s + offset_s).rem_euclid(86_400) < 12 * 3600 {
+        msg::core_time_am(&digits)
+    } else {
+        msg::core_time_pm(&digits)
+    }
 }
 
-/// [`time_of_day`] at `unix_s` in the TV's own zone. A pinned clock (`nj_base::wallclock`) reads as
-/// UTC, so a capture is the same picture on every machine.
+/// [`time_of_day`] without the day period: "18:30" or "6:30".
+fn clock_digits(unix_s: i64, offset_s: i64) -> String {
+    let s = (unix_s + offset_s).rem_euclid(86_400);
+    let (h, m) = (s / 3600, s % 3600 / 60);
+    if nj_platform::i18n::current().twelve_hour() {
+        format!("{}:{m:02}", (h + 11) % 12 + 1)
+    } else {
+        format!("{h:02}:{m:02}")
+    }
+}
+
+/// The TV's own zone at `unix_s`. A pinned clock (`nj_base::wallclock`) reads as UTC, so a capture is
+/// the same picture on every machine.
+fn zone_s(unix_s: i64) -> i64 {
+    if nj_base::wallclock::is_pinned() { 0 } else { local_offset_s(unix_s) }
+}
+
+/// [`time_of_day`] at `unix_s` in the TV's own zone.
 pub(crate) fn local_time_of_day(unix_s: i64) -> String {
-    time_of_day(unix_s, if nj_base::wallclock::is_pinned() { 0 } else { local_offset_s(unix_s) })
+    time_of_day(unix_s, zone_s(unix_s))
+}
+
+/// What a clock on the wall reads: the time now needs no day period, and the top bar has no room for
+/// one beside the widest tab strip.
+pub(crate) fn local_clock_digits(unix_s: i64) -> String {
+    clock_digits(unix_s, zone_s(unix_s))
 }
 
 /// Playback clock — "1:23:45" past the hour, else "3:45" (scrubber clocks, chapter stamps).
@@ -184,10 +218,64 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::resolution;
+    use nj_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+
+    /// A season numbered by its year and an episode past the thousandth carry names, not
+    /// quantities: no thousands separator, in any language.
+    #[test]
+    fn season_and_episode_numbers_are_not_grouped() {
+        use nj_platform::i18n::msg;
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            for text in [super::episode_ordinal(2024, 2024), super::episode_address(2024, 2024),
+                msg::browse_detail_season_number(2024), msg::browse_detail_episode_number(2024),
+                msg::browse_collection_season_mark(2024), msg::widgets_card_season_episode(2024, 2024),
+                msg::widgets_card_episode(2024), msg::widgets_chapters_number(2024),
+                msg::widgets_tracks_track_ordinal(2024)] {
+                assert!(text.contains("2024") && !text.replace("2024", "").contains(|c: char| c.is_ascii_digit()),
+                    "{}: {text}", language.tag());
+            }
+        }
+    }
+
+    /// The television's 12- or 24-hour setting decides, and "by locale" leaves it to the locale; the
+    /// day period is the interface language's.
+    #[test]
+    fn a_time_of_day_follows_the_clock_setting() {
+        use nj_platform::i18n::{clock_on_this_thread_for_test, Preference::*};
+        let half_past_six = |language, clock| {
+            let _guard = clock_on_this_thread_for_test(language, clock);
+            super::time_of_day(18 * 3600 + 30 * 60, 0).replace(['\u{202f}', '\u{a0}'], " ")
+        };
+        for (language, twelve, by_locale) in [
+            (En, "6:30 PM", "6:30 PM"),
+            (Es, "6:30 p. m.", "18:30"),
+            (Be, "6:30 PM", "18:30"),
+            (Ru, "6:30 PM", "18:30"),
+            (ZhHans, "下午6:30", "18:30"),
+            (ZhHant, "下午6:30", "下午6:30"),
+            (PtBr, "6:30 PM", "18:30"),
+            (Cs, "6:30 odp.", "18:30"),
+        ] {
+            assert_eq!(half_past_six(language, "12"), twelve, "{language:?}");
+            assert_eq!(half_past_six(language, "24"), "18:30", "{language:?}");
+            assert_eq!(half_past_six(language, "locale"), by_locale, "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_12_hour_clock_starts_each_half_day_at_twelve() {
+        let _guard = nj_platform::i18n::clock_on_this_thread_for_test(nj_platform::i18n::Preference::En, "12");
+        let at = |h: i64, m: i64| super::time_of_day(h * 3600 + m * 60, 0).replace(['\u{202f}', '\u{a0}'], " ");
+        assert_eq!([at(0, 5), at(11, 59), at(12, 0), at(23, 59)], ["12:05 AM", "11:59 AM", "12:00 PM", "11:59 PM"]);
+        assert_eq!(super::clock_digits(12 * 3600, 0), "12:00");
+        assert_eq!(super::clock_digits(18 * 3600 + 30 * 60, 0), "6:30");
+    }
 
     /// A time of day is the local wall clock: the offset applies, and it wraps past midnight.
     #[test]
     fn a_time_of_day_reads_on_the_local_clock() {
+        let _guard = nj_platform::i18n::clock_on_this_thread_for_test(nj_platform::i18n::Preference::En, "24");
         let t = super::time_of_day;
         let utc_0730 = 1_765_092_600; // 2025-12-07T07:30:00Z
         assert_eq!(t(utc_0730, 0), "07:30");

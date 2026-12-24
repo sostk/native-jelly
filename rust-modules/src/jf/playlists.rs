@@ -167,7 +167,7 @@ impl From<BaseItemDto> for Entry {
             item.index_number,
         ) {
             (Some(series), Some(s), Some(e)) => {
-                format!("{series} · S{s:02}E{e:02} · {}", item.name)
+                format!("{series} · {} · {}", nj_platform::i18n::msg::core_episode_ordinal(e.into(), s.into()), item.name)
             }
             _ => item.name,
         };
@@ -506,6 +506,23 @@ mod tests {
         assert_eq!(result, Ok(Reply::Saved));
     }
 
+    /// An episode is numbered as everywhere else in the app, in the interface language.
+    #[test]
+    fn an_episode_in_a_playlist_has_its_number_in_the_interface_language() {
+        use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
+        for (language, want) in [
+            (Preference::En, "Show · S2, E3 · Pilot"),
+            (Preference::Es, "Show · T2, E3 · Pilot"),
+            (Preference::Ru, "Show · С2, Э3 · Pilot"),
+            (Preference::ZhHans, "Show · 第2季第3集 · Pilot"),
+        ] {
+            let _guard = language_on_this_thread_for_test(language);
+            let item: BaseItemDto = serde_json::from_value(json!({"Id":"e","Name":"Pilot","Type":"Episode",
+                "SeriesName":"Show","ParentIndexNumber":2,"IndexNumber":3})).unwrap();
+            assert_eq!(Entry::from(item).name, want);
+        }
+    }
+
     #[test]
     fn duplicate_titles_keep_the_entry_id_across_pages_and_edits() {
         let media_id = "11111111111111111111111111111111";
@@ -524,7 +541,7 @@ mod tests {
         };
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].rating_key, rows[1].rating_key);
-        assert_eq!(rows[0].name, "Show · S01E01 · Pilot");
+        assert_eq!(rows[0].name, "Show · S1, E1 · Pilot");
         assert_ne!(rows[0].id, rows[1].id);
         let entry = rows[1].id.clone();
         for (req, method, path) in [

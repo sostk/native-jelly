@@ -71,6 +71,21 @@
     "value": "Regions of Origin",
     "description": "browse detail origins"
   },
+  "browse.detail.audio_track": {
+    "value": "{language} ({codec})",
+    "args": {
+      "codec": "str",
+      "language": "str"
+    },
+    "description": "One audio track in the Languages list on a title's page"
+  },
+  "browse.detail.episode_lead": {
+    "value": "{episode}: ",
+    "args": {
+      "episode": "str"
+    },
+    "description": "Stands before an episode's description on a show's page; episode is its number and title, \"S1, E2 · Pilot\""
+  },
   "browse.detail.unknown": {
     "value": "Unknown",
     "description": "browse detail unknown"
@@ -455,14 +470,14 @@
   "browse.detail.season_number": {
     "value": "Season {number}",
     "args": {
-      "number": "i64"
+      "number": "ordinal"
     },
     "description": "browse detail season_number"
   },
   "browse.detail.episode_number": {
     "value": "EPISODE {number}",
     "args": {
-      "number": "i64"
+      "number": "ordinal"
     },
     "description": "browse detail episode_number"
   },
@@ -787,6 +802,18 @@
   "browse.diagnostics.standalone": {
     "value": "standalone · no server",
     "description": "Diagnostics panel: standalone"
+  },
+  "browse.diagnostics.section_device": {
+    "value": "DEVICE / SERVER",
+    "description": "Heading in the diagnostics panel while nothing plays"
+  },
+  "browse.diagnostics.section_stream": {
+    "value": "STREAM / OUTPUT",
+    "description": "Heading of the diagnostics panel's left column: what is played and how the television shows it"
+  },
+  "browse.diagnostics.section_delivery": {
+    "value": "DELIVERY / CONTROL",
+    "description": "Heading of the diagnostics panel's right column: how the stream arrives and what chooses its quality"
   },
   "browse.diagnostics.remote": {
     "value": "remote",
@@ -1423,6 +1450,22 @@
     "value": "Plays",
     "description": "Library sort by play count"
   },
+  "browse.library.sort_added": {
+    "value": "Date Added",
+    "description": "Library sort by the day a title was added; shown in the Sort menu and after \"Sort ·\""
+  },
+  "browse.library.sort_released": {
+    "value": "Release Date",
+    "description": "Library sort by release date"
+  },
+  "browse.library.sort_rating": {
+    "value": "Rating",
+    "description": "Library sort by the viewers' score, not by the age rating"
+  },
+  "browse.library.sort_last_played": {
+    "value": "Last Played",
+    "description": "Library sort by when the viewer last played a title"
+  },
   "browse.library.no_seasons": {
     "value": "No seasons in {library}",
     "description": "Empty season listing in the selected library",
@@ -1933,7 +1976,7 @@
   "browse.collection.season_mark": {
     "value": "SEASON {number}",
     "args": {
-      "number": "i64"
+      "number": "ordinal"
     },
     "description": "Upper-case mark drawn on a season poster inside a collection"
   },
