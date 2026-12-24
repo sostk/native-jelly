@@ -138,8 +138,14 @@ impl LiveRun {
             SendPtr(&mut *hs as *mut HttpStream),
         );
         let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
+        // No main thread answers the stream's facts here (`player::load_facts`).
+        SHARED.load_handoff.decide_in_advance(crate::player::load_facts::LaneDecision {
+            acodec: "aac".into(),
+            achannels: 2,
+            ..Default::default()
+        });
         let thread = std::thread::spawn(move || {
-            demux(origin, "/LiveTv/LiveStreamFiles/0123/stream.ts".into(), "aac".into(), 2, false, false, 0, None, None, vp, ap, hp)
+            demux(origin, "/LiveTv/LiveStreamFiles/0123/stream.ts".into(), "aac".into(), 0, None, None, None, vp, ap, hp)
         });
         LiveRun { video, audio, hs, thread: Some(thread) }
     }
@@ -228,6 +234,9 @@ fn prepare(tag: &str) -> Option<(LiveServer, LiveRun)> {
 #[test]
 #[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI — see the module doc"]
 fn a_live_channel_keeps_delivering_access_units() {
+    // The demuxer reads process-wide state another real-demux test also drives: the Load hand-off
+    // (`player::load_facts`) and the raster it publishes.
+    let _serial = nj_base::testlock::serial();
     let Some((server, mut run)) = prepare("live") else { return };
     let mut seen = Seen::default();
     let t0 = Instant::now();

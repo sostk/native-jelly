@@ -1930,7 +1930,7 @@
       "item": "episode_h264_aac",
       "kind": "episode",
       "title": "episode · h264/aac · 1080p · no subtitle — live Normalize Loudness toggle (issue #266) turns a direct play into an enhanced remux",
-      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29): the Guest identity PMS pre-selects an SRT subtitle on that item (`server-selected subtitle: sid=2698 render_idx=2`), and the enhancement rows are withheld by design whenever a subtitle is shown (M4: text subs are not carried into the enhanced progressive MKV; see route/plan.rs's `subtitle_shown` gate on `enhancements_offered`) — so the rows never appeared and the case direct-played without ever exercising the toggle. episode_h264_aac has no subtitle selected for Guest, so the rows are offered. The Audio tab's row layout (track_menu.rs's audio_form) appends the two Plex Pass DSP rows AFTER the audio tracks: `which` names the row, and run.py writes it as a NAMED nativejelly-menupick target (`0,loudness`/`0,boost`), resolved against the panel's own TrackRow identities (TrackMenuState::row_for_audio_target) rather than a row number derived from this item's track count. audio_enhancements_boot is omitted (defaults to \"off\"), so this case starts direct-playing exactly like dp_h264_aac_episode. op_audio_enhancement grades what the toggle produced, never a literal codec: the `decision output:` audio at/before `enhancement: applied` must equal the post-toggle Load's declared audio (PMS answers this item's AAC source with a=aac, and the payload follows /decision's OUTPUT), the video codec must match the pre-toggle `load: v=`/`ff: v=` (a copy, not a re-encode), the post-toggle stream must be start.mkv, and no `ff: open_input failed` may follow (the direct-play demuxer the reload tears down logs `ff: aborted during open_input`).",
+      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29): the Guest identity PMS pre-selects an SRT subtitle on that item (`server-selected subtitle: sid=2698 render_idx=2`), and the enhancement rows are withheld by design whenever a subtitle is shown (M4: text subs are not carried into the enhanced progressive MKV; see route/plan.rs's `subtitle_shown` gate on `enhancements_offered`) — so the rows never appeared and the case direct-played without ever exercising the toggle. episode_h264_aac has no subtitle selected for Guest, so the rows are offered. The Audio tab's row layout (track_menu.rs's audio_form) appends the two Plex Pass DSP rows AFTER the audio tracks: `which` names the row, and run.py writes it as a NAMED nativejelly-menupick target (`0,loudness`/`0,boost`), resolved against the panel's own TrackRow identities (TrackMenuState::row_for_audio_target) rather than a row number derived from this item's track count. audio_enhancements_boot is omitted (defaults to \"off\"), so this case starts direct-playing exactly like dp_h264_aac_episode. op_audio_enhancement grades what the toggle produced, never a literal codec: the first `stream facts:` audio after `enhancement: applied` must equal the post-toggle Load's declared audio (PMS answers this item's AAC source with AAC, and the payload follows the stream the demuxer opened), the video codec must match the pre-toggle `load: v=`/`ff: v=` (a copy, not a re-encode), the post-toggle stream must be start.mkv, and no `ff: open_input failed` may follow (the direct-play demuxer the reload tears down logs `ff: aborted during open_input`).",
       "covers": [
         "audio-enhancement-normalize",
         "enhancement-applied",
@@ -3470,6 +3470,169 @@
       "_census_note": "Measurement step M4 of docs/adaptive-playback-plan.md, as ONE command: this case writes the play URL, quality=auto and nativejelly-abrpin together, so the census needs no manual prerequisite. the decisive point -- is the settled reserve above or below 6,000 ms?. The link is deliberately UNSHAPED (no network_profile) so the AU queue byte cap is the only limiter -- a shaped leg would measure the shaper instead. `start_hls` is what puts this case in HLS, and it is the honest replacement for what used to: `source_kbps: 900000` was declared so that the starvation horizon would fire and drop Auto out of Original, on an unshaped link where the reserve was visibly FILLING. That entry only ever worked because the horizon did not check whether anything was draining, and it stopped working the day that was fixed -- correctly, since a growing reserve is not a starvation. `route::arm_auto_fixture` now installs the post-fallback state directly. The declared rate is kept because it still bounds the actuator raster and keeps Original RECOVERY out of the case, and it no longer forces anything. `abr_shape: {}` reports every I0 metric and asserts none of them: this case exists to produce evidence, and a bound written before the baseline exists would be a number somebody guessed. Run it with --no-early: the census needs the FULL window, and a case that satisfied every assertion would otherwise stop as soon as it had. min_pos_climb_s stays below the 60 s entry fixture's own duration, which the harness checks up front."
     },
     {
+      "name": "pipe_hls_ac3_ladder",
+      "fixture": "pipe_h264_aac_mp4.mp4",
+      "title": "no-Plex Auto over an AC-3 5.1 HLS ladder — the audio lane feeds AC-3 segments",
+      "covers": [
+        "hls-audio-lanes",
+        "per-codec-ladder"
+      ],
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "auto_network": {
+        "source_kbps": 900000,
+        "start_hls": true,
+        "audio_ladder": "ac3"
+      },
+      "abr_pin": 2000,
+      "run_secs": 75,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AC3",
+        "min_pos_climb_s": 25,
+        "require_video_bound": true,
+        "no_playing_error": true
+      },
+      "_ladder_note": "The Load is declared from the HLS stream the app opens (`player::load_facts`), so this case's `declare` (the AAC source's) does not decide it: the ladder's first segment does. Pinned to rung 2000 so every rung the controller visits is one the ladder carries (it has no 4K clip)."
+    },
+    {
+      "name": "pipe_hls_eac3_ladder",
+      "fixture": "pipe_h264_aac_mp4.mp4",
+      "title": "no-Plex Auto over an E-AC-3 5.1 HLS ladder — declared \"AC3 PLUS\" from the stream",
+      "covers": [
+        "hls-audio-lanes",
+        "per-codec-ladder"
+      ],
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "auto_network": {
+        "source_kbps": 900000,
+        "start_hls": true,
+        "audio_ladder": "eac3"
+      },
+      "abr_pin": 2000,
+      "run_secs": 75,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AC3 PLUS",
+        "min_pos_climb_s": 25,
+        "require_video_bound": true,
+        "no_playing_error": true
+      },
+      "_ladder_note": "The Load is declared from the HLS stream the app opens (`player::load_facts`), so this case's `declare` (the AAC source's) does not decide it: the ladder's first segment does. Pinned to rung 2000 so every rung the controller visits is one the ladder carries (it has no 240p or 4K clip)."
+    },
+    {
+      "name": "pipe_hls_family_hold",
+      "fixture": "pipe_h264_aac_mp4.mp4",
+      "title": "no-Plex Auto: a pinned upshift into another codec family is discarded at its master",
+      "covers": [
+        "hls-audio-lanes",
+        "per-codec-ladder",
+        "codec-family"
+      ],
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "auto_network": {
+        "source_kbps": 900000,
+        "start_hls": true,
+        "audio_ladder": "ac3_eac3"
+      },
+      "abr_pin": 6000,
+      "run_secs": 90,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AC3",
+        "min_pos_climb_s": 30,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "load_count_exact": 1,
+        "family_hold_kbps": 6000
+      },
+      "_ladder_note": "The server encodes a low rung's audio to AC-3 and copies a high rung's E-AC-3. The ladder `ac3_eac3` serves AC-3 up to rung 2000 and E-AC-3 above it, and its masters name the family in CODECS. The pin proposes 6000 (E-AC-3) from the bootstrap rung (720, AC-3); a pin is no emergency, so the candidate is discarded at its master (`abr: Up candidate 6000kbps declares avc1.640028,ec-3, the playback h264+ac3; no emergency`), no segment of rung 6000 is requested, and the playback stays on its one AC-3 Load. Once the rung's family is learnt the pin stays put rather than proposing it again."
+    },
+    {
+      "name": "pipe_hls_family_emergency_cross",
+      "fixture": "pipe_h264_aac_mp4.mp4",
+      "title": "no-Plex Auto: an emergency downshift crosses from E-AC-3 to AC-3 once and does not return",
+      "covers": [
+        "hls-audio-lanes",
+        "per-codec-ladder",
+        "codec-family",
+        "abr-downshift",
+        "collapse"
+      ],
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "auto_network": {
+        "source_kbps": 900000,
+        "start_hls": true,
+        "audio_ladder": "ac3_eac3",
+        "start_kbps": 6000
+      },
+      "network_profile": [
+        {
+          "until_s": 20.0,
+          "kbps": 40000
+        },
+        {
+          "until_s": 40.0,
+          "kbps": 500
+        },
+        {
+          "until_s": 300.0,
+          "kbps": 40000
+        }
+      ],
+      "run_secs": 120,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AC3 PLUS",
+        "min_pos_climb_s": 30,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "format_reload_audio": "AC3",
+        "load_count_exact": 2,
+        "abr_shape": {"settle_max_kbps": 2000}
+      },
+      "_ladder_note": "Starts on rung 6000 of the `ac3_eac3` ladder (E-AC-3; every rung above 2000 is). The link then collapses to 500 kbit/s, below every E-AC-3 rung, so the reserve runs out: only an emergency (a fetch abandoned at the reserve boundary, or the terminal floor) may cross families, and it lands on the AC-3 floor (rung 320, `pipe_abr_ac3_240p`), reloading once (`route: stream format changed; reloading at`, then `load: … a=\"AC3\"`). After the link recovers, the AC-3 rungs (720, 2000) may be committed without a reload, while every E-AC-3 rung is discarded at its master: exactly two Loads, the first AC3 PLUS."
+    },
+    {
       "name": "pipe_abr_band_4000",
       "fixture": "pipe_h264_aac_mp4.mp4",
       "title": "M4 census: hold request=4000 and sweep the link through the unobserved A/D band",
@@ -4076,6 +4239,161 @@
         "server_range_opens_min": 1
       },
       "_wire_note": "MEASURED 2026-08-22 on the dev TV: a play-only case on this same clip is 1 open / 0 ranged, and this case is 4 / 3. So the ranged floor is a real assertion and not something container probing satisfies for free — which was the worry, since Matroska cues live at the end of the file. It corroborates `seek_inplace` rather than replacing it: an autoseek past EOF (the bug this case caught) still produced ranged opens while the in-place path never ran."
+    },
+    {
+      "name": "pipe_live_audio_new_pid",
+      "fixture": "pipe_live_aac_ac3_newpid.ts",
+      "title": "live channel: AAC -> AC3 on a new PID — the AAC plays out, then one fresh Load declares AC3",
+      "covers": [
+        "live-ts",
+        "stream-format-change",
+        "new-pid"
+      ],
+      "live": true,
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "run_secs": 50,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AAC",
+        "format_reload_audio": "AC3",
+        "stream_facts_audio": [
+          "aac 2ch",
+          "ac3 2ch"
+        ],
+        "reload_after_eos": true,
+        "load_count_exact": 2,
+        "min_pos_climb_s": 15,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "server_opens_exact": 2
+      },
+      "_live_note": "`live` serves the fixture as a live channel (`serve_fixtures.py` `/__live/`): chunked, at the clip's own pace, every request joining 20000 bytes behind the live edge. The audio switches at 15 s of 45. The demuxer stops at the first packet of the new format and the lanes end, so the AAC already queued plays out; after the pipeline's end of stream the app reloads once (`route: stream format changed; reloading at`) and the reopen, near the live edge and so inside the AC-3 segment, is declared AC3: two `stream facts:` lines (aac, then ac3), two Loads, two opens of the channel."
+    },
+    {
+      "name": "pipe_live_audio_same_pid",
+      "fixture": "pipe_live_aac_ac3_samepid.ts",
+      "title": "live channel: AAC -> AC3 on the same PID — the AAC plays out, then one fresh Load declares AC3",
+      "covers": [
+        "live-ts",
+        "stream-format-change",
+        "same-pid"
+      ],
+      "live": true,
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "run_secs": 50,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AAC",
+        "format_reload_audio": "AC3",
+        "stream_facts_audio": [
+          "aac 2ch",
+          "ac3 2ch"
+        ],
+        "reload_after_eos": true,
+        "load_count_exact": 2,
+        "min_pos_climb_s": 15,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "server_opens_exact": 2
+      }
+    },
+    {
+      "name": "pipe_live_audio_reverse",
+      "fixture": "pipe_live_ac3_aac_samepid.ts",
+      "title": "live channel: AC3 -> AAC on the same PID — the AC3 plays out, then one fresh Load declares AAC",
+      "covers": [
+        "live-ts",
+        "stream-format-change",
+        "same-pid"
+      ],
+      "live": true,
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "ac3",
+        "fps": 24.0
+      },
+      "run_secs": 50,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AC3",
+        "format_reload_audio": "AAC",
+        "stream_facts_audio": [
+          "ac3 2ch",
+          "aac 2ch"
+        ],
+        "reload_after_eos": true,
+        "load_count_exact": 2,
+        "min_pos_climb_s": 15,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "server_opens_exact": 2
+      }
+    },
+    {
+      "name": "pipe_live_audio_aac_channels",
+      "fixture": "pipe_live_aac_aac51_samepid.ts",
+      "title": "live channel: AAC 2.0 -> AAC 5.1 on the same PID — the stereo plays out, then one fresh Load declares 5.1",
+      "covers": [
+        "live-ts",
+        "stream-format-change",
+        "same-pid",
+        "channel-count"
+      ],
+      "live": true,
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "run_secs": 50,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "load_video": "H264",
+        "load_audio": "AAC",
+        "format_reload_audio": "AAC",
+        "stream_facts_audio": [
+          "aac 2ch",
+          "aac 6ch"
+        ],
+        "reload_after_eos": true,
+        "load_count_exact": 2,
+        "min_pos_climb_s": 15,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "server_opens_exact": 2
+      },
+      "_live_note": "Same PID, same codec: only the ADTS headers' channel configuration changes (2.0 to 5.1), which FFmpeg's codec parameters do not report without an AAC decoder. The demuxer reads the layout per packet the way the open does, plays the stereo out and reloads once; the reopen declares AAC 6ch."
     }
   ],
   "library_gaps": {

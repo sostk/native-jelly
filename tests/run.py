@@ -156,7 +156,7 @@ ALL_TRIGGERS = [
     "nativejelly-itemmenu",
     # playurl is the synthetic tier's entry; replay is how many times a FINISHED one restarts (#46)
     "nativejelly-playurl", "nativejelly-replay", "nativejelly-gstlog", "nativejelly-quality",
-    "nativejelly-qualityswitch",
+    "nativejelly-qualityswitch", "nativejelly-passthrough",
 ]
 
 # the type=43 spam filter (mirrors: grep -vaE "smp_cb type=43 num=0 str=$")
@@ -1066,19 +1066,27 @@ def triggers_for_case(case, url_base=None):
         # numbers), and apply_triggers still shell-quotes the complete value rather than making
         # that incidental property the remote command's security boundary.
         spec = dict(case.get("declare", {}))
-        spec["url"] = f"{url_base}/{case['fixture']}"
+        # A `live` case plays its fixture as a live channel (`serve_fixtures.py`'s `/__live/`).
+        spec["url"] = f"{url_base}/{'__live/' if case.get('live') else ''}{case['fixture']}"
         files = [("nativejelly-playurl", json.dumps(spec, separators=(",", ":")))]
         files.append(("nativejelly-stats", None))
         auto = case.get("auto_network")
         if auto:
             spec["auto_source_kbps"] = int(auto["source_kbps"])
             spec["auto_hls_base"] = f"{url_base}/__abr"
+            # A per-codec HLS ladder (`serve_fixtures.abr_clip`): `ac3`, `eac3`, or `ac3_eac3`,
+            # whose rung switch changes the audio codec. Absent => the AAC ladder.
+            if auto.get("audio_ladder"):
+                spec["auto_hls_base"] += f"/{auto['audio_ladder']}"
             # Enter HLS directly rather than by provoking a starvation. Declared per case: the one
             # case that GRADES the Original->HLS transition must not skip it. See
             # `player::playurl::PlayUrl::auto_start_hls` — the old entry relied on the starvation horizon
             # firing while the reserve was filling, which stopped being possible on 2026-08-27.
             if auto.get("start_hls"):
                 spec["auto_start_hls"] = True
+            # The rung (request kbps) an HLS start begins at; absent => the 480p bootstrap.
+            if auto.get("start_kbps"):
+                spec["auto_start_kbps"] = int(auto["start_kbps"])
             # **The SOURCE raster, which is what decides whether the 4K actuator is feasible.**
             # `route::arm_auto_fixture` defaults to 1080p, so omitting this leaves every existing
             # case byte-identical; declaring [3840, 2160] is the only way a case can reach the Uhd
@@ -1709,6 +1717,67 @@ def a_stream_path(lines, fixture, hls_entry=False):
                 return ok, f"opened {path!r} (want the case's own /__abr/…/master.m3u8) :: {ln.strip()}"
             return (got == fixture), f"opened {got!r} (want {fixture!r}) :: {ln.strip()}"
     return False, "no `stream: ... path=` line — the demuxer never opened anything"
+
+
+def a_format_reload(lines, want_audio):
+    """A stream that stops being the loaded one is never fed under the old Load: an HLS rung whose
+    audio the server encodes where the previous one was copied, or a live channel whose audio
+    switches format mid-stream. The worker asks for a fresh Load and the main thread reloads
+    (`AutomaticRouteIntent::StreamFormatChanged`). Graded on that reload's own line and on the
+    Load after it declaring `want_audio`."""
+    hit = find(lines, "route: stream format changed; reloading at")
+    if hit is None:
+        return False, "no `route: stream format changed; reloading at` line — no format reload ran"
+    after = lines[lines.index(hit) + 1:]
+    load = next((m for ln in after for m in [RE_LOAD.search(ln)] if m), None)
+    if load is None:
+        return False, f"no `load:` line after the format reload :: {hit.strip()}"
+    declared = load.group(2)
+    return (declared == want_audio), (f"reloaded declaring a={declared!r} (want {want_audio!r}) "
+                                      f":: {hit.strip()} / {load.string.strip()}")
+
+
+# The audio a `stream facts:` line states, as `<codec> <channels>ch`.
+RE_STREAM_FACTS_AUDIO = re.compile(r"stream facts: .* a=(\S+) (\d+)ch ")
+
+
+def a_stream_facts_audio(lines, want):
+    """The audio of every stream the demuxer opened, in order, as `<codec> <channels>ch`: a live
+    channel whose audio switches format is opened once per format, each declared from what it was."""
+    got = [f"{m.group(1)} {m.group(2)}ch" for ln in lines for m in [RE_STREAM_FACTS_AUDIO.search(ln)] if m]
+    return got == list(want), f"opened audio {got}, want {list(want)}"
+
+
+def a_reload_after_eos(lines):
+    """A progressive stream that stopped at audio the Load does not describe plays the loaded format
+    out first: the pipeline's end of stream (`type=28`, logged `smp: the pipeline reached
+    end-of-stream`) comes before the stream-format reload, never after it or not at all."""
+    reload = next((i for i, ln in enumerate(lines) if "route: stream format changed; reloading at" in ln), None)
+    if reload is None:
+        return False, "no `route: stream format changed; reloading at` line — no format reload ran"
+    eos = next((i for i, ln in enumerate(lines[:reload]) if "smp: the pipeline reached end-of-stream" in ln), None)
+    if eos is None:
+        return False, f"the reload came without the pipeline's end of stream before it :: {lines[reload].strip()}"
+    return True, f"played out, then reloaded :: {lines[eos].strip()} / {lines[reload].strip()}"
+
+
+def a_family_hold(lines, kbps, segments):
+    """A candidate in another codec family that is no emergency is discarded at its master, whose
+    CODECS name the family (`abr::CodecFamily::from_codecs`): its `declares` line, no stream-format
+    reload, and no segment of that rung requested (`segments`: the fixture server's per-rung
+    segment requests during the case)."""
+    hit = find(lines, f"candidate {kbps}kbps declares ")
+    if hit is None:
+        return False, f"no `candidate {kbps}kbps declares …` line — the master did not decide it"
+    if "no emergency" not in hit:
+        return False, f"the candidate was not discarded :: {hit.strip()}"
+    reload = find(lines, "stream format changed")
+    if reload is not None:
+        return False, f"the playback reloaded :: {reload.strip()}"
+    fed = segments.get(str(kbps), 0)
+    if fed:
+        return False, f"{fed} segment(s) of rung {kbps} were requested :: {hit.strip()}"
+    return True, f"discarded at its master, no segment requested :: {hit.strip()}"
 
 
 def a_load_decl(lines, exp):
@@ -3675,10 +3744,12 @@ AUDIO_NATIVE_SWITCH_LINES = ("route transition: native audio idx=", "audio switc
 AUDIO_RETRANSCODE_LINES = ("route transition: user retranscode", "re-transcode:")
 # issue #266: `route/decision.rs`'s `retranscode_as` logs this ONLY when `EnhancementOutcome`
 # becomes `Applied` — the server demonstrably ran the DSP params, not merely accepted a request a
-# source-copy would have produced anyway (`EnhancementOutcome`'s own doc). `decision output: v=..
-# a=..` is the SAME call's statement of what the negotiated codecs actually are.
+# source-copy would have produced anyway (`EnhancementOutcome`'s own doc).
 RE_ENHANCEMENT_APPLIED = re.compile(r"enhancement: applied boost=(\d) loudness=(\d)")
-RE_DECISION_OUTPUT = re.compile(r"decision output: v=(\S+) a=(\S+)")
+# The demuxer's statement of the stream it opened, which the Load is declared from
+# (`player::load_facts::StreamFacts::log_line`): `stream facts: v=h264 1920x1080 fps=25.000 dv=-
+# a=eac3 6ch 48000Hz 640kbps atmos=0 dts_hd=0`. `a=-` is a stream without audio.
+RE_STREAM_FACTS = re.compile(r"stream facts: v=(\S+) \S+ fps=\S+ dv=\S+ a=(\S+)")
 
 
 def _find_any(lines, needles):
@@ -3733,8 +3804,8 @@ def op_audio_transcode(lines):
     return True, f"transcode switch OK (video copied, {cs[-1][0] if cs else '?'}) :: {rl_t.strip()}"
 
 
-# LG's buffer-feed audio vocabulary (`player::engine::audio_payload_codec`) back to the PMS codec
-# names a `decision output:` line uses, so the two can be compared.
+# LG's buffer-feed audio vocabulary (`player::engine::audio_payload_codec`) back to the FFmpeg codec
+# names a `stream facts:` line uses, so the two can be compared.
 LOAD_AUDIO_TO_PMS = {"ac3": "ac3", "ac3 plus": "eac3", "aac": "aac", "dts": "dts"}
 # The Load vocabulary's video names back to the demuxer's (`ff: v=#0 codec=..`).
 LOAD_VIDEO_TO_FF = {"h264": "h264", "h265": "hevc", "hevc": "hevc"}
@@ -3780,11 +3851,11 @@ def op_audio_enhancement(lines):
     1. The ask reached the server and TOOK EFFECT: the app's own `enhancement: applied boost=..
        loudness=1` line, printed only on `EnhancementOutcome::Applied` (`route/decision.rs`'s
        `retranscode_as`), so a request the server merely accepted (or silently ignored) fails.
-    2. The Load was declared with the audio the server actually negotiated: the `decision output:`
-       audio codec at/before the applied line (`retranscode_as` logs its own codecs first) equals
-       the post-toggle `load: .. a=".."` codec. Invariant I4: the payload follows /decision's
-       OUTPUT, never the source or a literal — PMS 1.43.4 answers a DSP param over an AAC source
-       with `a=aac`, over AC-3 with `ac3`.
+    2. The Load was declared with the audio the server actually sent: the first `stream facts:`
+       audio codec after the applied line (the reload's demuxer states what it opened before the
+       Load is declared) equals the post-toggle `load: .. a=".."` codec. The payload follows the
+       opened stream, never the source, the request or a literal — PMS 1.43.4 answers a DSP param
+       over an AAC source with AAC, over AC-3 with AC-3.
     3. The route is a REMUX, not a re-encode: the video codec after the toggle (`ff: v=`, else the
        post-toggle `load: v=`) equals the codec before it (the last `ff: v=`/`load: v=` before the
        applied line — a direct-play start may be torn down before it ever logged `ff: v=`).
@@ -3808,18 +3879,18 @@ def op_audio_enhancement(lines):
     hit_i = lines.index(hit)
     before, after = lines[:hit_i + 1], lines[hit_i + 1:]
 
-    dec = next((ln for ln in reversed(before) if RE_DECISION_OUTPUT.search(ln)), None)
-    if dec is None:
-        return False, f"no `decision output:` line at/before the toggle :: {hit.strip()}"
-    negotiated = RE_DECISION_OUTPUT.search(dec).group(2).lower()
+    facts = next((ln for ln in after if RE_STREAM_FACTS.search(ln)), None)
+    if facts is None:
+        return False, f"no `stream facts:` line after the toggle :: {hit.strip()}"
+    opened = RE_STREAM_FACTS.search(facts).group(2).lower()
     load = next((ln for ln in after if RE_LOAD.search(ln)), None)
     if load is None:
         return False, f"no post-toggle `load: v=.. a=\"..\"` line :: {hit.strip()}"
     declared_raw = RE_LOAD.search(load).group(2).lower()
     declared = LOAD_AUDIO_TO_PMS.get(declared_raw, declared_raw)
-    if declared != negotiated:
-        return False, (f"Load declared audio {declared_raw!r} but the server negotiated "
-                       f"{negotiated!r} :: {dec.strip()} / {load.strip()}")
+    if declared != opened:
+        return False, (f"Load declared audio {declared_raw!r} but the opened stream carries "
+                       f"{opened!r} :: {facts.strip()} / {load.strip()}")
 
     pre = next((c for c in map(_video_codec, reversed(before)) if c), None)
     if pre is None:
@@ -3839,7 +3910,7 @@ def op_audio_enhancement(lines):
     if failed is not None:
         return False, f"a source failed to open after the toggle :: {failed.strip()}"
     return True, (f"enhancement applied as a {post} remux declaring {declared_raw} audio "
-                  f"(negotiated {negotiated}) :: {hit.strip()} / {redact(stream.strip())}")
+                  f"(opened {opened}) :: {hit.strip()} / {redact(stream.strip())}")
 
 
 def op_audio_enhancement_release(lines):
@@ -4949,8 +5020,12 @@ def _resolve_fixtures(cases, root):
             c["skip"] = f"no fixture {name!r} in {root} — run `make fixtures-pipeline`"
             continue
         if c.get("auto_network"):
-            abr_names = ["pipe_abr_240p.ts", "pipe_abr_480p.ts",
-                         "pipe_abr_720p.ts", "pipe_abr_1080p.ts"]
+            ladder = c["auto_network"].get("audio_ladder")
+            abr_names = (["pipe_abr_240p.ts", "pipe_abr_480p.ts",
+                          "pipe_abr_720p.ts", "pipe_abr_1080p.ts"] if not ladder else
+                         [f"pipe_abr_{codec}_{name}.ts"
+                          for codec in (("ac3", "eac3") if ladder == "ac3_eac3" else (ladder,))
+                          for name in (("240p",) if codec == "ac3" else ()) + ("480p", "720p", "1080p")])
             missing = [n for n in abr_names if not os.path.isfile(os.path.join(root, n))]
             if missing:
                 c["skip"] = ("Auto network profile is missing segment fixtures "
@@ -5004,6 +5079,15 @@ def evaluate_pipeline(case, lines, srv_delta, gst_lines=None):
     results.append(("load_decl", *a_load_decl(lines, exp)))
     if "load_count_exact" in exp:
         results.append(("load_count", *a_load_count(lines, exp["load_count_exact"])))
+    if "format_reload_audio" in exp:
+        results.append(("format_reload", *a_format_reload(lines, exp["format_reload_audio"])))
+    if "stream_facts_audio" in exp:
+        results.append(("stream_facts", *a_stream_facts_audio(lines, exp["stream_facts_audio"])))
+    if exp.get("reload_after_eos"):
+        results.append(("reload_after_eos", *a_reload_after_eos(lines)))
+    if "family_hold_kbps" in exp:
+        results.append(("family_hold", *a_family_hold(
+            lines, exp["family_hold_kbps"], case.get("_abr_segments", {}))))
     if "auto_fallback_max_kbps" in exp:
         results.append(("auto_network", *a_auto_network_recovery(
             lines, exp["auto_fallback_max_kbps"], exp["abr_recovery_min_kbps"])))
@@ -5116,11 +5200,18 @@ def run_pipeline_case(case, cfg, srv, url_base, verbose):
     # The fixture generation rides in the child playlist URI so the old live session and the
     # candidate refresh remain distinct even though both paths say /__abr/22000.
     srv.set_abr_response_profile(case.get("abr_response_profile"))
+    # A `live` case's channel starts with its first request, not with an earlier case's.
+    srv.reset_live()
     files = triggers_for_case(case, url_base=url_base)
     apply_triggers(tv, files)
     print("    triggers: " + ", ".join(n + ("=" + c if c is not None else "") for n, c in files))
 
     before = srv.stats()
+    segments_before = srv.abr_segment_counts()
+
+    def abr_segments():
+        now = srv.abr_segment_counts()
+        return {rung: n - segments_before.get(rung, 0) for rung, n in now.items()}
 
     def grade(c, ls):
         """The wire counters are read LIVE, so the early-exit poll grades the same
@@ -5129,6 +5220,7 @@ def run_pipeline_case(case, cfg, srv, url_base, verbose):
         # Re-read every poll, not once: the shaper's phase clock does not start until the first
         # response body, so at the moment this case was set up there were no windows to read.
         c["_dip_windows"] = srv.dip_windows()
+        c["_abr_segments"] = abr_segments()
         now = srv.stats()
         return evaluate_pipeline(c, ls, tuple(n - b for n, b in zip(now, before)))
 
@@ -5150,6 +5242,7 @@ def run_pipeline_case(case, cfg, srv, url_base, verbose):
     # pipe_abr_brief_dropout and pipe_abr_oscillating_link). Captured here so the verdict path and
     # the poll path see the same windows whichever way the case ended.
     case["_dip_windows"] = srv.dip_windows()
+    case["_abr_segments"] = abr_segments()
     passed, results = evaluate_pipeline(case, lines, delta, gst_lines=gst_lines)
     report_and_record(cfg, name, passed, results, lines, elapsed, run_secs, stopped_early,
                       settled, verbose)

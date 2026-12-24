@@ -579,6 +579,14 @@ pub(crate) struct Shared {
     // The synchronized route controller owns whether a reload is pending; keeping a second atomic
     // mailbox here used to let reset_session erase the request halfway through that reload.
     pub desired_audio_idx: AtomicI32,
+    /// The language a picked audio track (`desired_audio_idx` >= 0) is carried by once the stream
+    /// it named has gone: a live channel whose audio moved to a new PID, or changed format and was
+    /// reopened, numbers its streams afresh, so the ordinal no longer names the pick. Written by
+    /// the demux thread when it moves the pick off its stream (`Some("")` for a track with no
+    /// language, which carries as the default track), cleared with every new pick and every new
+    /// item (`player::set_audio_track` and its siblings); read by the next open, which selects by
+    /// it and else takes the default track. Like `desired_audio_idx`, it persists across reloads.
+    pub audio_pick_lang: Mutex<Option<String>>,
     // the derived UI state (a `PlaybackState`), published by the pump once a frame and read by
     // the HUD. Written only on the main thread; atomic because it is read from the draw path.
     pub pb_state: AtomicU8,
@@ -586,6 +594,9 @@ pub(crate) struct Shared {
     // (which needs `duration_ns > 0`) can never fire and the player would sit on a black screen
     // forever. The pump turns this into `PlaybackState::Error` so the HUD can say so.
     pub demux_failed: AtomicBool,
+    /// The stream facts the demux thread opened and the main thread's answer: the two-phase start
+    /// (`player::load_facts`). Reset at every start, closed at every teardown.
+    pub load_handoff: super::load_facts::LoadHandoff,
     /// The media transport failed after open, possibly after frames were already presented.
     /// Unlike `demux_failed`, this is not gated on a zero-frame start: a truncated live transfer
     /// is an error rather than a successful early EOF.
@@ -745,6 +756,11 @@ pub(crate) struct Shared {
     /// past its last video frame stopped its clock at 5894 s of 5897 s, refused the audio after
     /// the EOS, and sat on the last frame for good. Cleared with the session and by a seek.
     pub pipeline_eos: AtomicBool,
+    /// The progressive demuxer stopped at audio the Load does not describe and ended its lanes so
+    /// the pipeline plays out the loaded format (`ff::progressive_format_change_exit`): the end of
+    /// stream that follows is that play-out, not the end of the programme, so the pump does not
+    /// mark the stream `ended`. Cleared with the session.
+    pub format_reload_pending: AtomicBool,
 
     // close-to-interrupt handle: raw ptr to the Engine-owned HttpStream box, so
     // the pump/teardown can close(fd) to unblock a blocked recv. The box outlives
@@ -974,8 +990,10 @@ impl Shared {
             seeking: AtomicBool::new(false),
             seek_display_ns: AtomicI64::new(-1),
             desired_audio_idx: AtomicI32::new(-1),
+            audio_pick_lang: Mutex::new(None),
             pb_state: AtomicU8::new(PlaybackState::Idle as u8),
             demux_failed: AtomicBool::new(false),
+            load_handoff: super::load_facts::LoadHandoff::new(),
             demux_io_failed: AtomicBool::new(false),
             demux_no_video: AtomicBool::new(false),
             load_failed: AtomicBool::new(false),
@@ -1014,6 +1032,7 @@ impl Shared {
             hls_candidate_generation: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             pipeline_eos: AtomicBool::new(false),
+            format_reload_pending: AtomicBool::new(false),
             hs_ptr: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
@@ -1038,6 +1057,28 @@ impl Shared {
             load_issued_at: Instant::now(),
         };
         Some(epoch)
+    }
+
+    /// `epoch`'s Load is issued now. A streamed start begins its native session before the demux
+    /// thread has opened the stream its Load is declared from (`player::load_facts`), and the
+    /// Load's budget is the Load's: it starts when the payload goes to the media thread, not at
+    /// the session's start, so the open phase keeps only its own bounds.
+    pub(crate) fn note_native_load_issued(&self, epoch: u32) {
+        let mut state = self
+            .native_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let NativeSessionPhase::Active {
+            epoch: active,
+            load_call: LoadCall::InFlight,
+            load_issued_at,
+            ..
+        } = &mut state.phase
+        {
+            if epoch != 0 && *active == epoch {
+                *load_issued_at = Instant::now();
+            }
+        }
     }
 
     /// Mark `epoch`'s Starfish `Load` call as returned (issue #74 D.1) — called by
@@ -1696,6 +1737,7 @@ impl Shared {
         self.reset_hls_clock();
         self.ended.store(false, Ordering::Relaxed);
         self.pipeline_eos.store(false, Ordering::Relaxed);
+        self.format_reload_pending.store(false, Ordering::Relaxed);
         self.hs_ptr.store(std::ptr::null_mut(), Ordering::Release);
     }
 

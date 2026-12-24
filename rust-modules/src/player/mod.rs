@@ -27,8 +27,10 @@ pub(crate) mod ass_source; // bounded embedded scripts and subtitle presentation
 pub(crate) mod dv_start; // the Dolby Vision landing guard: withdraw the node when the splitter would skip the landing
 pub(crate) mod engine;
 pub(crate) mod es_carrier; // lossless audio to a receiver: DTS-HD/TrueHD bursts swapped into LG's DD+ pass-through route
+pub(crate) mod bypass; // lossless audio to an eARC receiver when the owner chooses it: the bursts through the app's own LG audiosink
 pub(crate) mod hbr_support; // HBR on rooted webOS 6 TVs: download, verify and install earc_route on request
 pub(crate) mod lifecycle;
+pub(crate) mod load_facts; // the opened stream's facts and the two-phase start's hand-off
 pub(crate) mod machine;
 pub(crate) mod native_stall; // the pre-picture watchdog for a swallowed native surround Opus feed
 pub(crate) mod playurl; // the `nativejelly-playurl` dev trigger: a stream and its Load declaration, parsed beside the engine that acts on it
@@ -328,6 +330,71 @@ pub(crate) fn native_seek_refused() -> bool {
 
 pub(crate) fn set_native_seek_refused(refused: bool) {
     NATIVE_SEEK_REFUSED.store(refused, Relaxed);
+}
+
+/// The audio route this playback took (`None` for a track no Audio output row covers, and
+/// between playbacks): the Info card's *Audio output*.
+static AUDIO_OUTPUT: std::sync::Mutex<Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn audio_output() -> Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)> {
+    *AUDIO_OUTPUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn set_audio_output(route: Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)>) {
+    *AUDIO_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = route;
+}
+
+/// What the app actually sends the TV for the playing track, as the pipeline set it up: the
+/// converter's output, the DTS core's own header, or the demuxed stream as it is (the server's
+/// transcode included). The Info card's *Output format*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AudioFormat {
+    /// The name the Info card shows: "PCM", "AC-3", "E-AC-3", "DTS", "Dolby TrueHD Atmos".
+    pub(crate) codec: String,
+    pub(crate) channels: u32,
+    /// In Hz.
+    pub(crate) rate: u32,
+}
+
+/// A codec as the Info card's audio lines name it, in the words Settings uses: "AC-3",
+/// "E-AC-3", "Dolby TrueHD Atmos", "DTS-HD", "PCM". `atmos` and `dts_hd` are the track's own.
+pub(crate) fn audio_codec_name(codec: &str, atmos: bool, dts_hd: bool) -> String {
+    let id = nj_platform::devcaps::audio_codec_id(codec);
+    let name = match id.as_ref() {
+        "ac3" => "AC-3".to_owned(),
+        "eac3" => "E-AC-3".to_owned(),
+        "truehd" => "Dolby TrueHD".to_owned(),
+        "dts" if dts_hd => "DTS-HD".to_owned(),
+        "alac" => "ALAC".to_owned(),
+        pcm if pcm.starts_with("pcm") => "PCM".to_owned(),
+        _ => crate::metadata::friendly_codec(codec),
+    };
+    if atmos && matches!(id.as_ref(), "truehd" | "eac3") { format!("{name} Atmos") } else { name }
+}
+
+static AUDIO_FORMAT: std::sync::Mutex<Option<AudioFormat>> = std::sync::Mutex::new(None);
+
+pub(crate) fn audio_format() -> Option<AudioFormat> {
+    AUDIO_FORMAT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Record what goes out, and log it once per change: the line the Info card reads. The engine
+/// names the track as it is at the start (no channels or rate yet, not logged); the demuxer then
+/// fills those in ([`fill_audio_format`]) or the converter or the DTS core replaces it.
+pub(crate) fn set_audio_format(format: Option<AudioFormat>) {
+    let mut slot = AUDIO_FORMAT.lock().unwrap_or_else(|e| e.into_inner());
+    if *slot != format {
+        if let Some(f) = format.as_ref().filter(|f| f.channels > 0 || f.rate > 0) {
+            log(&format!("audio out: {} {} ch {} Hz", f.codec, f.channels, f.rate));
+        }
+        *slot = format;
+    }
+}
+
+/// The demuxed stream goes out as it is: its channels and rate, under the name the engine gave.
+pub(crate) fn fill_audio_format(channels: u32, rate: u32) {
+    let named = audio_format().map(|f| AudioFormat { channels, rate, ..f });
+    set_audio_format(named);
 }
 
 /// This session's direct-play seek mode.
@@ -1408,6 +1475,12 @@ pub(crate) struct Diag {
     pub fed_a_pts: i64,
     pub load_v: u8,
     pub load_a: u8,
+    /// The sound goes through the audio bypass (`bypass::on`): the Load declares no audio
+    /// (`load_a` 0) and the audio lane is handed to the app's own GStreamer pipeline, not fed.
+    pub audio_bypass: bool,
+    /// The bypass has attached to the Load's pipeline (`bypass::attached`): only then does its
+    /// sound reach the sink.
+    pub bypass_attached: bool,
     pub feed_state: u8,
     pub cb_err: i32,
     pub cb_err_at: u32,
@@ -1507,6 +1580,7 @@ impl Diag {
             2 => "AC3 PLUS",
             3 => "AAC",
             4 => "DTS",
+            5 => "PCM",
             6 => "OPUS",
             _ => "NONE (needAudio:false)",
         }
@@ -1568,6 +1642,8 @@ pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> Diag {
         pushed_any: crate::ff::pushed_any(),
         fed_v,
         fed_a,
+        audio_bypass: bypass::on(),
+        bypass_attached: bypass::attached(),
         frames: SHARED.frames.load(Relaxed),
         seen_frame: SHARED.seen_frame.load(Relaxed),
         aq_video: SHARED.dg_aq_video.load(Relaxed),
@@ -1655,19 +1731,25 @@ pub(crate) fn request_audio_track(ps: &mut crate::route::PlaybackSession, audio_
     crate::route::request_user_route_intent(ps, crate::route::UserRouteIntent::NativeAudioReload);
 }
 /// Everything a native audio switch needs BEFORE its direct-play reload, without queueing one:
-/// the Load payload codec, the demuxer's stream index, and the old track's embedded cues gone.
+/// the chosen track's codec, the demuxer's stream index, and the old track's embedded cues gone.
 /// A claimed action that owes a displaced pick its reload (issue #266) stages it here and runs
 /// the reload itself, so no second intent is queued mid-claim.
 pub(crate) fn stage_native_audio(ps: &mut crate::route::PlaybackSession, audio_idx: i32, codec: &str) {
-    crate::route::set_stream_acodec(ps, codec); // the reload's Load payload uses this audio codec
-    SHARED.desired_audio_idx.store(audio_idx, Relaxed);
+    crate::route::set_stream_acodec(ps, codec); // until the reload's stream says (`route::adopt_stream_facts`)
+    store_audio_pick(audio_idx);
     #[cfg(test)]
     SHARED.sub_cues.lock().unwrap().clear();
 }
 /// reset to the default (best) audio stream — called on a new item so a prior track choice
 /// does not leak across items (desired_audio_idx persists across seeks, not across items).
 pub(crate) fn reset_audio_track() {
-    SHARED.desired_audio_idx.store(-1, Relaxed);
+    store_audio_pick(-1);
+}
+/// A new audio pick by ordinal, which replaces any language an earlier pick was carried by
+/// (`Shared::audio_pick_lang`).
+fn store_audio_pick(idx: i32) {
+    SHARED.desired_audio_idx.store(idx, Relaxed);
+    *SHARED.audio_pick_lang.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 /// reset the subtitle selection to Off — called on a NEW item. Like desired_audio_idx, the
 /// subtitle selection PERSISTS across seeks/reloads (it is no longer cleared in reset_session),
@@ -1682,7 +1764,7 @@ pub(crate) fn reset_subtitle() {
 /// used by the decision to direct-play a non-default direct-playable track (e.g. an AC3 track on
 /// a TrueHD-default item). -1 = default/best.
 pub(crate) fn set_audio_track(idx: i32) {
-    SHARED.desired_audio_idx.store(idx, Relaxed);
+    store_audio_pick(idx);
 }
 /// request a re-transcode at the current position with the CURRENT audio + subtitle —
 /// used when a subtitle is (de)selected while already transcoding, so the server delivers the

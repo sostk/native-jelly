@@ -16,21 +16,14 @@ fn host_ffmpeg_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pkg"))
 }
 
-/// Bind the three libraries exactly as `load_libraries` does — dependency order, one directory —
-/// and hold the build to the ABI table this file's offsets were checked against.
+/// Bind the staged host FFmpeg through the app's own loader (`load_libraries`: dependency order,
+/// one directory, libswresample after the three), and hold the build to the ABI table this file's
+/// offsets were checked against. libswresample is required here: it ships in every build, and a
+/// staged FFmpeg without it would leave the converter's resampling untested.
 pub(super) fn bind_host_ffmpeg() {
     let dir = host_ffmpeg_dir();
-    for (what, verdict) in [
-        ("avutil", avutil::load(Some(&dir))),
-        ("avcodec", avcodec::load(Some(&dir))),
-        ("avformat", avformat::load(Some(&dir))),
-    ] {
-        assert!(
-            matches!(verdict, nj_base::dynlib::Loaded::Ok(_)),
-            "{what}: no host FFmpeg in {} — run `make check-ffmpeg`",
-            dir.display()
-        );
-    }
+    assert!(load_libraries(Some(&dir)), "no host FFmpeg in {} — run `make check-ffmpeg`", dir.display());
+    assert!(swresample_ready(), "no libswresample in {} — run `make check-ffmpeg`", dir.display());
     let majors = unsafe {
         (
             avformat_version() >> 16,
@@ -270,14 +263,17 @@ fn a_refused_p7_stream_frees_its_image_subtitle_decoders() {
     let mut hs = nj_net::stream::http_stream_boxed();
     let opened = SUB_DECODERS_OPENED.load(Ordering::Relaxed);
     let freed = SUB_DECODERS_FREED.load(Ordering::Relaxed);
+    SHARED.load_handoff.decide_in_advance(crate::player::load_facts::LaneDecision {
+        acodec: "aac".into(),
+        expected_p7: true,
+        ..Default::default()
+    });
     demux(
         crate::catalog::Origin::http("127.0.0.1", server.port as i32),
         "/library/parts/1/file.mkv".into(),
         "aac".into(),
         0,
-        false,
-        true, // expected_p7
-        0,
+        None,
         None,
         None,
         SendPtr(&mut *video),

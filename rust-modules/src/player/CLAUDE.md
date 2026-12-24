@@ -25,8 +25,10 @@ is not one any `shutdown(2)` of ours can reach. Exactly one of the two ever has 
 and pinned to majors 63/63/61, and is built `--disable-network` with `file` as its only protocol —
 so the AVIO is not merely how bytes reach it today, it is the only way they *can*. See the root
 `docs/agent-reference.md` linking section for why. It
-emits Annex-B video AUs (param sets prepended at each keyframe) and, for AV1, Section-5 temporal units (TD OBU first, the av1C sequence header and metadata OBUs in-band on keyframes; `/tmp/nativejelly-av1obu` = notd,noseq,raw tokens varies it on a debug build), for VP9 the demuxed packet unchanged (a frame carries its own headers and libpf's `video/x-vp9` caps have no `codec_data`), and AC3/EAC3, ADTS-framed AAC, or DTS core audio frames — or AC-3 it encoded itself from audio the
-TV cannot decode (TrueHD, FLAC, ALAC, Vorbis, LPCM; `ff_audio_convert.rs`, declared `AC3` in the Load),
+emits Annex-B video AUs (param sets prepended at each keyframe) and, for AV1, Section-5 temporal units (TD OBU first, the av1C sequence header and metadata OBUs in-band on keyframes; `/tmp/nativejelly-av1obu` = notd,noseq,raw tokens varies it on a debug build), for VP9 the demuxed packet unchanged (a frame carries its own headers and libpf's `video/x-vp9` caps have no `codec_data`), and AC3/EAC3, ADTS-framed AAC, or DTS core audio frames — or what its converter makes of audio the TV cannot
+decode or the owner's route converts (TrueHD, DTS through FFmpeg's `dca`, FLAC, ALAC, Vorbis, PCM;
+`ff_audio_convert.rs`): AC-3 (declared `AC3`), E-AC-3 (`AC3 PLUS`), or PCM handed to the TV's own
+decoder (`PCM` with its `pcmInfo`), or interleaved PCM for the audio bypass,
 and seeks by time via `av_seek_frame` (libavformat's own Cues index).
 
 The C3 native Opus feed (`OPUS` plus `opusInfo`, validated source headers and raw
@@ -215,11 +217,84 @@ something.
   `acb_send_atmos` in `src/starfish.c`. `AcbAPI_setMediaVideoData`/`setState`/
   `setDisplayWindow` take a `long *taskId` out-param as their last arg — the 3-arg ABI is required
   (2-arg calls corrupt memory / segfault).
-- **The Load payload's codecs must come from the `/decision` OUTPUT, not the source file.** A
-  transcode changes the codec/rate; building the Starfish Load config from the *source* metadata gives
-  the decoder the wrong description → **silent audio / glitches**. Read the output codecs from the
-  transcode decision. For ADTS/HE-AAC, use the **CORE** sample rate from the AudioSpecificConfig (SBR
-  doubles it). See `[[audio-payload-codecs]]`.
+- **The audio bypass replaces Starfish's audio when the owner sets a format's row in Settings →
+  Audio output to *GStreamer* or *PCM via GStreamer*** (`bypass.rs`, `src/audio_bypass.c`; followed
+  as chosen on a set that passes the audio check `devcaps::readiness`, greyed out elsewhere, no
+  sound-output check, no fallback): the Load declares `needAudio:false`, and each audio-lane AU (a
+  carrier chunk from `es_carrier`, 8 channels for TrueHD and DTS-HD, 2 channels at four times the
+  core's rate for a DTS row's core; or PCM from the converter) goes to the app's own
+  `appsrc ! audiosink` pipeline instead of `Feed`, timed by Starfish's clock, base time and
+  video-sink segment. The
+  executable exports `gst_pipeline_new` (to find the Load's pipeline) and `module_appsrc_push_event`
+  for it. The audio documents, one topic each:
+  - `docs/playback-settings.md` ("Audio routes"): the Audio output rows, their routes, greying,
+    fitting and migration;
+  - `docs/audio-bypass.md`: the *GStreamer* routes, the registration with the audio service, the
+    exported hooks and the route's limits;
+  - `docs/starfish-audio-routes.md`: the liblxa routes (the DD+ carrier and its `ioctl` hook, HBR
+    and the HBR Plugin, finding liblxa) and the PCM core;
+  - `docs/lg-audio-stacks.md`: which LG TVs run which sound stack, with the firmware evidence, and
+    how to check a new firmware;
+  - test records: `docs/measurements/audio-routes-g6-2026-12-16.md` (the TV round) and
+    `docs/measurements/jellyfin-audio-profile-probes-2026-12-16.md` (the server's answers to the
+    device profile and transcode targets).
+- **The Load payload is declared from the stream the demuxer opened** (`player::load_facts`), for
+  direct play, conversions and HLS alike — never from the source file's metadata and never from what
+  the route predicts the server will send (the server copies or encodes as it decides; E-AC-3 is
+  copied off a list that does not even name it when the rung's bitrate allows). A streamed start is
+  in two phases: `start_bufferfeed` spawns the demux thread, which opens the container (HLS: demuxes
+  its first segment), publishes `StreamFacts` to `SHARED.load_handoff` and waits; the pump, while the
+  Engine has no Load (`Engine::load_pending`), takes them, `route::adopt_stream_facts` writes
+  them into the stream fields, `engine::issue_stream_load` builds the payload, spawns the media
+  thread and answers the demux thread with the `LaneDecision` its `AudioLane`/`VideoLane` open with.
+  Teardown closes the hand-off, which wakes a waiting demuxer. The Load's 20 s budget starts at
+  issue (`Shared::note_native_load_issued`); the open phase keeps its own bounds (transport idle
+  timeouts, `UNSIZED_PROBE`, the HLS deadlines, teardown). A demuxer that fails before its facts
+  ends through the ordinary open-failure arms, with no native object constructed. HLS keeps one
+  pair of lanes across segments and compares each segment's `LoadFacts` with the loaded ones: a
+  segment whose format differs (the server copies E-AC-3 on one rung and encodes AC-3 on another)
+  is fed nothing, and the worker asks for a fresh Load at the playhead
+  (`AutomaticRouteIntent::StreamFormatChanged`, a visible switch). A progressive stream without a
+  length (a live channel, a progressive conversion) holds its audio to the same identity. A file,
+  which has one, is not checked: its streams do not change, and a reopen starts at byte 0, so a
+  reload for a recording whose layout changes would meet the switch again. A live MPEG-TS channel can
+  switch AAC and AC-3 at an ad break, on a new PID (the programme moves to a new `AVStream`) or on
+  the same PID (its `codecpar` changes in place), or keep the codec and change the layout (AAC 2.0
+  to 5.1, which only the ADTS headers
+  say), and FFmpeg signals none of it, so `ff::demux` checks each packet (`format_change_suspected`:
+  the selected stream's codec, channel count and sample rate, read by the open's rule; or the
+  programme having dropped it while another of its audio streams delivers) and re-reads the facts
+  with the open's `stream_facts`; `!=` decides. A new PID
+  in the same format is fed on; another format is not fed at all: the read loop stops there, the
+  lanes end so the pipeline plays the loaded format out (as Media3, Kodi and VLC drain before a new
+  format), `Shared::format_reload_pending` keeps that end of stream from ending the programme, and
+  once `Shared::pipeline_eos` arrives the worker publishes `StreamFormatChanged` with its own
+  ticket (`ff::progressive_format_change_exit`), which follows a seek or an in-place contract change
+  and, if the worker was replaced, lets the stream end. `route::reload_for_stream_format` reopens a
+  direct stream at its URL (dropping the old audio codec, which would steer the reopen's track),
+  where a live channel answers at its live edge, so the play-out and reload time is skipped at the
+  head of the new format. A live channel the SERVER CONVERTS reloads through `claimed_transcode_seek`
+  at the playhead; whether Jellyfin honours that position on a live stream is unverified. An audio pick
+  (`desired_audio_idx`) whose stream has gone is carried by its language
+  (`Shared::audio_pick_lang`), else the default track. ABR adapts within the playing
+  codec family (video + audio codec, hls.js's `codecSet`; `abr::CodecFamily`): a rung candidate in
+  another family is discarded with no reload (`RejectCause::CodecFamily`) and the controller does
+  not propose that rung again; only an emergency downshift (a fetch abandoned at the reserve
+  boundary, or `ReservePolicy::TerminalFloor`) crosses, reloads, and the new family is the playing
+  one from then on — no automatic return. A candidate is judged at its master when the variant's
+  `CODECS` name the family (`CodecFamily::from_codecs`, the one RFC 6381 mapping, bound for the
+  `devcaps` format table), before its first segment is requested — on Jellyfin that request, not
+  the playlists, starts the encode; without `CODECS` (a SHOULD in RFC 8216) its first segment's
+  demuxed facts decide. The learnt families ride the route (`ActiveHlsRoute.families`) through ABR
+  commits, seeks and stream-format reloads into the next worker (`HlsAbrControl::initial_families`);
+  a track or quality change starts without them. The families never come from the PlaybackInfo
+  URL's codec parameters. The frame rate is the
+  bitstream's VUI timing (`codecpar.framerate`), else the variant's `FRAME-RATE` (optional and a
+  maximum in RFC 8216, so only a gap filler), else the average; HLS takes it once per variant, at
+  its first segment, because a probe over a one-frame tail segment measures twice the rate. A wrong
+  declaration is **silent audio / glitches** (and a stalled video sink through audioSync). For
+  ADTS/HE-AAC, use the **CORE** sample rate from the AudioSpecificConfig (SBR doubles it). See
+  `[[audio-payload-codecs]]`.
 - **Subtitles are client-rendered here — the TV's HW subtitle engine is URI-mode only** and
   unreachable in buffer-feed. Every text track uses the pinned libass worker: authored ASS/SSA
   retains headers, events and fonts; SRT/WebVTT and other plain-text codecs use `text_ass` and

@@ -33,6 +33,13 @@ THE SPEC — what the app actually requires of a server (all read out of the cod
   7. `HEAD` is answered because it is free and makes the server debuggable by hand; the app never
      sends one.
 
+`/__live/<file>` serves a file as a LIVE channel, the way Jellyfin serves
+`/LiveTv/LiveStreamFiles/<id>/stream.ts`: `200`, chunked, no `Content-Length`, `Range` ignored, at
+the file's own pace (its size over its duration). The channel starts at its first request and runs
+on the wall clock; every request joins it 20000 bytes behind the live edge, as Jellyfin does
+(`TunerHosts/LiveStream.cs:99-114`), so a reopen lands near the edge, not at the start. The body ends
+with the file. `reset_live()` starts every channel afresh (one per case).
+
 Run it directly to serve a directory, or import `serve()` from the harness — `tests/run.py` starts
 one per pipeline-tier run and stops it in teardown.
 
@@ -50,6 +57,7 @@ import os
 import re
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -59,6 +67,9 @@ from http.server import BaseHTTPRequestHandler
 # is what a browser sends when someone points one at this server to check a fixture by hand, and
 # answering it wrongly there would look like a server bug while debugging a real one.
 RE_RANGE = re.compile(r"^bytes=(\d+)-(\d*)$")
+# A live channel (`/__live/<file>`, the module doc): how far behind the live edge a request joins.
+LIVE_PREFIX = "/__live/"
+LIVE_BACKLOG_BYTES = 20000
 # Every rung `abr::LADDER` can propose, so a controller that skips intermediate encoders cannot
 # land on a 404 and have it graded as a rejected candidate.
 #
@@ -71,8 +82,11 @@ RE_RANGE = re.compile(r"^bytes=(\d+)-(\d*)$")
 # deletes it), so nothing about the existing cases changes; a case that declares
 # `source_raster: [3840, 2160]` can reach it.
 ABR_RUNGS = "320|720|2000|4000|6000|8000|10000|12000|14000|16000|18000|20000|22000"
-RE_ABR_PLAYLIST = re.compile(rf"^/__abr/({ABR_RUNGS})/(master|media)\.m3u8$")
-RE_ABR_SEGMENT = re.compile(rf"^/__abr/({ABR_RUNGS})/segment\.ts$")
+# A per-codec ladder (`ABR_LADDER_CLIP`) is named before the rung: `/__abr/ac3/720/master.m3u8`.
+ABR_LADDERS = "ac3|eac3|ac3_eac3"
+RE_ABR_PLAYLIST = re.compile(
+    rf"^/__abr/(?:(?P<ladder>{ABR_LADDERS})/)?(?P<rung>{ABR_RUNGS})/(?P<kind>master|media)\.m3u8$")
+RE_ABR_SEGMENT = re.compile(rf"^/__abr/(?:(?P<ladder>{ABR_LADDERS})/)?(?P<rung>{ABR_RUNGS})/segment\.ts$")
 RE_SEQUENCE = re.compile(r"(?:^|&)sequence=(\d+)")
 RE_ABR_GENERATION = re.compile(r"(?:^|&)fixtureGeneration=(\d+)")
 # What a rung asks PMS for is a BITRATE CEILING and the raster is the consequence; the controller's
@@ -117,6 +131,37 @@ ABR_FALLBACK = "pipe_abr_1080p.ts"
 # it: the acceptance test is a bounding box, so a smaller picture is admitted and the case passes
 # having proved nothing.
 ABR_RASTER_FALLBACK = "1920x1080"
+# **The per-codec ladders** (`make_fixtures.py`'s `pipe_abr_<codec>_<raster>`): the server copies a
+# source's E-AC-3 on a high rung and encodes AC-3 on a low one, so a rung switch can change the audio
+# codec, and the Load is declared from the stream the app opens. Each rung of a ladder serves the
+# clip of its raster in the ladder's codec; `ac3_eac3` is AC-3 up to rung 2000 and E-AC-3 above, so
+# a switch across it needs a fresh Load. 240p is AC-3 only (`pipe_abr_ac3_240p`, the floor a server
+# encodes): the `ac3` and `ac3_eac3` ladders' emergency floor. A raster a ladder does not carry
+# (240p on `eac3`, 4K) is a 404, never the AAC clip, which would decode as a different stream.
+ABR_LADDER_CLIP = {"426x240": "240p", "854x480": "480p", "1280x720": "720p", "1920x1080": "1080p"}
+# A ladder's master names its rung's family in CODECS, as Jellyfin's does (RFC 8216 makes CODECS a
+# SHOULD), so a candidate in another family is judged at its master. The video is the clips' own
+# H.264 High@4.0 (`make_fixtures.py`).
+ABR_LADDER_CODECS = {"ac3": "avc1.640028,ac-3", "eac3": "avc1.640028,ec-3"}
+
+
+def abr_ladder_codec(ladder, rung):
+    """The audio codec a ladder's rung carries: `ac3_eac3` is AC-3 up to rung 2000."""
+    return ladder if ladder != "ac3_eac3" else ("ac3" if int(rung) <= 2000 else "eac3")
+
+
+def abr_clip(ladder, rung):
+    """The clip a rung serves: the AAC ladder's own (`ABR_FIXTURE`) without a ladder, else the
+    ladder's clip for the rung's raster, or None when the ladder carries no such raster."""
+    if ladder is None:
+        return ABR_FIXTURE[rung]
+    name = ABR_LADDER_CLIP.get(ABR_RASTER[rung])
+    codec = abr_ladder_codec(ladder, rung)
+    if name is None or (name == "240p" and codec != "ac3"):
+        return None
+    return f"pipe_abr_{codec}_{name}.ts"
+
+
 assert set(ABR_FIXTURE) == set(ABR_RUNGS.split("|")) == set(ABR_RASTER), (
     "a rung the route can request but this server cannot answer reads on the TV as a rejected "
     "candidate, which is indistinguishable from a real refusal"
@@ -165,9 +210,15 @@ class FixtureHandler(BaseHTTPRequestHandler):
         `..` out of the string — the filter form is the one that keeps being wrong.
         """
         target = self.path.split("?", 1)[0].split("#", 1)[0]
+        if target.startswith(LIVE_PREFIX):
+            target = target[len(LIVE_PREFIX) - 1:]
         seg = RE_ABR_SEGMENT.match(target)
         rel = self._abr_segment_file(seg) if seg else target.lstrip("/")
         if rel is None:
+            return None
+        if seg and seg.group("ladder") and not os.path.isfile(os.path.join(self.server.root, rel)):
+            # A codec ladder never falls back to the AAC clip: that would be another stream.
+            self.server.note(f"!! {rel} missing — re-run `make fixtures-pipeline`")
             return None
         if seg and not os.path.isfile(os.path.join(self.server.root, rel)):
             # A pack built before the per-rung ladder existed has only `pipe_abr_1080p.ts`. Serve
@@ -176,21 +227,21 @@ class FixtureHandler(BaseHTTPRequestHandler):
             # pack look like a controller bug. Said out loud every time, because the fallback also
             # silently defeats measurement step M4 — the whole point of the per-rung clips is that
             # the rungs deliver different bitrates.
-            if ABR_RASTER[seg.group(1)] != ABR_RASTER_FALLBACK:
+            if ABR_RASTER[seg.group("rung")] != ABR_RASTER_FALLBACK:
                 # **A rung whose RASTER is the point may not fall back.** `hls_raster_within`
                 # grades the decoded picture against the rung's BOX rather than equality, so
                 # serving 1080p at the 4K rung would be ADMITTED and the case would pass having
                 # proved nothing — a false pass with no symptom, which is worse than the rejected
                 # candidate the fallback exists to avoid. 404 instead, and say why: a missing
                 # fixture is an operator error and reads as one.
-                self.server.note(f"!! {rel} missing and rung {seg.group(1)} is "
-                                 f"{ABR_RASTER[seg.group(1)]} — REFUSING the "
+                self.server.note(f"!! {rel} missing and rung {seg.group('rung')} is "
+                                 f"{ABR_RASTER[seg.group('rung')]} — REFUSING the "
                                  f"{ABR_RASTER_FALLBACK} fallback, which would be admitted by the "
                                  f"raster box test and pass the case for the wrong reason. "
                                  f"Re-run `make fixtures-pipeline`.")
                 return None
             self.server.note(f"!! {rel} missing — falling back to pipe_abr_1080p.ts; rung "
-                             f"{seg.group(1)} will NOT deliver its own bitrate. "
+                             f"{seg.group('rung')} will NOT deliver its own bitrate. "
                              f"Re-run `make fixtures-pipeline`.")
             rel = ABR_FALLBACK
         full = os.path.realpath(os.path.join(self.server.root, rel))
@@ -212,11 +263,14 @@ class FixtureHandler(BaseHTTPRequestHandler):
         unsuffixed name, which is what lets an OLD pack keep working: if no `_01` exists the list
         is one long and the behaviour is exactly what it was.
         """
-        requested = seg.group(1)
+        requested = seg.group("rung")
+        self.server.count_abr_segment(requested)
         effective = self.server.abr_response_rung(requested, self._abr_generation())
         if effective is None:
             return None
-        base = ABR_FIXTURE[effective]
+        base = abr_clip(seg.group("ladder"), effective)
+        if base is None:
+            return None
         parts = self.server.abr_parts(base)
         # The sequence lives in the QUERY, which `_resolve` has already stripped off the path it
         # matched — so it is read from `self.path` here rather than from a capture group.
@@ -252,15 +306,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
         match = RE_ABR_PLAYLIST.match(target)
         if not match:
             return None
-        requested, kind = match.groups()
+        requested, kind = match.group("rung"), match.group("kind")
         if kind == "master":
             generation, effective = self.server.begin_abr_response(requested)
             child = "media.m3u8"
             if generation is not None:
                 child += f"?fixtureGeneration={generation}"
+            ladder = match.group("ladder")
+            codecs = (f",CODECS=\"{ABR_LADDER_CODECS[abr_ladder_codec(ladder, effective)]}\""
+                      if ladder else "")
             text = ("#EXTM3U\n#EXT-X-VERSION:3\n"
                     f"#EXT-X-STREAM-INF:BANDWIDTH={int(effective) * 1000},"
-                    f"RESOLUTION={ABR_RASTER[effective]}\n"
+                    f"RESOLUTION={ABR_RASTER[effective]}{codecs}\n"
                     f"{child}\n")
         else:
             generation = self._abr_generation()
@@ -292,6 +349,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
         path = self._resolve()
         if path is None:
             return self._fail(404, "Not Found")
+        if self.path.startswith(LIVE_PREFIX):
+            return self._serve_live(path, body)
         size = os.path.getsize(path)
         start, end = 0, size - 1
         partial = False
@@ -343,6 +402,53 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.server.note(f"client closed mid-body ({os.path.basename(path)} @{start})")
 
 
+    def _serve_live(self, path, body):
+        """One request to a live channel (the module doc): chunked from 20000 bytes behind the live
+        edge, each byte released when the channel's clock reaches it, until the file ends."""
+        try:
+            duration = self.server.live_duration(path)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return self._fail(500, f"cannot read the duration of {os.path.basename(path)}: {e}")
+        size = os.path.getsize(path)
+        rate = size / duration
+        started = self.server.live_start(path)
+
+        def edge():
+            return min(size, int((time.monotonic() - started) * rate))
+
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp2t")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if not body:
+            return
+        self.server.count(False)
+        pos = max(0, edge() - LIVE_BACKLOG_BYTES)
+        pos -= pos % 188  # an MPEG-TS packet boundary
+        self.server.note(f"live {os.path.basename(path)}: joined at byte {pos} of {size} "
+                         f"({pos / rate:.1f}s of {duration:.1f}s)")
+        try:
+            with open(path, "rb") as f:
+                f.seek(pos)
+                while pos < size:
+                    ready = edge() - pos
+                    if ready <= 0:
+                        time.sleep(0.02)
+                        continue
+                    chunk = f.read(min(ready, 64 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                    pos += len(chunk)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.server.note(f"client closed the live channel ({os.path.basename(path)} @{pos})")
+
+
 class FixtureServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     # Keep-alive handlers sit in readline() until the TV RSTs. Do not wait them out on shutdown.
@@ -362,6 +468,19 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         # The REQUEST-indexed schedule, and the count it is indexed by. See `set_segment_profile`.
         self.segment_profile = []
         self.n_segments = 0
+        self.init_abr_state()
+        # The instant the shared link next falls idle. See `write_body`.
+        self.link_free_at = None
+        # Live channels (`/__live/`): when each started, and each file's duration.
+        self.live_started = {}
+        self.live_durations = {}
+        super().__init__((bind, port), FixtureHandler)
+
+    def init_abr_state(self):
+        """Every piece of state the `/__abr/` ladder reads, in one place: `__init__` and any
+        harness test that hand-builds a server (`FixtureServer.__new__` in tests/test_harness.py)
+        to serve the ladder call this, so such a server cannot lack a field the ladder code
+        touches. A hand-built server that only exercises one helper may set just what it reads."""
         # Per-case PMS response mapping. The request path remains the actuator the app sent;
         # each fresh master gets a generation whose media/segments remain pinned to the rendition
         # that master declared. This is what lets an old underfilled session keep playing while a
@@ -369,10 +488,34 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         self.abr_response_profile = {}
         self.abr_response_counts = {}
         self.abr_response_generations = {}
-        # The instant the shared link next falls idle. See `write_body`.
-        self.link_free_at = None
+        # Segment requests per requested rung (`count_abr_segment`).
+        self.abr_segments = {}
         self._abr_parts = {}
-        super().__init__((bind, port), FixtureHandler)
+
+    def reset_live(self):
+        """Every live channel starts again at its next request."""
+        with self.lock:
+            self.live_started = {}
+
+    def live_start(self, path):
+        """The instant the live channel of `path` started: its first request since `reset_live`."""
+        with self.lock:
+            return self.live_started.setdefault(path, time.monotonic())
+
+    def live_duration(self, path):
+        """The file's duration in seconds (ffprobe), which paces its live channel."""
+        with self.lock:
+            cached = self.live_durations.get(path)
+        if cached is None:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                  "-of", "csv=p=0", path],
+                                 capture_output=True, text=True, timeout=30, check=True).stdout
+            cached = float(out.strip().splitlines()[0])
+            if cached <= 0:
+                raise ValueError(f"duration {cached}")
+            with self.lock:
+                self.live_durations[path] = cached
+        return cached
 
     def abr_parts(self, base):
         """The ordered clip list for one rung: `[base, base_01, base_02, ...]`, cached.
@@ -622,6 +765,16 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         with self.lock:
             self.n_opens += 1
             self.n_ranged += bool(partial)
+
+    def count_abr_segment(self, rung):
+        """One ABR segment request at this requested rung."""
+        with self.lock:
+            self.abr_segments[rung] = self.abr_segments.get(rung, 0) + 1
+
+    def abr_segment_counts(self):
+        """Segment requests per requested rung so far, for a case to grade by difference."""
+        with self.lock:
+            return dict(self.abr_segments)
 
     def count_accept(self):
         with self.lock:

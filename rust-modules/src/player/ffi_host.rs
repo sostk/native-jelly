@@ -196,7 +196,7 @@ pub(super) fn load_in_flight_for_test() -> bool {
 /// **Test-only: force the host clock sink on.** The override reaches tests through a hook here
 /// rather than by widening the visibility of [`FORCE_ENABLED`].
 #[cfg(test)]
-pub(super) fn force_clocksink_for_test(on: bool) {
+pub(crate) fn force_clocksink_for_test(on: bool) {
     FORCE_ENABLED.store(on, Relaxed);
 }
 /// Forget the seek probes (#568) and optionally force LG's `Seek` answer (`Some(0)` = refuse).
@@ -416,7 +416,7 @@ pub(super) fn delay_unload_for_test(ms: u64) {
 /// A fresh host test process without paying for a process per case. Production has deliberately no
 /// equivalent: once a real object is quarantined, clearing this latch would reintroduce reuse.
 #[cfg(test)]
-pub(super) fn reset_native_lifecycle_for_test() {
+pub(crate) fn reset_native_lifecycle_for_test() {
     // First, while the globals below still name the session the stale worker belongs to.
     drain_unload_workers_for_test();
     #[cfg(test)]
@@ -1039,6 +1039,22 @@ impl VideoSink for HostSink {
     }
     unsafe fn plane_resume(&self, _: &MainThread) {
         acb_resume()
+    }
+    // The simulator has no LG audiosink: the bypass never attaches here.
+    unsafe fn audio_bypass_format(&self, _: &MainThread, _pcm: bool, _rate: u32, _channels: u32) {}
+    fn audio_bypass_pipelines(&self) -> u32 {
+        0
+    }
+    unsafe fn audio_bypass_attach(&self, _: &MainThread) -> c_int {
+        0
+    }
+    unsafe fn audio_bypass_push(&self, _: &MainThread, _p: *const u8, _size: c_uint, _pts: i64) -> c_char {
+        b'E' as c_char
+    }
+    unsafe fn audio_bypass_tick(&self, _: &MainThread) {}
+    unsafe fn audio_bypass_flush(&self, _: &MainThread) {}
+    unsafe fn audio_bypass_close(&self, _: &MainThread) -> bool {
+        false
     }
 }
 

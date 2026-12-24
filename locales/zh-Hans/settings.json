@@ -152,7 +152,7 @@
   "settings.back": "返回",
   "settings.playback.section": "播放",
   "settings.playback.title": "视频与播放",
-  "settings.playback.detail": "默认画质和直接播放。",
+  "settings.playback.detail": "画质、直接播放和音频输出。",
   "settings.audio.title": "音频与字幕语言",
   "settings.audio.detail": "你账户的语言偏好。",
   "settings.playback.quality": "默认画质",

@@ -1784,7 +1784,8 @@ class PipelineTier(unittest.TestCase):
             payload = files[0][1]
             self.assertNotIn("'", payload, f"{c['name']}: would break the single-quoted printf")
             spec = json.loads(payload)
-            self.assertEqual(spec["url"], f"http://192.0.2.10:8020/{c['fixture']}")
+            live = "__live/" if c.get("live") else ""
+            self.assertEqual(spec["url"], f"http://192.0.2.10:8020/{live}{c['fixture']}")
             for k, v in c.get("declare", {}).items():
                 self.assertEqual(spec[k], v)
 
@@ -3351,8 +3352,8 @@ class AbrTraceMetrics(unittest.TestCase):
     def test_audio_enhancement_op_grades_applied_remux_and_ac3(self):
         """A live Normalize Loudness pick that took effect: the server ran the DSP params
         (`enhancement: applied ..`, printed only for `EnhancementOutcome::Applied`), the Load
-        declares the audio the decision NEGOTIATED (never a literal: PMS answers an AAC source's
-        DSP ask with a=aac, an AC-3 source's with ac3), the video codec is unchanged across the
+        declares the audio the reload's demuxer OPENED (`stream facts:`, never a literal: PMS
+        answers an AAC source's DSP ask with AAC, an AC-3 source's with AC-3), the video codec is unchanged across the
         switch (a copy, i.e. a remux and not a full re-encode), the resulting stream is
         `start.mkv` (ProgressiveMkv), and no source failed to open after the toggle."""
         h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
@@ -3363,18 +3364,18 @@ class AbrTraceMetrics(unittest.TestCase):
         applied = "enhancement: applied boost=0 loudness=1"
         # PR4's device shape: the direct play was torn down before it logged `ff: v=`, so the
         # pre-toggle video evidence is its `load: v=` line; the source is AAC and so is the output.
-        good = [dp_load, "decision output: v=h264 a=aac", applied,
-                "ff: aborted during open_input r=-1094995529", aac_load, remux, h264]
+        good = [dp_load, applied, "ff: aborted during open_input r=-1094995529",
+                "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=aac 2ch 48000Hz 128kbps atmos=0 dts_hd=0", aac_load, remux, h264]
         ok, why = run.op_audio_enhancement(good)
         self.assertTrue(ok, why)
-        # The same with an AC-3 source: whatever the decision says, the Load must say it too.
+        # The same with an AC-3 source: whatever the stream carries, the Load must say it too.
         ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=ac3", applied, ac3_load, remux, h264])
+            [h264, applied, "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=ac3 2ch 48000Hz 128kbps atmos=0 dts_hd=0", ac3_load, remux, h264])
         self.assertTrue(ok, why)
         # E-AC3 is "AC3 PLUS" in LG's Load vocabulary.
         eac3_load = ac3_load.replace('a="AC3"', 'a="AC3 PLUS"')
         ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=eac3", applied, eac3_load, remux, h264])
+            [h264, applied, "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=eac3 2ch 48000Hz 128kbps atmos=0 dts_hd=0", eac3_load, remux, h264])
         self.assertTrue(ok, why)
         # No `enhancement: applied` line at all -- the pick never took effect.
         no_commit = [h264, "menupick: row 2 already active — no commit"]
@@ -3395,32 +3396,37 @@ class AbrTraceMetrics(unittest.TestCase):
         self.assertIn("refused/ignored", why)
         # `enhancement: applied` present but for the WRONG field (boost, not loudness) fails --
         # this case's row is specifically Normalize Loudness.
-        wrong_field = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=1 loudness=0", h264]
+        wrong_field = [h264, "enhancement: applied boost=1 loudness=0", h264]
         ok, why = run.op_audio_enhancement(wrong_field)
         self.assertFalse(ok, why)
         self.assertIn("loudness=1", why)
-        # The Load declared a codec the decision did not negotiate (the old hard-coded ac3).
-        mislabeled = [dp_load, "decision output: v=h264 a=aac", applied, ac3_load, remux, h264]
+        # The Load declared a codec the opened stream does not carry (the old hard-coded ac3).
+        mislabeled = [dp_load, applied, "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=aac 2ch 48000Hz 128kbps atmos=0 dts_hd=0", ac3_load, remux, h264]
         ok, why = run.op_audio_enhancement(mislabeled)
         self.assertFalse(ok, why)
-        self.assertIn("negotiated", why)
+        self.assertIn("opened stream carries", why)
+        # No statement of the opened stream after the toggle at all.
+        no_facts = [dp_load, applied, aac_load, remux, h264]
+        ok, why = run.op_audio_enhancement(no_facts)
+        self.assertFalse(ok, why)
+        self.assertIn("no `stream facts:` line", why)
         # Applied, but the video was RE-ENCODED across the switch -- not a remux.
         hevc = "ff: v=#0 codec=hevc codec_id=173 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        reencoded = [h264, "decision output: v=hevc a=ac3", applied,
+        reencoded = [h264, applied, "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=ac3 2ch 48000Hz 128kbps atmos=0 dts_hd=0".replace("v=h264", "v=hevc"),
                      ac3_load.replace("v=H264", "v=H265"), remux, hevc]
         ok, why = run.op_audio_enhancement(reencoded)
         self.assertFalse(ok, why)
         self.assertIn("RE-ENCODED", why)
         # Applied and copied -- but the post-toggle stream is start.m3u8, a capped-rung re-encode
         # rather than a remux.
-        no_remux = [h264, "decision output: v=h264 a=ac3", applied, ac3_load,
+        no_remux = [h264, applied, "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=ac3 2ch 48000Hz 128kbps atmos=0 dts_hd=0", ac3_load,
                     "stream: example.com path=/video/:/transcode/universal/start.m3u8?a=1", h264]
         ok, why = run.op_audio_enhancement(no_remux)
         self.assertFalse(ok, why)
         self.assertIn("not a remux", why)
         # A source that really failed to open after the toggle.
-        failed = [dp_load, "decision output: v=h264 a=aac", applied,
-                  "ff: open_input failed r=-1094995529", aac_load, remux, h264]
+        failed = [dp_load, applied, "ff: open_input failed r=-1094995529",
+                  "stream facts: v=h264 1920x1080 fps=25.000 dv=- a=aac 2ch 48000Hz 128kbps atmos=0 dts_hd=0", aac_load, remux, h264]
         ok, why = run.op_audio_enhancement(failed)
         self.assertFalse(ok, why)
         self.assertIn("open_input failed", why)
@@ -3542,7 +3548,7 @@ class AbrTraceMetrics(unittest.TestCase):
             "expect": {},
         }
         h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        lines = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=0 loudness=1",
+        lines = [h264, "enhancement: applied boost=0 loudness=1",
                  "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1", h264]
         _, results = run.evaluate(case, lines)
         self.assertIn("audio_enhancement", dict((label, ok) for label, ok, _ in results))
@@ -4427,9 +4433,7 @@ class AbrResponseProfile(unittest.TestCase):
     def _server(self):
         srv = serve_fixtures.FixtureServer.__new__(serve_fixtures.FixtureServer)
         srv.lock = threading.Lock()
-        srv.abr_response_profile = {}
-        srv.abr_response_counts = {}
-        srv.abr_response_generations = {}
+        srv.init_abr_state()
         return srv
 
     def test_fresh_sessions_walk_the_declared_responses_then_hold_the_last(self):
@@ -6231,6 +6235,181 @@ class _ParallelSuite(unittest.TestSuite):
             # whole class. Cancel what has not started; a running test cleans up its own copy.
             pool.shutdown(wait=True, cancel_futures=True)
         return result
+
+
+class HlsAudioLadders(unittest.TestCase):
+    """The per-codec HLS ladders and the stream-format reload they exist to provoke."""
+
+    def test_a_ladder_names_its_codec_in_the_hls_base(self):
+        case = next(c for c in _manifest()["pipeline_cases"] if c["name"] == "pipe_hls_family_hold")
+        spec = json.loads(dict(run.triggers_for_case(case, url_base="http://192.0.2.10:8020"))["nativejelly-playurl"])
+        self.assertEqual(spec["auto_hls_base"], "http://192.0.2.10:8020/__abr/ac3_eac3")
+        plain = next(c for c in _manifest()["pipeline_cases"] if c["name"] == "pipe_abr_pin_2000")
+        spec = json.loads(dict(run.triggers_for_case(plain, url_base="http://192.0.2.10:8020"))["nativejelly-playurl"])
+        self.assertEqual(spec["auto_hls_base"], "http://192.0.2.10:8020/__abr", "no ladder: the AAC one")
+
+    def test_each_ladder_rung_serves_its_raster_in_the_ladders_codec(self):
+        clip = serve_fixtures.abr_clip
+        self.assertEqual(clip(None, "2000"), serve_fixtures.ABR_FIXTURE["2000"])
+        self.assertEqual(clip("ac3", "720"), "pipe_abr_ac3_480p.ts")
+        self.assertEqual(clip("eac3", "4000"), "pipe_abr_eac3_720p.ts")
+        self.assertEqual(clip("ac3_eac3", "2000"), "pipe_abr_ac3_720p.ts", "AC-3 up to rung 2000")
+        self.assertEqual(clip("ac3_eac3", "6000"), "pipe_abr_eac3_1080p.ts", "E-AC-3 above it")
+        self.assertEqual(clip("ac3", "320"), "pipe_abr_ac3_240p.ts", "the AC-3 floor")
+        self.assertEqual(clip("ac3_eac3", "320"), "pipe_abr_ac3_240p.ts")
+        self.assertIsNone(clip("eac3", "320"), "no E-AC-3 240p clip: a 404, never the AAC one")
+        self.assertIsNone(clip("eac3", "22000"))
+        match = serve_fixtures.RE_ABR_SEGMENT.match("/__abr/ac3_eac3/6000/segment.ts")
+        self.assertEqual((match.group("ladder"), match.group("rung")), ("ac3_eac3", "6000"))
+        match = serve_fixtures.RE_ABR_PLAYLIST.match("/__abr/720/master.m3u8")
+        self.assertEqual((match.group("ladder"), match.group("rung"), match.group("kind")), (None, "720", "master"))
+
+    def test_the_generator_declares_every_ladder_clip(self):
+        shapes = fixturegen.TIERS["pipeline"]["shapes"]
+        mbit = fixturegen.TIERS["pipeline"]["mbit"]
+        for ladder in serve_fixtures.ABR_LADDERS.split("|"):
+            for rung, raster in serve_fixtures.ABR_RASTER.items():
+                rel = serve_fixtures.abr_clip(ladder, rung)
+                if rel is None:
+                    continue
+                with self.subTest(ladder=ladder, rung=rung):
+                    shape = shapes[rel[: -len(".ts")]]
+                    self.assertEqual(shape["video"]["size"], raster)
+                    self.assertIn(rel[: -len(".ts")], mbit)
+                    codec = shape["audio"][0]["codec"]
+                    self.assertIn(codec, ("ac3", "eac3"))
+                    self.assertEqual(shape["declare"]["acodec"], codec)
+
+    def test_the_format_reload_is_graded_on_the_load_after_it(self):
+        ac3 = 'load: v=H264 a="AC3" fps=24.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@24'
+        eac3 = ac3.replace('a="AC3"', 'a="AC3 PLUS"')
+        reload = "route: stream format changed; reloading at 14s"
+        ok, why = run.a_format_reload([ac3, "abr: committed Up to 6000kbps", reload, eac3], "AC3 PLUS")
+        self.assertTrue(ok, why)
+        ok, why = run.a_format_reload([ac3, reload, ac3], "AC3 PLUS")
+        self.assertFalse(ok, why)
+        self.assertIn("want 'AC3 PLUS'", why)
+        ok, why = run.a_format_reload([ac3, eac3], "AC3 PLUS")
+        self.assertFalse(ok, why)
+        self.assertIn("no format reload ran", why)
+        ok, why = run.a_format_reload([ac3, reload], "AC3 PLUS")
+        self.assertFalse(ok, why)
+        self.assertIn("no `load:` line after", why)
+
+    def test_the_opened_streams_audio_is_graded_in_order(self):
+        aac = "stream facts: v=h264 1280x720 fps=24.000 dv=- a=aac 2ch 48000Hz 192kbps atmos=0 dts_hd=0"
+        ac3 = aac.replace("a=aac", "a=ac3")
+        ok, why = run.a_stream_facts_audio([aac, "route: stream format changed; reloading at 21s", ac3],
+                                           ["aac 2ch", "ac3 2ch"])
+        self.assertTrue(ok, why)
+        ok, why = run.a_stream_facts_audio([aac, ac3, ac3], ["aac 2ch", "ac3 2ch"])
+        self.assertFalse(ok, why)
+        ok, why = run.a_stream_facts_audio([aac], ["aac 2ch", "ac3 2ch"])
+        self.assertFalse(ok, why)
+        surround = aac.replace("a=aac 2ch", "a=aac 6ch")
+        ok, why = run.a_stream_facts_audio([aac, surround], ["aac 2ch", "aac 6ch"])
+        self.assertTrue(ok, why)
+        ok, why = run.a_stream_facts_audio([aac, aac], ["aac 2ch", "aac 6ch"])
+        self.assertFalse(ok, why)
+
+    def test_a_format_reload_after_a_play_out_needs_the_pipelines_end_of_stream_first(self):
+        eos = "smp: the pipeline reached end-of-stream"
+        reload = "route: stream format changed; reloading at 21s"
+        ok, why = run.a_reload_after_eos(["load: …", eos, reload, "load: …"])
+        self.assertTrue(ok, why)
+        ok, why = run.a_reload_after_eos(["load: …", reload, eos])
+        self.assertFalse(ok, why)
+        self.assertIn("without the pipeline's end of stream", why)
+        ok, why = run.a_reload_after_eos(["load: …", eos])
+        self.assertFalse(ok, why)
+        self.assertIn("no format reload ran", why)
+
+    def test_a_live_channel_runs_on_the_clock_and_a_reopen_joins_near_its_edge(self):
+        """`/__live/` serves a file the way Jellyfin serves a live channel: chunked with no length,
+        Range ignored, at the file's own pace, and every request joins behind the live edge."""
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "chan.ts")
+            with open(path, "wb") as f:
+                f.write(bytes(range(188)) * 2000)   # 376000 bytes
+            notes = []
+            srv = serve_fixtures.FixtureServer(root, 0, sink=notes.append, bind="127.0.0.1")
+            # 4 s of "media" without an ffprobe: 94000 bytes a second.
+            srv.live_durations[os.path.realpath(path)] = 4.0
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                host, port = srv.server_address
+
+                def open_channel():
+                    conn = http.client.HTTPConnection(host, port, timeout=10)
+                    conn.request("GET", "/__live/chan.ts", headers={"Range": "bytes=1000-"})
+                    return conn.getresponse()
+
+                first = open_channel()
+                self.assertEqual(first.status, 200, "Range is ignored on a live channel")
+                self.assertIsNone(first.getheader("Content-Length"))
+                self.assertEqual(first.getheader("Transfer-Encoding"), "chunked")
+                started = time.monotonic()
+                head = first.read(188)
+                self.assertEqual(head, bytes(range(188)), "the first request joins at the start")
+                first.read(94000 - 188)
+                self.assertGreater(time.monotonic() - started, 0.7, "delivered at the clip's pace")
+                time.sleep(1.0)
+                second = open_channel()
+                second.read(188)
+                joined = [n for n in notes if "joined at byte" in n]
+                self.assertEqual(len(joined), 2, joined)
+                byte = int(joined[1].split("joined at byte ")[1].split()[0])
+                self.assertEqual(byte % 188, 0, "a reopen joins on a packet boundary")
+                self.assertGreater(byte, 94000, f"a reopen joins near the live edge: {joined[1]}")
+                srv.reset_live()
+                third = open_channel()
+                third.read(188)
+                byte = int([n for n in notes if "joined at byte" in n][2].split("joined at byte ")[1].split()[0])
+                self.assertEqual(byte, 0, "after reset_live the channel starts again")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_a_ladder_master_names_its_rungs_codec_family(self):
+        with tempfile.TemporaryDirectory() as root:
+            srv = serve_fixtures.FixtureServer(root, 0, bind="127.0.0.1")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                host, port = srv.server_address
+
+                def master(path):
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    conn.request("GET", path, headers={"Connection": "close"})
+                    return conn.getresponse().read().decode()
+
+                self.assertIn('CODECS="avc1.640028,ac-3"', master("/__abr/ac3_eac3/2000/master.m3u8"))
+                self.assertIn('CODECS="avc1.640028,ec-3"', master("/__abr/ac3_eac3/6000/master.m3u8"))
+                self.assertNotIn("CODECS", master("/__abr/2000/master.m3u8"), "the AAC ladder is unchanged")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_family_hold_is_graded_on_the_master_and_the_server_log(self):
+        hold = ("abr: Up candidate 6000kbps declares avc1.640028,ec-3, the playback h264+ac3; no emergency, "
+                "staying on current rung")
+        ok, why = run.a_family_hold(["load: …", hold], 6000, {"720": 12})
+        self.assertTrue(ok, why)
+        ok, why = run.a_family_hold(["load: …"], 6000, {})
+        self.assertFalse(ok, why)
+        self.assertIn("did not decide it", why)
+        ok, why = run.a_family_hold([hold, "route: stream format changed; reloading at 14s"], 6000, {})
+        self.assertFalse(ok, why)
+        self.assertIn("reloaded", why)
+        ok, why = run.a_family_hold([hold], 6000, {"6000": 1})
+        self.assertFalse(ok, why)
+        self.assertIn("were requested", why)
+
+    def test_an_hls_start_rung_reaches_the_playurl(self):
+        case = next(c for c in _manifest()["pipeline_cases"] if c["name"] == "pipe_hls_family_emergency_cross")
+        spec = json.loads(dict(run.triggers_for_case(case, url_base="http://192.0.2.10:8020"))["nativejelly-playurl"])
+        self.assertEqual(spec["auto_start_kbps"], 6000)
+        self.assertEqual(case["expect"]["load_audio"], "AC3 PLUS")
+        self.assertEqual(case["expect"]["format_reload_audio"], "AC3")
 
 
 def load_tests(loader, tests, pattern):

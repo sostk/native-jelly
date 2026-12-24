@@ -1390,6 +1390,39 @@ PIPE_SHAPES = {
         }
         for mbit in (6, 8, 10, 12, 14, 16, 18, 20)
     },
+    # **Per-codec HLS ladders.** The server copies a source's E-AC-3 on a high rung and encodes
+    # AC-3 on a low one, so one playback's rung switch can change the audio codec, and the Load is
+    # declared from the stream the app opens (`player::load_facts`). These clips carry 5.1 AC-3 or
+    # E-AC-3 at three rasters; `serve_fixtures.py` serves them as the ladders `/__abr/ac3/`,
+    # `/__abr/eac3/` and `/__abr/ac3_eac3/` (AC-3 up to rung 2000, E-AC-3 above it — a rung switch
+    # across that boundary needs a fresh Load). Rate-targeted like the AAC ladder, at the rung the
+    # raster first serves.
+    **{
+        f"pipe_abr_{codec}_{name}": {
+            "kind": "clip", "ext": "ts", "duration": 12, "rate": 0.05, "hls_segment": True,
+            "hls_segments": 6,
+            "declare": {"vcodec": "h264", "acodec": codec, "fps": float(FPS), "atmos": False},
+            "video": {"codec": "h264", "size": size, "vbr": rung - 384},
+            "audio": [{"codec": codec, "ch": 6, "lang": "eng", "br": "384k", "pitch": 220,
+                       "default": True, "title": f"{codec.upper()} 5.1 English"}],
+            "subs": [],
+        }
+        for codec in ("ac3", "eac3")
+        for name, size, rung in (("480p", "854x480", 720), ("720p", "1280x720", 2000),
+                                 ("1080p", "1920x1080", 6000))
+    },
+    # The AC-3 floor (rung 320) the `ac3` and `ac3_eac3` ladders fall to on an emergency downshift:
+    # E-AC-3 is never the floor's codec (no E-AC-3 ladder serves 240p), as a server encodes the
+    # lowest rung's audio.
+    "pipe_abr_ac3_240p": {
+        "kind": "clip", "ext": "ts", "duration": 12, "rate": 0.02, "hls_segment": True,
+        "hls_segments": 6,
+        "declare": {"vcodec": "h264", "acodec": "ac3", "fps": float(FPS), "atmos": False},
+        "video": {"codec": "h264", "size": "426x240", "vbr": 320 - 192},
+        "audio": [{"codec": "ac3", "ch": 6, "lang": "eng", "br": "192k", "pitch": 220,
+                   "default": True, "title": "AC3 5.1 English"}],
+        "subs": [],
+    },
     # **The 4K rung, and the only ABR clip in either pack above 1080p.** The ladder's Uhd point is
     # feasible only for a UHD source, so until this existed no `auto_network` case could reach it
     # — which is what kept the plan's I9 blocked, since `Uhd = 2100` and the 1080p anchor are the
@@ -1452,6 +1485,29 @@ PIPE_SHAPES = {
                   {"codec": "aac", "ch": 2, "lang": "eng", "br": "256k", "pitch": 300,
                    "title": "AAC 2.0 English"}],
         "subs": [],
+    },
+    # A LIVE channel whose audio switches format at an ad break, served by `serve_fixtures.py`'s
+    # `/__live/` at its own pace (each request joins near the live edge, as Jellyfin's does). Two
+    # MPEG-TS segments concatenated byte for byte, as a broadcaster splices them: `audio` for
+    # `audio_switch.at_s` seconds, then `audio_switch.then`, on a new PID (the PMT lists it instead)
+    # or the same PID with another stream_type; the PMT version moves either way. The app plays the
+    # first format out, then reloads once and declares the second (`ff::demux`'s format check). The
+    # long second segment leaves room for the play-out and the reload before the clip ends.
+    # `pipe_live_aac_aac51_samepid` keeps the codec and PID and changes only the layout, 2.0 to 5.1:
+    # what its ADTS headers say is the whole change.
+    **{
+        f"pipe_live_{first}_{then}{'' if ch == 2 else '51'}_{pid}": {
+            "kind": "clip", "ext": "ts", "builder": "audio_switch",
+            "duration": 45, "rate": 0.03,
+            "declare": {"vcodec": "h264", "acodec": first, "fps": float(FPS), "atmos": False},
+            "video": {"codec": "h264", "size": "1280x720", "crf": 23},
+            "audio": [{"codec": first, "ch": 2, "lang": "eng", "br": "192k", "pitch": 220,
+                       "default": True, "title": f"{first.upper()} 2.0 English"}],
+            "audio_switch": {"at_s": 15, "then": then, "then_ch": ch, "new_pid": pid == "newpid"},
+            "subs": [],
+        }
+        for first, then, ch, pid in (("aac", "ac3", 2, "newpid"), ("aac", "ac3", 2, "samepid"),
+                                     ("ac3", "aac", 2, "samepid"), ("aac", "aac", 6, "samepid"))
     },
 }
 
@@ -1580,7 +1636,14 @@ PIPE_MBIT = {
     # 192 kbps audio track, i.e. the rung's own request. That is the point of them.
     **{f"pipe_abr_1080p_{mbit}m": float(mbit) for mbit in (6, 8, 10, 12, 14, 16, 18, 20)},
     "pipe_abr_4k_22m": 22.0,
+    # The per-codec ladders, rate-targeted to their rung (video `vbr` plus 384 kbps of 5.1).
+    **{f"pipe_abr_{codec}_{name}": rung / 1000
+       for codec in ("ac3", "eac3") for name, rung in (("480p", 720), ("720p", 2000), ("1080p", 6000))},
+    "pipe_abr_ac3_240p": 0.32,          # 128 kbps video + 192 kbps of 5.1 AC-3
     "pipe_h264_ac3_short": 1.71,        # = pipe_h264_ac3_480p, of which it is a 20 s copy
+    # 720p crf 23 testsrc2 plus 192 kbps of stereo; an estimate, not measured.
+    **{f"pipe_live_{name}": 2.0
+       for name in ("aac_ac3_newpid", "aac_ac3_samepid", "ac3_aac_samepid", "aac_aac51_samepid")},
 }
 
 # The two tiers as data: which table, which wire-rate estimate, and which subdirectory of
@@ -1964,6 +2027,121 @@ def build_resolution_spike(ctx, key, spec, dur, ep, dest, work):
     return lines
 
 
+# The PIDs of an `audio_switch` clip: video, the first segment's audio, a new PID's audio.
+SWITCH_PIDS = (0x100, 0x101, 0x102)
+
+
+def audio_switch_at(spec, dur):
+    """When an `audio_switch` clip changes format: `at_s`, scaled into a shorter `--secs` build."""
+    at = float(spec["audio_switch"]["at_s"])
+    return at * dur / spec["duration"] if dur < spec["duration"] else at
+
+
+def build_audio_switch(ctx, key, spec, dur, ep, dest, work):
+    """A live MPEG-TS channel whose audio changes format mid-stream (the shape's comment).
+
+    Each segment is its own ffmpeg mux with the same video PID and service; the second carries
+    `-tables_version 1` and `-output_ts_offset` at the switch, so the PMT version moves and the
+    timestamps run on across the splice. A plain byte concatenation is the splice: what a receiver
+    sees at an ad break, continuity counters and all.
+    """
+    if spec["video"]["codec"] != "h264" or spec["ext"] != "ts" or len(spec["audio"]) != 1:
+        raise Fail("audio_switch builds H.264 with one audio track in MPEG-TS")
+    sw = spec["audio_switch"]
+    first = spec["audio"][0]
+    second = dict(first, codec=sw["then"], ch=sw["then_ch"],
+                  title="%s %s English" % (sw["then"].upper(), CH_LAYOUT[sw["then_ch"]].upper()))
+    at = audio_switch_at(spec, dur)
+    vpid, apid, newpid = SWITCH_PIDS
+    lines = layout_lines(key, spec, dur, ep)
+    vw, vh = (int(x) for x in spec["video"]["size"].split("x"))
+    fps = spec["video"].get("fps", FPS)
+    parts = []
+    for i, (a, secs, pid, offset) in enumerate(((first, at, apid, 0.0),
+                                               (second, dur - at, newpid if sw["new_pid"] else apid, at))):
+        seg_lines = lines + ["SEGMENT %d AUDIO %s %s PID 0x%X"
+                             % (i + 1, a["codec"].upper(), CH_LAYOUT[a["ch"]].upper(), pid)]
+        banner = banner_png(work / ("banner_%s_seg%d.png" % (key, i)), seg_lines,
+                            fit_scale(seg_lines, vw, vh))
+        part = work / ("%s_seg%d.ts" % (key, i))
+        argv = ["ffmpeg", "-y", "-v", "error", "-nostdin",
+                "-t", _g(secs), "-f", "lavfi",
+                "-i", "testsrc2=size=%s:rate=%s" % (spec["video"]["size"], _rate_arg(fps)),
+                "-i", str(banner),
+                "-t", _g(secs), "-f", "lavfi", "-i", audio_graph(a["ch"], a["pitch"], secs),
+                "-filter_complex", "[0:v][1:v]overlay=(W-w)/2:H/12," + CHAIN_SDR + "[v]",
+                "-map", "[v]", "-map", "2:a"]
+        argv += venc_args(spec["video"])
+        argv += ["-c:a", AENC[a["codec"]][0], "-b:a", a["br"], "-ac", str(a["ch"]),
+                 "-metadata:s:a:0", "language=" + a["lang"],
+                 "-streamid", "0:%d" % vpid, "-streamid", "1:%d" % pid,
+                 "-mpegts_service_id", "1", "-tables_version", str(i),
+                 "-output_ts_offset", _g(offset), "-t", _g(secs), "-f", "mpegts", str(part)]
+        run(argv)
+        parts.append(part)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as out:
+        for part in parts:
+            with part.open("rb") as src:
+                shutil.copyfileobj(src, out)
+    return lines
+
+
+def verify_audio_switch(spec, dur, path):
+    """The splice an `audio_switch` clip claims, read back from the file: its length, one H.264
+    video stream, the first format's audio on the first PID and, when the audio moves to a new PID,
+    the second format there with audio on both sides of the switch and no gap across it. A
+    same-PID switch is not read back past the switch: before FFmpeg 9.0 a stream's codec is set
+    once (`mpegts.c`'s `!pes->stream_type`), so the host's ffprobe parses the second format with
+    the first one's parser and finds nothing; `ff_live_format_tests.rs` grades that splice on the
+    bundled 9.0.2."""
+    problems, rec = [], {}
+    j = probe(path)
+    fmt = j.get("format", {})
+    rec["size_bytes"] = int(fmt.get("size") or path.stat().st_size)
+    measured = float(fmt.get("duration") or 0.0)
+    rec["duration_s"] = round(measured, 3)
+    rec["quick"] = measured < spec["duration"] * 0.9
+    rec["tier"] = spec["tier"]
+    tol = max(2.0, dur * 0.03)
+    if abs(measured - dur) > tol:
+        problems.append("duration %.2fs, wanted %ds (+-%.1f)" % (measured, dur, tol))
+    streams = j.get("streams", [])
+    vs = [s for s in streams if s["codec_type"] == "video"]
+    if len(vs) != 1 or vs[0].get("codec_name") != "h264":
+        problems.append("expected one H.264 video stream, found %s"
+                        % [s.get("codec_name") for s in vs])
+    by_pid = {int(s.get("id", "0"), 16): s for s in streams if s["codec_type"] == "audio"}
+    sw = spec["audio_switch"]
+    _, apid, newpid = SWITCH_PIDS
+    want = {apid: spec["audio"][0]["codec"]}
+    if sw["new_pid"]:
+        want[newpid] = sw["then"]
+    for pid, codec in want.items():
+        got = by_pid.get(pid, {}).get("codec_name")
+        if got != codec:
+            problems.append("audio PID 0x%X is %r, wanted %r" % (pid, got, codec))
+    rec["audio_switch"] = {"at_s": round(audio_switch_at(spec, dur), 3), "new_pid": sw["new_pid"],
+                           "pids": {"0x%X" % p: s.get("codec_name") for p, s in by_pid.items()}}
+    try:
+        adoc = json.loads(run(["ffprobe", "-v", "error", "-select_streams", "a",
+                               "-show_entries", "packet=pts_time", "-of", "json", str(path)]))
+        pts = sorted(float(p["pts_time"]) for p in adoc.get("packets", [])
+                     if p.get("pts_time") not in (None, "N/A"))
+    except (Fail, ValueError, KeyError):
+        pts = []
+    gaps = [b - a for a, b in zip(pts, pts[1:])]
+    rec["audio_switch"]["audio_max_step_ms"] = round(max(gaps, default=0) * 1000, 3)
+    switch = (pts[0] if pts else 0.0) + audio_switch_at(spec, dur)
+    if not pts or pts[0] >= switch:
+        problems.append("no audio before the switch at %.3fs" % switch)
+    elif sw["new_pid"] and pts[-1] <= switch:
+        problems.append("no audio after the switch at %.3fs" % switch)
+    elif sw["new_pid"] and max(gaps) > 0.1:
+        problems.append("an audio gap of %.0fms across the splice" % (max(gaps) * 1000))
+    return rec, problems
+
+
 def build_dovi(ctx, key, spec, dur, ep, dest, work):
     """Dolby Vision profile 8.1, synthesized end to end — no donor file involved.
 
@@ -2319,6 +2497,8 @@ def verify(key, spec, dur, path, ep=None):
     problems, rec = [], {}
     if not path.exists():
         return {}, ["missing file %s" % path]
+    if spec.get("builder") == "audio_switch":
+        return verify_audio_switch(spec, dur, path)
     j = probe(path)
     fmt = j.get("format", {})
     rec["size_bytes"] = int(fmt.get("size") or path.stat().st_size)
@@ -3032,6 +3212,8 @@ def main(argv=None):
                     lines = build_dovi(ctx, k, spec, dur, ep, dest, work)
                 elif spec.get("builder") == "resolution_spike":
                     lines = build_resolution_spike(ctx, k, spec, dur, ep, dest, work)
+                elif spec.get("builder") == "audio_switch":
+                    lines = build_audio_switch(ctx, k, spec, dur, ep, dest, work)
                 else:
                     lines = build_generic(ctx, k, spec, dur, ep, dest, work)
             except Fail as e:

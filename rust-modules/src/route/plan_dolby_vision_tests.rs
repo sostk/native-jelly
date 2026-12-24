@@ -5,19 +5,28 @@
 use super::test_support::*;
 use super::*;
 
+/// A conversion carries the file's Profile 10 decision as a precondition; the opened stream decides
+/// whether a node is sent: a copied AV1 that still carries the DOVI record keeps it, a stream
+/// without the record — or with another codec — sends none (`route::adopt_stream_facts`).
 #[test]
-fn copied_av1_video_keeps_profile10_but_an_encode_clears_it() {
+fn an_opened_av1_stream_keeps_profile10_only_while_it_carries_the_record() {
     use nj_platform::devcaps::dv::DvCapability::Supported;
     let dovi = Dovi { present: true, profile: 10, bl_compat: 1, ..Dovi::NONE };
-    let decision = crate::metadata::DvDecision { capability: Supported,
-        presentation: dovi.presentation_for_codec(true, Supported, "av1") };
-    let mut lane = crate::catalog::Lane { source: "av1".into(), output: "av1".into(), copied: true };
-    assert_eq!(copied_video_dv(&lane, dovi, decision), (dovi, decision));
-    lane.output = "h264".into();
-    lane.copied = false;
-    assert_eq!(copied_video_dv(&lane, dovi, decision), (Dovi::NONE, crate::metadata::DvDecision::NONE));
-    lane.copied = true;
-    assert_eq!(copied_video_dv(&lane, dovi, decision), (Dovi::NONE, crate::metadata::DvDecision::NONE));
+    let route = || {
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        assert!(crate::route::set_stream_declaration_for_test(&mut ps, "av1", "eac3", 24.0, dovi, false, Supported));
+        ps
+    };
+    let facts = |vcodec: &str, dovi| crate::player::load_facts::LoadFacts { vcodec: vcodec.into(), dovi, acodec: "eac3".into(), ..Default::default() };
+    let mut copied = route();
+    crate::route::adopt_stream_facts(&mut copied, &facts("av1", dovi));
+    assert_eq!(crate::route::stream_dv_presentation(&copied).declared().map(|n| n.profile_id), Some(10));
+    let mut encoded = route();
+    crate::route::adopt_stream_facts(&mut encoded, &facts("av1", Dovi::NONE));
+    assert_eq!(crate::route::stream_dv_presentation(&encoded), DvPresentation::NotDv);
+    let mut h264 = route();
+    crate::route::adopt_stream_facts(&mut h264, &facts("h264", dovi));
+    assert_eq!(crate::route::stream_dv_presentation(&h264), DvPresentation::NotDv);
 }
 
 #[test]
