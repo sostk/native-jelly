@@ -5,6 +5,14 @@ use super::test_support::*;
 
 const HEVC_EAC3: &str = r#"{"Type":"Video","Codec":"hevc","Index":0},{"Type":"Audio","Codec":"eac3","Index":1,"Channels":6}"#;
 
+/// `boot` as an attempt reads it with nothing stored against it: the same value, each Settings row's
+/// route as this TV plays it (`devcaps::playable_route`).
+fn unnarrowed(boot: &nj_platform::devcaps::Caps) -> nj_platform::devcaps::Caps {
+    use nj_platform::devcaps::{audio_route, playable_route, tv_abilities, AudioRow};
+    let tv = tv_abilities(&[]);
+    nj_platform::devcaps::Caps { audio_routes: AudioRow::ALL.map(|row| playable_route(row, audio_route(row), &tv)), ..boot.clone() }
+}
+
 fn eac3_profile_limit(body: &serde_json::Value) -> Option<String> {
     body["DeviceProfile"]["CodecProfiles"].as_array()?.iter()
         .find(|row| row["Type"] == "VideoAudio" && row["Codec"] == "eac3")
@@ -47,7 +55,7 @@ fn a_stored_refusal_narrows_the_route_and_the_profile_from_one_snapshot() {
     let (plain, body) = resolve_under(nj_platform::devcaps::effective_caps(&[]));
     assert_eq!(body["EnableDirectPlay"], true, "the unnarrowed attempt offers the original");
     assert_eq!(eac3_profile_limit(&body), None);
-    assert!(plain.caps.as_deref() == Some(&boot));
+    assert!(plain.caps.as_deref() == Some(&unnarrowed(&boot)));
 
     let narrowed = nj_platform::devcaps::effective_caps(std::slice::from_ref(&row));
     let (plan, body) = resolve_under(narrowed.clone());
@@ -57,7 +65,7 @@ fn a_stored_refusal_narrows_the_route_and_the_profile_from_one_snapshot() {
     assert_eq!(*nj_platform::devcaps::caps(), boot, "boot capabilities stay immutable");
 
     let _other = nj_platform::devcaps::firmware_on_this_thread_for_test("kisscurl-koli", "C");
-    assert_eq!(*nj_platform::devcaps::effective_caps(&[row]), boot, "another build's row is not evidence");
+    assert_eq!(*nj_platform::devcaps::effective_caps(&[row]), unnarrowed(&boot), "another build's row is not evidence");
 }
 
 /// The snapshot a plan landed with is the one every later gate of the SAME attempt reads, even
@@ -68,11 +76,11 @@ fn an_attempt_keeps_its_snapshot_for_track_switches() {
     let mut boot = nj_platform::devcaps::Caps::assumed();
     boot.audio_channels.insert("eac3".into(), 6);
     let _boot = nj_platform::devcaps::caps_on_this_thread_for_test(boot.clone());
-    assert!(audio_track_direct_plays(&ps, "eac3", 6), "no plan yet: the start value");
+    assert!(audio_track_direct_plays(&ps, "eac3", false, 6), "no plan yet: the start value");
     ps.attempt_caps = Some(std::sync::Arc::new(boot.without_audio("eac3", 6)));
-    assert!(!audio_track_direct_plays(&ps, "eac3", 6));
-    assert!(audio_track_direct_plays(&ps, "eac3", 2));
-    assert!(audio_track_direct_plays(&ps.publication(), "eac3", 2), "a screen copy carries it");
-    assert!(!audio_track_direct_plays(&ps.publication(), "eac3", 6));
-    assert_eq!(*attempt_caps(&PlaybackSession::IDLE), boot);
+    assert!(!audio_track_direct_plays(&ps, "eac3", false, 6));
+    assert!(audio_track_direct_plays(&ps, "eac3", false, 2));
+    assert!(audio_track_direct_plays(&ps.publication(), "eac3", false, 2), "a screen copy carries it");
+    assert!(!audio_track_direct_plays(&ps.publication(), "eac3", false, 6));
+    assert_eq!(*attempt_caps(&PlaybackSession::IDLE), unnarrowed(&boot));
 }

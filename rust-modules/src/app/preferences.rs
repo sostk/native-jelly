@@ -71,15 +71,21 @@ pub(super) fn execute(command: PreferenceCmd) {
                 nj_machine::idle::invalidate();
             });
         }
-        PreferenceCmd::DtsPassthrough { value, reply } => {
+        PreferenceCmd::AudioRoute { row, route, reply } => {
             let _ = nj_base::storage_worker::submit_retained(move || {
-                let _ = reply.send(crate::route::set_dts_passthrough(value));
+                let _ = reply.send(crate::route::set_audio_route(row, route));
                 nj_machine::idle::invalidate();
             });
         }
-        PreferenceCmd::TruehdPassthrough { value, reply } => {
+        PreferenceCmd::Eac3Rate { rate, reply } => {
             let _ = nj_base::storage_worker::submit_retained(move || {
-                let _ = reply.send(crate::route::set_truehd_passthrough(value));
+                let _ = reply.send(crate::route::set_eac3_rate(rate));
+                nj_machine::idle::invalidate();
+            });
+        }
+        PreferenceCmd::EarcRates { rates, reply } => {
+            let _ = nj_base::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_earc_rates(rates));
                 nj_machine::idle::invalidate();
             });
         }
@@ -87,6 +93,8 @@ pub(super) fn execute(command: PreferenceCmd) {
         PreferenceCmd::HbrSupport { install, reply } => {
             let started = nj_base::task::spawn_small("hbr support", move || {
                 let result = if install { crate::player::hbr_support::install() } else { crate::player::hbr_support::remove() };
+                // The HBR Plugin is one of the TV abilities the audio routes need.
+                nj_platform::devcaps::note_liblxa(crate::player::es_carrier::liblxa_detected(), crate::player::es_carrier::hbr_available());
                 let _ = reply.send(result);
                 nj_machine::idle::invalidate();
             });

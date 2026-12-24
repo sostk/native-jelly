@@ -87,8 +87,10 @@ fn apply_plan_installs_contract_outcome_audio() {
         ordinal: 2,
         codec: "truehd".into(),
         channels: 8,
+        rate: 0,
         can_normalize_loudness: true,
         immersive: false,
+        dts_hd: false,
     };
     let audio = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false };
     apply_plan(

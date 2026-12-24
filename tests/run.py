@@ -156,7 +156,7 @@ ALL_TRIGGERS = [
     "nativejelly-itemmenu",
     # playurl is the synthetic tier's entry; replay is how many times a FINISHED one restarts (#46)
     "nativejelly-playurl", "nativejelly-replay", "nativejelly-gstlog", "nativejelly-quality",
-    "nativejelly-qualityswitch",
+    "nativejelly-qualityswitch", "nativejelly-passthrough",
 ]
 
 # the type=43 spam filter (mirrors: grep -vaE "smp_cb type=43 num=0 str=$")
