@@ -135,6 +135,8 @@ pub struct BaseItemPerson {
 pub struct ChapterInfo {
     pub start_position_ticks: i64,
     pub name: Option<String>,
+    /// Absent until the server has extracted this chapter's image.
+    pub image_tag: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

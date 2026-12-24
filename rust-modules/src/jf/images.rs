@@ -2,8 +2,9 @@
 //!
 //! An item's artwork is held as `/library/metadata/{key}/{thumb|art|clearLogo}/{guid}-{tag}`, the
 //! path shape the poster store keys its memo, disk cache and cold-open Home cache by; the GUID
-//! rides in the tag segment so a path persisted by an earlier run still resolves. [`jf_image_path`]
-//! turns one into `/Items/{id}/Images/{Primary|Backdrop|Logo}` at request time.
+//! rides in the tag segment so a path persisted by an earlier run still resolves. A chapter's
+//! still is the slot `chapter{index}`. [`jf_image_path`] turns a path into
+//! `/Items/{id}/Images/{Primary|Backdrop|Logo|Chapter/{index}}` at request time.
 use super::ids;
 use super::models::BaseItemDto;
 use crate::catalog::{HexColor, UltraBlurColors};
@@ -96,6 +97,21 @@ pub fn person_thumb(p: &BaseItemDto) -> String {
         .unwrap_or_default()
 }
 
+/// A chapter's slot is this and its position in the item's `Chapters`, the index
+/// `/Items/{id}/Images/Chapter/{index}` takes.
+const CHAPTER_SLOT: &str = "chapter";
+
+/// The still the server extracted for the item's chapter at `index`, `""` when it has none.
+pub fn chapter(item_id: &str, index: usize, tag: Option<&str>) -> String {
+    art_path(item_id, &format!("{CHAPTER_SLOT}{index}"), tag)
+}
+
+/// The chapter position a slot names, or `None` for any other slot.
+fn chapter_index(slot: &str) -> Option<usize> {
+    let n = slot.strip_prefix(CHAPTER_SLOT)?;
+    n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse().ok())?
+}
+
 /// The artwork slot a Jellyfin USER's picture is held under — a user is not an item, so its
 /// request is `/UserImage`, not `/Items/{id}/Images`.
 const USER_SLOT: &str = "userImage";
@@ -184,12 +200,12 @@ pub fn artwork_box(request: &str) -> Option<(u32, u32)> {
 /// `/Items/{owner}/Images/{type}?…` for an item's artwork slot, without its tag or format.
 fn item_image_path(rk: i64, slot: &str, carried: Option<String>, w: i64, h: i64) -> Option<String> {
     let image_type = match slot {
-        "thumb" => "Primary",
-        "art" => "Backdrop",
-        "clearLogo" => "Logo",
-        "thumbLand" => "Thumb",
-        "banner" => "Banner",
-        _ => return None,
+        "thumb" => "Primary".to_string(),
+        "art" => "Backdrop".to_string(),
+        "clearLogo" => "Logo".to_string(),
+        "thumbLand" => "Thumb".to_string(),
+        "banner" => "Banner".to_string(),
+        _ => format!("Chapter/{}", chapter_index(slot)?),
     };
     let owner = if slot == "clearLogo" { logo_owner(rk) } else { None }
         .or(carried)
