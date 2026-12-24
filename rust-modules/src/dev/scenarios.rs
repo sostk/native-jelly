@@ -970,6 +970,7 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 "root-back" => crate::screens::family::SettingsPage::RootBack,
                 "contribute" => crate::screens::family::SettingsPage::Contribute,
                 "playback" => crate::screens::family::SettingsPage::Playback,
+                "advanced-audio" => crate::screens::family::SettingsPage::AdvancedAudio,
                 // root → Playback → the Quality picker (`SettingsPage::boot_trail`), so BACK works.
                 "picker-quality" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::Quality),
                 "picker-next-episode" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::NextEpisode),
@@ -977,8 +978,14 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 "picker-skip-interval" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::SkipInterval),
                 "picker-instant-dpad-seeking" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::InstantDpadSeeking),
                 "picker-episode-navigation" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::EpisodeNavigation),
-                "picker-dts-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::DtsPassthrough),
-                "picker-truehd-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::TruehdPassthrough),
+                "picker-audio-dolby" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::AudioDolby),
+                "picker-audio-truehd" | "picker-truehd-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::AudioTruehd),
+                "picker-audio-dts" | "picker-dts-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::AudioDts),
+                "picker-audio-dtshd" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::AudioDtshd),
+                "picker-audio-lpcm" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::AudioLpcm),
+                "picker-earc-rates" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::EarcRates),
+                "picker-eac3-rate" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::Eac3Rate),
+                "picker-hbr-plugin" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::HbrSupport),
                 "audio" => crate::screens::family::SettingsPage::AudioSubtitles,
                 _other => {
                     #[cfg(feature = "devtriggers")]

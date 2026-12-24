@@ -356,11 +356,15 @@ fn the_lookahead_wiring_aborts_through_the_shared_reducer_when_the_guard_is_arme
         target_duration_secs: 6,
         start_applied: true,
         start_hint_ns: 0,
+        fps: VariantFps::default(),
+        codecs: Vec::new(),
+        init_cache: None,
     };
     let n1 = crate::hls::Segment {
         sequence: 11,
         duration: std::time::Duration::from_secs(6),
         resource: cursor.media.clone(),
+        map: None,
     };
 
     let mut observed_armed = None;
@@ -395,6 +399,8 @@ fn the_lookahead_wiring_aborts_through_the_shared_reducer_when_the_guard_is_arme
                     video_height: 1_080,
                     video_tail_ns: 6_000_000_000,
                     audio_tail_ns: None,
+                    format_changed: false,
+                    family: crate::abr::CodecFamily::default(),
                 })
             }
         },
@@ -681,6 +687,7 @@ fn segment_on(port: u16) -> (crate::hls::Segment, crate::hls::InheritedAuth) {
             origin,
             path: "/video/:/transcode/universal/session/t/base/00007.ts".to_string(),
         },
+        map: None,
     };
     (segment, auth)
 }
@@ -789,7 +796,11 @@ fn demux_against_when(
             &mut *aq,
             &mut net,
             "aac",
+            &mut None,
+            &mut VariantFps::default(),
             acquisition,
+            Vec::new(),
+            None,
         )
     };
     let returned_at = std::time::Instant::now();
@@ -1222,11 +1233,15 @@ fn a_zero_byte_abort_reaches_the_controller_as_an_abandoned_sample() {
         target_duration_secs: 6,
         start_applied: true,
         start_hint_ns: 0,
+        fps: VariantFps::default(),
+        codecs: Vec::new(),
+        init_cache: None,
     };
     let segment = crate::hls::Segment {
         sequence: 11,
         duration: std::time::Duration::from_secs(6),
         resource: master.clone(),
+        map: None,
     };
     let clock = || {
         crate::hls::SegmentTimeline::default()
@@ -1981,6 +1996,8 @@ fn avio_state_for(
         acquisition: Some(runtime),
         bounce: Vec::new(),
         bounce_pos: 0,
+        init_prefix: Vec::new(),
+        init_prefix_pos: 0,
         heal: HealBudget::default(),
     }
 }

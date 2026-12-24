@@ -17,7 +17,7 @@ pub enum TranscodeDelivery {
     /// The established progressive Matroska stream (`start.mkv`).
     #[default]
     ProgressiveMkv,
-    /// A fixed rendition delivered as a complete HLS VOD playlist of MPEG-TS segments.
+    /// A fixed rendition delivered as a complete HLS VOD playlist of MPEG-TS or fMP4 segments.
     FixedHls { seconds_per_segment: u8 },
 }
 

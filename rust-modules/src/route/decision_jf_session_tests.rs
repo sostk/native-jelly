@@ -218,7 +218,7 @@ fn an_hls_contract_asks_for_hls_and_keeps_the_masters_own_url() {
     assert_eq!(ask["AllowVideoStreamCopy"], false, "{ask}");
     assert_eq!(ask["EnableDirectStream"], false, "{ask}");
     let t = &ask["DeviceProfile"]["TranscodingProfiles"][0];
-    assert_eq!((t["Protocol"].as_str(), t["Container"].as_str()), (Some("hls"), Some("ts")), "{t}");
+    assert_eq!((t["Protocol"].as_str(), t["Container"].as_str()), (Some("hls"), Some("mp4")), "{t}");
     assert_eq!(t["SegmentLength"], 2, "{t}");
     assert_eq!(t["MinSegments"], 1, "{t}");
 }

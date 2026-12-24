@@ -76,6 +76,12 @@ pub(crate) fn start_caps() -> std::sync::Arc<Caps> {
     devcaps::effective_caps(&crate::catalog::session::peek().applied_refusals())
 }
 
+/// This TV's abilities under the same stored refusals [`start_caps`] applies
+/// (`devcaps::tv_abilities`): what Settings greys out and playback follows.
+pub(crate) fn tv_abilities() -> devcaps::TvAbilities {
+    devcaps::tv_abilities(&crate::catalog::session::peek().applied_refusals())
+}
+
 impl<'a> Capabilities<'a> {
     /// One attempt's measured capabilities: `device` is the attempt's own snapshot, the Dolby
     /// Vision and HDR10 answers are the platform's.
@@ -244,9 +250,27 @@ impl<'a> Capabilities<'a> {
         codecs
     }
 
-    /// Audio codecs a re-encode may target, preferred first: the surround codecs before AAC.
-    pub(crate) fn transcode_audio_codecs(&self) -> Vec<&'static str> {
-        ["ac3", "eac3", "aac", "dts"].into_iter().filter(|c| self.device.audio_has(c)).collect()
+    /// The audio a conversion may send, for both `TranscodingProfiles` (progressive and HLS): of
+    /// what this television plays under the current settings ([`Self::audio_codecs`], whose
+    /// attempt caps already leave out what Settings → Audio output sends to the server), the codecs
+    /// with a `transcode_rank` in the format table (E-AC-3, AC-3, AAC), then DTS, TrueHD and FLAC.
+    /// The list is short on purpose: the server copies it into the stream's `audioCodec` query,
+    /// which takes 40 characters at most (`docs/jf-api/jellyfin-openapi-12.0.json`,
+    /// `^[a-zA-Z0-9\-\._,|]{0,40}$`). The DeviceProfile states what the client can play; what the
+    /// server then copies or encodes is its own choice, and the Load is declared from the stream
+    /// that arrives (`player::load_facts`).
+    pub(crate) fn conversion_audio_codecs(&self) -> Vec<&'a str> {
+        let mut codecs = self.audio_codecs();
+        codecs.retain(|c| devcaps::transcode_rank(c).is_some() || matches!(*c, "dts" | "truehd" | "flac"));
+        // Stable: a codec with no rank keeps its place in the capability table's order.
+        codecs.sort_by_key(|c| devcaps::transcode_rank(c).map_or((1, 0), |rank| (0, rank)));
+        codecs
+    }
+
+    /// Each audio codec declared in part (`devcaps::Caps::partly_declared_audio`), with the profiles
+    /// of its declared format: the device profile names those tracks by `AudioProfile`.
+    pub(crate) fn partly_declared_audio(&self) -> Vec<(&'static str, nj_platform::devcaps::Profiles)> {
+        self.device.partly_declared_audio()
     }
 
     /// Whether the panel takes Dolby Vision, as the webOS port probed it.

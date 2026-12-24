@@ -88,15 +88,21 @@ which is the point.
 Consequences to check in any FFmpeg-touching diff:
 
 * the candidate lists are `libavformat-plx.so.63`, `libavcodec-plx.so.63`, `libavutil-plx.so.61`,
-  `libswscale-plx.so.10`, and `ff::boot()` refuses to demux unless the majors are exactly
+  `libswscale-plx.so.10`, `libswresample-plx.so.7`, and `ff::boot()` refuses to demux unless the majors are exactly
   **`(63, 63, 61)`**. A diff that changes the FFmpeg build must change both, together.
 * **load order is `avutil` → `avcodec` → `avformat`, under `RTLD_GLOBAL`, and it is load-bearing**
   — these libraries carry no rpath, so a dependency loaded first is what the next one finds
-  instead of the television's copy.
+  instead of the television's copy. `swscale` and `swresample` load after that loop (each NEEDs
+  libavutil).
 * **swscale is deliberately NOT required.** `RELEASE=1` drops it from the package (only the dev
   capture stream uses it), so folding it into the all-or-nothing loop reports failure and refuses
   to play anything *in the configuration users receive and no configuration tested here*. If a
   diff makes swscale required, that is a finding.
+* **swresample ships in every build but is optional at load, too.** `RELEASE=1` keeps it (the
+  audio converter resamples LPCM to a rate the TV or receiver takes with it), yet a missing or incomplete one only clears
+  `ff::swresample_ready()`, so the converter reports "no resampler" instead of every playback
+  refusing. A diff that folds it into the required loop, or calls a `swr_*` function without
+  checking `swresample_ready()`, is a finding.
 * a symbol declared in the **wrong module block** reports that whole table `Incomplete` on every
   device, working ones included — `dlsym` searches one handle and its dependency chain, and
   libavutil does not depend on libavformat. `avformat_version` in the `avutil` block did exactly

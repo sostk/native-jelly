@@ -255,8 +255,12 @@ pub(crate) enum PreferenceCmd {
     InstantDpadSeeking { value: crate::catalog::session::InstantDpadSeeking, reply: std::sync::mpsc::Sender<bool> },
     StillWatching { value: crate::catalog::session::StillWatching, reply: std::sync::mpsc::Sender<bool> },
     BackHidesControls { value: crate::catalog::session::BackHidesControls, reply: std::sync::mpsc::Sender<bool> },
-    DtsPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
-    TruehdPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
+    /// One Settings → Audio output row's route.
+    AudioRoute { row: crate::catalog::session::AudioRow, route: crate::catalog::session::AudioRoute, reply: std::sync::mpsc::Sender<bool> },
+    /// Settings → eARC multichannel sample rates, in Hz.
+    EarcRates { rates: Vec<u32>, reply: std::sync::mpsc::Sender<bool> },
+    /// Settings → E-AC-3 bitrate.
+    Eac3Rate { rate: crate::catalog::session::Eac3Rate, reply: std::sync::mpsc::Sender<bool> },
     /// Download, verify and install (`true`) or remove the HBR support on a rooted webOS 6 TV
     /// (`player::hbr_support`). Seconds, not milliseconds; the error says why it did not finish.
     HbrSupport { install: bool, reply: std::sync::mpsc::Sender<Result<(), crate::player::hbr_support::HbrError>> },
@@ -1433,6 +1437,7 @@ pub(crate) mod word {
     /// `overlay=` word so a scene can tell them from the root.
     pub(crate) const PLAYBACK: &str = "playback";
     pub(crate) const AUDIO: &str = "audio";
+    pub(crate) const ADVANCED_AUDIO: &str = "advanced-audio";
     pub(crate) const PICKER: &str = "picker";
     pub(crate) const CONSENT: &str = "consent";
     pub(crate) const ONBOARD: &str = "onboard";

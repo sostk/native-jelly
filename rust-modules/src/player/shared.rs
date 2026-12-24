@@ -586,6 +586,9 @@ pub(crate) struct Shared {
     // (which needs `duration_ns > 0`) can never fire and the player would sit on a black screen
     // forever. The pump turns this into `PlaybackState::Error` so the HUD can say so.
     pub demux_failed: AtomicBool,
+    /// The stream facts the demux thread opened and the main thread's answer: the two-phase start
+    /// (`player::load_facts`). Reset at every start, closed at every teardown.
+    pub load_handoff: super::load_facts::LoadHandoff,
     /// The media transport failed after open, possibly after frames were already presented.
     /// Unlike `demux_failed`, this is not gated on a zero-frame start: a truncated live transfer
     /// is an error rather than a successful early EOF.
@@ -976,6 +979,7 @@ impl Shared {
             desired_audio_idx: AtomicI32::new(-1),
             pb_state: AtomicU8::new(PlaybackState::Idle as u8),
             demux_failed: AtomicBool::new(false),
+            load_handoff: super::load_facts::LoadHandoff::new(),
             demux_io_failed: AtomicBool::new(false),
             demux_no_video: AtomicBool::new(false),
             load_failed: AtomicBool::new(false),
@@ -1038,6 +1042,28 @@ impl Shared {
             load_issued_at: Instant::now(),
         };
         Some(epoch)
+    }
+
+    /// `epoch`'s Load is issued now. A streamed start begins its native session before the demux
+    /// thread has opened the stream its Load is declared from (`player::load_facts`), and the
+    /// Load's budget is the Load's: it starts when the payload goes to the media thread, not at
+    /// the session's start, so the open phase keeps only its own bounds.
+    pub(crate) fn note_native_load_issued(&self, epoch: u32) {
+        let mut state = self
+            .native_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let NativeSessionPhase::Active {
+            epoch: active,
+            load_call: LoadCall::InFlight,
+            load_issued_at,
+            ..
+        } = &mut state.phase
+        {
+            if epoch != 0 && *active == epoch {
+                *load_issued_at = Instant::now();
+            }
+        }
     }
 
     /// Mark `epoch`'s Starfish `Load` call as returned (issue #74 D.1) — called by

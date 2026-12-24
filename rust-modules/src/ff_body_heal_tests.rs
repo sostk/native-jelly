@@ -174,6 +174,8 @@ fn with_sized_source<R>(port: u16, size: i64, f: impl FnOnce(*mut c_void) -> R) 
         acquisition: None,
         bounce: Vec::new(),
         bounce_pos: 0,
+        init_prefix: Vec::new(),
+        init_prefix_pos: 0,
         heal: HealBudget::default(),
     };
     let op = &mut state as *mut AvioState as *mut c_void;

@@ -33,8 +33,8 @@ fn live_hls_rung_from_an_offset() {
     let enc = c.transcode(&spec).playable().expect("hls transcode");
     let start = crate::catalog::StreamUrl::parse(&enc.url);
     let plain = start.path.split('?').next().unwrap_or_default();
-    eprintln!("hls: {} video {}->{} audio {}->{} master {}", enc.method.as_str(),
-        enc.video.source, enc.video.output, enc.audio.source, enc.audio.output, plain.ends_with("/master.m3u8"));
+    eprintln!("hls: {} video {} audio {} master {}", enc.method.as_str(),
+        enc.video.source, enc.audio.source, plain.ends_with("/master.m3u8"));
     assert!(plain.ends_with("/master.m3u8"));
     assert!(!enc.url.contains("StartTimeTicks="), "an HLS master carries no start");
 

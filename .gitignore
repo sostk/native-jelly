@@ -89,7 +89,7 @@ pkg/.flavor/
 
 # Bundled FFmpeg: the upstream source tree and the build output. Both are DERIVED —
 # ci/build-ffmpeg.sh reproduces them from a sha256-pinned tarball — and the tree alone is
-# 30k files. The .ipk carries the four built .so; releases carry the tarball for LGPL.
+# 30k files. The .ipk carries the built .so files; releases carry the tarball for LGPL.
 # **No trailing slash on these two, deliberately.** A pattern ending in `/` matches a DIRECTORY
 # and nothing else — so a worktree that reached the shared build by SYMLINKING
 # `vendor/ffmpeg-prefix` at the main checkout was NOT ignored, and one `git add -A` staged the

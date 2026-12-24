@@ -382,3 +382,10 @@ Flow 12 with `WSL_DISTRO_NAME=synthetic-recording` `SDL_VIDEODRIVER=x11`) and re
 preserved. The Home, Settings and Filmography flows contain 929, 1414 and 906 frames. All three
 replayed SAME in Targets and Resolve on two consecutive runs of `tests/replay_fixtures.py`. Nothing was
 hand-edited.
+
+**The Audio output page (24 December 2026):** the Video & playback sub-line on the Settings root
+became "Quality, Direct Play and audio output.", so `6-settings-family` was refused (`replay
+measurement table miss`) while the other two anchors stayed SAME. It was recorded afresh in the Linux
+simulator with the Settings pacing above, passed `tools/nativejelly-rec check`, and was imported with
+`tools/nativejelly-rec import` and marked `anchor: true` again; the shape did not move. The flow holds
+1313 frames. `tests/replay_fixtures.py` then replayed all three SAME in both modes.
