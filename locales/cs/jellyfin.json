@@ -67,7 +67,7 @@
   "jellyfin.login.consent_home": "Server {server} odpověděl přes nešifrované http, což je u domácího serveru běžné. Bez šifrování by kdokoli další v této síti mohl vidět vaše heslo a to, co sledujete.",
   "jellyfin.login.consent_internet": "Server {server} je na internetu a odpověděl přes nešifrované http. Bez šifrování putují vaše heslo a to, co sledujete, internetem, kde je po cestě mohou vidět ostatní. Pokud má server adresu https://, použijte ji.",
   "jellyfin.login.consent_only_server": "Jen pro tento server na této adrese.",
-  "jellyfin.login.consent_checks": "Native Jelly před každým odesláním dat ověří, že jde o stejný server.",
+  "jellyfin.login.consent_checks": "Native Jelly pokaždé nejdřív ověří, že jde o stejný server, a teprve pak něco odešle.",
   "jellyfin.login.consent_settings": "Kdykoli to můžete vypnout v Nastavení › Nešifrovaná připojení.",
   "jellyfin.login.consent_allow": "Připojit bez šifrování",
   "jellyfin.login.not_encrypted": "Nešifrováno",
