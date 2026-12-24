@@ -781,21 +781,13 @@ fn the_shelf_flow_is_frozen_unless_the_shelves_hold_focus_with_the_keyboard_down
 fn a_collection_hit_routes_by_rating_key_or_by_section_and_tag_id() {
     use crate::catalog::collections::CollectionRef;
     use crate::screens::registry::ContentArg;
-    use crate::search::{CollectionHit, TagHit};
+    use crate::search::CollectionHit;
     let sid = crate::catalog::ServerId::from_raw(3);
+    let item = |rk: &str| crate::catalog_fetch::PmsMovie { sid, rk: rk.into(), sec: 1,
+        title: "Aardman Shorts".into(), kind: crate::catalog_fetch::KIND_COLLECTION, ..Default::default() };
 
-    // a full `type=collection` row (`includeCollections=1`): both ids ride along
-    let row = crate::catalog::Metadata {
-        kind: "collection".into(),
-        rating_key: "50007".into(),
-        title: "Aardman Shorts".into(),
-        index: 7,
-        child_count: 12,
-        library_section_id: 1,
-        thumb: "/library/collections/50007/composite/1700000000".into(),
-        ..Default::default()
-    };
-    let hit = CollectionHit::from_row(&row, sid);
+    // a collection row: both ids ride along
+    let hit = CollectionHit { item: item("50007"), tag: 7 };
     assert_eq!(
         hit.route(),
         Some(ContentArg::Collection(CollectionRef {
@@ -807,17 +799,8 @@ fn a_collection_hit_routes_by_rating_key_or_by_section_and_tag_id() {
         }))
     );
 
-    // a tag-shaped row, from a server that ignored the flag: no ratingKey, so the section and the
-    // tag id are the whole identity
-    let tag = TagHit {
-        sid,
-        name: "Aardman Shorts".into(),
-        id: "7".into(),
-        sec: 1,
-        count: 12,
-        ..Default::default()
-    };
-    let hit = CollectionHit::from_tag(&tag);
+    // no ratingKey: the section and the tag id are the whole identity
+    let hit = CollectionHit { item: item(""), tag: 7 };
     assert_eq!(
         hit.route(),
         Some(ContentArg::Collection(CollectionRef::by_tag(sid, 1, 7, "Aardman Shorts")))

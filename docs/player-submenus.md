@@ -57,10 +57,10 @@ state, not panel state).
 ## Focus identity
 
 Each page declares rows with semantic ids, one alphabet for every page: `appkit::track_menu::TrackRow`
-(`Audio(i)`, `Boost`, `Loudness`, `SubOff`, `Sub(i)`, `Timing`, `Style`, `OpenField(field)`,
+(`Audio(i)`, `SubOff`, `Sub(i)`, `Timing`, `Style`, `OpenField(field)`,
 `Choice(field, rung)`, `OpenOther`, `OpenLang(lang)`). Selection and saved openers
 are stored by id. `RowKey` is a hand-assigned family base plus a STABLE ordinal (the track's index
-in the item's list, never a list position): `0x0001_0000` Audio, `0x0002_0000` the DSP pair,
+in the item's list, never a list position): `0x0001_0000` Audio,
 `0x0003_0000` Off, `0x0004_0000` tracks, `0x0005_0000` Timing/Style, `0x0006_0000` the Style
 page's drill-ins, `0x0007_0000` picker rungs (one 256-wide block per field), `0x0008_0000` the Other languages
 drill-in and `0x0009_0000 +` a language's drill-in, which uses its slot on the Other page instead of
@@ -135,9 +135,9 @@ re-recorded.
 ## Rebuild signature
 
 A live poll rebuilds the current page when any of these change: the subs fingerprint (count, stream
-ids, offered sidecars), the active index, the renderer kind (text / image / ASS), transcoding, or the
-own-burn / enhancement route and subtitle effect (what the Style rows' lock and Timing's omission read).
-On the root the change refreshes in place. On a sub-page the page is refreshed in place too (focus kept by id) and pops to the root by id only when its availability no longer holds: the renderer kind changed, or Style's availability did (the own burn, or a server burn that omits it), or a page's own listing is gone (`TrackMenuState::pages_hold`: an Other languages page with no language left, a language page whose language, by stream id, is no longer in `other`).
+ids, offered sidecars), the active index, the renderer kind (text / image / ASS), or whether
+the route burns the subtitle (what Style's and Timing's omission read).
+On the root the change refreshes in place. On a sub-page the page is refreshed in place too (focus kept by id) and pops to the root by id only when its availability no longer holds: the renderer kind changed, or Style's availability did (a server burn omits it), or a page's own listing is gone (`TrackMenuState::pages_hold`: an Other languages page with no language left, a language page whose language, by stream id, is no longer in `other`).
 
 ## PR sequence
 
@@ -326,7 +326,7 @@ gate.) Sequence, each device command under the TV lock, the lock released betwee
 and any building or reading:
 
 1. `tools/tv-lock.sh acquire --why 'submenu osc frame-time'`; wake the set.
-2. On the host, mock PMS reachable from the TV: `python3 tests/mock_pms.py --host 0.0.0.0 --port
+2. On the host, the mock server reachable from the TV: `python3 tests/mock_jf.py --host 0.0.0.0 --port
    <port> --media <mockverify dir>` (`tests/fixtures/make_fixtures.py --only mockverify`; an
    embedded subrip track and a sidecar), or `--extra-media <file.mkv>` with two subtitle languages
    to include the Other languages leg. Note the printed `rk=`.

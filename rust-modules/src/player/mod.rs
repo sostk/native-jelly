@@ -727,28 +727,12 @@ fn support_line_of(i: &nj_platform::tv::device::Info, hw: &nj_platform::tv::devi
 /// wrappers below feed it the globals (main thread only — `route::is_transcoding` reads
 /// main-thread state).
 ///
-/// `sub` is `plex::serverinfo`'s Plex Pass tristate, an explicit parameter for the same purity.
-/// It sharpens the WORDING of the transcode arm and nothing more — and on a KNOWN-free server it
-/// appends the subscription as a support FACT, never as the cause. The distinction is the
-/// codebase's own audit: docs/plex-pass-audit.md row 1 says h264 encoding is free everywhere,
-/// and the profile's target chain ends in h264 precisely so a free server always HAS a usable
-/// video target — so reaching this arm on one means something ELSE failed (a source the server's
-/// ffmpeg cannot decode, transcoding disabled server-side), and "it cannot encode video without
-/// Plex Pass" was asserting a cause the profile had already ruled out, pointing the user at a
-/// purchase that would fix nothing. Known-true or unknown keeps the neutral wording alone: a
-/// subscription the app cannot prove absent must never even be named. (And wording is as far as
-/// subscription state may ever reach into playback — see `serverinfo::subscription`'s doc for
-/// why it is not a routing input.)
-///
 /// The (no-video, not-transcoding) arm — an audio-only DIRECT-PLAYED file — is worded for the
 /// file because that is the truth there: route only direct-plays when PMS metadata names an
 /// h264/hevc video track, so reaching it means the file disagrees with its own metadata.
 /// One error, three surfaces — the HUD caption, the diagnostics panel's verdict line, and the
-/// full-screen read-out (`Player Screen.dc.html`, the spec that superseded the retired
-/// `Plex Pass Awareness.dc.html` for this screen) — shaped in ONE place so
-/// they can never disagree about what happened. `no_pass` is the read-out's cue to draw the
-/// filled PLEX PASS capsule: a support FACT beside the reason, never the cause (see the arm
-/// comment above).
+/// full-screen read-out (`Player Screen.dc.html`) — shaped in ONE place so
+/// they can never disagree about what happened.
 /// **Why a playback failed, as a closed set.** Drives the wording below AND the telemetry code, so
 /// the two are one decision.
 ///
@@ -939,11 +923,9 @@ pub(crate) struct ErrorShape {
     /// through an inner `if`.)
     pub kind: FailureKind,
     pub caption: &'static std::ffi::CStr,
-    /// the diagnostics panel's verdict suffix — always present in `Error`, and includes the
-    /// subscription fact in words because the panel is plain text
+    /// the diagnostics panel's verdict suffix — always present in `Error`
     pub panel: &'static str,
-    /// the read-out's reason line — sentence case, subscription fact NOT baked in (the
-    /// read-out states it as its own line, with the capsule)
+    /// the read-out's reason line — sentence case
     pub readout: &'static str,
     /// Additional reason and recovery instructions for the viewer. A PMS verdict is preserved
     /// verbatim; local policy failures and Force recovery copy are authored by the app.
@@ -955,9 +937,6 @@ pub(crate) struct ErrorShape {
     /// server and the shared support surface names only what the app decided; the asymmetry is
     /// the redaction rule, not an oversight.
     pub detail: std::borrow::Cow<'static, str>,
-    /// true only when the failure is the audio-only transcode AND the server is known to have
-    /// no Plex Pass — the one case the capsule appears
-    pub no_pass: bool,
 }
 
 /// Which runtime boundary ended playback after route resolution succeeded.
@@ -1026,7 +1005,6 @@ fn jail_error_shape() -> ErrorShape {
         detail: std::borrow::Cow::Borrowed(
             nj_platform::i18n::msg::widgets_reason_jail_help(),
         ),
-        no_pass: false,
     }
 }
 
@@ -1042,29 +1020,20 @@ fn playback_info_error_shape(why: crate::catalog::NoAnswer) -> ErrorShape {
         panel: nj_platform::i18n::msg::widgets_panel_playback_info(),
         readout: nj_platform::i18n::msg::widgets_reason_playback_info(),
         detail: why.status().map_or(std::borrow::Cow::Borrowed(""), |s| std::borrow::Cow::Owned(format!("HTTP {s}"))),
-        no_pass: false,
     }
 }
 
 fn error_shape(
     no_video: bool,
     transcoding: bool,
-    sub: crate::catalog::serverinfo::Subscription,
     verdict: Option<&str>,
     runtime: RuntimeFailure,
 ) -> ErrorShape {
-    let no_pass = sub == crate::catalog::serverinfo::Subscription::No;
     // FIRST, because it is the earliest thing that can fail and the most certain thing we can say:
     // the server adjudicated the request at `/decision` and refused BOTH lanes before any of the
     // signals below could exist (no engine ran, so `no_video` is simply false here). The two lines
     // it produces are different KINDS of sentence — ours states what happened, mapped from the
     // decision CODE; the server's is quoted verbatim beneath it.
-    //
-    // `no_pass` is FALSE on this arm on purpose, and it stays false on a server we KNOW has no Plex
-    // Pass and even when the encoder the server names happens to be HEVC. The server told us the
-    // cause; naming a subscription beside it would be exactly the speculation the tristate rule
-    // forbids — and it would be wrong twice over, since the arm is reachable for any source the
-    // server's own ffmpeg cannot decode, which no subscription changes.
     if let Some(v) = verdict {
         return ErrorShape {
             kind: FailureKind::DecisionRefused,
@@ -1077,21 +1046,15 @@ fn error_shape(
             // rather than from a `static mut`, so it cannot be lent for `'static`. One allocation,
             // on the path where a playback has already failed.
             detail: std::borrow::Cow::Owned(v.to_owned()),
-            no_pass: false,
         };
     }
     if no_video && transcoding {
         return ErrorShape {
             kind: FailureKind::NoVideoTranscodeTarget,
             caption: nj_platform::i18n::msg::widgets_failure_audio_only_c(),
-            panel: if no_pass {
-                nj_platform::i18n::msg::widgets_panel_audio_only_no_pass()
-            } else {
-                nj_platform::i18n::msg::widgets_panel_audio_only()
-            },
+            panel: nj_platform::i18n::msg::widgets_panel_audio_only(),
             readout: nj_platform::i18n::msg::widgets_reason_audio_only(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass,
         };
     }
     if no_video {
@@ -1101,7 +1064,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_no_video(),
             readout: nj_platform::i18n::msg::widgets_reason_no_video(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         };
     }
     match runtime {
@@ -1111,7 +1073,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_open(),
             readout: nj_platform::i18n::msg::widgets_reason_open(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
         RuntimeFailure::PlaybackInterrupted => ErrorShape {
             kind: FailureKind::PlaybackInterrupted,
@@ -1119,7 +1080,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_stopped(),
             readout: nj_platform::i18n::msg::widgets_reason_stopped(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
         RuntimeFailure::TvPipeline => ErrorShape {
             kind: FailureKind::TvPipeline,
@@ -1127,7 +1087,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_tv_rejected(),
             readout: nj_platform::i18n::msg::widgets_reason_tv_rejected(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
         // A DIFFERENT `kind` from `TvPipeline` (issue #74 D.1.4's budget is a hang, not a firmware
         // refusal — see `RuntimeFailure::LoadTimeout`'s doc), and now its own reader-facing wording
@@ -1139,7 +1098,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_load_timeout(),
             readout: nj_platform::i18n::msg::widgets_reason_load_timeout(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
         // The read-out reuses the load-timeout wording: both are "the television did not answer in
         // time", and a new sentence needs every language (the catalog is not extended here).
@@ -1149,7 +1107,6 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_load_timeout(),
             readout: nj_platform::i18n::msg::widgets_reason_load_timeout(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
         RuntimeFailure::Unknown => ErrorShape {
             kind: FailureKind::Unspecified,
@@ -1157,29 +1114,9 @@ fn error_shape(
             panel: nj_platform::i18n::msg::widgets_panel_unknown(),
             readout: nj_platform::i18n::msg::widgets_reason_unknown(),
             detail: std::borrow::Cow::Borrowed(""),
-            no_pass: false,
         },
     }
 }
-/// The Plex Pass claim that applies to THIS failure: the subscription of the server the PLAYING
-/// item came from.
-///
-/// **Never `serverinfo::subscription()`**, which answers for whichever server is *current* — and
-/// `current` stays pinned to the primary while a borrowed film plays (`plex::servers`' own rule:
-/// browsing a share does not re-point it). Both polarities are wrong and both are silent: a film
-/// borrowed from a Pass-less share loses the "(server has no Plex Pass)" clause and the read-out's
-/// capsule, which is exactly the support fact issue #22 was reported without; and our own Pass-less
-/// server would put that capsule on a failure that came from a friend's Pass'd machine, asserting a
-/// fact about a server that has nothing to do with it. `serverinfo::subscription_of` exists for
-/// this, and `route::cur_sid` is the playing item's own server — captured once at `request_play`
-/// and installed by `apply_plan`, which runs before either signal that can flip the state to
-/// `Error` (the plan's own refusal and the engine it would otherwise have started).
-///
-/// MAIN THREAD, like every other reader of `route`'s playback state.
-fn playing_subscription(ps: &crate::route::PlaybackSession) -> crate::catalog::serverinfo::Subscription {
-    crate::catalog::serverinfo::subscription_of(crate::route::cur_sid(ps))
-}
-
 /// Keep the runtime diagnosis while making the active override and its recovery path visible.
 /// A failed strict-original request is a policy failure, not evidence that PMS cannot convert
 /// the file: conversion was never allowed. The mode snapshot supplies that distinction; no
@@ -1197,7 +1134,6 @@ fn with_forced_playback_context(mut shape: ErrorShape, forced: bool) -> ErrorSha
             nj_platform::i18n::msg::widgets_reason_forced_playback_help(),
         );
     }
-    shape.no_pass = false;
     shape
 }
 
@@ -1219,7 +1155,7 @@ fn live_runtime_failure(ps: &crate::route::PlaybackSession) -> RuntimeFailure {
 /// The live [`ErrorShape`] for `PlaybackState::Error` (main thread — `route::is_transcoding` and
 /// `route::play_verdict` read main-thread state).
 pub(crate) fn error_now(ps: &crate::route::PlaybackSession) -> ErrorShape {
-    if let Some(arm) = failtest_arm(ps) {
+    if let Some(arm) = failtest_arm() {
         return arm;
     }
     // Ahead of every other cause: on an affected, unfixed set every Load this boot has been (and
@@ -1236,7 +1172,6 @@ pub(crate) fn error_now(ps: &crate::route::PlaybackSession) -> ErrorShape {
     with_forced_playback_context(error_shape(
         SHARED.demux_no_video.load(Relaxed),
         crate::route::is_transcoding(ps),
-        playing_subscription(&ps),
         crate::route::play_verdict(ps),
         live_runtime_failure(ps),
     ), crate::route::forced_direct_play(ps))
@@ -1257,7 +1192,7 @@ const FAILTEST_VERDICT: &str =
 /// audience. So the arms are selectable, and there is no other way to grade them on a panel.
 ///
 /// Arms: `verdict` (the pre-flight refusal, with the server's own sentence quoted), `audio` (the
-/// audio-only transcode — pair with `/tmp/nativejelly-nopass` for the PLEX PASS capsule), `novideo`
+/// audio-only transcode), `novideo`
 /// (an audio-only file that direct-played), `stream` (no usable media), `connection` (an interrupted
 /// transfer), `tv` (the native pipeline refused Load), `jail` (this device's jail is missing
 /// `/dev/rtkmem` — forces [`jail_error_shape`] regardless of the real device probe, since most
@@ -1265,29 +1200,22 @@ const FAILTEST_VERDICT: &str =
 /// [`error_shape`] rather than short-circuiting it, so what is photographed is the real resolver.
 ///
 /// `player_hud::busy` has the other half — the state itself — for the same reason.
-///
-/// The subscription comes from [`playing_subscription`], the same reader the real path uses, so the
-/// arm being photographed is the real resolver on real state. `/tmp/nativejelly-nopass` is what makes
-/// the capsule reachable and it applies to EVERY server, so the pairing `docs/agent-reference.md`
-/// documents is unaffected — but note the arm still has to be looked at from the player route,
-/// i.e. after a play, which is when `route::cur_sid` names a server at all.
-fn failtest_arm(ps: &crate::route::PlaybackSession) -> Option<ErrorShape> {
+fn failtest_arm() -> Option<ErrorShape> {
     let arm = nj_base::devtrig::read("failtest")?;
-    let sub = playing_subscription(&ps);
     Some(match arm.trim() {
-        "audio" => error_shape(true, true, sub, None, RuntimeFailure::Unknown),
-        "novideo" => error_shape(true, false, sub, None, RuntimeFailure::Unknown),
-        "stream" => error_shape(false, false, sub, None, RuntimeFailure::MediaSource),
-        "connection" => error_shape(false, false, sub, None, RuntimeFailure::PlaybackInterrupted),
-        "tv" => error_shape(false, false, sub, None, RuntimeFailure::TvPipeline),
-        "load_timeout" => error_shape(false, false, sub, None, RuntimeFailure::LoadTimeout),
+        "audio" => error_shape(true, true, None, RuntimeFailure::Unknown),
+        "novideo" => error_shape(true, false, None, RuntimeFailure::Unknown),
+        "stream" => error_shape(false, false, None, RuntimeFailure::MediaSource),
+        "connection" => error_shape(false, false, None, RuntimeFailure::PlaybackInterrupted),
+        "tv" => error_shape(false, false, None, RuntimeFailure::TvPipeline),
+        "load_timeout" => error_shape(false, false, None, RuntimeFailure::LoadTimeout),
         "jail" => jail_error_shape(),
         "playback_info" => playback_info_error_shape(crate::catalog::NoAnswer::Status(503)),
-        "none" => error_shape(false, false, sub, None, RuntimeFailure::Unknown),
+        "none" => error_shape(false, false, None, RuntimeFailure::Unknown),
         // Force Direct Play's own refusal (issue: the owner's photograph) — the route's real
         // verdict sentence for a video format the engine cannot take, through the real resolver.
         "policy" => with_forced_playback_context(
-            error_shape(false, false, sub,
+            error_shape(false, false,
                 Some(crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text()),
                 RuntimeFailure::Unknown),
             true,
@@ -1295,7 +1223,6 @@ fn failtest_arm(ps: &crate::route::PlaybackSession) -> Option<ErrorShape> {
         _ => error_shape(
             false,
             true,
-            sub,
             Some(FAILTEST_VERDICT),
             RuntimeFailure::Unknown,
         ),
@@ -1656,8 +1583,6 @@ pub(crate) fn request_audio_track(ps: &mut crate::route::PlaybackSession, audio_
 }
 /// Everything a native audio switch needs BEFORE its direct-play reload, without queueing one:
 /// the Load payload codec, the demuxer's stream index, and the old track's embedded cues gone.
-/// A claimed action that owes a displaced pick its reload (issue #266) stages it here and runs
-/// the reload itself, so no second intent is queued mid-claim.
 pub(crate) fn stage_native_audio(ps: &mut crate::route::PlaybackSession, audio_idx: i32, codec: &str) {
     crate::route::set_stream_acodec(ps, codec); // the reload's Load payload uses this audio codec
     SHARED.desired_audio_idx.store(audio_idx, Relaxed);
@@ -1865,53 +1790,6 @@ fn offset_range_for(sidecar: bool) -> (i64, i64) {
 fn clamp_subtitle_offset_ms(offset_ms: i64) -> i32 {
     let (earliest, latest) = subtitle_offset_range_ms();
     offset_ms.clamp(earliest, latest) as i32
-}
-
-/// The viewer's Plex Pass audio-DSP preference (issue #266: dialog boost, loudness normalization),
-/// as two bits — a PREFERENCE, like [`SUBTITLE_TONE`], so it outlives a playback. Only the
-/// resolve's `ResolveEnv::snapshot` reads it, on the main thread, and it reaches the wire only
-/// through `route::desired_audio`: with no Plex Pass (or an unknown one) nothing reads it at all.
-static AUDIO_ENHANCEMENTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-const ENH_BOOST_DIALOG: u8 = 1;
-const ENH_NORMALIZE_LOUDNESS: u8 = 2;
-
-/// The current preference (see [`AUDIO_ENHANCEMENTS`]).
-pub(crate) fn audio_enhancements() -> crate::catalog::AudioEnhancements {
-    let bits = AUDIO_ENHANCEMENTS.load(Relaxed);
-    crate::catalog::AudioEnhancements {
-        boost_dialog: bits & ENH_BOOST_DIALOG != 0,
-        normalize_loudness: bits & ENH_NORMALIZE_LOUDNESS != 0,
-    }
-}
-
-/// Restore the persisted preference without writing it back — boot and the credentials handoff,
-/// the same two places [`restore_subtitle_tone`] is called from.
-pub(crate) fn restore_audio_enhancements(a: crate::catalog::AudioEnhancements) {
-    let bits = if a.boost_dialog { ENH_BOOST_DIALOG } else { 0 }
-        | if a.normalize_loudness { ENH_NORMALIZE_LOUDNESS } else { 0 };
-    AUDIO_ENHANCEMENTS.store(bits, Relaxed);
-}
-
-/// Select a preference on the main thread and retain its persistence for the shared storage
-/// worker, exactly as [`set_subtitle_tone`] does.
-pub(crate) fn set_audio_enhancements(a: crate::catalog::AudioEnhancements) {
-    restore_audio_enhancements(a);
-    persist_audio_enhancements(a);
-}
-
-/// **The Audio tab's toggle rows land here** (issue #266): persist the preference, then bring the
-/// playing route in line with it. The reconcile itself defers behind a pending Original trial, so
-/// a toggle during one applies to whichever route that trial settles on.
-pub(crate) fn request_audio_enhancement(ps: &mut crate::route::PlaybackSession, a: crate::catalog::AudioEnhancements) {
-    set_audio_enhancements(a);
-    crate::route::reconcile_enhancement(ps, false);
-    // the rows' checkmarks move on this — see `route::persist_quality_choice`
-    nj_machine::idle::invalidate();
-}
-
-fn persist_audio_enhancements(a: crate::catalog::AudioEnhancements) {
-    let _ = nj_base::storage_worker::submit_retained(move || crate::catalog::session::set_audio_enhancements(a));
 }
 
 /// Restore the persisted preference without writing it back (boot, and the credentials handoff
@@ -2487,7 +2365,7 @@ pub extern "C" fn acb_on_event(ev: c_long, reply: *const c_char) {
 #[cfg(test)]
 pub(crate) fn failtest_policy_shape_for_test(verdict: &str) -> ErrorShape {
     with_forced_playback_context(
-        error_shape(false, false, crate::catalog::serverinfo::Subscription::Yes, Some(verdict), RuntimeFailure::Unknown),
+        error_shape(false, false, Some(verdict), RuntimeFailure::Unknown),
         true,
     )
 }
@@ -2526,18 +2404,16 @@ mod tests {
 
     #[test]
     fn forced_runtime_failures_keep_the_cause_and_explain_how_to_leave_force() {
-        use crate::catalog::serverinfo::Subscription as Sub;
         for runtime in [RuntimeFailure::Unknown, RuntimeFailure::MediaSource,
             RuntimeFailure::PlaybackInterrupted, RuntimeFailure::TvPipeline, RuntimeFailure::LoadTimeout] {
-            let normal = error_shape(false, false, Sub::No, None, runtime);
-            let forced = with_forced_playback_context(error_shape(false, false, Sub::No, None, runtime), true);
+            let normal = error_shape(false, false, None, runtime);
+            let forced = with_forced_playback_context(error_shape(false, false, None, runtime), true);
             assert_eq!(forced.kind, normal.kind);
             assert_eq!(forced.readout, normal.readout);
             assert!(forced.detail.contains("Force Direct Play is on"));
             // The remedy is the read-out's own button now (`FailureAction::PlayAutomatically`),
             // so the sentence says what happened and why, and no longer points into Settings.
             assert!(!forced.detail.contains("Settings"), "{}", forced.detail);
-            assert!(!forced.no_pass);
             let ordinary = with_forced_playback_context(normal, false);
             assert!(ordinary.detail.is_empty(), "Auto/Disabled retain their ordinary error detail");
         }
@@ -2545,19 +2421,17 @@ mod tests {
 
     #[test]
     fn forced_policy_refusal_does_not_claim_the_server_cannot_convert() {
-        use crate::catalog::serverinfo::Subscription as Sub;
         let reason = "Force Direct Play is on, and this audio format can’t play without conversion.";
         let forced = with_forced_playback_context(
-            error_shape(false, false, Sub::No, Some(reason), RuntimeFailure::Unknown), true);
+            error_shape(false, false, Some(reason), RuntimeFailure::Unknown), true);
         assert_eq!(forced.kind, FailureKind::PlaybackPolicy);
         assert_eq!(forced.kind.code(), "playback_policy");
         assert_eq!(forced.detail, reason);
         assert!(!forced.readout.contains("server"));
         assert!(!forced.caption.to_str().unwrap().contains("convert"));
         assert!(forced.panel.contains("automatic fallback is disabled"));
-        assert!(!forced.no_pass);
         let server = with_forced_playback_context(
-            error_shape(false, true, Sub::No, Some("PMS cannot convert this item"), RuntimeFailure::Unknown), false);
+            error_shape(false, true, Some("PMS cannot convert this item"), RuntimeFailure::Unknown), false);
         assert_eq!(server.kind, FailureKind::DecisionRefused);
         assert!(server.readout.contains("server"));
     }
@@ -3143,103 +3017,26 @@ mod tests {
     }
 
     /// Issue #22: the error must NAME an audio-only stream, and name the right party. On a
-    /// transcode it is the server's doing — and on a KNOWN-free server the reason appends the
-    /// subscription as a FACT, never as the cause: the audit's row 1 says h264 encoding is free
-    /// everywhere and the profile's target chain ends in h264, so a missing Pass cannot be WHY
-    /// the video is gone, and asserting it would point the user at a purchase that fixes nothing
-    /// (the confident wrong answer this arm exists to prevent). Known-true or UNKNOWN keeps the
-    /// neutral wording alone: a subscription the app cannot prove absent is never even named.
-    /// Direct-played, the fault is the file's whatever the subscription says. Drives the pure
+    /// transcode it is the server's doing; direct-played, the fault is the file's. Drives the pure
     /// shape only, so no globals move and nothing here can race the HUD test that reads the real
     /// (default-false) flags.
     #[test]
     fn an_audio_only_stream_is_blamed_on_whoever_sent_it() {
-        use crate::catalog::serverinfo::Subscription as Sub;
-        // transcode on a known-free server: the Pass survives only as the capsule flag for the
-        // read-out…
-        let e = error_shape(true, true, Sub::No, None, RuntimeFailure::Unknown);
-        assert!(
-            e.caption
-                .to_str()
-                .unwrap()
-                .contains("server sent audio only"),
-            "{:?}",
-            e.caption
-        );
-        assert!(
-            e.panel.contains("no usable video transcode target"),
-            "{}",
-            e.panel
-        );
-        // Jellyfin has no subscription tier: the panel's no-Pass variant reads exactly as the
-        // neutral one (`widgets.panel.audio_only_no_pass`), so no Pass words reach the panel.
-        assert!(!e.panel.contains("Plex Pass"), "{}", e.panel);
-        assert!(e.no_pass, "the read-out draws the capsule from this flag");
-        // …and never as a cause — h264 encoding is free everywhere (audit row 1). The read-out
-        // reason carries no Pass words at all: the capsule line states the fact separately.
-        assert!(
-            !e.panel.contains("cannot encode"),
-            "causation may not be asserted: {}",
-            e.panel
-        );
-        assert!(
-            !e.readout.contains("Plex Pass"),
-            "the capsule, not prose, names the Pass: {}",
-            e.readout
-        );
-        assert!(
-            e.detail.is_empty(),
-            "only the server's own verdict fills the detail line"
-        );
-        // known-Pass'd or never-heard-from: today's wording, and no Pass blame anywhere in it
-        for sub in [Sub::Yes, Sub::Unknown] {
-            let e = error_shape(true, true, sub, None, RuntimeFailure::Unknown);
-            assert!(
-                e.caption
-                    .to_str()
-                    .unwrap()
-                    .contains("server sent audio only"),
-                "{:?}",
-                e.caption
-            );
-            assert!(
-                e.panel.contains("no usable video transcode target"),
-                "{} ({sub:?})",
-                e.panel
-            );
-            assert!(
-                !e.panel.contains("Plex Pass"),
-                "an unproven subscription must not be blamed ({sub:?})"
-            );
-            assert!(
-                !e.no_pass,
-                "the capsule may not appear on an unproven subscription ({sub:?})"
-            );
-        }
-        for sub in [Sub::Unknown, Sub::No, Sub::Yes] {
-            let e = error_shape(true, false, sub, None, RuntimeFailure::Unknown);
-            assert!(
-                e.caption.to_str().unwrap().contains("no video in the file"),
-                "{:?}",
-                e.caption
-            );
-            assert!(
-                e.panel.contains("no video track"),
-                "direct play blames the file, not the server"
-            );
-            assert!(!e.no_pass, "an audio-only FILE is not a subscription story");
-            for transcoding in [false, true] {
-                let e = error_shape(false, transcoding, sub, None, RuntimeFailure::Unknown);
-                assert_eq!(
-                    e.caption.to_str().unwrap(),
-                    "Playback failed",
-                    "no subsystem may be invented"
-                );
-                assert!(e.panel.contains("without a reported cause"));
-                assert!(e.readout.contains("identify the problem"));
-                assert!(e.detail.is_empty());
-                assert!(!e.no_pass);
-            }
+        let e = error_shape(true, true, None, RuntimeFailure::Unknown);
+        assert!(e.caption.to_str().unwrap().contains("server sent audio only"), "{:?}", e.caption);
+        assert!(e.panel.contains("no usable video transcode target"), "{}", e.panel);
+        assert!(!e.panel.contains("cannot encode"), "causation may not be asserted: {}", e.panel);
+        assert!(e.detail.is_empty(), "only the server's own verdict fills the detail line");
+
+        let e = error_shape(true, false, None, RuntimeFailure::Unknown);
+        assert!(e.caption.to_str().unwrap().contains("no video in the file"), "{:?}", e.caption);
+        assert!(e.panel.contains("no video track"), "direct play blames the file, not the server");
+        for transcoding in [false, true] {
+            let e = error_shape(false, transcoding, None, RuntimeFailure::Unknown);
+            assert_eq!(e.caption.to_str().unwrap(), "Playback failed", "no subsystem may be invented");
+            assert!(e.panel.contains("without a reported cause"));
+            assert!(e.readout.contains("identify the problem"));
+            assert!(e.detail.is_empty());
         }
     }
 
@@ -3249,7 +3046,6 @@ mod tests {
     /// back into the unhelpful bare "Playback failed" screen.
     #[test]
     fn runtime_failures_fill_the_existing_readout_reason_slot() {
-        use crate::catalog::serverinfo::Subscription as Sub;
         let cases = [
             (
                 (true, false, false, false),
@@ -3296,7 +3092,7 @@ mod tests {
                 cause, want,
                 "the flags must resolve to the subsystem that stopped"
             );
-            let e = error_shape(false, false, Sub::Unknown, None, cause);
+            let e = error_shape(false, false, None, cause);
             assert_eq!(e.kind, kind);
             assert_eq!(e.kind.code(), code, "the Sentry/usage wire code is stable");
             assert!(
@@ -3335,9 +3131,8 @@ mod tests {
     /// answered), not the refusal's "rejected".
     #[test]
     fn load_timeout_has_its_own_wording_distinct_from_an_ordinary_tv_refusal() {
-        use crate::catalog::serverinfo::Subscription as Sub;
-        let refused = error_shape(false, false, Sub::Unknown, None, RuntimeFailure::TvPipeline);
-        let timed_out = error_shape(false, false, Sub::Unknown, None, RuntimeFailure::LoadTimeout);
+        let refused = error_shape(false, false, None, RuntimeFailure::TvPipeline);
+        let timed_out = error_shape(false, false, None, RuntimeFailure::LoadTimeout);
         assert_ne!(
             refused.caption, timed_out.caption,
             "a refusal and a hang must not share a caption"
@@ -3362,175 +3157,24 @@ mod tests {
     }
 
     /// The PRE-FLIGHT arm: `/decision` refused the item before a byte of video moved, so the reason
-    /// is the SERVER's and not our inference. Three things are asserted and each was a way to get
-    /// this wrong. (1) The reason line is ours and fixed, while the detail is the server's sentence
-    /// **verbatim** — not sentence-cased, not re-worded, because its wording is not ours and it is
-    /// the line a maintainer photographs. (2) The capsule NEVER appears here, on any subscription
-    /// state, including a proven-free server and including a verdict that names HEVC — the server
-    /// named the cause, so naming a subscription beside it is the speculation the tristate rule
-    /// forbids. (3) The arm OUTRANKS the demux-derived ones: nothing was ever demuxed, so a stale
-    /// `no_video` from a previous session must not re-word a refusal.
+    /// is the SERVER's and not our inference. (1) The reason line is ours and fixed, while the
+    /// detail is the server's sentence **verbatim** — not sentence-cased, not re-worded, because its
+    /// wording is not ours and it is the line a maintainer photographs. (2) The arm OUTRANKS the
+    /// demux-derived ones: nothing was ever demuxed, so a stale `no_video` from a previous session
+    /// must not re-word a refusal.
     #[test]
-    fn a_refused_decision_quotes_the_server_and_never_names_a_subscription() {
-        use crate::catalog::serverinfo::Subscription as Sub;
+    fn a_refused_decision_quotes_the_server() {
         const VP9: &str =
             "Cannot convert this item. Implementation for video encoder 'vp9' not found.";
-        for sub in [Sub::Unknown, Sub::No, Sub::Yes] {
-            // graded with `no_video`/`transcoding` BOTH set — the arm that would otherwise win
-            let e = error_shape(
-                true,
-                true,
-                sub,
-                Some(VP9),
-                RuntimeFailure::PlaybackInterrupted,
-            );
-            assert_eq!(
-                e.readout, "The server cannot play or convert this file",
-                "({sub:?})"
-            );
-            assert_eq!(
-                e.detail, VP9,
-                "the server's sentence is reproduced unedited ({sub:?})"
-            );
-            assert!(
-                !e.no_pass,
-                "no capsule on this arm, ever — the server named the cause ({sub:?})"
-            );
-            assert!(
-                !e.readout.contains("Plex Pass") && !e.panel.contains("Plex Pass"),
-                "({sub:?})"
-            );
-            assert!(
-                e.caption.to_str().unwrap().starts_with("Playback failed"),
-                "{:?}",
-                e.caption
-            );
-        }
-        // an HEVC verdict on a server PROVEN to have no Pass is the temptation, and still no capsule
-        let e = error_shape(
-            false,
-            true,
-            Sub::No,
-            Some("Implementation for video encoder 'hevc' not found."),
-            RuntimeFailure::PlaybackInterrupted,
-        );
-        assert!(!e.no_pass);
-        // a server that refused without saying why: the reason still lands, the quote line does not
-        let e = error_shape(
-            false,
-            true,
-            Sub::No,
-            Some(""),
-            RuntimeFailure::PlaybackInterrupted,
-        );
+        // graded with `no_video`/`transcoding` BOTH set — the arm that would otherwise win
+        let e = error_shape(true, true, Some(VP9), RuntimeFailure::PlaybackInterrupted);
         assert_eq!(e.readout, "The server cannot play or convert this file");
-        assert!(
-            e.detail.is_empty(),
-            "an empty verdict draws no quote line at all"
-        );
-    }
-
-    /// **The subscription the read-out states is the FAILING ITEM's server's, not the current
-    /// one's** — the wiring the pure shape above cannot see, because it takes the tristate as an
-    /// argument.
-    ///
-    /// The two are routinely different: `plex::servers` keeps `current` pinned to the primary while
-    /// a borrowed film plays, so `serverinfo::subscription()` here answered for OUR server on every
-    /// failure of a share's item. Both polarities are silent and wrong. A film borrowed from a
-    /// Pass-less share dropped the "(server has no Plex Pass)" clause and the read-out's capsule —
-    /// the exact support fact issue #22 was reported without, on the exact configuration (someone
-    /// else's free server) that produced it. And with the primary free and the share Pass'd, the
-    /// capsule appeared on a failure nothing about a subscription explains, which is the confident
-    /// wrong answer `error_shape`'s tristate rule exists to prevent.
-    ///
-    /// Registry and subscription slots are still crate globals, so this holds `testlock::serial()`
-    /// and puts them back on the way OUT — the discipline `serverinfo`'s own multi-server tests
-    /// state, and the reason its `Fresh` guard has a `Drop`. **`route`'s playing identity is no
-    /// longer among them** (phase 9): the session is this test's own local, so it is restored by
-    /// being dropped, and the guard no longer has to put it back.
-    #[test]
-    fn the_failure_read_out_states_the_playing_items_server_not_the_current_one() {
-        let mut ps = crate::route::PlaybackSession::IDLE;
-        use crate::catalog::serverinfo::{store_for_test, Subscription as Sub};
-        struct Fresh {
-            _g: nj_base::testlock::Serial,
-        }
-        impl Drop for Fresh {
-            fn drop(&mut self) {
-                crate::catalog::reset_servers_for_test();
-            }
-        }
-        let g = nj_base::testlock::serial();
-        crate::catalog::reset_servers_for_test();
-        let _fresh = Fresh { _g: g };
-        crate::route::swap_cur_sid_for_test(&mut ps, crate::catalog::ServerId::UNSET);
-
-        let reg =
-            |m: &str, host: &str| crate::catalog::register_for_test(m, host, 32400, "tok", "cid");
-        let (ours, theirs) = (reg("mach-A", "10.0.0.1"), reg("mach-B", "10.0.0.2"));
-        // the slot arrays outlive `reset_servers_for_test` — start from the boot state explicitly
-        store_for_test(ours, Sub::Unknown, "");
-        store_for_test(theirs, Sub::Unknown, "");
-        // our own server has a Plex Pass; the friend's share does not
-        store_for_test(ours, Sub::Yes, "1.43.3.10861-cd85035e7");
-        store_for_test(theirs, Sub::No, "1.32.0.6918-free");
-        // …and browsing a share does NOT re-point `current`, which is the whole trap
-        assert!(crate::catalog::set_current(ours));
-
-        crate::route::swap_cur_sid_for_test(&mut ps, theirs);
-        assert_eq!(
-            playing_subscription(&ps),
-            Sub::No,
-            "the borrowed film's own server is the one that failed"
-        );
-        let e = error_shape(
-            true,
-            true,
-            playing_subscription(&ps),
-            None,
-            RuntimeFailure::Unknown,
-        );
-        assert!(e.no_pass, "so the read-out draws the capsule…");
-        assert!(
-            e.panel.contains("server sent audio only") && !e.panel.contains("Plex Pass"),
-            "…and the panel states the audio-only fact, naming no subscription: {}",
-            e.panel
-        );
-
-        // the inverse polarity: playing from OUR Pass'd server while `current` sits on the share
-        assert!(crate::catalog::set_current(theirs));
-        crate::route::swap_cur_sid_for_test(&mut ps, ours);
-        assert_eq!(
-            playing_subscription(&ps),
-            Sub::Yes,
-            "the current server's answer is not this item's"
-        );
-        assert!(
-            !error_shape(
-                true,
-                true,
-                playing_subscription(&ps),
-                None,
-                RuntimeFailure::Unknown
-            )
-            .no_pass,
-            "no capsule may be invented"
-        );
-
-        // before the first play there is no playing server, and "we have not heard" is the honest
-        // answer — never slot 0's, and never a blamed subscription
-        crate::route::swap_cur_sid_for_test(&mut ps, crate::catalog::ServerId::UNSET);
-        assert_eq!(playing_subscription(&ps), Sub::Unknown);
-        assert!(
-            !error_shape(
-                true,
-                true,
-                playing_subscription(&ps),
-                None,
-                RuntimeFailure::Unknown
-            )
-            .no_pass
-        );
+        assert_eq!(e.detail, VP9, "the server's sentence is reproduced unedited");
+        assert!(e.caption.to_str().unwrap().starts_with("Playback failed"), "{:?}", e.caption);
+        // a server that refused without saying why: the reason still lands, the quote line does not
+        let e = error_shape(false, true, Some(""), RuntimeFailure::PlaybackInterrupted);
+        assert_eq!(e.readout, "The server cannot play or convert this file");
+        assert!(e.detail.is_empty(), "an empty verdict draws no quote line at all");
     }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> SubRect {

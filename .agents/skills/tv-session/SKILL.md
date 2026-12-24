@@ -22,7 +22,7 @@ description: >
 > again for the next run; other lanes are waiting on the same set.
 
 > **Before booking the TV: can the simulator answer this?** `make sim` runs the same app core on
-> macOS — real UI, real PMS data, boot triggers, the same FIFO tokens, self-screenshotting, and
+> macOS — real UI, real server data, boot triggers, the same FIFO tokens, self-screenshotting, and
 > several instances at once. Layout, focus, navigation and the whole data layer are answerable
 > there without touching the television, which is a single shared resource. See the **`ui-sim`**
 > skill. Come back here for frame rates, text rasterization, video, the video plane, or a final
@@ -33,8 +33,10 @@ the television and observe. That ritual has a lot of steps and each fails in its
 silent way, so it lives in one asserting driver.
 
 All paths are relative to the repo root. The TV address comes from the `Makefile`
-(override with `TV=…`); no addresses or credentials live in this skill. The PMS token is
-read from the gitignored `src/config.local.h` at runtime and never printed.
+(override with `TV=…`); no addresses or credentials live in this skill. The access token is
+read from the gitignored `src/config.local.h` at runtime and never printed. `up` pushes it only for
+the `test_user` that `tests/manifest.local.json` names (`tests/run.py --test-user-token`), never
+for another user or an administrator.
 
 ## The driver
 
@@ -69,7 +71,7 @@ history of this rule.
 v4 packet leaving the LAN and every DNS query, an `unreachable 2000::/3` route cuts public v6
 (the firmware has no `ip6tables` filter table), and a watchdog on the set restores both after the
 TTL whatever happens to your shell. Read what the APP saw from its own log (`net: curl
-rc=6`, `pinned: … name resolved locally`), not from this command's status lines.
+rc=6`), not from this command's status lines.
 
 `down` hands back the APP (triggers cleared, app closed and NOT relaunched); `tools/tv-lock.sh release` hands
 back the TELEVISION. Do both, in that order — a released lock with an automated app still on
@@ -94,15 +96,21 @@ on the screen you asked for → the remote FIFO exists. A live view is one flag 
 `itemmenu`.
 (That is the script's whole `case`; `tools/tv-session.sh --help` is the other copy.)
 
-For a multi-server boot, `--server <slot>` supplies the server half of a `detail=` or `player=`
-item identity. Use it instead of navigating through Search/Sources with key presses: for example,
-`--screen player=5469 --server 1` arms `nativejelly-play` and `nativejelly-server` together. The app
-refuses an invalid or unregistered explicit slot rather than falling back to the current server,
-because the same numeric rating key normally names a different item on each PMS. The option also
-selects the signed-in stored-session boot automatically: that is the credential source which
-restores the persisted multi-server roster. After launch the command requires both the requested
-route and the exact `ratingKey + server slot` success marker; a missing slot exits nonzero instead
-of printing a misleading `session up`.
+For a multi-server boot, `--server <slot>` supplies the server half of a `detail=` or
+`collection=` item identity. Use it instead of navigating through Search/Sources with key presses:
+for example, `--screen detail=5469 --server 1` arms `nativejelly-detail` and `nativejelly-server`
+together. The app refuses an invalid or unregistered explicit slot rather than falling back to the
+current server, because the same numeric rating key normally names a different item on each server.
+The option also selects the signed-in stored-session boot automatically: that is the credential
+source which restores the persisted multi-server roster. For `detail=` the command requires both
+the requested route and the exact `ratingKey + server slot` success marker; a missing slot exits
+nonzero instead of printing a misleading `session up`.
+
+**A boot on the television's stored sign-in starts no playback**: whoever is signed in there may be
+a real person, whose watch state a playback would write. With `--no-token`, `--screen profiles` or
+`--server`, `up` refuses `--screen player=` and `person=` (the latter presses OK on its way),
+`--keep`, and any `--arm` name that is not one of the triggers that only observe (`DIAG` in
+`rust-modules/src/dev.rs`, less `recplay`), before it takes the lock or touches the television.
 
 `itemmenu` is the press-and-hold card context menu, and it is the only boot path to it. The
 interactive gesture is a real ≥500 ms hold (`press::LONG_MS`), which no boot trigger can express,
@@ -228,12 +236,10 @@ must be in place before the launch. Anything you want to do to a *running* app g
 the remote FIFO (`tv-session.sh key` / `click`).
 
 **Some exceptions are deliberate and read LIVE**: `nativejelly-failtest` (so a read-out variant
-can be swapped mid-playback), `nativejelly-testpat` (the same for the synthetic ground),
+can be swapped mid-playback), `nativejelly-testpat` (the same for the synthetic ground) and
 `nativejelly-gohome` (which leg of the root press to force — armed AFTER the screen you want has
 settled, because arming it before the launch also makes the boot count as automated and moves which
-screen you land on), and `nativejelly-signinfail` (`auth::scripted::signinfail_spec` is re-read on
-every sign-in code request and every poll, so *Try again* keeps failing the same way until the file
-is removed).
+screen you land on).
 
 **Two traps that cost real time:**
 
@@ -259,9 +265,9 @@ Two halves are needed and a single grep is the trap: a path literal now only eve
 COMMENT, and four triggers (`grid`, `h265`, `playidx`, `ptype`) are named nowhere but their
 `devtrig::flag`/`devtrig::read` call, so grepping paths alone silently under-reports the catalog.
 
-Boot gate order, when you care which identity you land as: `nativejelly-login` forces the QR
+Boot gate order, when you care which identity you land as: `nativejelly-login` forces the sign-in
 screen → `nativejelly-token` beats any stored session → a stored session (with the picker
-for a multi-user account) → otherwise QR sign-in. Nothing is compiled into the binary.
+for a multi-user account) → otherwise the sign-in screen. Nothing is compiled into the binary.
 
 ## Observing: pick the right capture source
 
@@ -398,8 +404,7 @@ the TV is signed in as whatever the automation chose.
   split separates the app directories and the runtime roots, and nothing else: one panel,
   one video plane, one capture service, one set of luna calls. Run `tv-session.sh down`
   (or just stop the streamer) first.
-- **`BACK` at a ROOT hands the screen to the LG launcher** (`tv::home::go_home`) — Home's root, the
-  who's-watching picker and the QR sign-in all do this since 2026-09-03, and none of them ends the
+- **`BACK` at a ROOT hands the screen to the LG launcher** (`tv::home::go_home`) — Home's root, the who's-watching picker and the sign-in screen all do this since 2026-09-03, and none of them ends the
   session. The consequence for a driver: a stray `back` at a root puts the **LG launcher RIBBON
   over the still-running, still-drawing app** — on this webOS 4 set the launcher is an overlay, so
   the app keeps its pid, keeps presenting, and receives NO `LIFECYCLE: background` (device-measured
@@ -430,7 +435,7 @@ the TV is signed in as whatever the automation chose.
 |---|---|
 | `no route= heartbeat` after launch | Check the install-scoped PID with `fuser`. No PID: `crash-triage`; live PID: `profile-tv` / `tools/nativejelly-sample snapshot`. |
 | Landed on the wrong screen | A stale trigger. Re-run `up` (it clears), or check `status`, which lists what is armed. |
-| Boot shows the QR sign-in screen | No token — `src/config.local.h` is missing/unreadable, or you passed `--no-token`. |
+| Boot shows the sign-in screen | No token — `src/config.local.h` is missing/unreadable, or you passed `--no-token`. |
 | Picker appeared during an automated run | You armed only DIAG-exempt triggers. Add any other trigger, or use `--screen profiles` deliberately. |
 | `<appdir> does not exist … the <f> flavour is not installed` | The one thing a deploy cannot do. `make FLAVOR=<f> install` once, then re-run `up`. |
 | `deploy did not land (md5 still differs)` | The TV likely slept mid-scp. Re-run `up`. **Check the install first** — if the flavour was never installed, `up` says so in the line above and no amount of re-running fixes it. |

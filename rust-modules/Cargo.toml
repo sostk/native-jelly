@@ -220,5 +220,5 @@ nj_machine = { path = "machine", features = ["test-support"] }
 nj_platform = { path = "platform", features = ["test-support"] }
 # Likewise the gfx layer's seams (`text`'s prewarm and capture hooks, `gfx::backdrop::commit`, ...).
 nj_gfx = { path = "gfx", features = ["test-support"] }
-# Likewise the net layer's loopback PMS fixtures, `keypin`/`resolve` seams and canned responses.
+# Likewise the net layer's loopback PMS fixtures and canned responses.
 nj_net = { path = "net", features = ["test-support"] }

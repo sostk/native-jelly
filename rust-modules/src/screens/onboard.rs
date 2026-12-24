@@ -1,9 +1,5 @@
-//! **Favorite libraries, as one screen mounted twice** (restructure spec §6.2 "Onboard ×2",
-//! phase 5b; the words, the draft model and the design argument are `ui/onboard.rs`'s, moved).
-//! First run mounts it as a PAGE (`AppArg::Onboard`, between the picker and Home, on the
-//! hero-keyed ground, crumb *Who's watching?*, one action *Start watching*); Settings mounts the
-//! same type as a page of the surface's own stack (crumb *Settings*, *Done* only once the draft
-//! differs). The type is generic over the bundle's host, which is what lets one impl serve both.
+//! **Favorite libraries**, a page of the Settings surface's own stack (crumb *Settings*, *Done*
+//! only once the draft differs). The type is generic over the bundle's host.
 //!
 //! The draft model is unchanged: every toggle edits `draft`, nothing is written until the one
 //! action commits `BrowseCmd::ApplyPins`, and BACK/Cancel is a pure discard. What that command
@@ -18,24 +14,22 @@ use crate::stores::browse::{BrowseCmd, DirectoryView, SecFetch, SrcRow};
 use crate::stores::{StoreCmd, StoreId, StoreWork};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{
-    Canon, Cx, Delivery, Edge, Effects, EntryId, Fx, GroupId, Handled, InputEvent, InputKind, Key, LogicalState, Machine, NavOp,
+    Canon, Cx, Edge, Effects, EntryId, Fx, GroupId, Handled, InputEvent, InputKind, Key, LogicalState, Machine, NavOp,
 };
 use crate::ui::route_screen::RouteLayout;
-use super::family::SessionGround as RouteGround;
-use crate::ui::screen::{DrawFrame, Enter, FocusSource, FocusTarget, HitSource, Part, RenderStrategy, Screen, ScreenEvent};
+use crate::ui::screen::{DrawFrame, FocusSource, HitSource, Part, RenderStrategy, Screen, ScreenEvent};
 use crate::ui::form::{FormTable, RowKey};
 use crate::appkit::source_list::{self, Level, SrcTarget, Tail};
 use crate::ui::table_screen::{BandPart, Header, TableScreen};
 use crate::ui::widgets::{CtlPop, Spinner, StatusKind, StatusOverlay};
-use crate::ui::{theme, Env, Painter, View};
+use crate::ui::{theme, Env, View};
 
 use super::family::{form_focus, palette, BAND_GROUP, TABLE_GROUP};
-use super::registry::{band_index, word, AppFx, DirectoryLike, LoopReq};
+use super::registry::{band_index, word, AppFx, DirectoryLike};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActionKind {
     Retry,
-    Start,
     Done,
 }
 
@@ -44,14 +38,12 @@ impl ActionKind {
         match self {
             ActionKind::Retry => nj_platform::i18n::msg::settings_retry_c(),
             ActionKind::Done => nj_platform::i18n::msg::settings_done_c(),
-            ActionKind::Start => nj_platform::i18n::msg::settings_onboard_start_c(),
         }
     }
 }
 
 pub(crate) struct OnboardScreen {
     entry: EntryId,
-    settings: bool,
     /// The Favorite libraries list and what each row is, declared together
     /// ([`source_list::form`]) — a press resolves by the row's [`SrcTarget`] identity, never by a
     /// position.
@@ -84,13 +76,12 @@ pub(crate) struct OnboardScreen {
     /// with `fx.note(Motion)` a separate line further down `step`.
     phase_clock: nj_machine::motion::Phase,
     pop: CtlPop<1>,
-    ground: RouteGround,
     state: OnboardState,
     /// **What the one action pill MEANT at the moment its press was armed** — `ui/onboard.rs`'s
     /// `ARMED`/`ActionKind` pair, moved rather than dropped. The pill's meaning changes underneath
-    /// a press that is already springing back: first run with nothing discovered shows `Try
+    /// a press that is already springing back: an editor with nothing discovered shows `Try
     /// again`, and if the roster lands during the ~210 ms the tvOS press takes to bounce, the SAME
-    /// focus stop (the band's one control, always element 0) has become `Start watching` — and
+    /// focus stop (the band's one control, always element 0) has become `Done` — and
     /// `PressCommit` carries no memory of what was true at arm time, only the `PressId` that
     /// resolved. Focus location cannot see the change either: the band is the band whichever verb
     /// it draws. So this screen keeps its own record, written the moment an OK-down or a pointer
@@ -98,8 +89,8 @@ pub(crate) struct OnboardScreen {
     /// then answer `Handled::No` so the engine still does the arming), and consulted once, at
     /// `PressCommit`, against whatever `action_kind()` reads NOW: a mismatch refuses the whole
     /// press rather than performing either the verb that was pressed or the verb the pill now
-    /// shows — committing the wrong one is worse than a dropped press, since one silently answers
-    /// the first-run question on a `Try again` tap. See
+    /// shows — committing the wrong one is worse than a dropped press, since one silently records
+    /// an answer on a `Try again` tap. See
     /// `an_action_that_changes_verb_under_an_armed_press_refuses_to_commit` below.
     armed_kind: Option<ActionKind>,
     /// **`has_band()`'s answer, cached rather than read live.** Whether the band holds a control
@@ -119,14 +110,12 @@ pub(crate) struct OnboardScreen {
 }
 
 struct OnboardState {
-    settings: bool,
     band: bool,
     draft: Vec<(usize, bool)>,
 }
 
 impl LogicalState for OnboardState {
     fn write(&self, w: &mut Canon) {
-        w.bool(self.settings);
         w.bool(self.band);
         w.seq(self.draft.len());
         for (s, on) in &self.draft {
@@ -135,8 +124,8 @@ impl LogicalState for OnboardState {
     }
     fn probe(&self, out: &mut String) {
         out.push_str(&format!(
-            "onboard settings={} band={} draft={:?}",
-            self.settings, self.band, self.draft
+            "onboard band={} draft={:?}",
+            self.band, self.draft
         ));
     }
 }
@@ -149,20 +138,11 @@ fn snapshot_pins(directory: DirectoryView<'_>) -> Vec<(usize, bool)> {
 }
 
 impl OnboardScreen {
-    /// First run's page.
-    pub(crate) fn first_run(entry: EntryId, directory: DirectoryView<'_>, hubs: crate::catalog_fetch::HubsView<'_>) -> Self {
-        Self::new(entry, false, directory, super::family::pre_home_ground(hubs))
-    }
     /// The Settings editor.
     pub(crate) fn settings(entry: EntryId, directory: DirectoryView<'_>) -> Self {
-        Self::new(entry, true, directory, RouteGround::new())
-    }
-
-    fn new(entry: EntryId, settings: bool, directory: DirectoryView<'_>, ground: RouteGround) -> Self {
         let base = snapshot_pins(directory);
         let mut s = Self {
             entry,
-            settings,
             form: FormTable::new(super::registry::BAND),
             table_gen: u32::MAX,
             table_epoch: directory.epoch().unwrap_or(0),
@@ -172,9 +152,7 @@ impl OnboardScreen {
             phase_ms: 0.0,
             phase_clock: nj_machine::motion::Phase::default(),
             pop: CtlPop::new(),
-            ground,
             state: OnboardState {
-                settings,
                 band: false, // overwritten by `rebuild` below, before anything reads it
                 draft: Vec::new(),
             },
@@ -182,17 +160,15 @@ impl OnboardScreen {
             band: false, // ditto
         };
         s.rebuild(false, directory);
-        s.form.table.list_focused = settings;
+        s.form.table.list_focused = true;
         s
     }
 
     fn action_kind(&self, directory: DirectoryView<'_>) -> ActionKind {
         if directory.section_count() == 0 {
             ActionKind::Retry
-        } else if self.settings {
-            ActionKind::Done
         } else {
-            ActionKind::Start
+            ActionKind::Done
         }
     }
 
@@ -227,16 +203,15 @@ impl OnboardScreen {
     /// toggles it back has answered (they pressed it), but has nothing left to show, and a band
     /// control that stays behind an undone edit is a control for a change nobody can see.
     fn dirty(&self) -> bool {
-        !self.settings
-            || self.draft.iter().any(|(section, now)| {
-                self.entry_pins
-                    .iter()
-                    .find(|(s, _)| s == section)
-                    .is_some_and(|(_, was)| was != now)
-            })
+        self.draft.iter().any(|(section, now)| {
+            self.entry_pins
+                .iter()
+                .find(|(s, _)| s == section)
+                .is_some_and(|(_, was)| was != now)
+        })
     }
 
-    /// The band holds a control unless this is a pristine Settings editor. Reads the CACHED
+    /// The band holds a control unless this is a pristine editor. Reads the CACHED
     /// answer (`band`'s own doc has the reason) rather than re-deriving it from the retained
     /// directory on every call — `rebuild` is what keeps the cache honest.
     fn has_band(&self) -> bool {
@@ -264,7 +239,7 @@ impl OnboardScreen {
         // looks like now, so `dirty()` below reads the SAME state `has_band()` would have read
         // live — recomputing it here, once, is what lets `has_band()` become a field read instead
         // of three global/derived reads on every focus query the engine makes (`band`'s own doc).
-        self.band = !self.settings || directory.section_count() == 0 || self.dirty();
+        self.band = directory.section_count() == 0 || self.dirty();
         self.state.band = self.band;
     }
 
@@ -279,9 +254,8 @@ impl OnboardScreen {
         // Every press this session made was about section ids from the OLD table; a reset is what
         // makes them mean a different library, or none.
         self.touched.clear();
-        // Both mounts, for `draft_rows`' reason: `entry_pins` is the "what did this row read when
-        // the editor opened" baseline `dirty` compares against, and a first-run editor needs one as
-        // much as the Settings editor does. Which rows were PRESSED is `touched`'s, not this.
+        // `entry_pins` is the "what did this row read when the editor opened" baseline `dirty`
+        // compares against. Which rows were PRESSED is `touched`'s, not this.
         self.entry_pins = fresh;
     }
 
@@ -294,14 +268,6 @@ impl OnboardScreen {
     /// another press. This asked `entry == draft` until 2026-09-20 — which reads a row pressed
     /// back onto the value it opened with as untouched, and then quietly overwrites that press
     /// with whatever the live default has since drifted to.
-    ///
-    /// It was gated on `self.settings` and is not any more, and the ungating is the point. A
-    /// FIRST-RUN draft opens on whatever the defaults were at that instant, and for a Plex Home
-    /// managed profile that instant is routinely *before* `/api/v2/home/users` lands — so the
-    /// draft held a table computed from "nothing here is ours", the roster arrived and corrected
-    /// the live pins underneath it, and the commit then wrote the stale values back as though the
-    /// viewer had chosen every one of them. Untouched is untouched on both mounts; the only thing
-    /// `settings` still decides is whether *Done* is offered ([`Self::dirty`]).
     fn draft_rows(&mut self, directory: DirectoryView<'_>) -> Vec<SrcRow> {
         let mut rows: Vec<_> = directory.sections().iter().map(|section| section.row.clone()).collect();
         for r in &rows {
@@ -393,14 +359,9 @@ impl OnboardScreen {
         self.leave(fx);
     }
 
-    /// Done/Start or Cancel/BACK: the Settings editor pops off the surface's stack, first run
-    /// asks the loop to enter Home.
+    /// *Done*: the editor pops off the surface's stack.
     fn leave<H: DirectoryLike>(&mut self, fx: &mut Effects<'_, H>) {
-        if self.settings {
-            fx.push(Fx::Nav(NavOp::Pop));
-        } else {
-            fx.push(Fx::App(AppFx::Loop(LoopReq::OnboardDone)));
-        }
+        fx.push(Fx::Nav(NavOp::Pop));
     }
 
     fn labels(&self, directory: DirectoryView<'_>) -> Vec<&'static CStr> {
@@ -445,7 +406,7 @@ impl<'a> OnboardView<'a> {
         let layout = RouteLayout::screen();
         TableScreen::new(Header::new(layout, None, "", ""), &self.screen.form.table, TABLE_GROUP, self.screen.entry)
             .keyed(&self.screen.form)
-            .uncommitted(self.screen.settings && self.screen.dirty())
+            .uncommitted(self.screen.dirty())
             .with_band(BandPart {
                 layout,
                 labels: &self.labels,
@@ -506,9 +467,6 @@ impl<H: DirectoryLike> Machine<H> for OnboardScreen {
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         match ev {
             ScreenEvent::Tick(t) => {
-                if self.ground.refresh() {
-                    fx.invalidate(nj_machine::present::Provenance::Landing(nj_machine::machine::MachineId::Session));
-                }
                 let dt = t.dt();
                 fx.push(Fx::App(AppFx::StoreWork(StoreWork::BrowseDiscovery)));
                 let directory = H::directory(cx);
@@ -596,87 +554,6 @@ impl<H: DirectoryLike> Machine<H> for OnboardScreen {
                 }
                 Handled::No
             }
-            ScreenEvent::Input(InputEvent {
-                kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. },
-                ..
-            }) => {
-                // BACK is navigation, never an answer: Cancel in Settings (the surface pops),
-                // the picker on first run
-                if self.settings {
-                    Handled::No
-                } else {
-                    fx.push(Fx::App(AppFx::Loop(LoopReq::OnboardBack)));
-                    Handled::Yes
-                }
-            }
-            // **First run corrects its own entry point** (the identical problem
-            // `ConsentPage::first_run` solves for the sign-in's own first screen — see that
-            // constructor's doc for the general shape). The container's generic mount path always
-            // asks for `TABLE_GROUP` on a fresh entry, as whichever `FocusTarget` shape names
-            // "never seen before" — `containers/stack.rs`'s `Self::fresh` currently sends
-            // `FirstInGroup(TABLE_GROUP)`, because a fresh mount can reuse a stale `EntryId` and so
-            // must not trust that group's remembered cursor (see `Self::fresh`'s own doc and
-            // `FocusTarget`'s doc on `machine.rs`), but `ContainerGroup(TABLE_GROUP)` said the same
-            // thing before that change and this arm accepts either shape for exactly that reason —
-            // right for every OTHER mode this screen has (the Settings editor really does want to
-            // land on its list), wrong for first run, whose whole point is that the one action pill
-            // IS the interaction and the reading list beside it is only what you may read FIRST.
-            //
-            // **This is NOT done at construction, unlike `ConsentPage::first_run`, and that is a
-            // deliberate departure from the fix that screen made rather than an oversight.**
-            // Consent is always hosted inside a `RouteSurface`, whose `forward` intercepts an
-            // inner page's `Enter` DURING the surface's own `ScreenEvent::Mount` processing and
-            // re-addresses it to the surface's own outer instance — which means the correction
-            // is generated (and so queued) strictly AFTER the sibling default `Enter` for that
-            // same mount has already been read out into the SAME batch. This screen has no such
-            // surface in front of it on the first-run path: `AppArg::Onboard` mounts directly as a
-            // page of the app's own OUTER stack (`app/bridge.rs`'s `AppMounter::mount`), so a
-            // correction pushed from ITS constructor would land in the exact same lifecycle batch
-            // as the container's own default — `stack.rs::apply`'s `[Life::Mount(new),
-            // Life::Ev(new, Enter(fresh TABLE_GROUP))]` pair — and BEFORE that default, not after
-            // it (`Dispatcher::mount` appends the constructor's own emissions to `post`
-            // immediately after the `Mount` delivery, and the sibling `Enter` is appended right
-            // behind THAT). Since the last `Enter` the engine processes for one mount is the one
-            // whose seat survives (`dispatch.rs`'s `after_step` reseats unconditionally on every
-            // `ScreenEvent::Enter`, with no "already seated" guard), a construction-time push here
-            // would be BEFORE the default's own — and so lose to it, silently reproducing the
-            // very bug this comment exists to prevent rather than fixing it.
-            //
-            // Reacting to the default `Enter` from inside `step` instead reproduces consent's
-            // ordering the honest way: our correction is emitted DURING the processing of the
-            // container's own default (inside this very call), which places it AFTER that
-            // default's own re-seat outcome in the dispatcher's queue — the same relative order
-            // consent gets from its surface's two-hop indirection, arrived at here without one.
-            // Addressed through `fx.from()` rather than a stored `InstanceId`, because this
-            // constructor is never told which instance the container minted for it and does not
-            // need to be: `fx.from()` is exactly the address `execute_deliver` stamped this very
-            // `Effects` sink with, which is this screen's own real instance every time — a
-            // literal `InstanceId` threaded through `first_run`'s signature would not be more
-            // correct, only more places for it to go stale.
-            //
-            // The guard on `g != BAND_GROUP` is what keeps this from re-firing on its OWN
-            // correction once that comes back around: the second `Enter` this arm ever sees for
-            // one mount already names the band, so it falls to the catch-all below instead of
-            // looping.
-            ScreenEvent::Enter(Enter::Fresh {
-                focus: FocusTarget::ContainerGroup(g) | FocusTarget::FirstInGroup(g),
-            }) if !self.settings && *g != BAND_GROUP => {
-                let me = fx.from();
-                fx.push(Fx::Deliver(
-                    me,
-                    Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
-                        // `FirstInGroup`, not `ContainerGroup`: this correction is itself firing
-                        // inside the handling of an `Enter::Fresh` — "never seen before" — so by
-                        // `FocusTarget`'s own rule (`machine.rs`) a remembered cursor for
-                        // `BAND_GROUP` cannot be ITS memory either, whichever shape the default
-                        // seat arrived as. The `*g != BAND_GROUP` guard above still stops this from
-                        // re-firing on its own correction once the second `Enter` already names
-                        // the band.
-                        focus: FocusTarget::FirstInGroup(BAND_GROUP),
-                    })),
-                ));
-                Handled::Yes
-            }
             ScreenEvent::Enter(_) => Handled::Yes,
             _ => Handled::No,
         }
@@ -685,20 +562,12 @@ impl<H: DirectoryLike> Machine<H> for OnboardScreen {
 
 impl<H: DirectoryLike> Screen<H> for OnboardScreen {
     fn name(&self) -> &'static str {
-        // **ONE word for both mountings, and the settings one is the reason it matters.** This is
-        // "Onboard x2" (the module doc above): the SAME `Screen` impl is mounted once as a page of
-        // the app's own outer stack (first run, where the heartbeat prints it as `route=onboard`)
-        // and once as a page of the Settings family's INNER stack, where `RouteSurface::top_word`
-        // reads it through this identical call and the heartbeat prints it as ` overlay=onboard`.
-        //
-        // It used to answer `word::SETTINGS` for the settings mounting, on the reasonable-looking
-        // ground that the person is "in Settings" — and that made the `fps:settings-home` scene
-        // print a heartbeat BYTE-IDENTICAL to `settings-root` and `settings-idle`. The harness
-        // could then not tell "opened the Home-sources editor" from "opened Settings and did
-        // nothing", so a boot target that silently failed to reach `SettingsPage::Favourites` — a
-        // typo'd trigger value, or a future regression in `app/run.rs`'s boot-target match, which
-        // falls back to the root — still produced a PASSING scene that was measuring the wrong
-        // screen. The word names the SCREEN, not the ceremony it is standing in; `app/mod.rs`'s
+        // It used to answer `word::SETTINGS`, on the reasonable-looking ground that the person is
+        // "in Settings" — and that made the `fps:settings-home` scene print a heartbeat
+        // BYTE-IDENTICAL to `settings-root` and `settings-idle`. The harness could then not tell
+        // "opened the Home-sources editor" from "opened Settings and did nothing", so a boot target
+        // that silently failed to reach `SettingsPage::Favourites` still produced a PASSING scene
+        // that was measuring the wrong screen. The word names the SCREEN; `app/mod.rs`'s
         // `heartbeat_word_tests` carries the other half of this coupling.
         word::ONBOARD
     }
@@ -706,27 +575,22 @@ impl<H: DirectoryLike> Screen<H> for OnboardScreen {
         &self.state
     }
     fn crumb(&self, _cx: &Cx<'_, H>) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(if self.settings { nj_platform::i18n::msg::settings_title() } else { nj_platform::i18n::msg::settings_profiles_title() }))
+        Some(Cow::Borrowed(nj_platform::i18n::msg::settings_title()))
     }
     fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, H>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f.painter;
-        if !self.settings {
-            // a first-run route is not a sheet, but it belongs to the same visual family
-            self.ground.draw_home(Painter::root());
-        }
         let layout = RouteLayout::screen();
         let directory = H::directory(f.cx);
         let body = self.body_copy(directory);
         Header::new(
             layout,
-            Some(if self.settings { nj_platform::i18n::msg::settings_title() } else { nj_platform::i18n::msg::settings_profiles_title() }),
-            if self.settings { nj_platform::i18n::msg::settings_libraries_title() } else { nj_platform::i18n::msg::settings_onboard_title() },
+            Some(nj_platform::i18n::msg::settings_title()),
+            nj_platform::i18n::msg::settings_libraries_title(),
             &body,
         )
         .paint(p, f.measure);
         let labels = self.labels(directory);
-        let pal = if self.settings { palette() } else { self.ground.palette() };
         let mut band = BandPart {
             layout,
             labels: &labels,
@@ -734,7 +598,7 @@ impl<H: DirectoryLike> Screen<H> for OnboardScreen {
             entry: self.entry,
             uncommitted: false,
             scales: [self.pop.scale(0), 1.0],
-            palette: pal,
+            palette: palette(),
             danger: None,
         };
         Part::<H>::draw(&mut band, f, layout.action);
@@ -777,19 +641,16 @@ impl<H: DirectoryLike> Screen<H> for OnboardScreen {
 
 #[cfg(test)]
 mod tests {
-    /// **Both mountings of this one screen name the same word**, which is what lets the
-    /// `fps:settings-home` scene select samples that `fps:settings-root` cannot also match. The
-    /// pairing this pins is stated at `Screen::name` and graded from the other side by
-    /// `app/mod.rs`'s `heartbeat_word_tests`; without it, renaming either mounting's word is a
-    /// silent change that only a device run would catch, and only by measuring the wrong screen.
+    /// **The editor names its own word**, which is what lets the `fps:settings-home` scene select
+    /// samples that `fps:settings-root` cannot also match. The pairing this pins is stated at
+    /// `Screen::name` and graded from the other side by `app/mod.rs`'s `heartbeat_word_tests`;
+    /// without it, renaming the word is a silent change that only a device run would catch, and
+    /// only by measuring the wrong screen.
     #[test]
-    fn the_home_sources_editor_names_one_word_in_both_mountings() {
+    fn the_home_sources_editor_names_its_own_word() {
         use crate::ui::screen::Screen;
         let directory = crate::stores::browse::DirectoryView::empty_for_test();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let first = OnboardScreen::first_run(EntryId(0), directory, hubs_snap.view());
         let inside = OnboardScreen::settings(EntryId(0), directory);
-        assert_eq!(Screen::<InnerHost>::name(&first), super::word::ONBOARD);
         assert_eq!(Screen::<InnerHost>::name(&inside), super::word::ONBOARD);
         assert_ne!(Screen::<InnerHost>::name(&inside), super::word::SETTINGS);
     }
@@ -903,19 +764,17 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_outcomes_leave_onboard_in_the_same_tick_as_discovery() {
+    fn a_discovery_landing_rebuilds_the_editor_in_the_same_tick() {
         let _g = nj_base::testlock::serial();
         let _t = TempSession::new("endpoint-onboard");
         crate::catalog::reset_servers_for_test();
         let mut browse = BrowseFixture::new();
         let sid = crate::catalog::register_for_test("endpoint-onboard", "127.0.0.1", 9, "synthetic", "cid");
         let client = crate::catalog::client_for(sid).unwrap();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         browse.stores.browse.borrow_mut().queue_discovery_for_test(
             client, client.token_gen(), false);
-        let outcome = browse.stores.browse_discover_pump();
-        assert_eq!(outcome.endpoints.iter().map(|request| request.sid).collect::<Vec<_>>(), [sid]);
+        browse.stores.browse_discover_pump();
         let directory = browse.capture();
         let source_list_gen = directory.source_list_gen();
         let (_, effects) = step_ev(
@@ -995,20 +854,13 @@ mod tests {
         assert!(!copy.contains("More than one server"));
     }
 
-    /// The band's four states (`ui::onboard`'s `bottom_actions`, moved onto `has_band`): first run
-    /// always offers its commit; a clean Settings editor has nothing to; a dirty one does; and a
+    /// The band's three states: a clean editor has nothing to commit; a dirty one does; and a
     /// pristine editor over an empty roster still offers `Try again`, which is a real action even
     /// though nothing has been touched.
     #[test]
     fn the_band_expresses_forward_back_and_commit_as_distinct_states() {
         let _g = nj_base::testlock::serial();
         let mut browse = BrowseFixture::new();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        assert!(
-            OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view()).has_band(),
-            "first run always offers its commit"
-        );
-
         browse.seed_pins(&[true, true]);
         assert!(
             !OnboardScreen::settings(EntryId(0), browse.capture()).has_band(),
@@ -1028,7 +880,7 @@ mod tests {
         );
     }
 
-    /// **Issue 9 reproduction, first run.** Before the draft model, a toggle wrote through to the
+    /// **Issue 9 reproduction.** Before the draft model, a toggle wrote through to the
     /// live pin AND recorded it at once, so the profile's next boot never saw this screen again
     /// however BACK was then pressed. `toggle_row` mutates only `draft`; [`OnboardScreen::commit`]
     /// is the one place that ever asks for the live table to move — and, since it now leaves
@@ -1042,8 +894,7 @@ mod tests {
         let _t = TempSession::new("draft");
         let mut browse = BrowseFixture::new();
         browse.seed_pins(&[true, true]);
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
 
         s.toggle_row(SrcTarget::Library(0), browse.capture());
         assert!(
@@ -1066,8 +917,7 @@ mod tests {
         // rather than dropping the fresh instance and continuing with the stale one, so the toggle
         // below starts from a draft that matches the live table again rather than from the first
         // draft's already-toggled-off state (which would net the two toggles to a no-op).
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         assert!(browse.pinned(0), "a discarded draft leaves the live pin exactly where BACK found it");
 
         // Toggling and THEN committing is what actually queues the write.
@@ -1289,8 +1139,7 @@ mod tests {
         let _g = nj_base::testlock::serial();
         let mut browse = BrowseFixture::new();
         browse.seed_pins(&[true, false]);
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         assert!(s.draft_rows(browse.capture())[0].pinned, "section 0 starts as the only pinned library");
 
         s.toggle_row(SrcTarget::Library(0), browse.capture()); // the only pinned library refuses to turn off
@@ -1303,10 +1152,9 @@ mod tests {
         assert!(!s.draft_rows(browse.capture())[0].pinned, "with a second library on, the first is free to turn off");
     }
 
-    /// **Drives the REAL BACK/Cancel path through `step`**, not a stand-in for it — first run's
-    /// BACK asks the loop to leave (`LoopReq::OnboardBack`); Settings' BACK is a plain
+    /// **Drives the REAL BACK/Cancel path through `step`**, not a stand-in for it — BACK is a plain
     /// `Handled::No`, which is what lets `RouteSurface::step` pop its OWN stack rather than this
-    /// screen popping anything itself (`screens/settings.rs`'s `Input` arm). Either way nothing is
+    /// screen popping anything itself (`screens/settings.rs`'s `Input` arm). Nothing is
     /// written: BACK/Cancel is a pure discard under the draft model, so there is nothing to
     /// restore and the live pin and the recorded answer must both be exactly where they started.
     #[test]
@@ -1315,23 +1163,6 @@ mod tests {
         let _t = TempSession::new("real-back");
 
         let mut browse = BrowseFixture::new();
-        browse.seed_pins(&[true, true]);
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
-        s.toggle_row(SrcTarget::Library(0), browse.capture());
-        let (handled, effs) = step_ev(&mut s, &key_back_down(), None, browse.capture());
-        assert_eq!(handled, Handled::Yes, "first run's BACK is its own answer to the key");
-        assert!(effs
-            .iter()
-            .any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::OnboardBack)))));
-        assert!(browse.pinned(0), "first-run BACK left the live pin exactly as it was");
-        assert!(
-            crate::catalog::session::peek()
-                .pins_for(&crate::catalog::session::current_profile_key())
-                .is_none(),
-            "…and recorded nothing"
-        );
-
         browse.seed_pins(&[true, true]);
         let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         s.toggle_row(SrcTarget::Library(0), browse.capture());
@@ -1351,7 +1182,7 @@ mod tests {
     /// this is `ui::onboard`'s
     /// `an_action_that_changes_verb_under_an_armed_press_refuses_to_commit`, ported onto `step`.
     /// The OK-down on the band records `Retry`; the roster then lands, silently turning the SAME
-    /// stop into `Start watching`; the commit that follows must refuse rather than perform either
+    /// stop into `Done`; the commit that follows must refuse rather than perform either
     /// verb — and an unchanged verb must still commit normally.
     #[test]
     fn an_action_that_changes_verb_under_an_armed_press_refuses_to_commit() {
@@ -1366,8 +1197,7 @@ mod tests {
         // doc is the full account of why the guard exists.
         let _t = TempSession::new("armed-verb");
         let mut browse = BrowseFixture::new();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         assert_eq!(s.action_kind(browse.capture()), ActionKind::Retry, "nothing discovered yet");
 
         let band = band_elem(0);
@@ -1378,7 +1208,7 @@ mod tests {
         // …the roster lands while the press is still springing back.
         browse.seed_two_sources();
         s.rebuild(true, browse.capture());
-        assert_eq!(s.action_kind(browse.capture()), ActionKind::Start, "the same stop, a different verb");
+        assert_eq!(s.action_kind(browse.capture()), ActionKind::Done, "the same stop, a different verb");
 
         let (_, effs) = step_ev(
             &mut s,
@@ -1389,8 +1219,8 @@ mod tests {
         assert!(
             !effs
                 .iter()
-                .any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::OnboardDone)))),
-            "the deferred commit must refuse rather than answer the first-run question"
+                .any(|st| matches!(st.fx, Fx::Nav(NavOp::Pop))),
+            "the deferred commit must refuse rather than record an answer"
         );
         assert!(
             crate::catalog::session::peek()
@@ -1401,7 +1231,7 @@ mod tests {
 
         // …and an unchanged verb still commits normally: arm again at the NEW truth, then commit.
         step_ev(&mut s, &key_ok_down(), Some(band), browse.capture());
-        assert_eq!(s.armed_kind, Some(ActionKind::Start));
+        assert_eq!(s.armed_kind, Some(ActionKind::Done));
         let (_, effs) = step_ev(
             &mut s,
             &ScreenEvent::PressCommit(PressId(2)),
@@ -1410,112 +1240,13 @@ mod tests {
         );
         assert!(effs
             .iter()
-            .any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::OnboardDone)))));
+            .any(|st| matches!(st.fx, Fx::Nav(NavOp::Pop))));
     }
 
-    /// **First run corrects a mismatched default seat to the band, whichever `FocusTarget` shape
-    /// the container's default `Enter` carries** — the `ScreenEvent::Enter` arm's own doc has the
-    /// full mechanism and why it cannot run at construction the way `ConsentPage::first_run`'s
-    /// does. This drives `step` directly rather than through a real dispatcher, so it can only
-    /// prove the LOCAL half: given the container's default `Enter` naming `TABLE_GROUP` — driven
-    /// here as BOTH `ContainerGroup` (what `NavStack::fresh` sent before `FirstInGroup` existed)
-    /// and `FirstInGroup` (what it sends today) — first run answers with a corrective `Enter`
-    /// naming the band as `FirstInGroup` (never `ContainerGroup`: the correction is itself firing
-    /// on an `Enter::Fresh`, so by `FocusTarget`'s own rule on `machine.rs` a remembered cursor for
-    /// `BAND_GROUP` cannot be ITS memory either), addressed to `fx.from()`; an `Enter` that already
-    /// names the band, in either shape, is left alone (proving the guard that stops this from
-    /// re-firing on its own correction); and the Settings editor — which really does want the
-    /// table — never corrects at all. Driving both input shapes is the point: the arm used to
-    /// match `ContainerGroup` alone, so `NavStack::fresh`'s later switch to `FirstInGroup` silently
-    /// stopped the correction from ever firing on first run while a test that drove only the old
-    /// shape stayed green throughout the regression. Whether that corrective `Enter`, once it
-    /// actually reaches a live dispatcher, wins the seat over the container's own default is a
-    /// claim about `ui/dispatch.rs`'s queue ordering that no unit test against `step` alone can
-    /// settle; the comment above traces it, but only a `ui-sim`/device boot of first run landing
-    /// focus on "Start watching" rather than the library list closes the loop for real.
-    #[test]
-    fn first_run_corrects_a_default_seat_on_the_table_to_the_band() {
-        for (label, default_seat) in [
-            (
-                "ContainerGroup",
-                ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(TABLE_GROUP) }),
-            ),
-            (
-                "FirstInGroup",
-                ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::FirstInGroup(TABLE_GROUP) }),
-            ),
-        ] {
-            let _g = nj_base::testlock::serial();
-            let mut browse = BrowseFixture::new();
-            let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-            let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
-            let (handled, effs) = step_ev(&mut s, &default_seat, None, browse.capture());
-            assert_eq!(handled, Handled::Yes, "default seat shape: {label}");
-            assert!(
-                effs.iter().any(|st| matches!(
-                    st.fx,
-                    Fx::Deliver(_, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
-                        focus: FocusTarget::FirstInGroup(g)
-                    }))) if g == BAND_GROUP
-                )),
-                "a default seat on the table (as {label}) must be answered with a corrective Enter naming the band as FirstInGroup"
-            );
-
-            // The correction must not loop: once the seat already names the band — in either
-            // shape — step answers with nothing further of its own.
-            for (already_label, already_band) in [
-                (
-                    "ContainerGroup",
-                    ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(BAND_GROUP) }),
-                ),
-                (
-                    "FirstInGroup",
-                    ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::FirstInGroup(BAND_GROUP) }),
-                ),
-            ] {
-                let (_, effs) = step_ev(&mut s, &already_band, None, browse.capture());
-                assert!(
-                    effs.is_empty(),
-                    "an Enter that already names the band (as {already_label}) must not be re-corrected"
-                );
-            }
-
-            // Settings mode wants exactly the default it is given — the list — so it must never
-            // correct anything.
-            browse.seed_pins(&[true, true]);
-            let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
-            let (_, effs) = step_ev(&mut s, &default_seat, None, browse.capture());
-            assert!(
-                effs.is_empty(),
-                "the Settings editor's default seat on the table (as {label}) is the one it wants"
-            );
-        }
-    }
-
-    /// **Ported from TWO old tests with byte-identical bodies** —
-    /// `ui/onboard.rs`'s `start_and_back_cannot_answer_before_a_real_library_lands` and
-    /// `start_cannot_answer_before_a_real_library_lands_and_back_never_answers` both asserted
-    /// exactly `commit() == Action::None` and `key(SDLK_ESCAPE, 0) == Action::Back`, and neither
-    /// one ever wrote `SETTINGS_MODE` — the flag whose value is the whole difference between "first
-    /// run" and "the Settings editor", and the thing either name promises the test is about. What
-    /// the assertions actually ran against was `SETTINGS_MODE`'s default (`false`), OR whatever a
-    /// prior test in the same `testlock::serial()`-ordered run happened to leave it holding — which
-    /// is precisely the cross-test global-pollution shape this repo's `Test-suite global pollution`
-    /// memory warns about, and the reason two differently named tests read as one: neither actually
-    /// pinned the mode its own name claims to be testing.
-    ///
-    /// The new architecture removes the possibility rather than fixing the test — there is no
-    /// `SETTINGS_MODE` static left to leak between tests; `OnboardScreen::first_run` and
-    /// `::settings` are two explicit constructors, so a test states its own mode by construction
-    /// and cannot inherit one from whatever ran before it. The honest re-proof is therefore ONE
-    /// test that names both modes explicitly, which is a strictly stronger claim than either half
-    /// of the old pair made on its own: this asserts the "cannot answer" behaviour for BOTH
-    /// flavours by construction, where the old suite asserted it for exactly one, by accident,
-    /// under two different names.
     /// **The frozen-animator regression class, closed for the empty-roster spinner (phase 12
     /// D4).** `phase_ms` used to be a raw `+= dt` accumulator with a separate, easy-to-forget
     /// `fx.note(Motion)` a few lines below it. Now it is `motion::Phase`, which reports from
-    /// inside its own `advance`. An `OnboardScreen::first_run` over a reset `browse` store starts
+    /// inside its own `advance`. An editor over a reset `browse` store starts
     /// with zero rows, which is exactly the spinner's own gate (`self.form.table.n_rows() == 0`), so
     /// this drives it through the real `Machine::step` `Tick` path.
     #[test]
@@ -1523,8 +1254,7 @@ mod tests {
         let _g = nj_base::testlock::serial();
         let _t = TempSession::new("no-library-yet-spinner");
         let mut browse = BrowseFixture::new();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         assert_eq!(s.form.table.n_rows(), 0, "a reset browse store starts with no rows");
         let m = crate::ui::fixture::FixtureMeasure;
         let cxv = test_cx(&m, None, browse.capture());
@@ -1543,48 +1273,13 @@ mod tests {
     }
 
     #[test]
-    fn commit_and_back_both_refuse_to_answer_before_a_real_library_lands() {
+    fn commit_refuses_to_answer_before_a_real_library_lands() {
         let _g = nj_base::testlock::serial();
         let _t = TempSession::new("no-library-yet");
-        let mut browse = BrowseFixture::new(); // no discovered libraries at all, in either flavour
+        let mut browse = BrowseFixture::new(); // no discovered libraries at all
 
-        // First run: `commit`'s own doc says why a re-queue rather than a refusal is the honest
-        // shape — "the skip is honest precisely because it records what the screen was showing
-        // rather than deferring the question to a prompt that never comes" — and that skip is
-        // BACK's alone; the pill itself must never treat an empty roster as an answered question.
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
-        let effs = commit_now(&mut s, browse.capture());
-        assert!(
-            effs.iter().any(|st| matches!(
-                &st.fx,
-                Fx::App(AppFx::Store(StoreId::Browse, StoreCmd::Browse(BrowseCmd::RetryDiscovery)))
-            )),
-            "commit with no discovered libraries queues a retry, not an ApplyPins"
-        );
-        assert!(
-            !effs.iter().any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::OnboardDone)))),
-            "…and never leaves for Home — there is nothing here to have answered"
-        );
-        let (handled, effs) = step_ev(&mut s, &key_back_down(), None, browse.capture());
-        assert_eq!(handled, Handled::Yes, "first run's BACK is its own answer to the key");
-        assert!(
-            effs.iter().any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::OnboardBack)))),
-            "BACK navigates without recording an empty answer"
-        );
-        assert!(
-            crate::catalog::session::peek()
-                .pins_for(&crate::catalog::session::current_profile_key())
-                .is_none(),
-            "…and BACK recorded nothing"
-        );
-
-        // The Settings-hosted twin asks the same question of `commit` alone: its BACK/Cancel is
-        // already proven to touch neither the live pin nor the record
-        // (`back_through_the_real_step_path_touches_neither_the_live_pin_nor_the_record`), which is
-        // a claim about LEAVING; this is the claim about the one nj_platform::i18n::msg::settings_onboard_start_c() a pristine, empty editor
-        // still offers — Done must refuse to treat "nothing was ever discovered" as "the answer is
-        // to keep nothing pinned".
+        // Done must refuse to treat "nothing was ever discovered" as "the answer is to keep nothing
+        // pinned".
         let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
         let effs = commit_now(&mut s, browse.capture());
         assert!(
@@ -1726,8 +1421,8 @@ mod tests {
         let _g = nj_base::testlock::serial();
         let mut browse = BrowseFixture::new();
         browse.seed_pins(&[true, true]);
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
+        s.toggle_row(SrcTarget::Library(1), browse.capture()); // an edit is what draws the band
         let m = crate::ui::fixture::FixtureMeasure;
         let cx = test_cx(&m, None, browse.capture());
         let mut groups: Vec<crate::ui::screen::GroupSpec> = Vec::new();
@@ -1805,10 +1500,9 @@ mod tests {
         let _g = nj_base::testlock::serial();
         let mut browse = BrowseFixture::new();
         browse.seed_two_sources();
-        let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-        let mut s = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
-        assert_eq!(s.action_kind(browse.capture()), ActionKind::Start, "two sources are seeded");
-        s.armed_kind = Some(ActionKind::Start); // stands in for the pill's still-bouncing arm
+        let mut s = OnboardScreen::settings(EntryId(0), browse.capture());
+        assert_eq!(s.action_kind(browse.capture()), ActionKind::Done, "two sources are seeded");
+        s.armed_kind = Some(ActionKind::Done); // stands in for the pill's still-bouncing arm
 
         let section = browse.capture().sections()[0].row.section;
         let before = s.draft.iter().find(|(sec, _)| *sec == section).map(|(_, on)| *on);
@@ -1830,13 +1524,13 @@ mod tests {
         );
         assert_eq!(
             s.armed_kind,
-            Some(ActionKind::Start),
+            Some(ActionKind::Done),
             "the row's activation does not read, let alone consume, the pill's own arm record"
         );
     }
 
     /// **The Favorite libraries table's app-owned text fits its column, in every shipped
-    /// language**, for both mountings (first run and Settings), through the screen's own
+    /// language**, through the screen's own
     /// `rebuild` (so the real `source_list::form` output and the real `sectioned_table`
     /// width). Server and library names are marked `server_*` by that builder and exempt.
     #[test]
@@ -1849,13 +1543,9 @@ mod tests {
             let _guard = language_on_this_thread_for_test(language);
             let mut browse = BrowseFixture::new();
             browse.seed_two_sources();
-            let hubs_snap = crate::catalog_fetch::HubsSnapshot::empty_for_test();
-            let first = OnboardScreen::first_run(EntryId(0), browse.capture(), hubs_snap.view());
-            let inside = OnboardScreen::settings(EntryId(0), browse.capture());
-            for (mounting, screen) in [("first run", &first), ("settings", &inside)] {
-                assert!(screen.form.table.n_rows() > 0, "the fixture must put rows in the table");
-                out.extend(screen.form.table.app_fit_failures(frame_w, &format!("{} {mounting}", language.tag())));
-            }
+            let screen = OnboardScreen::settings(EntryId(0), browse.capture());
+            assert!(screen.form.table.n_rows() > 0, "the fixture must put rows in the table");
+            out.extend(screen.form.table.app_fit_failures(frame_w, language.tag()));
         }
         crate::ui::table::assert_no_fit_failures(&out);
     }

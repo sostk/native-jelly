@@ -206,11 +206,13 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
 
 pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
     Ok(match effect {
-        AppFx::Session(command) => json!({"session":wire(command)?}),
         AppFx::SessionEffect(effect) => json!({"session_effect":wire(effect)?}),
         AppFx::Preferences(_) => return Err("unsupported controlled preferences effect"),
         AppFx::Playlist { .. } => return Err("unsupported controlled playlist effect"),
-        AppFx::Favourite { .. } | AppFx::FavouriteState { .. } | AppFx::Favourites { .. } =>
+        // A page's read of its Favourite mark. A controlled run records that it asks and never
+        // performs it (`Bridge::app_effect`): the answer would not pass through the recorder.
+        AppFx::FavouriteState { sid, id, .. } => json!({"favourite_state":{"sid":sid.raw(),"id":id}}),
+        AppFx::Favourite { .. } | AppFx::Favourites { .. } =>
             return Err("unsupported controlled favourites effect"),
         AppFx::JfAuth(_) => return Err("unsupported controlled Jellyfin sign-in effect"),
         AppFx::Store(id, command) => json!({"store":id.ord().0,"command":store(command)?}),
@@ -273,7 +275,6 @@ pub(crate) fn message(message: &AppMsg) -> Result<Value, &'static str> {
         AppMsg::Session(event) => match event {
             SessionEvent::Command(command) => json!({"command":wire(command)?}),
             SessionEvent::Commit(reply) => json!({"commit":wire(reply)?}),
-            SessionEvent::Pump => json!("pump"),
             _ => return Err("unsupported Home Session delivery"),
         },
         AppMsg::Store(command) => store(command)?,

@@ -169,7 +169,6 @@ pub fn artwork_cache_key(
         path,
         query,
         &["api_key"],
-        nj_platform::imgcache::Freshness::Never,
     )
 }
 

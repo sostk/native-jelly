@@ -42,8 +42,7 @@ the screen id, the `mount` arm and the recorded shape (`SCREEN_SHAPES`) all live
 precisely so they do not spread.
 
 A screen mounted as a modal surface is the same trait with a different `Style`; the Settings family
-instantiates the same screens a second time for its own inner stack, which is how one
-`OnboardScreen` mounts twice (§6.2).
+mounts its pages on its own inner stack (§6.2).
 
 ## A landing must not move ground somebody is looking at
 

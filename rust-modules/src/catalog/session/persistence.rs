@@ -830,7 +830,7 @@ mod db8_policy_tests {
     #[test]
     fn omitted_known_defaults_are_cleared_while_opaque_values_survive() {
         let known = ["subtitle_size", "subtitle_position", "subtitle_font", "player_logo", "next_episode_mode", "still_watching", "skip_interval", "root_back", "show_clock",
-            "instant_dpad_seeking", "back_hides_controls", "dts_passthrough", "truehd_passthrough", "episode_navigation", "server_key_pins", "audio_enhancements", "compress_library_data"];
+            "instant_dpad_seeking", "back_hides_controls", "dts_passthrough", "truehd_passthrough", "episode_navigation", "compress_library_data"];
         let mut current = serde_json::json!({
             "language": 42, "future_null": null, "future_array": [1, {"enabled": true}]
         });
@@ -841,6 +841,37 @@ mod db8_policy_tests {
         assert_eq!(public.preferences["future_array"], current["future_array"]);
         assert_eq!(public.preferences.get("future_null"), Some(&serde_json::Value::Null));
         assert_ne!(public.preferences["language"], current["language"], "the new recognized value wins");
+    }
+
+    /// Earlier builds stored a server-side audio preference (dialog boost, loudness). The setting is
+    /// gone: such a record still reads, its value is carried along untouched, and every other
+    /// setting survives.
+    #[test]
+    fn a_record_with_the_retired_audio_preference_reads_and_keeps_it() {
+        use super::super::{join_canonical, split_canonical, Session};
+        let old = serde_json::json!({"boost_dialog": true, "normalize_loudness": false});
+
+        // the plain session file
+        let file = serde_json::json!({
+            "client_id": "cid", "account_token": "acct", "auto_sign_in": true, "audio_enhancements": old
+        });
+        let session: Session = serde_json::from_value(file).expect("an older file reads");
+        assert_eq!((session.client_id.as_str(), session.account_token.as_str()), ("cid", "acct"));
+        assert!(session.auto_sign_in());
+        assert_eq!(serde_json::to_value(&session).unwrap()["audio_enhancements"], old);
+
+        // the canonical record, read and rewritten by this build
+        let plain = Session { client_id: "cid".into(), account_token: "acct".into(), ..Default::default() }
+            .with_auto_sign_in(true);
+        let (mut stored, auth) = split_canonical(&plain).unwrap();
+        stored.preferences["audio_enhancements"] = old.clone();
+        let read = join_canonical(&stored, &auth).expect("an older record reads");
+        assert_eq!(read.account_token, "acct");
+        assert!(read.auto_sign_in());
+        let (mut next, _) = split_canonical(&read).unwrap();
+        preserve_unknown_preferences(&stored.preferences, &mut next.preferences);
+        assert_eq!(next.preferences["audio_enhancements"], old);
+        assert_eq!(next.preferences["auto_sign_in"], true);
     }
 
     #[test]
@@ -1522,30 +1553,6 @@ pub(crate) fn cleanup_after_confirmed_clear() -> ClearCleanupOutcome {
     } else {
         ClearCleanupOutcome::LegacyRetireFailed
     }
-}
-
-#[cfg(test)]
-pub(crate) fn uncertain_helper_reply_for_test(reconcile: bool) -> super::async_persistence::CompletionOutcome {
-    use nj_platform::storage::wire::{failure, ReconcileStatus};
-    let mut transport = |request| {
-        if reconcile && matches!(request, nj_platform::storage::wire::Request::Commit { .. }) {
-            return Err(client::ClientError::Unavailable);
-        }
-        failure::remember(failure::Stage::Wire, None);
-        failure::update(|f| f.helper = Some(failure::Detail::new(failure::Stage::Db8, Some(-3963))));
-        Ok(if reconcile {
-            Response::Reconcile { status: ReconcileStatus::Unknown, db_rev: None, applied: None, protection: None }
-        } else {
-            Response::Commit { status: CommitStatus::Unavailable, db_rev: None, state: None,
-                applied: None, verified: false, protection: None }
-        })
-    };
-    let commit = helper_commit_with(&mut transport, state::Flavor::Stable, None,
-        Generation([2; 16]), WireMutation::ClearTenure {});
-    assert!(matches!(commit, CanonicalCommit::Uncertain { .. }));
-    // The diagnostic must travel with the commit, not a later thread-local observation.
-    failure::clear();
-    super::async_persistence::LiveWrite::canonical(commit, None).classify()
 }
 
 #[cfg(test)]

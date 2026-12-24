@@ -23,6 +23,7 @@ skips only its owner — are properties of the tracked matrix as it actually sta
 tomorrow that breaks one of them should fail here rather than on the television.
 """
 import concurrent.futures
+import contextlib
 import functools
 import http.client
 import importlib.util
@@ -64,9 +65,14 @@ def _manifest():
         return json.load(f)
 
 
+def _item(n):
+    """A Jellyfin item id the app shows as ratingKey `n`."""
+    return f"{n:013x}" + "a" * 19
+
+
 def _overlay(items):
     """A minimal, syntactically complete overlay carrying `items` and nothing optional."""
-    return {"pms": {"host": "10.0.0.2", "port": 32400}, "tv": "10.0.0.3", "items": items}
+    return {"pms": {"host": "10.0.0.2", "port": 8096}, "tv": "10.0.0.3", "items": items}
 
 
 class VideoPlaneBindingTests(unittest.TestCase):
@@ -356,7 +362,7 @@ exit 0
 """
         result = self._run_isolated_focusfp(script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("=== focusfp: 3 passed, 0 failed, 9 skipped of 12 ===", result.stdout)
+        self.assertIn("=== focusfp: 3 passed, 0 failed, 8 skipped of 11 ===", result.stdout)
 
 
     def test_only_counts_a_failed_simulator_and_the_tv_root_as_selected_outcomes(self):
@@ -865,14 +871,16 @@ class ReplayFixtures(unittest.TestCase):
         lits, pats = self._alphabet()
         accepts = lambda value: value in lits or any(p.fullmatch(value) for p in pats)
         for value in ("", "hubs", "PG-13", "TV-14", "ac3", "h264", "home.movies.recent",
-                      "home.television.recent", "/library/sections/1/recentlyAdded",
-                      "/library/sections/2/recentlyAdded", "/library/metadata/1001/thumb/1",
-                      "/library/metadata/2001/art/1", "/library/parts/2/1700000002/file.mkv",
+                      "home.television.recent", "/hubs/home/recentlyAdded?type=1&sectionID=1",
+                      "/hubs/home/recentlyAdded?type=2&sectionID=2",
+                      "/library/metadata/1001/thumb/00000000003e90000000000000000000-0a1b2c3d",
+                      "/library/metadata/2001/art/00000000007d10000000000000000000-0a1b2c3d",
+                      "/Videos/00000000003e90000000000000000000/stream.mkv?static=true&MediaSourceId=00000000003e90000000000000000000",
                       "2024-03-14", " ".join(["s01234567"] * 24)):
             self.assertTrue(accepts(value), value)
         for value in ("A household summary", "s01234567 household", "/library/metadata/My Film/thumb/1",
-                      "/library/metadata/1001/thumb/1?X-Plex-Token=secret",
-                      "/library/parts/2/1700000002/household.mkv", "http://nas.local/library/metadata/1001",
+                      "/library/metadata/1001/thumb/00000000003e90000000000000000000-0a1b2c3d?ApiKey=secret",
+                      "/Videos/00000000003e90000000000000000000/household.mkv", "http://nas.local/library/metadata/1001",
                       "s01234567\nThe Godfather", " ".join(["s01234567"] * 23 + ["household"])):
             self.assertFalse(accepts(value), value)
 
@@ -886,7 +894,7 @@ class ReplayFixtures(unittest.TestCase):
             self.assertTrue(accepts(value), "source protocol constant")
         for value in ("UnlistedHouseholdName", "UnlistedUppercaseWord", "nativejelly-app-init=secret",
                       "http://192.0.2.1:32517", "https://127.0.0.1:32517", "http://127.0.0.1:325170",
-                      "http://127.0.0.1:32517?X-Plex-Token=secret", "http://127.0.0.1:32517@private",
+                      "http://127.0.0.1:32517?ApiKey=secret", "http://127.0.0.1:32517@private",
                       "01234567-89ab-4cde-8fab-0123456789ab"):
             self.assertFalse(accepts(value), "unlisted or private-shaped input")
 
@@ -901,70 +909,51 @@ class TeardownProcessTable(unittest.TestCase):
         fake.assert_called_once_with(["ps", "-Ao", "pid,command"], capture_output=True)
 
 
-class StoredSessionGate(unittest.TestCase):
-    """A `session: stored` case with no stored sign-in on the install used to call
-    `require_stored_session()` -> `sys.exit()` from inside `run_case`, and `SystemExit` is not an
-    `Exception` — the per-case `except Exception` in main()'s run loop let it straight through and
-    killed the whole batch at the first such case. The fix moves the check in front of the loop
-    (`stored_session_reason` + `partition_stored_sessions`) so an unmet precondition SKIPS just
-    those cases instead."""
+class StoredSessionRefused(unittest.TestCase):
+    """A `session: stored` case plays as whoever is signed in on the television, and writes that
+    person's watch state: nothing can check who that is, so the case is never run."""
 
-    def test_stored_session_reason_is_none_when_a_session_file_is_present(self):
-        with mock.patch.object(run, "ssh") as ssh:
-            ssh.return_value = subprocess.CompletedProcess([], 0)
-            self.assertIsNone(run.stored_session_reason("192.0.2.5"))
-
-    def test_stored_session_reason_names_how_to_fix_it_when_absent(self):
-        with mock.patch.object(run, "ssh") as ssh:
-            ssh.return_value = subprocess.CompletedProcess([], 1)
-            reason = run.stored_session_reason("192.0.2.5")
-        self.assertIn("signed-in session", reason)
-        self.assertIn("sign in on that install once", reason)
-
-    def test_a_stored_case_is_skipped_not_dropped_as_a_systemexit(self):
-        """This is the regression itself: before the fix, the only way main() learned a stored
-        session was missing was `require_stored_session()` raising `SystemExit` from inside the
-        per-case try/except — which does not catch it. `partition_stored_sessions` must instead
-        move the case out of `cases` and into the skip list, raising nothing."""
-        cases = [{"name": "offline_play", "session": "stored"},
-                 {"name": "normal_case"}]
-        remaining, skipped = run.partition_stored_sessions(
-            cases, "needs a signed-in session on com.sostk.nativejelly")
-        self.assertEqual([c["name"] for c in remaining], ["normal_case"])
-        self.assertEqual([c["name"] for c in skipped], ["offline_play"])
-
-    def test_a_present_session_leaves_every_case_untouched(self):
-        cases = [{"name": "offline_play", "session": "stored"}, {"name": "normal_case"}]
-        remaining, skipped = run.partition_stored_sessions(cases, None)
-        self.assertEqual(remaining, cases)
-        self.assertEqual(skipped, [])
-
-    def test_no_stored_case_in_the_batch_is_untouched_even_with_a_reason(self):
-        cases = [{"name": "normal_case"}]
-        remaining, skipped = run.partition_stored_sessions(cases, "some reason")
-        self.assertEqual(remaining, cases)
-        self.assertEqual(skipped, [])
+    def test_a_stored_case_is_loaded_as_skipped(self):
+        tracked = _manifest()
+        tracked["cases"][0]["session"] = "stored"
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(tracked, fh)
+        self.addCleanup(os.unlink, fh.name)
+        overlay = _overlay(LoadManifest._all_keys())
+        with mock.patch.object(run, "MANIFEST", fh.name), _Overlay(overlay):
+            cases = run.load_manifest()["cases"]
+        self.assertIn("refused", cases[0]["skip"])
+        runnable, _ = run.partition_skips(cases)
+        self.assertEqual(len(runnable), len(cases) - 1)
 
 
 class ItemResolution(unittest.TestCase):
     def test_placeholder_reads_as_absent(self):
         """The stranger's dominant path is `cp` the example, which ships every key bracketed.
         If only the ABSENT branch skipped, that path would still die — one guard further down."""
-        items = {"present": 1234, "blank": "<ratingKey>"}
-        self.assertEqual(run._item_rk(items, "present"), "1234")   # ints are stringified
-        self.assertIsNone(run._item_rk(items, "blank"))
-        self.assertIsNone(run._item_rk(items, "absent"))
+        items = {"present": "0000-000000-4D2" + "a" * 19, "blank": "<item id>", "number": 1234}
+        self.assertEqual(run._item_id(items, "present"), _item(1234))   # dashes and case dropped
+        self.assertIsNone(run._item_id(items, "blank"))
+        self.assertIsNone(run._item_id(items, "absent"))
+        self.assertIsNone(run._item_id(items, "number"))
+        self.assertIn("not a Jellyfin item id", run._item_missing_reason(items, "number"))
+
+    def test_the_apps_key_is_the_ids_first_13_hex_digits(self):
+        """rust-modules/src/jf/ids.rs `intern`: the harness arms and greps the app's key."""
+        self.assertEqual(run.app_key(_item(1001)), "1001")
+        self.assertEqual(run.app_key("36edf81507b5c8eda566778b2a316c29"), str(int("36edf81507b5c", 16)))
+        self.assertEqual(run.app_key("0" * 32), "1")
 
     def test_reason_distinguishes_the_two(self):
-        items = {"blank": "<ratingKey>"}
+        items = {"blank": "<item id>"}
         self.assertIn("template placeholder", run._item_missing_reason(items, "blank"))
         self.assertIn("no `items` entry", run._item_missing_reason(items, "absent"))
 
     def test_resolve_sets_rk_or_skip_never_both(self):
         entries = [{"name": "a", "item": "have"}, {"name": "b", "item": "havenot"},
                    {"name": "c"}]  # an fps scene that needs no library item
-        run._resolve_items(entries, {"have": 7})
-        self.assertEqual(entries[0]["rk"], "7")
+        run._resolve_items(entries, {"have": _item(7)})
+        self.assertEqual((entries[0]["rk"], entries[0]["item_id"]), ("7", _item(7)))
         self.assertNotIn("skip", entries[0])
         # `rk` stays ABSENT on a skip: every consumer sits behind main()'s partition, so a partition
         # that is ever wrong must raise KeyError naming the case — not drive the TV at some sentinel.
@@ -984,8 +973,6 @@ class FpsIdentity(unittest.TestCase):
             scene = {"route": route, "tier": "player" if route == "player" else "ui"}
             self.assertTrue(run.fps_scene_needs_token(scene), route)
         self.assertFalse(run.fps_scene_needs_token({"route": "login", "tier": "ui"}))
-        self.assertTrue(run.fps_scene_needs_token({"route": "login", "tier": "ui"}, True),
-                        "a shared-server scene still needs its primary credential")
 
     def test_settings_overlay_samples_do_not_alias_plain_home(self):
         """Settings is a modal over Home, but each workload needs its own heartbeat identity."""
@@ -1006,14 +993,6 @@ class FpsIdentity(unittest.TestCase):
         ]
         self.assertEqual(run.parse_fps(lines, "home", "consent"), [60])
         scenes = {s["name"]: s for s in _manifest()["fps_scenes"]}
-
-        sources = scenes["onboard-sources"]
-        self.assertEqual(sources["route"], "onboard")
-        self.assertNotIn("needs_shared_server", sources)
-        self.assertGreaterEqual(sources["loop_floor"], 50)
-        self.assertGreaterEqual(sources["fps_floor"], 50)
-        self.assertTrue(sources["triggers"]["nativejelly-firstrun"])
-        self.assertTrue(sources["triggers"]["nativejelly-onboardosc"])
 
         for name, stage in (("consent-crash", "crash"), ("consent-product", "product")):
             with self.subTest(scene=name):
@@ -1603,7 +1582,7 @@ class LoadManifest(unittest.TestCase):
 
     def test_partial_library_runs_the_rest(self):
         """The whole point: one resolvable shape must yield runnable cases, not a dead run."""
-        m = self._load(_overlay({"movie_h264_ac3_1080p": 42}))
+        m = self._load(_overlay({"movie_h264_ac3_1080p": _item(42)}))
         runnable = [c["name"] for c in m["cases"] if not c.get("skip")]
         self.assertIn("dp_h264_ac3_1080p", runnable)
         self.assertIn("seek_inplace_h264", runnable)
@@ -1632,7 +1611,7 @@ class LoadManifest(unittest.TestCase):
 
     def test_collection_scenes_resolve_through_the_overlay(self):
         """manifest.json is installation-independent, so the collection scenes may not carry a
-        mock_pms ratingKey: on a real server `nativejelly-collection=50001` opens a collection that
+        mock ratingKey: on a real server `nativejelly-collection=50001` opens a collection that
         does not exist and the page's fps_ceiling passes vacuously on its failure read-out."""
         tracked = {s["name"]: s for s in _manifest()["fps_scenes"]}
         for name in ("collection-page", "library-collections"):
@@ -1641,14 +1620,14 @@ class LoadManifest(unittest.TestCase):
         self.assertEqual(tracked["collection-page"]["triggers"]["nativejelly-collection"], "$rk")
 
         items = self._all_keys()
-        items["collection"] = 424242
+        items["collection"] = _item(424242)
         scenes = {s["name"]: s for s in self._load(_overlay(items))["fps_scenes"]}
         page = scenes["collection-page"]
         self.assertIn(("nativejelly-collection", "424242"), run.fps_trigger_files(page))
         # library-collections declares the key as a requirement only: nothing reads its `$rk`.
         self.assertNotIn("424242", [v for _, v in run.fps_trigger_files(scenes["library-collections"])])
 
-        items["collection"] = "<ratingKey: a movie COLLECTION, not a movie>"
+        items["collection"] = "<item id: a movie COLLECTION, not a movie>"
         scenes = {s["name"]: s for s in self._load(_overlay(items))["fps_scenes"]}
         for name in ("collection-page", "library-collections"):
             with self.subTest(scene=name):
@@ -1683,7 +1662,7 @@ class LoadManifest(unittest.TestCase):
     def test_bracketed_items_are_no_longer_fatal(self):
         """The exact shape of an untouched `cp` of the example."""
         keys = self._all_keys()
-        self._load(_overlay({k: "<ratingKey>" for k in keys}))  # must not raise
+        self._load(_overlay({k: "<item id>" for k in keys}))  # must not raise
 
     @staticmethod
     def _all_keys():
@@ -1697,7 +1676,7 @@ class LoadManifest(unittest.TestCase):
             for o in e.get("operations", []):
                 if o.get("expect_up_next"):
                     keys.add(o["expect_up_next"])
-        return {k: i + 100 for i, k in enumerate(sorted(keys))}
+        return {k: _item(i + 100) for i, k in enumerate(sorted(keys))}
 
 
 class AudioSwitchAssertion(unittest.TestCase):
@@ -1795,9 +1774,6 @@ class PipelineTier(unittest.TestCase):
             ("nativejelly-play", "1234"),
             ("nativejelly-quality", "original"),
             ("nativejelly-stats", None),
-            # issue #266 PR4 review: EVERY case forces the persisted audio-enhancement preference
-            # too, default "off" -- see test_audio_enhancement_boot_trigger_defaults_off_and_is_overridable.
-            ("nativejelly-audioenh", "off"),
         ])
 
     def test_an_integration_case_can_explicitly_grade_auto(self):
@@ -1841,18 +1817,18 @@ class PipelineTier(unittest.TestCase):
         case. Everything else would still pass; the opened path is what tells them apart."""
         good = ["stream: host=192.0.2.10 port=8020 path=/pipe_h264_ac3_1080p.mkv"]
         self.assertTrue(run.a_stream_path(good, "pipe_h264_ac3_1080p.mkv")[0])
-        bad = ["stream: host=192.0.2.10 port=32400 path=/library/parts/12/file.mkv?X-Plex-Token=x"]
+        bad = [f"stream: host=192.0.2.10 port=8096 path=/Videos/{'a' * 32}/stream.mkv?static=true&ApiKey=x"]
         self.assertFalse(run.a_stream_path(bad, "pipe_h264_ac3_1080p.mkv")[0])
         self.assertFalse(run.a_stream_path([], "pipe_h264_ac3_1080p.mkv")[0])
 
         # A case that starts in HLS never opens the clip it names — the ABR playlist is the
         # first thing opened — so the fixture filename is the wrong comparison. What must still
         # hold is that the stream came from THIS case's fixture root.
-        hls = ["stream: 10.0.0.2:53923 path=/__abr/720/master.m3u8?X-Plex-Token=x"]
+        hls = ["stream: 10.0.0.2:53923 path=/__abr/720/master.m3u8?ApiKey=x"]
         self.assertFalse(run.a_stream_path(hls, "pipe_h264_aac_mp4.mp4")[0],
                          "without the flag a playlist is not the named fixture, and says so")
         self.assertTrue(run.a_stream_path(hls, "pipe_h264_aac_mp4.mp4", hls_entry=True)[0])
-        stale = ["stream: 10.0.0.2:53923 path=/library/parts/9/1/file.mkv?X-Plex-Token=x"]
+        stale = [f"stream: 10.0.0.2:53923 path=/Videos/{'a' * 32}/stream.mkv?static=true&ApiKey=x"]
         self.assertFalse(run.a_stream_path(stale, "pipe_h264_aac_mp4.mp4", hls_entry=True)[0],
                          "a stale nativejelly-play library item is what this assertion is FOR")
 
@@ -2918,7 +2894,7 @@ class NetcondRate(unittest.TestCase):
         with open(self.ctl, "w") as f:
             f.write(raw)
 
-    def _pull(self, path="/library/parts/1/file.mkv"):
+    def _pull(self, path="/Videos/1/stream.mkv"):
         netcond.BUCKET.reset()
         c = socket.create_connection(("127.0.0.1", self.port), timeout=30)
         try:
@@ -2999,8 +2975,8 @@ class NetcondRate(unittest.TestCase):
         """The half that was broken until 2026-08-23: `relay` took `Mode.split`, which discards the
         scope, so a scoped mode really applied to every open connection. Scoping is the whole
         reason a #43 leg can throttle the media stream while the control calls stay fast."""
-        self._set(f"rate:{self.KBPS:g}@/library/parts")
-        slow_s, slow = self._pull("/library/parts/1/file.mkv")
+        self._set(f"rate:{self.KBPS:g}@/Videos")
+        slow_s, slow = self._pull("/Videos/1/stream.mkv")
         fast_s, fast = self._pull("/:/timeline?x=1")
         self.assertEqual(len(slow), self.N)
         self.assertEqual(len(fast), self.N)
@@ -3306,23 +3282,6 @@ class AbrTraceMetrics(unittest.TestCase):
         self.assertFalse(run.op_audio_transcode([h264, "reload_transcode: fresh Load at offset 5s"])[0],
                          "a transcode reload with no switch line is not an audio switch")
 
-    def test_audio_enhancement_op_writes_a_named_target_not_a_row(self):
-        """issue #266 PR4 review: `audio_enhancement` reuses `nativejelly-menupick` at tab 0, but
-        writes a NAMED target (`TrackRow`/`TrackMenuState::row_for_audio_target` resolve it
-        against the panel's own row map) rather than a row number derived from the item's track
-        count -- the bug this review caught was exactly a hand-derived row going stale against the
-        real server's track count. There is no track count to fetch or get wrong any more: the
-        same two triggers are correct for every item, whatever it carries."""
-        case = {
-            "rk": "1",
-            "operations": [{"op": "play"}, {"op": "audio_enhancement", "which": "normalize_loudness"}],
-        }
-        files = run.triggers_for_case(case)
-        self.assertIn(("nativejelly-menupick", "0,loudness"), files)
-        case["operations"][1] = {"op": "audio_enhancement", "which": "boost_dialog"}
-        files = run.triggers_for_case(case)
-        self.assertIn(("nativejelly-menupick", "0,boost"), files)
-
     def test_subtitle_op_names_a_track_not_a_row(self):
         """`subtitle_text_srt` once hard-coded row 3, which became the Color row (`menupick: row 3
         already active -- no commit`). A `track` op derives the row in the app from the panel's own
@@ -3336,224 +3295,6 @@ class AbrTraceMetrics(unittest.TestCase):
         rows = [op for c in manifest["cases"] for op in c.get("operations", [])
                 if op.get("op") == "subtitle" and "row" in op]
         self.assertEqual(rows, [], "a hard-coded subtitle-menu row drifts; use `track`")
-
-    def test_audio_enhancement_boot_trigger_defaults_off_and_is_overridable(self):
-        """issue #266 PR4 review: EVERY case forces the persisted preference at boot (default
-        `off`), so a case's starting preference never depends on what an earlier case's pick left
-        behind; a case opts into a non-off start with `audio_enhancements_boot`."""
-        files = run.triggers_for_case({"rk": "1", "operations": [{"op": "play"}]})
-        self.assertIn(("nativejelly-audioenh", "off"), files)
-        files = run.triggers_for_case({
-            "rk": "1", "audio_enhancements_boot": "loudness", "operations": [{"op": "play"}],
-        })
-        self.assertIn(("nativejelly-audioenh", "loudness"), files)
-
-    def test_audio_enhancement_op_grades_applied_remux_and_ac3(self):
-        """A live Normalize Loudness pick that took effect: the server ran the DSP params
-        (`enhancement: applied ..`, printed only for `EnhancementOutcome::Applied`), the Load
-        declares the audio the decision NEGOTIATED (never a literal: PMS answers an AAC source's
-        DSP ask with a=aac, an AC-3 source's with ac3), the video codec is unchanged across the
-        switch (a copy, i.e. a remux and not a full re-encode), the resulting stream is
-        `start.mkv` (ProgressiveMkv), and no source failed to open after the toggle."""
-        h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        dp_load = 'load: v=H264 a="AAC" fps=25.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@25'
-        aac_load = 'load: v=H264 a="AAC" fps=0.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@60'
-        ac3_load = 'load: v=H264 a="AC3" fps=0.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@60'
-        remux = "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1"
-        applied = "enhancement: applied boost=0 loudness=1"
-        # PR4's device shape: the direct play was torn down before it logged `ff: v=`, so the
-        # pre-toggle video evidence is its `load: v=` line; the source is AAC and so is the output.
-        good = [dp_load, "decision output: v=h264 a=aac", applied,
-                "ff: aborted during open_input r=-1094995529", aac_load, remux, h264]
-        ok, why = run.op_audio_enhancement(good)
-        self.assertTrue(ok, why)
-        # The same with an AC-3 source: whatever the decision says, the Load must say it too.
-        ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=ac3", applied, ac3_load, remux, h264])
-        self.assertTrue(ok, why)
-        # E-AC3 is "AC3 PLUS" in LG's Load vocabulary.
-        eac3_load = ac3_load.replace('a="AC3"', 'a="AC3 PLUS"')
-        ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=eac3", applied, eac3_load, remux, h264])
-        self.assertTrue(ok, why)
-        # No `enhancement: applied` line at all -- the pick never took effect.
-        no_commit = [h264, "menupick: row 2 already active — no commit"]
-        ok, why = run.op_audio_enhancement(no_commit)
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: applied` line", why)
-        # The row was never offered at all (`menupick: unknown target ".." — no commit`,
-        # dev/scenarios.rs) -- the miss preamble must quote this line too, not just the
-        # "row already active" shape.
-        unknown_target = [h264, 'menupick: unknown target "loudness" — no commit']
-        ok, why = run.op_audio_enhancement(unknown_target)
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: applied` line", why)
-        self.assertIn("unknown target", why)
-        refused = [h264, "enhancement: refused/ignored by server; current stream retained"]
-        ok, why = run.op_audio_enhancement(refused)
-        self.assertFalse(ok, why)
-        self.assertIn("refused/ignored", why)
-        # `enhancement: applied` present but for the WRONG field (boost, not loudness) fails --
-        # this case's row is specifically Normalize Loudness.
-        wrong_field = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=1 loudness=0", h264]
-        ok, why = run.op_audio_enhancement(wrong_field)
-        self.assertFalse(ok, why)
-        self.assertIn("loudness=1", why)
-        # The Load declared a codec the decision did not negotiate (the old hard-coded ac3).
-        mislabeled = [dp_load, "decision output: v=h264 a=aac", applied, ac3_load, remux, h264]
-        ok, why = run.op_audio_enhancement(mislabeled)
-        self.assertFalse(ok, why)
-        self.assertIn("negotiated", why)
-        # Applied, but the video was RE-ENCODED across the switch -- not a remux.
-        hevc = "ff: v=#0 codec=hevc codec_id=173 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        reencoded = [h264, "decision output: v=hevc a=ac3", applied,
-                     ac3_load.replace("v=H264", "v=H265"), remux, hevc]
-        ok, why = run.op_audio_enhancement(reencoded)
-        self.assertFalse(ok, why)
-        self.assertIn("RE-ENCODED", why)
-        # Applied and copied -- but the post-toggle stream is start.m3u8, a capped-rung re-encode
-        # rather than a remux.
-        no_remux = [h264, "decision output: v=h264 a=ac3", applied, ac3_load,
-                    "stream: example.com path=/video/:/transcode/universal/start.m3u8?a=1", h264]
-        ok, why = run.op_audio_enhancement(no_remux)
-        self.assertFalse(ok, why)
-        self.assertIn("not a remux", why)
-        # A source that really failed to open after the toggle.
-        failed = [dp_load, "decision output: v=h264 a=aac", applied,
-                  "ff: open_input failed r=-1094995529", aac_load, remux, h264]
-        ok, why = run.op_audio_enhancement(failed)
-        self.assertFalse(ok, why)
-        self.assertIn("open_input failed", why)
-
-    def test_audio_enhancement_release_op_grades_the_cleanup_leg(self):
-        """`audio_enhancement_normalize_reset`'s own assertion: a second pick of the same row,
-        from a fresh boot that inherited the persisted preference, must release the route back to
-        Original direct play and STAY there: the next stream is the item's `/library/parts/` Part,
-        no transcode stream follows (a failed trial rolls back to the enhanced remux), and no 503
-        answers it (PR4's first device run)."""
-        released = "enhancement: released to Original direct play; remux encoder held pending frames"
-        part = "stream: example.com path=/library/parts/1/2/file.mkv?a=1"
-        remux = "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1"
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "ff: open status=206 clen=1"])
-        self.assertTrue(ok, why)
-        # PR4's device run: the Part answered 503 and the rollback restored the enhanced remux.
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "stream: GET /library/parts/1/2/file.mkv status=503", remux])
-        self.assertFalse(ok, why)
-        self.assertIn("rolled back", why)
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "stream: GET /library/parts/1/2/file.mkv status=503"])
-        self.assertFalse(ok, why)
-        self.assertIn("503", why)
-        # The admission found the Part refused and the release became the plain remux.
-        ok, why = run.op_audio_enhancement_release(
-            ["enhancement: server refused the Original Part (HTTP 503); restoring Original as a remux",
-             "enhancement: released to Original remux; previous encoder held pending frames", remux])
-        self.assertFalse(ok, why)
-        self.assertIn("refused the Original Part", why)
-        ok, why = run.op_audio_enhancement_release([released])
-        self.assertFalse(ok, why)
-        self.assertIn("no `stream: .. path=` line after the release", why)
-        ok, why = run.op_audio_enhancement_release(["menupick: row 2 already active — no commit"])
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: released` line", why)
-        ok, why = run.op_audio_enhancement_release(["some unrelated line"])
-        self.assertFalse(ok, why)
-
-    def test_audio_enhancement_burn_op_tells_reencode_from_remux(self):
-        """The grader used to fail EVERY correct Burn: it rejected any post-pick stream whose path
-        contained `start.mkv`, but a Burn (a real re-encode) is ALSO served from `start.mkv`
-        (`TranscodeDelivery::ProgressiveMkv`) — only the ordinary enhanced REMUX is disqualified,
-        and the two are told apart by the query fields `transcoder.rs`'s `transcode_query` sets
-        (transcoder.rs:311-324): a remux carries `directStreamAudio=1` and no cap; a re-encode
-        carries `videoResolution=`+`maxVideoBitrate=` and never `directStreamAudio`.
-
-        Fixture paths below are lifted from real TV log lines (redacted of nothing but the host,
-        which `redact()` already strips): the remux shape carries `directStreamAudio=1`, the burn
-        shape carries `directStream=1&videoResolution=3840x2160&maxVideoBitrate=60000&
-        audioStreamID=10976&normalizeLoudness=1&subtitleStreamID=10980&subtitleSize=100&
-        subtitles=burn`.
-        """
-        applied = "enhancement: applied boost=0 loudness=1"
-        burn_path = (
-            "/video/:/transcode/universal/start.mkv?directStream=1&videoResolution=3840x2160&"
-            "maxVideoBitrate=60000&audioStreamID=10976&normalizeLoudness=1&"
-            "subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        remux_path = (
-            "/video/:/transcode/universal/start.mkv?directStreamAudio=1&audioStreamID=10976&"
-            "normalizeLoudness=1&subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        burn_stream = f"stream: 1.2.3.4 path={burn_path}"
-        remux_stream = f"stream: 1.2.3.4 path={remux_path}"
-
-        # The correct Burn: the grader must accept it. This is the case that used to fail outright
-        # because `"start.mkv" in path` is true for a Burn too.
-        ok, why = run.op_audio_enhancement_burn([applied, burn_stream])
-        self.assertTrue(ok, why)
-
-        # The remux shape must still fail — a burn denies the remux flavour
-        # (`enhancement_policy`'s `remux: !force_burn`), so seeing `directStreamAudio=1` after the
-        # pick means the server never re-encoded at all.
-        ok, why = run.op_audio_enhancement_burn([applied, remux_stream])
-        self.assertFalse(ok, why)
-        self.assertIn("ordinary enhanced remux", why)
-
-        # A stream that is neither shape (no cap, no directStreamAudio) is caught too, distinctly.
-        neither_stream = "stream: 1.2.3.4 path=/video/:/transcode/universal/start.mkv?subtitleStreamID=10980&subtitles=burn"
-        ok, why = run.op_audio_enhancement_burn([applied, neither_stream])
-        self.assertFalse(ok, why)
-        self.assertIn("re-encode shape", why)
-
-    def test_audio_enhancement_burn_op_grades_the_second_identical_applied_line(self):
-        """A LIVE RECONCILE manifest logs TWO `enhancement: applied boost=.. loudness=..` lines
-        with IDENTICAL text: the boot-time preference decorates the candidate as an ordinary
-        remux first (no subtitle in the picture yet), then the pick reroutes it to a burn,
-        producing a second, textually-identical `applied` line. `hits[-1]` correctly picks the
-        LAST line by content, but `lines.index(hit)` then re-finds the FIRST occurrence of that
-        same text and grades the stream that follows the wrong (pre-reroute) pick — exactly what
-        happened on the real TV log at `/tmp/enh-burn-tv3/logs/
-        audio_enhancement_burns_embedded_subtitle.log`, where the grader failed a case whose
-        actual last-pick stream (around line 201) had the correct burn shape.
-        """
-        applied = "enhancement: applied boost=0 loudness=1"
-        remux_path = (
-            "/video/:/transcode/universal/start.mkv?directStreamAudio=1&audioStreamID=10976&"
-            "normalizeLoudness=1"
-        )
-        burn_path = (
-            "/video/:/transcode/universal/start.mkv?directStream=1&videoResolution=3840x2160&"
-            "maxVideoBitrate=60000&audioStreamID=10976&normalizeLoudness=1&"
-            "subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        remux_stream = f"stream: 1.2.3.4 path={remux_path}"
-        burn_stream = f"stream: 1.2.3.4 path={burn_path}"
-        lines = [applied, remux_stream, applied, burn_stream]
-        ok, why = run.op_audio_enhancement_burn(lines)
-        self.assertTrue(ok, why)
-
-    def test_audio_enhancement_dispatch_picks_release_by_settle(self):
-        """`evaluate()`'s per-operation dispatch: `settle: "released"` grades the cleanup leg, and
-        its absence grades the ordinary apply leg."""
-        case = {
-            "rk": "1",
-            "operations": [{"op": "play"}, {"op": "audio_enhancement", "which": "normalize_loudness"}],
-            "expect": {},
-        }
-        h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        lines = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=0 loudness=1",
-                 "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1", h264]
-        _, results = run.evaluate(case, lines)
-        self.assertIn("audio_enhancement", dict((label, ok) for label, ok, _ in results))
-        release_case = dict(case)
-        release_case["operations"] = [
-            {"op": "play"},
-            {"op": "audio_enhancement", "which": "normalize_loudness", "settle": "released"},
-        ]
-        _, results = run.evaluate(release_case,
-                                  ["enhancement: released to Original direct play; remux encoder held pending frames"])
-        self.assertIn("audio_enhancement_release", dict((label, ok) for label, ok, _ in results))
 
     def test_seek_inplace_ignores_a_reload_that_preceded_the_seek(self):
         """`original_then_auto_and_seek`, 2026-09-02: handing playback to Auto now restarts the
@@ -5168,23 +4909,19 @@ class AbrCasesAreWiredUp(unittest.TestCase):
         self.assertEqual(c["expect"].get("max_reloads"), 0)
 
 class FpsRunToken(unittest.TestCase):
-    """A UI-tier `--fps` run resolves the test identity whenever any selected scene needs it —
-    the plain `./tests/run.py --fps` used to skip it and boot every route scene to QR sign-in."""
+    """A UI-tier `--fps` run reads the token whenever any selected scene needs it —
+    the plain `./tests/run.py --fps` used to skip it and boot every route scene to sign-in."""
 
     def test_a_route_scene_alone_needs_the_token(self):
-        self.assertTrue(run.fps_run_needs_token([{"route": "home"}], False))
+        self.assertTrue(run.fps_run_needs_token([{"route": "home"}]))
 
     def test_the_login_spinner_alone_does_not(self):
         # ... whichever tier flag selected it: `--fps-player --filter login-spinner` must not
-        # demand a config.local.h for a scene that boots to QR sign-in on purpose
-        self.assertFalse(run.fps_run_needs_token([{"route": "login"}], False))
+        # demand a config.local.h for a scene that boots to the sign-in page on purpose
+        self.assertFalse(run.fps_run_needs_token([{"route": "login"}]))
 
     def test_a_player_scene_answers_through_its_route(self):
-        self.assertTrue(run.fps_run_needs_token([{"route": "login"}, {"route": "player"}], False))
-
-    def test_a_shared_server_still_forces_it(self):
-        self.assertTrue(run.fps_run_needs_token([{"route": "login"}], True))
-
+        self.assertTrue(run.fps_run_needs_token([{"route": "login"}, {"route": "player"}]))
 
 
 class PresentedFps(unittest.TestCase):
@@ -6038,143 +5775,263 @@ class PosterGateCoverage(unittest.TestCase):
         self.assertIn('has 5', detail)
 
 
-class StreamSelectionReset(unittest.TestCase):
-    """`pms_reset_streams` / `pms_default_audio_stream` -- the fix for a crashed run's live
-    subtitle pick persisting into the next run's starting state (`run_case` used to reset
-    viewOffset only, never the part's audio/subtitle selection). No network: `urllib.request
-    .urlopen` is mocked, so these exercise the URL-building and parsing logic only."""
+class _Answers:
+    """`urlopen` of a Jellyfin server: every request is kept, `item` answers the item read."""
 
-    def _metadata_response(self, streams, part_id=999):
-        body = json.dumps({"MediaContainer": {"Metadata": [
-            {"Media": [{"Part": [{"id": part_id, "Stream": streams}]}]}
-        ]}}).encode()
-        return io.BytesIO(body)
+    def __init__(self, item=None, fail=False):
+        self.item, self.fail, self.requests = item, fail, []
 
-    def test_default_audio_prefers_selected_over_default_over_first(self):
-        # selected=1 wins even when a different stream carries default=1.
-        streams = [
-            {"id": 1, "streamType": 2, "default": 1},
-            {"id": 2, "streamType": 2, "selected": 1},
-            {"id": 3, "streamType": 2},
-        ]
-        self.assertEqual(run.pms_default_audio_stream({"Stream": streams}), 2)
-
-    def test_default_audio_falls_back_to_file_default_then_first(self):
-        self.assertEqual(run.pms_default_audio_stream(
-            {"Stream": [{"id": 5, "streamType": 2, "default": 1}, {"id": 6, "streamType": 2}]}), 5)
-        self.assertEqual(run.pms_default_audio_stream(
-            {"Stream": [{"id": 7, "streamType": 2}, {"id": 8, "streamType": 2}]}), 7)
-
-    def test_default_audio_none_when_part_has_no_audio_stream(self):
-        self.assertIsNone(run.pms_default_audio_stream({"Stream": [{"id": 1, "streamType": 3}]}))
-
-    def _urlopen_ctx(self, resp):
+    def __call__(self, req, timeout=15):
+        if self.fail:
+            raise OSError("refused")
+        path = req.full_url.split(":8096", 1)[1]
+        self.requests.append((req.get_method(), path, json.loads(req.data) if req.data else None,
+                              req.get_header("Authorization")))
+        me = {"Id": "uid", "Name": "tester", "Policy": {"IsAdministrator": False}}
+        answer = me if path == "/Users/Me" else self.item if path.startswith("/Items/") else None
+        resp = io.BytesIO(json.dumps(answer).encode() if answer is not None else b"")
+        resp.status = 200
         cm = mock.MagicMock()
         cm.__enter__ = mock.Mock(return_value=resp)
         cm.__exit__ = mock.Mock(return_value=False)
         return cm
 
-    def test_reset_streams_puts_subtitle_off_and_default_audio(self):
-        streams = [
-            {"id": 10, "streamType": 1},
-            {"id": 11, "streamType": 2, "selected": 1},
-            {"id": 12, "streamType": 3},
-        ]
-        calls = []
 
-        def fake_urlopen(req, timeout=15):
-            calls.append(req.full_url)
-            resp = self._metadata_response(streams) if len(calls) == 1 else io.BytesIO(b"")
-            resp.status = 200
-            return self._urlopen_ctx(resp)
+class ServerSetup(unittest.TestCase):
+    """What a case establishes on the server before it plays: the resume point and the remembered
+    track selection, so that a crashed run's live pick cannot become the next run's starting state.
+    No network: `urllib.request.urlopen` is mocked."""
 
-        with mock.patch.object(run.urllib.request, "urlopen", side_effect=fake_urlopen):
-            ok = run.pms_reset_streams("tv.example", 32400, "72", "TOKEN")
-        self.assertTrue(ok)
-        self.assertEqual(len(calls), 2, calls)
-        meta_url, put_url = calls
-        self.assertIn("/library/metadata/72", meta_url)
-        self.assertIn("/library/parts/999", put_url)
-        self.assertIn("subtitleStreamID=0", put_url)
-        self.assertIn("audioStreamID=11", put_url)
-        self.assertIn("allParts=1", put_url)
+    STREAMS = [{"Type": "Video", "Index": 0}, {"Type": "Audio", "Index": 1},
+               {"Type": "Audio", "Index": 2, "IsDefault": True},
+               {"Type": "Subtitle", "Index": 3, "Language": "eng"},
+               {"Type": "Subtitle", "Index": 4, "Language": "deu"}]
+    ITEM = {"MediaSources": [{"Id": "src", "MediaStreams": STREAMS}]}
 
-    def test_reset_streams_omits_audio_param_when_part_has_none(self):
-        calls = []
+    def server(self, answers):
+        patch = mock.patch.object(run.urllib.request, "urlopen", side_effect=answers)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return run.Server("tv.example", 8096, "TOKEN", "tester")
 
-        def fake_urlopen(req, timeout=15):
-            calls.append(req.full_url)
-            resp = (self._metadata_response([{"id": 1, "streamType": 3}])
-                    if len(calls) == 1 else io.BytesIO(b""))
-            resp.status = 200
-            return self._urlopen_ctx(resp)
+    def test_the_resume_point_is_cleared_and_seeded(self):
+        answers = _Answers()
+        server = self.server(answers)
+        self.assertTrue(server.clear_progress("abc"))
+        self.assertTrue(server.set_progress("abc", 600_000))
+        self.assertEqual([r[:3] for r in answers.requests if r[1] != "/Users/Me"], [
+            ("DELETE", "/UserPlayedItems/abc?userId=uid", None),
+            ("POST", "/UserItems/abc/UserData?userId=uid", {"PlaybackPositionTicks": 6_000_000_000})])
+        self.assertTrue(all('Token="TOKEN"' in r[3] for r in answers.requests))
 
-        with mock.patch.object(run.urllib.request, "urlopen", side_effect=fake_urlopen):
-            ok = run.pms_reset_streams("tv.example", 32400, "72", "TOKEN")
-        self.assertTrue(ok)
-        self.assertNotIn("audioStreamID", calls[1])
+    def test_the_token_never_reaches_the_output(self):
+        for answers, label in ((_Answers(), "progress reset"), (_Answers(fail=True), "identity")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
+                self.server(answers).clear_progress("abc")
+            self.assertIn(label, out.getvalue())
+            self.assertNotIn("TOKEN", out.getvalue())
 
-    def test_reset_streams_reports_failure_without_raising(self):
-        def fake_urlopen(req, timeout=15):
-            raise OSError("refused")
+    def test_default_audio_is_the_files_default_then_its_first(self):
+        self.assertEqual(run.default_audio_stream(self.ITEM["MediaSources"][0]), 2)
+        self.assertEqual(run.default_audio_stream(
+            {"MediaStreams": [{"Type": "Audio", "Index": 7}, {"Type": "Audio", "Index": 8}]}), 7)
+        self.assertIsNone(run.default_audio_stream({"MediaStreams": [{"Type": "Video", "Index": 0}]}))
 
-        with mock.patch.object(run.urllib.request, "urlopen", side_effect=fake_urlopen):
-            ok = run.pms_reset_streams("tv.example", 32400, "72", "TOKEN")
-        self.assertFalse(ok)
+    def selections(self, case, item=ITEM):
+        answers = _Answers(item)
+        server = self.server(answers)
+        run.apply_stream_setup(server, case)
+        return [(path, body) for _, path, body, _ in answers.requests if path.startswith("/Sessions/")]
 
-    def test_server_selected_subtitle_case_seeds_its_own_subtitle_after_the_reset(self):
-        """audio_enhancement_burns_server_selected_subtitle reads a SERVER-selected subtitle, and
-        `subtitle_text_srt` plays the same part -- its reset/pick leaves an explicit selection,
-        so relying on stream_reset: false made the case order-dependent. The case now declares
-        `setup.seed_subtitle`; `apply_stream_setup` must reset, THEN PUT a non-zero
-        subtitleStreamID resolved from live metadata (no id in the manifest)."""
-        case = {c["name"]: c for c in _manifest()["cases"]}[
-            "audio_enhancement_burns_server_selected_subtitle"]
-        case = {"rk": "72", **case}
-        self.assertTrue(case.get("stream_reset", True))
-        self.assertNotIn("stream_reset", case)
-        self.assertIn("seed_subtitle", case["setup"])
-        self.assertNotRegex(json.dumps(case["setup"]), r"\d{4}")
-        streams = [
-            {"id": 2694, "streamType": 1},
-            {"id": 2695, "streamType": 2, "selected": 1},
-            {"id": 2697, "streamType": 3, "languageCode": "eng"},
-            {"id": 2698, "streamType": 3, "languageCode": "deu"},
-        ]
-        calls = []
+    def test_the_reset_reports_subtitles_off_and_the_default_audio(self):
+        reports = self.selections({"item_id": "abc", "rk": "72"})
+        self.assertEqual([path for path, _ in reports],
+                         ["/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"])
+        self.assertEqual(reports[1][1], {"ItemId": "abc", "MediaSourceId": "src", "PositionTicks": 0,
+                                         "AudioStreamIndex": 2, "SubtitleStreamIndex": -1})
 
-        def fake_urlopen(req, timeout=15):
-            calls.append(req.full_url)
-            resp = (self._metadata_response(streams, part_id=749)
-                    if "/library/metadata/" in req.full_url else io.BytesIO(b""))
-            resp.status = 200
-            return self._urlopen_ctx(resp)
+    def test_a_source_with_no_audio_reports_no_audio_index(self):
+        item = {"MediaSources": [{"Id": "src", "MediaStreams": [{"Type": "Video", "Index": 0}]}]}
+        self.assertNotIn("AudioStreamIndex", self.selections({"item_id": "abc", "rk": "72"}, item)[1][1])
 
-        with mock.patch.object(run.urllib.request, "urlopen", side_effect=fake_urlopen):
-            run.apply_stream_setup("tv.example", 32400, case, "TOKEN")
-        puts = [u for u in calls if "/library/parts/749" in u]
-        self.assertEqual(len(puts), 2, calls)
-        self.assertIn("subtitleStreamID=0", puts[0])
-        self.assertIn("subtitleStreamID=2697", puts[1])
-        self.assertIn("allParts=1", puts[1])
+    def test_a_seeded_subtitle_is_resolved_from_the_live_streams(self):
+        case = {"item_id": "abc", "rk": "72", "setup": {"seed_subtitle": {"language": "de"}}}
+        self.assertEqual(self.selections(case)[1][1]["SubtitleStreamIndex"], 4)
+
+    def test_stream_reset_false_with_no_seed_reports_nothing(self):
+        self.assertEqual(self.selections({"item_id": "abc", "rk": "72", "stream_reset": False}), [])
+
+    def test_a_server_that_does_not_answer_is_not_written_to(self):
+        server = self.server(_Answers(fail=True))
+        with self.assertRaises(SystemExit):
+            server.clear_progress("abc")
+        self.assertIsNone(server.source("abc", "stream setup"))
 
     def test_seed_subtitle_resolves_by_language_and_refuses_a_missing_track(self):
-        streams = [{"id": 5, "streamType": 3, "languageCode": "eng"},
-                   {"id": 6, "streamType": 3, "languageCode": "deu"}]
-        part = {"Stream": streams}
-        self.assertEqual(run.pms_resolve_subtitle_stream(part, {"language": "deu"}), 6)
-        self.assertEqual(run.pms_resolve_subtitle_stream(part, {"track": 1}), 6)
-        self.assertIsNone(run.pms_resolve_subtitle_stream(part, {"track": 2}))
-        self.assertIsNone(run.pms_resolve_subtitle_stream(part, {"language": "fra"}))
+        source = self.ITEM["MediaSources"][0]
+        self.assertEqual(run.resolve_subtitle_stream(source, {"language": "deu"}), 4)
+        self.assertEqual(run.resolve_subtitle_stream(source, {"track": 1}), 4)
+        self.assertIsNone(run.resolve_subtitle_stream(source, {"track": 2}))
+        self.assertIsNone(run.resolve_subtitle_stream(source, {"language": "fra"}))
 
-    def test_run_case_guards_the_reset_on_stream_reset_key(self):
-        """The manifest key is only a convention unless `run_case` actually reads it -- inspect
-        the source (same trick as `abr_shape_keys` above) rather than driving the whole
-        (TV-calling) function, so this stays a host-only, network-free assertion."""
-        self.assertIn("apply_stream_setup(", inspect.getsource(run.run_case))
-        src = inspect.getsource(run.apply_stream_setup)
-        self.assertIn('case.get("stream_reset", True)', src)
-        self.assertIn("pms_reset_streams(", src)
+    def test_run_case_sets_the_streams_up_before_it_seeds_the_resume_point(self):
+        """Reporting a selection reports a position too, so the seed has to come after. Inspects the
+        source rather than driving the whole (TV-calling) function."""
+        src = inspect.getsource(run.run_case)
+        self.assertLess(src.index("apply_stream_setup("), src.index("clear_progress("))
+        self.assertLess(src.index("clear_progress("), src.index("set_progress("))
+
+
+class TestUserGuard(unittest.TestCase):
+    """Nothing is written as anybody but the overlay's test user, against the Jellyfin mock."""
+
+    def setUp(self):
+        import mock_jf
+        self.httpd = mock_jf.make_server("127.0.0.1", 0, 1)
+        self.requests = []
+        seen = self.requests
+        self.httpd.RequestHandlerClass = type("Recording", (mock_jf.SeededHandler,), {
+            "log_message": lambda handler, *a: seen.append(handler.requestline)})
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        patch = mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.item = next(r for r in self.httpd.library.items.values() if r["_key"] == 1001)["Id"]
+
+    def writes(self):
+        return [line for line in self.requests if not line.startswith("GET ")]
+
+    def attempt(self, name):
+        """(refusal messages, everything printed) of every step that writes, and the case check."""
+        server = run.Server("127.0.0.1", self.httpd.server_address[1], "TOKEN", name)
+        refusals, out = [], io.StringIO()
+        case = {"item_id": self.item, "rk": "1001"}
+        with contextlib.redirect_stdout(out):
+            for step in (server.require_test_user, lambda: run.apply_stream_setup(server, case),
+                         lambda: server.clear_progress(self.item),
+                         lambda: server.set_progress(self.item, 1000),
+                         lambda: server.select_streams(self.item, self.item, 1, -1)):
+                try:
+                    step()
+                except SystemExit as refusal:
+                    refusals.append(str(refusal))
+        return refusals, out.getvalue()
+
+    def test_the_named_test_user_passes_and_writes(self):
+        refusals, _ = self.attempt("suser0001")
+        self.assertEqual((refusals, self.httpd.unknown), ([], []))
+        self.assertTrue(any(line.startswith("DELETE /UserPlayedItems/") for line in self.writes()))
+        self.assertTrue(any("/UserData" in line for line in self.writes()))
+        self.assertTrue(any("/Sessions/Playing" in line for line in self.writes()))
+
+    def test_another_user_an_unset_name_and_an_administrator_are_refused_and_nothing_is_written(self):
+        for label, name, admin in (("another user", "somebody", False), ("unset", None, False),
+                                   ("empty", "", False), ("placeholder", "<name>", False),
+                                   ("administrator", "suser0001", True)):
+            with self.subTest(label):
+                self.httpd.user_admin = admin
+                refusals, printed = self.attempt(name)
+                self.assertEqual(len(refusals), 5, refusals)
+                self.assertEqual(self.writes(), [])
+                self.assertNotIn("suser0001", "".join(refusals) + printed)
+
+    def test_the_standalone_check_answers_with_its_exit_status(self):
+        """What tools/tv-session.sh runs for the config.local.h token it pushes: stdout is the
+        token and nothing else."""
+        overlay = _overlay({})
+        overlay["pms"] = {"host": "127.0.0.1", "port": self.httpd.server_address[1]}
+        for name, passes in (("suser0001", True), ("somebody", False)):
+            overlay["test_user"] = name
+            out = io.StringIO()
+            with self.subTest(name), _Overlay(overlay), contextlib.redirect_stdout(out), \
+                    mock.patch.object(run, "read_token", return_value="TOKEN"), \
+                    mock.patch.object(sys, "argv", ["run.py", "--test-user-token"]):
+                if passes:
+                    self.assertEqual(run.main(), 0)
+                else:
+                    with self.assertRaises(SystemExit):
+                        run.main()
+                self.assertEqual(out.getvalue(), "TOKEN" if passes else "")
+        self.assertEqual(self.writes(), [])
+
+    def test_the_token_read_is_the_one_the_header_defines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            header = os.path.join(directory, "config.local.h")
+            with open(header, "w", encoding="utf-8") as fh:
+                fh.write('// #define PMS_TOKEN "line-comment"\n'
+                         '/* #define PMS_TOKEN "block-comment"\n'
+                         '#define PMS_TOKEN "block-comment" */\n'
+                         '#define PMS_HOST "http://192.0.2.10"\n'
+                         '#define PMS_TOKEN\t"defined-token" // a note\n')
+            with mock.patch.object(run, "CONFIG_LOCAL_H", header):
+                self.assertEqual(run.read_token(), "defined-token")
+
+    def test_a_case_and_an_fps_sign_in_ask_first(self):
+        case = inspect.getsource(run.run_case)
+        self.assertLess(case.index("require_test_user()"), case.index('make(["kill"'))
+        scene = inspect.getsource(run.run_fps_scene)
+        self.assertLess(scene.index("require_test_user()"), scene.index("signin = token"))
+
+
+class JellyfinLogGrading(unittest.TestCase):
+    """The assertions that read a server URL or a route line, on lines as the app writes them."""
+
+    GUID = "000000000007ba" + "a" * 18
+
+    def stream(self, path):
+        return [f"stream: http://192.0.2.10:8096 path={path}"]
+
+    def test_the_static_file_route_is_direct_play(self):
+        for mount in ("", "/jellyfin"):
+            lines = self.stream(f"{mount}/Videos/{self.GUID}/stream.mkv?static=true&MediaSourceId={self.GUID}"
+                                "&ApiKey=secret")
+            ok, why = run.a_decision(lines, "directplay")
+            self.assertTrue(ok, why)
+            self.assertNotIn("secret", why)
+            self.assertFalse(run.a_decision(lines, "transcode")[0])
+
+    def test_a_transcoding_url_is_a_transcode(self):
+        for path in (f"/videos/{self.GUID}/master.m3u8?VideoCodec=hevc&api_key=secret",
+                     f"/videos/{self.GUID}/stream?VideoCodec=hevc&ApiKey=secret",
+                     f"/videos/{self.GUID}/stream.mkv?VideoCodec=copy&ApiKey=secret"):
+            ok, why = run.a_decision(self.stream(path), "transcode")
+            self.assertTrue(ok, why)
+            self.assertNotIn("secret", why)
+            self.assertFalse(run.a_decision(self.stream(path), "directplay")[0])
+
+    def test_a_subtitle_or_fixture_stream_decides_nothing(self):
+        for path in (f"/Videos/{self.GUID}/{self.GUID}/Subtitles/3/0/Stream.srt", "/clip.mkv",
+                     "/fixtures/file.mkv"):
+            ok, why = run.a_decision(self.stream(path), "directplay")
+            self.assertFalse(ok, why)
+
+    def test_a_transcode_resume_is_read_from_either_line(self):
+        for line in ("resume(transcode): restart at offset 600s",
+                     "resume(transcode): the encoder already starts at 600s"):
+            ok, why = run.op_resume_transcode([line, "timeline playing t=601s/900s"], 600)
+            self.assertTrue(ok, why)
+            self.assertFalse(run.op_resume_transcode([line, "timeline playing t=3s/900s"], 600)[0])
+            self.assertFalse(run.op_resume_transcode([line, "timeline playing t=1201s/1900s"], 1200)[0])
+
+    def test_the_token_reaches_the_tv_on_stdin_and_on_no_command_line(self):
+        """The text of a timed-out ssh, which the suites print, does not hold it."""
+        calls = []
+
+        def expire(argv, **kwargs):
+            calls.append((argv, kwargs))
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        with mock.patch.object(run, "RUNDIR", "/tmp/x"), \
+                mock.patch.object(run.subprocess, "run", expire), \
+                self.assertRaises(subprocess.TimeoutExpired) as caught:
+            run.apply_triggers("192.0.2.20", [], token="invented-token")
+        argv, kwargs = calls[0]
+        self.assertNotIn("invented-token", " ".join(argv) + str(caught.exception))
+        self.assertEqual(kwargs["input"], "invented-token")
+        self.assertIn("cat > /tmp/x/nativejelly-token", argv[-1])
 
 
 class _ParallelSuite(unittest.TestSuite):

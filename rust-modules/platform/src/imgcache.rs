@@ -1,14 +1,15 @@
-//! Shared durable tier for server artwork — Plex image transcodes ([`classify`]) and any request
-//! a server's client has judged cacheable ([`classify_request`], Jellyfin's tagged artwork). The
-//! poster workers own fetch/decode; this module owns canonical identities, bounded disk storage,
-//! and sign-out generations. It never decides which server software a request belongs to.
+//! Shared durable tier for server artwork: any request a server's client has judged cacheable
+//! ([`classify_request`], Jellyfin's tagged artwork). The poster workers own fetch/decode; this
+//! module owns canonical identities, bounded disk storage, and sign-out generations. It never
+//! decides which server software a request belongs to.
 //!
 //! The index is scanned once, lazily on a worker's first access. Steady-state reads/writes use
 //! an in-memory ordered LRU, never a directory scan. Files contain only a versioned timestamp
-//! header and compressed image bytes; names hash the server, source, and transformation.
-//! Fetch time drives refresh independently of recency, which is persisted at most hourly; a
-//! key whose [`Freshness`] is `Never` is never refreshed.
-//! Limits cover committed files; one atomic-write temporary can additionally occupy MAX_FILE.
+//! header and compressed image bytes; names hash the server, path and query. A kept image is
+//! never fetched again: a changed picture arrives under a new key. Files an older version left
+//! (`avatar-*.img`, keys no request builds now) stay counted, evictable and cleared.
+//! Recency is persisted at most hourly. Limits cover committed files; one atomic-write temporary
+//! can additionally occupy MAX_FILE.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -18,7 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const REFRESH_AFTER: Duration = Duration::from_secs(24 * 3600);
 const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -29,29 +29,6 @@ const HEADER_LEN: usize = 24;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DiskKey {
     name: String,
-    legacy: Option<String>,
-    freshness: Freshness,
-}
-
-/// **When a kept image is checked with its server again.** The client that judged a request
-/// cacheable says which: one whose key cannot tell an old picture from a new one is re-checked
-/// after [`REFRESH_AFTER`]; one versioned by what it carries (a Jellyfin image tag) never is,
-/// because a changed picture arrives under a new key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Freshness {
-    Periodic,
-    Never,
-}
-
-impl Freshness {
-    fn is_stale(self, fetched: u64, now: SystemTime) -> bool {
-        self == Freshness::Periodic && stale(fetched, now)
-    }
-}
-
-pub struct CachedImage {
-    pub bytes: Vec<u8>,
-    pub stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,87 +41,15 @@ pub struct Snapshot {
     pub bytes: u64,
 }
 
-/// Every transcode option participates, except the outer authentication token. Namespace is
-/// the stable Plex machine identifier (or server origin when discovery has no identifier).
-pub fn classify(server_namespace: &str, built_key: &str) -> Option<DiskKey> {
-    let (path, query) = built_key.split_once('?')?;
-    if path != "/photo/:/transcode" || server_namespace.is_empty() {
-        return None;
-    }
-    let mut params: Vec<(String, String)> = query
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("X-Plex-Token"))
-        .collect();
-    let source_indices: Vec<usize> = params
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (k, _))| (k == "url").then_some(i))
-        .collect();
-    if source_indices.len() != 1 {
-        return None;
-    }
-    let source_index = source_indices[0];
-    if params[source_index].1.is_empty() {
-        return None;
-    }
-    let avatar = is_avatar(&params[source_index].1);
-    if avatar {
-        params[source_index].1 = without_avatar_stamp(&params[source_index].1);
-    }
-    // The previous avatar cache knew only size/minSize=1, and ignored every source query.
-    // Migrate only that exact request shape, never a different format, crop, or version.
-    let legacy = if avatar
-        && !params[source_index].1.contains('?')
-        && params.iter().all(|(k, v)| {
-            matches!(k.as_str(), "url" | "width" | "height") || (k == "minSize" && v == "1")
-        }) {
-        let value = |name: &str| {
-            params
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("")
-        };
-        Some(format!(
-            "avatar-{}.img",
-            hex_digest(
-                format!(
-                    "avatar\n{}\n{}x{}",
-                    value("url"),
-                    value("width"),
-                    value("height")
-                )
-                .as_bytes()
-            )
-        ))
-    } else {
-        None
-    };
-    params.sort();
-    let fields = params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]);
-    Some(DiskKey {
-        name: image_name(["plx-image-v2", server_namespace].into_iter().chain(fields)),
-        legacy,
-        freshness: Freshness::Periodic,
-    })
-}
-
 /// The durable key of a server's artwork request that its client has already judged cacheable:
 /// `namespace` (the server it was asked of), the request `path`, and every query parameter of
-/// `query` except those named in `ignore`, compared decoded and in any order, kept under the
-/// client's own [`Freshness`]. Nothing here knows which server software made the request; the
+/// `query` except those named in `ignore`, compared decoded and in any order. Nothing here knows which server software made the request; the
 /// client that calls it decides that.
 pub fn classify_request(
     namespace: &str,
     path: &str,
     query: &str,
     ignore: &[&str],
-    freshness: Freshness,
 ) -> Option<DiskKey> {
     if namespace.is_empty() || path.is_empty() {
         return None;
@@ -162,8 +67,6 @@ pub fn classify_request(
     let fields = params.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]);
     Some(DiskKey {
         name: image_name(["plx-request-v1", namespace, path].into_iter().chain(fields)),
-        legacy: None,
-        freshness,
     })
 }
 
@@ -182,32 +85,6 @@ fn hex_digest(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn is_avatar(source: &str) -> bool {
-    let Some(rest) = source
-        .strip_prefix("https://plex.tv/")
-        .or_else(|| source.strip_prefix("http://plex.tv/"))
-    else {
-        return false;
-    };
-    let mut parts = rest.split('?').next().unwrap_or(rest).split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some("users"), Some(id), Some("avatar")) if !id.is_empty())
-}
-
-fn without_avatar_stamp(source: &str) -> String {
-    let Some((path, query)) = source.split_once('?') else {
-        return source.into();
-    };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| percent_decode(pair.split_once('=').map_or(*pair, |(k, _)| k)) != "c")
-        .collect();
-    if kept.is_empty() {
-        path.into()
-    } else {
-        format!("{path}?{}", kept.join("&"))
-    }
 }
 
 /// RFC3986 decoding: literal `+` is not a form-encoded space.
@@ -344,7 +221,7 @@ impl Cache {
         ));
     }
 
-    fn read_at(&self, generation: u64, key: &DiskKey) -> Option<CachedImage> {
+    fn read_at(&self, generation: u64, key: &DiskKey) -> Option<Vec<u8>> {
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation.load(Ordering::Acquire) != generation {
             return None;
@@ -360,39 +237,21 @@ impl Cache {
         result
     }
 
-    fn read_locked(&self, index: &mut Index, key: &DiskKey) -> Option<CachedImage> {
+    fn read_locked(&self, index: &mut Index, key: &DiskKey) -> Option<Vec<u8>> {
         let root = index.root.clone()?;
-        let now = SystemTime::now();
-        if index.entries.contains_key(&key.name) {
-            match read_file(&root.join(&key.name), false) {
-                Some((bytes, fetched)) => {
-                    index.touch(&key.name, now);
-                    return Some(CachedImage {
-                        bytes,
-                        stale: key.freshness.is_stale(fetched, now),
-                    });
-                }
-                None => {
-                    self.remove_locked(index, &key.name);
-                }
+        if !index.entries.contains_key(&key.name) {
+            return None;
+        }
+        match read_file(&root.join(&key.name)) {
+            Some(bytes) => {
+                index.touch(&key.name, SystemTime::now());
+                Some(bytes)
+            }
+            None => {
+                self.remove_locked(index, &key.name);
+                None
             }
         }
-        let legacy = key.legacy.as_ref()?;
-        if !index.entries.contains_key(legacy) {
-            return None;
-        }
-        let Some((bytes, fetched)) = read_file(&root.join(legacy), true) else {
-            self.remove_locked(index, legacy);
-            return None;
-        };
-        // Preserve the old refresh clock. A migration is not a successful server refresh.
-        if self.write_locked(index, key, &bytes, fetched) {
-            self.remove_locked(index, legacy);
-        }
-        Some(CachedImage {
-            bytes,
-            stale: key.freshness.is_stale(fetched, now),
-        })
     }
 
     fn write_at(&self, generation: u64, key: &DiskKey, bytes: &[u8]) -> bool {
@@ -401,10 +260,10 @@ impl Cache {
             return false;
         }
         self.initialize(&mut index);
-        self.write_locked(&mut index, key, bytes, unix_seconds(SystemTime::now()))
+        self.write_locked(&mut index, key, bytes)
     }
 
-    fn write_locked(&self, index: &mut Index, key: &DiskKey, bytes: &[u8], fetched: u64) -> bool {
+    fn write_locked(&self, index: &mut Index, key: &DiskKey, bytes: &[u8]) -> bool {
         if bytes.is_empty() || bytes.len() > MAX_FILE {
             return false;
         }
@@ -421,7 +280,8 @@ impl Cache {
         let write = || -> std::io::Result<()> {
             let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             f.write_all(MAGIC)?;
-            f.write_all(&fetched.to_le_bytes())?;
+            // The header keeps the layout older versions read: the second field is the fetch time.
+            f.write_all(&unix_seconds(SystemTime::now()).to_le_bytes())?;
             f.write_all(&(bytes.len() as u64).to_le_bytes())?;
             f.write_all(bytes)
         };
@@ -483,9 +343,6 @@ impl Cache {
         }
         self.initialize(&mut index);
         self.remove_locked(&mut index, &key.name);
-        if let Some(legacy) = &key.legacy {
-            self.remove_locked(&mut index, legacy);
-        }
     }
 
     fn remove_locked(&self, index: &mut Index, name: &str) -> bool {
@@ -588,8 +445,8 @@ impl Index {
     }
 }
 
-fn read_file(path: &Path, legacy: bool) -> Option<(Vec<u8>, u64)> {
-    let max = MAX_FILE + if legacy { 0 } else { HEADER_LEN };
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    let max = MAX_FILE + HEADER_LEN;
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > max as u64 {
         return None;
@@ -601,27 +458,15 @@ fn read_file(path: &Path, legacy: bool) -> Option<(Vec<u8>, u64)> {
         .take((max + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.is_empty() || bytes.len() > max {
+    if bytes.len() > max || bytes.len() <= HEADER_LEN || &bytes[..8] != MAGIC {
         return None;
     }
-    if legacy {
-        return Some((bytes, unix_seconds(meta.modified().unwrap_or(UNIX_EPOCH))));
-    }
-    if bytes.len() <= HEADER_LEN || &bytes[..8] != MAGIC {
-        return None;
-    }
-    let fetched = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let length = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
     if length != (bytes.len() - HEADER_LEN) as u64 {
         return None;
     }
     bytes.drain(..HEADER_LEN);
-    Some((bytes, fetched))
-}
-
-fn stale(fetched: u64, now: SystemTime) -> bool {
-    let now = unix_seconds(now);
-    fetched > now || now - fetched >= REFRESH_AFTER.as_secs()
+    Some(bytes)
 }
 
 fn unix_seconds(time: SystemTime) -> u64 {
@@ -668,7 +513,7 @@ fn cache() -> &'static Cache {
 pub fn generation() -> u64 {
     cache().generation.load(Ordering::Acquire)
 }
-pub fn read_at(generation: u64, key: &DiskKey) -> Option<CachedImage> {
+pub fn read_at(generation: u64, key: &DiskKey) -> Option<Vec<u8>> {
     cache().read_at(generation, key)
 }
 pub fn write_at(generation: u64, key: &DiskKey, bytes: &[u8]) -> bool {

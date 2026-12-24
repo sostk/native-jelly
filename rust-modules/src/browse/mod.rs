@@ -49,7 +49,7 @@
 //! that replaces it, and it holds for every source that lands later rather than only for the
 //! second call.
 use crate::catalog::{SectionQuery, ServerId};
-use crate::catalog_fetch::{parse_item, PmsMovie};
+use crate::catalog_fetch::PmsMovie;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -175,7 +175,7 @@ pub(crate) struct BrowseSource {
     /// discovery result through the server registry; ordinary browse requests write their coarser
     /// answer through [`BrowseSource::set_reachable`].
     pub(crate) state: SourceState,
-    /// Which tier of connection actually won — local, remote, or Plex's relay tunnel. Restored
+    /// Which tier of connection actually won — local or remote. Restored
     /// from the persisted winner at boot and replaced by auth when a new race settles. The Sources
     /// list only renders it beside [`SourceState::Reachable`], so an offline source retains the
     /// route metadata needed for retry/playback policy without claiming that route works now.
@@ -2133,11 +2133,7 @@ impl BrowseState {
         if committed != Some(true) {
             return Default::default();
         }
-        let mut endpoints = crate::stores::EndpointRefreshSet::default();
-        if !ok {
-            endpoints.insert(crate::stores::EndpointRefresh { sid: client.id() });
-        }
-        crate::stores::StoreOutcome { changed: true, endpoints }
+        crate::stores::StoreOutcome::changed(true)
     }
     fn refresh_tab_shape(&mut self) {
         let mask = TAB_KINDS.iter().enumerate().fold(0u32, |mask, (i, &kind)| {
@@ -2259,8 +2255,8 @@ impl BrowseState {
                 None => {
                     let facts = crate::catalog::server_facts(sid);
                     let owned = facts.map(|facts| facts.owned).unwrap_or(true);
-                    // An undescribed slot is the session's own server (`servers::describe_name`
-                    // says why that is not a guess), so it carries no third-party evidence.
+                    // An undescribed slot is the session's own server
+                    // (`servers::install` is the only registration that does not describe), so it carries no third-party evidence.
                     let home = facts.is_some_and(|facts| facts.home);
                     let owner_id = facts.map_or(0, |facts| facts.owner_id);
                     let (name, handle) = facts.map(|facts| {
@@ -2543,11 +2539,6 @@ impl BrowseState {
         self.maybe_discover_owned(adapter, &mut execute_discovery);
         outcome
     }
-    #[cfg(test)]
-    pub(crate) fn discover_pump_owned(&mut self, adapter: &Arc<BrowseAdapter>)
-        -> crate::stores::StoreOutcome {
-        self.discover_pump_owned_with_gate(adapter, nj_machine::landgate::fixture_gate())
-    }
     pub(crate) fn pump_owned_with_gate(
         &mut self,
         adapter: &Arc<BrowseAdapter>,
@@ -2557,7 +2548,6 @@ impl BrowseState {
         self.retry_cd = self.retry_cd.saturating_sub(1);
         let discovery = self.land_discovery_owned_with_gate(adapter, gate);
         changed |= discovery.changed;
-        let endpoints = discovery.endpoints;
         self.maybe_discover_owned(adapter, &mut execute_discovery);
         changed |= self.hubs_land(adapter, gate);
         changed |= self.hubs_tick_all(adapter);
@@ -2644,7 +2634,7 @@ impl BrowseState {
         }
         self.maybe_spawn_owned(adapter);
         self.ask_jump(adapter);
-        crate::stores::StoreOutcome { changed, endpoints }
+        crate::stores::StoreOutcome::changed(changed)
     }
     #[cfg(test)]
     pub(crate) fn pump_owned(&mut self, adapter: &Arc<BrowseAdapter>)
@@ -2694,61 +2684,45 @@ fn restorable(sorts: &[SortEntry], restore: &Restore) -> Option<SortEntry> {
     })
 }
 
-/// One listing page as the server answered it: a PMS container or a Jellyfin page.
+/// One listing page as the server answered it.
 enum Listing {
-    Plex(crate::catalog::MediaContainer),
     Jf(crate::jf::JfPage),
 }
 
 impl Listing {
     fn fetch(client: &crate::catalog::Client, query: &SectionQuery<'_>, keep: &[crate::jf::Keep],
         alive: &dyn Fn() -> bool) -> Option<Self> {
-        match client.jf() {
-            Some(j) => j.section_page(query, keep, alive).map(Self::Jf),
-            None => client.section_items_query(query).map(Self::Plex),
-        }
+        client.jf()?.section_page(query, keep, alive).map(Self::Jf)
     }
 
     fn meta(&self) -> Option<&crate::catalog::Meta> {
-        match self {
-            Self::Plex(mc) => mc.meta.as_ref(),
-            Self::Jf(p) => p.meta.as_ref(),
-        }
+        let Self::Jf(p) = self;
+        p.meta.as_ref()
     }
 
     fn len(&self) -> usize {
-        match self {
-            Self::Plex(mc) => mc.metadata.len(),
-            Self::Jf(p) => p.items.len(),
-        }
+        let Self::Jf(p) = self;
+        p.items.len()
     }
 
     fn total_size(&self) -> i64 {
-        match self {
-            Self::Plex(mc) => mc.total_size,
-            Self::Jf(p) => p.total.max(p.items.len() as i64),
-        }
+        let Self::Jf(p) = self;
+        p.total.max(p.items.len() as i64)
     }
 
     fn item_types(&self) -> &'static str {
-        match self {
-            Self::Plex(_) => "",
-            Self::Jf(p) => p.item_types,
-        }
+        let Self::Jf(p) = self;
+        p.item_types
     }
 
     fn next(&self) -> Option<i64> {
-        match self {
-            Self::Plex(_) => None,
-            Self::Jf(p) => p.next,
-        }
+        let Self::Jf(p) = self;
+        p.next
     }
 
     fn rows(&self, sid: ServerId, section: i64) -> Vec<PmsMovie> {
-        match self {
-            Self::Plex(mc) => mc.metadata.iter().map(|item| parse_item(item, sid)).collect(),
-            Self::Jf(p) => p.items.iter().map(|it| crate::catalog_fetch::jf_row::row(it, sid, section)).collect(),
-        }
+        let Self::Jf(p) = self;
+        p.items.iter().map(|it| crate::catalog_fetch::jf_row::row(it, sid, section)).collect()
     }
 }
 
@@ -3090,13 +3064,13 @@ fn plays_sort_entry(title: String) -> SortEntry {
 /// Point the app's CURRENT server at the source of section `i`, and drop the per-server state that
 /// belonged to the old one.
 ///
-/// **This is the seam that per-item `ServerId` retires** (`docs/shared-servers.md` §5 steps 2–3),
+/// **This is the seam that per-item `ServerId` retires**,
 /// and it is here because without it the Sources list is a trap rather than a feature. The grid
 /// itself is fetched through `client_for(sid)`, but a `PmsMovie` carries no server: `posters` fetch
 /// from `client()`, and OK on a card resolves its ratingKey through `client()` too — and ratingKeys
 /// are server-local, so a friend's card would quietly open, and play, a DIFFERENT title of yours
 /// with the same number. Moving `current` with the browsed library makes every one of those agree
-/// again, which is `docs/shared-servers.md` §5's named "cheap variant": one active server at a time.
+/// again: one active server at a time.
 ///
 /// What it costs is stated rather than hidden: Home's catalog belongs to the server it was fetched
 /// from, so it is dropped and re-armed (`pms::reset` — `pms::pump` refetches on the next frames,
@@ -3215,8 +3189,7 @@ pub(crate) struct SrcGroup {
     /// [`SrcGroup::reachable`]; widening what it can be told is what lets that renderer grow a
     /// third and fourth word without this projection changing again.
     pub(crate) state: SourceState,
-    /// Which tier won — local, remote or relay. The Sources list is the surface that should say it:
-    /// "relay" explains a 2 Mbit/s ceiling that otherwise reads as a broken server.
+    /// Which tier won — local or remote. The Sources list is the surface that should say it.
     pub(crate) tier: Option<crate::catalog::probe::Location>,
 }
 
@@ -3390,18 +3363,6 @@ fn spawn_discovery(job: impl FnOnce() + Send + 'static) -> bool {
 #[cfg(test)]
 thread_local! {
     static REFUSE_DISCOVERY_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_refused_discovery_for_test<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REFUSE_DISCOVERY_FOR_TEST.with(|flag| flag.set(self.0));
-        }
-    }
-    let _restore = Restore(REFUSE_DISCOVERY_FOR_TEST.with(|flag| flag.replace(true)));
-    f()
 }
 
 /// Supply a transport observation, retaining the actual source epoch and captured lifecycle.

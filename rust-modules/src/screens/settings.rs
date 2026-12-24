@@ -505,8 +505,7 @@ fn mount_page(
 ///    acknowledgement state. See `screens::preferences::PICKER_SHAPE`.
 ///  * `ConsentPage` (Privacy & data, and each first-run stage) → `ConsentState`: the mode, both
 ///    halves of the draft decision, and whether the delete alert is up.
-///  * `OnboardScreen` (Favorite libraries) → `OnboardState`: whether it is the Settings or the
-///    first-run instance, whether it currently HAS an action band (the group set the engine is
+///  * `OnboardScreen` (Favorite libraries) → `OnboardState`: whether it currently HAS an action band (the group set the engine is
 ///    reasoning about, cached at `rebuild` for the reason that field's own doc gives), and the
 ///    whole draft pin list.
 ///  * `DocumentPage` (the six Legal documents and About) → `DocState`: WHICH document, and its

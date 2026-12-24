@@ -1,7 +1,7 @@
 # Replay fixtures
 
 A directory here is one RECORDING (restructure spec §5.3): `manifest.json` (the header) and
-`rec-NNNN.jsonl` segments, taken on the simulator against `tests/mock_pms.py` by arming
+`rec-NNNN.jsonl` segments, taken on the simulator against the synthetic servers (`tests/mock_jf.py`, see the migrations below) by arming
 `nativejelly-rec`. They are regression assertions pinned to the build lineage that recorded them
 (§5.5): `tools/nativejelly-rec diff` compares two, `tools/nativejelly-rec check` verifies one against
 `ALPHABET.json`, and `tests/test_harness.py` checks their schema and closed vocabulary on every
@@ -121,6 +121,29 @@ to `(3, 7893151725731026146)`). They were captured afresh on the Linux simulator
 --rec --only 1` under Xvfb, and `--only 6,12` with the software pacing above, then replaced with
 `tools/nativejelly-rec rerecord`, anchors preserved. `tests/replay_fixtures.py` replays all three in both
 modes with 0 differences. Nothing was hand-edited.
+
+**Sign-in shape migration (24 December 2026):** the plex.tv sign-in, the profile switch and the first-run
+Favourites page left the recorded state (`state_fp` `6228953114585231676` to `2502011153707262513`), so
+all three anchors were captured afresh in the same way. Flow 12 also holds the focus that a title's page
+now restores: Back from the person page lands on the cast member it was opened from, where a recording
+taken before the collection shelf (#163) went to Play and differs in one focus resolution.
+
+**Server migration (24 December 2026):** the typed synthetic input of `1-boot-home-chip-grid` and
+`6-settings-family` now declares a Jellyfin server, and both were captured against `tests/mock_jf.py`
+on the Linux simulator. Their state shape did not move, so `rerecord` does not apply to them; each
+directory was replaced with `tools/nativejelly-rec import` and its anchor flag set again. All three
+used the software pacing above: unpaced, flow 1 ran enough frames to exceed the reader's decoded-data
+budget. `12-person-detail-return` could not be taken again at first: a title's page on a Jellyfin
+server reads its Favourite mark, an effect controlled recording refused. A controlled run now records
+that the page asks and never performs the read, in recording and replay alike, so the page shows no
+Favourite button; writing a Favourite stays refused. The flow was then captured the same way and
+replaced with `import`, anchor flag set again.
+
+**Trigger migration (24 December 2026):** an injected token is now always a Jellyfin one, so the
+`nativejelly-jf` trigger is gone from the app and from the typed synthetic input, and a recording
+that lists it is refused. All three flows were captured again the same way and replaced with
+`import`, anchor flags set again. Flow 12 was taken once more on top of the collection shelf (#163),
+for the focus described under the sign-in shape migration.
 
 **Earlier migration:** Home, Settings, and Flow 12 Filmography anchors are accepted
 controlled-replay coverage. Flow 12 has typed initial state, exact synchronous admissions,

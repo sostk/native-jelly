@@ -2,20 +2,20 @@
 """netcond — a network-conditioning TCP proxy, for the failures you cannot otherwise reach.
 
 Most of what is left to harden in the async model is FAULT-CONDITIONAL: the main thread parks in
-`teardown` only when a PMS round trip stalls, and `stream.rs`'s deadlines (2 s connect, 15 s
+`teardown` only when a server round trip stalls, and `stream.rs`'s deadlines (2 s connect, 15 s
 `SO_RCVTIMEO`, 10 s `SO_SNDTIMEO`) only bite against a server that stops answering. On a healthy
 LAN none of it happens — the measured teardown-join baseline is `demux 0ms media 0ms timeline 0ms`
 (see `task::join`) — so every one of those findings was reasoned about rather than measured, which
 is exactly the habit that has been wrong three times on this target already.
 
-This sits between the TV and the PMS and makes the server misbehave on demand.
+This sits between the TV and the Jellyfin server and makes the server misbehave on demand.
 
-    ┌────────┐        ┌──────────────┐        ┌─────────┐
-    │  TV    │──────▶ │ netcond.py   │──────▶ │  PMS    │
-    │  app   │  :32401│ (this Mac)   │  :32400│         │
-    └────────┘        └──────────────┘        └─────────┘
+    ┌────────┐        ┌──────────────┐        ┌──────────┐
+    │  TV    │──────▶ │ netcond.py   │──────▶ │ Jellyfin │
+    │  app   │  :8097 │ (this Mac)   │  :8096 │          │
+    └────────┘        └──────────────┘        └──────────┘
 
-The PMS runs on this same Mac, so the proxy only needs a second port; point the app at it by
+The server runs on this same Mac, so the proxy only needs a second port; point the app at it by
 editing `PMS_PORT` in the gitignored `src/config.local.h`, then `make deploy` (the host/port are
 compiled into `main.c`'s `nj_run` call — there is no runtime override).
 
@@ -30,14 +30,14 @@ bug is a POST that was in flight when the server went quiet.
                         "accepted but silent" server: the app's recv blocks to SO_RCVTIMEO. THE
                         important one — it is what turns a join into a 15 s parked frame loop.
     blackhole           accept, never connect upstream, never answer. Same shape as `stall` for a
-                        NEW connection; distinct because it never touches the real PMS.
+                        NEW connection; distinct because it never touches the real server.
     reject              close immediately (RST) — the fast-failure path
     delay:<ms>          forward, but add <ms> of latency to every chunk in both directions
     rate:<kbps>         forward, but SHAPE the link to <kbps> kilobits per second (see below)
 
 Any mode may be scoped to matching requests only:
 
-    stall@/:/timeline   stall ONLY connections whose first bytes contain "/:/timeline";
+    stall@/Sessions/Playing   stall ONLY connections whose first bytes contain "/Sessions/Playing";
                         everything else passes normally.
 
 That scoping is what makes a clean experiment possible: freeze the progress reporter while the
@@ -46,7 +46,7 @@ reporter's POST and not a starved demuxer.
 
 **Scoping was broken until 2026-08-23 and only the ACCEPT half worked.** `serve_conn` consulted
 `applies()` (scope-aware) to decide reject/blackhole and to log, and then handed `relay` a bare
-`Mode.split`, which throws the scope away — so `stall@/:/timeline` really stalled the relay of
+`Mode.split`, which throws the scope away — so `stall@/Sessions/Playing` really stalled the relay of
 every open connection, media stream included, and the experiment the scope exists to make clean
 was not clean. `relay` now takes the connection's own first bytes and asks `applies()` per chunk,
 which is what this docstring has claimed all along.
@@ -69,9 +69,9 @@ Four properties, each deliberate:
   * **kbps is KILOBITS, decimal** — 1 kbps = 1000 bits/s — because that is the unit the checklist
     item states its legs in. `rate:512` is 64,000 bytes/s, not 65,536.
   * **One bucket for the whole proxy, not one per connection.** `rate:` names a LINK, and a link
-    is shared: the media GET and a `/:/timeline` POST racing each other is exactly the contention
+    is shared: the media GET and a `/Sessions/Playing` POST racing each other is exactly the contention
     a real slow network produces, and per-connection buckets would hand each of them the full
-    rate. Scope it (`rate:512@/library/parts`) when you want only the media stream throttled and
+    rate. Scope it (`rate:512@/Videos`) when you want only the media stream throttled and
     the control calls left at full speed.
   * **It applies to connections ALREADY OPEN**, like every other mode here — the bucket's rate is
     re-read per chunk — so a transfer can be throttled, released and re-throttled MID-FLIGHT
@@ -83,9 +83,9 @@ Four properties, each deliberate:
 
 ## Use
 
-    tools/netcond.py --listen 32401 --target 127.0.0.1:32400 \
+    tools/netcond.py --listen 8097 --target 127.0.0.1:8096 \
         --allow-client <TV_IP>                                     # starts in `pass`
-    echo 'stall@/:/timeline' > /tmp/netcond.mode                    # freeze the reporter
+    echo 'stall@/Sessions/Playing' > /tmp/netcond.mode                    # freeze the reporter
     echo 'rate:512'          > /tmp/netcond.mode                    # throttle the link
     echo pass                > /tmp/netcond.mode                    # let it go again
 
@@ -102,7 +102,7 @@ human at the keyboard before going headless, and read "netcond logs nothing" as 
 as a quiet television. `tests/serve_fixtures.py` carries the same warning for the same reason.
 
 Nothing here is deployed to the TV and nothing is secret: it forwards bytes it does not inspect
-beyond the first line, and it never logs the query string — a PMS URL carries `X-Plex-Token`.
+beyond the first line, and it never logs the query string — a media URL carries the token.
 """
 import argparse
 import ipaddress
@@ -145,8 +145,8 @@ def say(msg):
 
 
 def _redact(s: str) -> str:
-    """A PMS request line carries X-Plex-Token in the query string. Never print it."""
-    return re.sub(r"([?&](?:X-Plex-Token|token)=)[^&\s]*", r"\1<redacted>", s)
+    """A request line can carry a token in its query string. Never print it."""
+    return re.sub(r"([?&](?:X-Plex-Token|ApiKey|api_key|token)=)[^&\s]*", r"\1<redacted>", s)
 
 
 class Mode:
@@ -173,7 +173,7 @@ class Mode:
 
     @staticmethod
     def split(raw):
-        """'stall@/:/timeline' -> ('stall', '/:/timeline'); 'delay:250' -> ('delay:250', None)"""
+        """'stall@/Sessions/Playing' -> ('stall', '/Sessions/Playing'); 'delay:250' -> ('delay:250', None)"""
         act, _, scope = raw.partition("@")
         return act.strip(), (scope.strip() or None)
 
@@ -426,7 +426,7 @@ def start_proxy(listen, target, mode, bind="0.0.0.0", allow_clients=None):
     `serve_conn`/`relay` the television goes through — a test against a private mini-proxy would
     grade a function nothing in the field calls.
 
-    A listener reachable beyond loopback MUST name the clients allowed to use it. PMS requests
+    A listener reachable beyond loopback MUST name the clients allowed to use it. Server requests
     carry an authentication token in the URL, so an open forwarding proxy on the LAN is not a
     harmless test fixture: another client could ask it for private server responses. The check is
     made before the request line is read and before an upstream connection is opened.
@@ -461,7 +461,7 @@ def start_proxy(listen, target, mode, bind="0.0.0.0", allow_clients=None):
 
 
 def start_origin(nbytes, bind="127.0.0.1"):
-    """A stand-in PMS: answers every connection with `nbytes` of body, then closes. (listener, port)
+    """A stand-in server: answers every connection with `nbytes` of body, then closes. (listener, port)
 
     Deliberately not HTTP. Nothing in this proxy parses a response — it forwards bytes — so the
     only property a shaping test needs from the far end is "produces data as fast as it is asked
@@ -507,7 +507,7 @@ def pull(port, nbytes, host="127.0.0.1", timeout=60):
     c = socket.create_connection((host, port), timeout=timeout)
     try:
         c.settimeout(timeout)
-        c.sendall(b"GET /library/parts/1/file.mkv HTTP/1.1\r\nHost: netcond\r\n\r\n")
+        c.sendall(b"GET /Videos/1/stream.mkv HTTP/1.1\r\nHost: netcond\r\n\r\n")
         t0 = time.monotonic()
         got = 0
         while got < nbytes:
@@ -594,17 +594,17 @@ def _selftest(kbps, kbytes):
 
 def main():
     ap = argparse.ArgumentParser(description="network-conditioning TCP proxy")
-    ap.add_argument("--listen", type=int, default=32401)
+    ap.add_argument("--listen", type=int, default=8097)
     # **`--bind 127.0.0.1` is the SIMULATOR's shape and it needs no allowlist**, because both ends
     # are this machine. Since 2026-08-28 `make sim` streams and demuxes, so conditioning a host
     # playback is an ordinary thing to want — and the alternative spelling
     # (`--allow-client 127.0.0.1` against the 0.0.0.0 default) puts a forwarding proxy for a
-    # token-carrying PMS on the LAN for an experiment that never leaves loopback. The television
+    # token-carrying server on the LAN for an experiment that never leaves loopback. The television
     # still needs the default bind and a real allowlist; this is the other case, named.
     ap.add_argument("--bind", default="0.0.0.0",
                     help="listener address (default 0.0.0.0; use 127.0.0.1 for a simulator run, "
                          "which then needs no --allow-client)")
-    ap.add_argument("--target", default="127.0.0.1:32400")
+    ap.add_argument("--target", default="127.0.0.1:8096")
     ap.add_argument("--mode", default="pass")
     ap.add_argument("--control", default="/tmp/netcond.mode")
     ap.add_argument(

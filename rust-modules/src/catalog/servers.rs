@@ -9,7 +9,7 @@
 //! introduced this file.
 //!
 //! **Keyed by `machineIdentifier`.** The server's own permanent id is the only identity that
-//! survives it changing address (LAN ↔ remote, DHCP, a relay), so the table keys on it and an
+//! survives it changing address (LAN ↔ remote, DHCP), so the table keys on it and an
 //! address is just where that key currently answers. [`install`] doesn't know the id — its callers
 //! (`app.rs`, `auth.rs`) have only a stored session origin — so it registers with an EMPTY id and
 //! matches on the origin; a later [`register_origin`] that does know the id adopts that slot
@@ -47,9 +47,7 @@
 //! its live per-server tokens and the next account browsed, searched and built Home from BOTH.
 //! [`revoke_all`] raises a [`FLOOR`]: every slot below it is dead — invisible to [`ids`], resolved
 //! to `None` by [`client_for`], and blanked to an empty token so a `&'static Client` grabbed before
-//! the sign-out cannot dial with the old one either. [`revoke_for_profile_switch`] uses the same
-//! token blanking without raising the floor: it temporarily deactivates this account's slots, then
-//! the newly granted roster reactivates only the machines that profile may use.
+//! the sign-out cannot dial with the old one either.
 //!
 //! **A revoked slot number is never handed out again**, not even to the same `machineIdentifier`.
 //! [`ServerId`]'s whole contract is that it names one server for the life of the process — it sits
@@ -66,7 +64,7 @@
 //! replaces the client in it.
 
 use super::client::Client;
-use super::origin::{CredentialPolicy, Origin, ResolvePin};
+use super::origin::{CredentialPolicy, Origin};
 use super::probe::{Location, Outcome};
 use super::IpVersion;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -150,7 +148,7 @@ impl Default for ServerId {
 /// Every `ratingKey`, `librarySectionID`, `Part.key`, `Stream.id` and `personId` Plex issues is a
 /// server-local integer dense from 1, so with two servers registered a bare key names an item on
 /// *neither* of them in particular. Two servers colliding is therefore the NORMAL case, not an edge
-/// one — it is measured (docs/shared-servers.md §2): the share's only section key is `1`, exactly
+/// one — it is measured (docs/shared-servers.md §1): the share's only section key is `1`, exactly
 /// like our own `Movies`, and its ratingKeys start at 1 alongside ours. Anything that stores an
 /// item and later looks it up again — the home catalog, the loaded detail, the playing-item store,
 /// the BACK trail, a play queue — has to compare the PAIR, and they all compare it here so the
@@ -180,9 +178,7 @@ pub struct ServerFacts {
     /// The MACHINE name — "nas-home". "People in content, machines in settings": this is drawn
     /// only where the grant itself is the subject, i.e. the Sources list's group headers.
     pub name: String,
-    /// **The CREDIT** — the person to name, or empty when there is nobody to name. It is
-    /// [`owner_credit`]'s answer and never a raw `sourceTitle`; read that function's doc before
-    /// changing anything that writes this field.
+    /// **The CREDIT** — the person to name, or empty when there is nobody to name.
     ///
     /// Empty is the ABSENCE of an owner rather than an anonymous one: every surface that annotates
     /// a source draws nothing at all for it, no separator and no empty run. Empty for our own
@@ -211,8 +207,7 @@ pub struct ServerFacts {
 ///
 /// [`Grant`] is the borrowed wire row, alive only as long as the `/api/v2/resources` response it
 /// points into; this is its durable, owned reduction — the three fields [`is_household`] reads,
-/// with the handle deliberately left out because a describer's handle is already a *credit*
-/// ([`owner_credit`]'s answer) and not the raw `sourceTitle` the rule takes.
+/// with the handle deliberately left out because a describer's handle is already a *credit*.
 ///
 /// It exists so the registry cannot publish a partial grant. `describe` used to take `owned: bool`
 /// alone, and everything downstream that asked "is this our household's server?" had nothing else
@@ -230,16 +225,9 @@ pub struct GrantEvidence {
 }
 
 impl GrantEvidence {
-    /// The evidence half of a wire row, dropping only the handle.
-    pub fn of(g: Grant<'_>) -> Self {
-        Self { owned: g.owned, home: g.home, owner_id: g.owner_id }
-    }
-
-    /// What this carried evidence says as a [`Grant`], for [`is_household`]. `source_title` is
-    /// empty because the rule does not read it — [`owner_credit`] does, and a credit has already
-    /// been decided by the time evidence is carried.
-    pub fn grant(&self) -> Grant<'static> {
-        Grant { owned: self.owned, home: self.home, owner_id: self.owner_id, source_title: "" }
+    /// What this carried evidence says as a [`Grant`], for [`is_household`].
+    pub fn grant(&self) -> Grant {
+        Grant { owned: self.owned, home: self.home, owner_id: self.owner_id }
     }
 
     /// Our own server: owned, with nobody else's id on it.
@@ -271,12 +259,9 @@ impl GrantEvidence {
     }
 }
 
-/// One `/api/v2/resources` row reduced to **whose server it is** — the four fields the credit rule
-/// reads, and nothing else. `account::Resource::grant` is the one place a wire row becomes one of
-/// these; everything downstream (`auth`'s three ingest sites, this module's tests) takes the
-/// reduced form so the rule cannot quietly grow a fifth input at one call site only.
+/// **Whose server it is** — the three facts [`is_household`] reads, and nothing else.
 #[derive(Clone, Copy, Default)]
-pub struct Grant<'a> {
+pub struct Grant {
     /// plex.tv's `owned`: this ACCOUNT owns the server. `false` for a friend's share **and** for
     /// the household's own server seen through a Plex Home managed profile — which is the whole
     /// reason this is not the rule by itself.
@@ -285,8 +270,6 @@ pub struct Grant<'a> {
     pub home: bool,
     /// plex.tv's `ownerId`: the account id of whoever owns the server, `0` on our own.
     pub owner_id: i64,
-    /// plex.tv's `sourceTitle`: the owner's handle, empty when plex.tv did not name them.
-    pub source_title: &'a str,
 }
 
 /// **Is this grant OUR HOUSEHOLD'S?** — our own server, or one that reaches us through the Plex
@@ -322,49 +305,10 @@ pub struct Grant<'a> {
 /// trap is not hypothetical: while the watching profile's own id was in there, an upgraded managed
 /// session (every roster id still `0`, a `user.id` written by an old `/switch`) came back
 /// NON-empty, which silenced `home` with an id that could never match anybody's `ownerId`.
-pub fn is_household(g: Grant<'_>, household: &[i64]) -> bool {
+pub fn is_household(g: Grant, household: &[i64]) -> bool {
     g.owned
         || (household.is_empty() && g.home)
         || (g.owner_id != 0 && household.contains(&g.owner_id))
-}
-
-/// **THE "Shared by …" RULE, and the only one.** Whom a server is credited to, `""` for nobody.
-///
-/// > A server is credited to a person when, and only when, plex.tv says it belongs to somebody
-/// > **outside this household** and names them.
-///
-/// So the credit is `sourceTitle` exactly when the grant is not [`is_household`]'s and the handle
-/// is non-empty, and `""` in all four other cases:
-///
-/// | the server | plex.tv says | drawn |
-/// |---|---|---|
-/// | our own | `owned:true`, `sourceTitle:null` | nothing |
-/// | the household's, seen by a Plex Home managed profile | `owned:false`, the admin in `sourceTitle`, `ownerId` = the admin's | nothing |
-/// | a friend's share | `owned:false`, their handle, their `ownerId` | `Shared by <handle>` |
-/// | a share plex.tv did not name | `owned:false`, `sourceTitle` absent/empty | nothing |
-///
-/// **Absence is the safe direction and the rule is written to fall that way**, which is the whole
-/// reason it exists: the bug it closes is the app telling the person watching that their own
-/// household's library was *"Shared by"* the account holder — an annotation that is not merely
-/// noise but a false statement about who owns what, drawn on the hero, the detail page's facts
-/// row, the Library read-out, the search results and the "Also available" rows at once. A credit
-/// that is late (an unnamed share, a household we cannot yet enumerate) costs one quiet line of
-/// attribution; a credit that is wrong costs the user's trust in every other line beside it.
-///
-/// **A NOTE ON WHAT IS INSIDE THE HOUSEHOLD.** A second server owned by another member of the same
-/// Plex Home is *not* credited either, and that is a decision rather than a side effect: a Plex
-/// Home is one household sharing one subscription, "Shared by" means somebody outside it lent you
-/// their library, and one rule that says "inside the house, nobody is a guest" is worth more than
-/// a second rule for a case nobody here can measure. Change it here, not per screen.
-///
-/// Every surface that names an owner reads [`ServerFacts::handle`], and this is the only function
-/// that decides what goes into that field — see `docs/shared-servers.md` §13.
-pub fn owner_credit<'a>(g: Grant<'a>, household: &[i64]) -> &'a str {
-    if is_household(g, household) {
-        ""
-    } else {
-        g.source_title
-    }
 }
 
 /// The table. A null slot is unpopulated; a non-null one is a leaked `Client` that is never
@@ -406,7 +350,7 @@ static ON_GRANT: AtomicU32 = AtomicU32::new(0);
 /// event, it invalidates nothing that was asked of that server, and it has its own counter one
 /// definition down.
 static ROSTER_GEN: AtomicU32 = AtomicU32::new(1);
-/// Monotone epoch of the published [`ServerFacts`] — it moves on every [`describe_locked`], and on
+/// Monotone epoch of the published [`ServerFacts`] — it moves on every [`describe`], and on
 /// nothing else. The counter beside it answers "which servers am I working against"; this one
 /// answers "what do I say ABOUT them", and a store that conflated the two paid for it in both
 /// directions.
@@ -566,14 +510,6 @@ pub fn ids() -> impl Iterator<Item = ServerId> {
         .map(|i| ServerId(i as u16))
 }
 
-/// The active slot `machine_id` is registered in, if any.
-pub(crate) fn id_of_machine(machine_id: &str) -> Option<ServerId> {
-    if machine_id.is_empty() {
-        return None;
-    }
-    ids().find(|&id| client_for(id).is_some_and(|c| c.machine_id() == machine_id))
-}
-
 /// What the roster says about one server, `None` until something has described it — and `None`
 /// again once [`revoke_all`] has retired it, on the same floor [`client_for`] applies. The pair has
 /// to answer alike or a stale `ServerId` held past a sign-out would still put the previous account's
@@ -652,8 +588,7 @@ pub fn commit_reachability_if_current<R>(
             // The grant EVIDENCE is carried through whole, for the same reason the credit is: a
             // server naming itself over `GET /` learned a machine name and nothing whatever about
             // whose grant this is. Dropping `home`/`owner_id` here would un-household the
-            // household's own server the moment its friendly name arrived — the `owned` bug
-            // `describe_name` documents, two fields over.
+            // household's own server the moment its friendly name arrived.
             owned: old.map(|f| f.owned).unwrap_or(true),
             home: old.map(|f| f.home).unwrap_or(false),
             owner_id: old.map(|f| f.owner_id).unwrap_or(0),
@@ -699,21 +634,14 @@ fn current_lifecycle_index(
 ///
 /// **`handle` is AUTHORITATIVE and `name` is MERGED, and the asymmetry is the whole point.**
 ///
-/// `handle` is a CREDIT, already decided by [`owner_credit`] at whichever ingest produced it —
-/// never a raw `sourceTitle` — and an empty one is a positive answer, *there is nobody to credit*,
+/// `handle` is a CREDIT, and an empty one is a positive answer, *there is nobody to credit*,
 /// not "I learned nothing". So it REPLACES: passing `""` takes a previously published credit off
-/// the server. It has to. Every caller here holds a roster row that has just been graded by the
-/// rule, and the case that matters is precisely the one where the old answer was wrong — a session
-/// file written by a build that stored the raw `sourceTitle`, replayed at boot by
-/// `auth::install_roster`, or a share whose `sourceTitle` plex.tv has stopped sending. Merging the
-/// credit made `refreshed_sources`' correction unobservable: it persisted the empty credit
-/// faithfully and the registry kept the stale name for the life of the process.
+/// the server.
 ///
 /// `name` still merges, because a machine NAME genuinely arrives from two describers in either
 /// order and empty there really does mean "I did not learn one". A server naming itself over
-/// `GET /` reaches the table through [`commit_reachability_if_current`] (which merges the name and
-/// carries the existing handle and ownership under the same lock); [`describe_name`] is the same
-/// idea for a caller that has only a name and no request to publish alongside it.
+/// `GET /` reaches the table through [`commit_reachability_if_current`], which merges the name and
+/// carries the existing handle and ownership under the same lock.
 ///
 /// This also enforces the half of the rule it can always see for itself, `owned ⇒ nobody is
 /// credited`, so no describer — the `nativejelly-servers` dev trigger, a future one — can put a
@@ -723,38 +651,19 @@ fn current_lifecycle_index(
 /// A no-op for an id that names no client: describing a slot nothing dials would leave a row in
 /// the Sources list that cannot be browsed.
 /// `grant` is the EVIDENCE ([`GrantEvidence`]), authoritative like the credit and for the same
-/// reason: every caller here holds a roster row plex.tv has just answered with, and the case that
+/// reason: every caller here holds a source record it has just read, and the case that
 /// matters is the one where the stored answer was wrong.
 pub fn describe(id: ServerId, name: &str, handle: &str, grant: GrantEvidence) {
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    describe_locked(id, name, Some(handle), grant);
-}
-
-/// The body of [`describe`] and [`describe_name`], with the caller holding [`WRITE`].
-///
-/// `credit` says which of the two contracts this describer is under: `Some` is an ANSWER about who
-/// is credited (empty included — that is *nobody*), `None` is "I know nothing about the grant, keep
-/// what is there". Spelling the difference in the type rather than in an empty string is what stops
-/// the two collapsing back together, which is how the raw `sourceTitle` outlived its own correction.
-///
-/// The read-modify-write is inside the critical section for the ordinary reason: [`describe_name`]
-/// reads `facts` and writes back a value derived from it, and an authoritative describe landing
-/// between the two would be overwritten by the stale credit it had just replaced.
-fn describe_locked(id: ServerId, name: &str, credit: Option<&str>, grant: GrantEvidence) {
     let Some(i) = id.index().filter(|_| client_for(id).is_some()) else {
         return;
     };
     let old = facts(id);
     let merged = ServerFacts {
         name: pick(name, old.map(|f| f.name.as_str())),
-        handle: match (grant.owned, credit) {
-            (true, _) => String::new(),
-            (false, Some(c)) => c.to_owned(),
-            (false, None) => old.map(|f| f.handle.clone()).unwrap_or_default(),
-        },
-        // The grant has no "unknown" spelling, so the newest answer wins whole — but a describer
-        // that only learned a name passes back the evidence it read, which is what makes that a
-        // no-op rather than a lie. All three move together: `home` and `owner_id` are the same
+        handle: if grant.owned { String::new() } else { handle.to_owned() },
+        // The grant has no "unknown" spelling, so the newest answer wins whole. All three move
+        // together: `home` and `owner_id` are the same
         // answer about the same grant that `owned` is, and a half-updated trio would let a stale
         // `ownerId` outlive the `owned` that was corrected beside it.
         owned: grant.owned,
@@ -771,38 +680,6 @@ fn describe_locked(id: ServerId, name: &str, credit: Option<&str>, grant: GrantE
     // written, so without this the new name sat invisible until the 2 s keepalive or the next
     // keypress: a screen showing "your server and your server" for two seconds after it knew better.
     nj_machine::idle::invalidate();
-}
-
-/// Record a server's MACHINE NAME and nothing else — for a describer that learned it from the
-/// server itself (`GET /` → `friendlyName`) and knows nothing whatever about the grant.
-///
-/// **It has no production caller today** and is kept because it is the correct shape for that
-/// describer to reappear in: the live one, `Client::friendly_name`'s landing, publishes through
-/// [`commit_reachability_if_current`] instead, which merges the name under the same lock and for
-/// the same reasons.
-///
-/// It exists because [`describe`]'s `owned` has no "unknown" spelling, so a name-only describer has
-/// to pass SOMETHING — and its call site of the day computed it as `handle.is_empty()`, which is
-/// precisely the derivation [`ServerFacts::owned`] documents as wrong: a share whose `sourceTitle`
-/// plex.tv did not send has no handle and is still a share. So every such share flipped to "ours"
-/// the moment its friendly name arrived — un-attributing it on the detail page and the shelf
-/// headings, and pinning its libraries to Home by the ownership default. Carrying the stored flag
-/// through is the only honest answer, and doing it HERE rather than asking each call site to read
-/// [`facts`] back is what makes it unforgettable.
-///
-/// A slot nothing has described yet reads as ours, which is not a guess: the only registration that
-/// does not describe is [`install`], the SESSION path, whose server is the account's own.
-///
-/// The CREDIT is preserved for the same reason and by the same means as `owned` — `credit: None`,
-/// the "I know nothing about the grant" arm of [`describe_locked`]. A name-only describer that
-/// passed `""` would un-attribute a friend's share the moment its friendly name arrived: the exact
-/// shape of the `owned` bug this function was written to close, one field over.
-pub fn describe_name(id: ServerId, name: &str) {
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let grant = facts(id)
-        .map(|f| GrantEvidence { owned: f.owned, home: f.home, owner_id: f.owner_id })
-        .unwrap_or_else(GrantEvidence::ours);
-    describe_locked(id, name, None, grant);
 }
 
 /// `new` when it says something, else whatever was already known.
@@ -906,7 +783,7 @@ fn activate(id: ServerId, credential_eligible: bool) {
 /// [`set_current`] to switch, or [`install`], which is the session path and retargets whenever
 /// the supplied origin is credential-eligible.
 pub fn register(machine_id: &str, host: &str, port: i32, token: &str) -> ServerId {
-    register_origin(machine_id, &Origin::http(host, port), token, None, ConnectionFacts::default())
+    register_origin(machine_id, &Origin::http(host, port), token, ConnectionFacts::default())
 }
 
 /// [`register`], given the server's whole [`Origin`] instead of a plaintext address.
@@ -917,23 +794,16 @@ pub fn register(machine_id: &str, host: &str, port: i32, token: &str) -> ServerI
 /// and the certificate is issued for the name. So an origin has to be carried from where it was
 /// parsed ([`super::probe::Candidate::origin`]) all the way to here, and the pair-shaped entry
 /// points are kept only for callers that genuinely have nothing but an address.
-///
-/// `pin` is the origin's [`ResolvePin`] when the caller holds the address plex.tv advertised
-/// beside it (`ResolvePin::for_origin`), `None` otherwise. The registry records it on the
-/// published `Client` for the control plane and in `nj_net::net::resolve` for the media plane;
-/// that table is append-only, so a pin is never retracted — see its doc for why that is sound. The
-/// same registration binds the server's machine to that `host:port` in `nj_net::net::keypin`, which
-/// is how the key the session remembers for the machine reaches the host (issue #378).
 /// Captured bootstrap identity: same registry/refresh path, without a lazy session-file read.
 ///
 /// Carries connection facts to apply atomically (#95 step 8) — the dev-boot / captured-bootstrap
 /// twin of [`register_origin`]. Every production caller already knows a tier (or `None`) at
 /// registration time, so there is no plain, connection-less variant to keep in sync.
 pub(crate) fn register_captured_origin_with_connection(machine_id: &str, origin: &Origin,
-    token: &str, pin: Option<&ResolvePin>, client_id: &str, connection: ConnectionFacts) -> ServerId {
+    token: &str, client_id: &str, connection: ConnectionFacts) -> ServerId {
     let policy = CredentialPolicy::build();
     let id = register_lazy(
-        machine_id, origin, token, pin, connection, policy, &|| client_id.to_owned(),
+        machine_id, origin, token, connection, policy, &|| client_id.to_owned(),
     );
     #[cfg(not(test))]
     if super::grant::allowed_for(policy, machine_id, origin) {
@@ -951,13 +821,12 @@ pub(crate) fn register_origin(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     connection: ConnectionFacts,
 ) -> ServerId {
     let policy = CredentialPolicy::build();
     // Boot/credential completion has already supplied the install identity. Registration also
     // runs inside frames, so a new or re-pointed slot may only consult the cached snapshot.
-    let id = register_lazy(machine_id, origin, token, pin, connection, policy, &|| {
+    let id = register_lazy(machine_id, origin, token, connection, policy, &|| {
         super::session::peek().client_id.clone()
     });
     // Both this cached-identity path and the captured-identity path refresh the server's
@@ -997,21 +866,20 @@ pub(crate) fn register_with_client_id(
     // D5 names and `register_lazy`'s own assertion is one call away rather than at this frame.
     #[cfg(test)]
     nj_base::testlock::assert_held("the server registry (register_with_client_id)");
-    register_pinned_with_client_id(machine_id, &Origin::http(host, port), token, None, client_id,
+    register_pinned_with_client_id(machine_id, &Origin::http(host, port), token, client_id,
         ConnectionFacts::default())
 }
 
-/// [`register_with_client_id`], given the whole [`Origin`] and, optionally, a resolve pin — the
-/// seam for a test that is about the SCHEME (which the `(host, port)` form cannot express) or the
-/// PIN, and for grading [`ConnectionFacts`]'s "leave unchanged on retoken" / "sets both on
-/// re-point" semantics (#95 step 8). Same contract as every `_with_client_id` seam: no session
+/// [`register_with_client_id`], given the whole [`Origin`] — the seam for a test that is about
+/// the SCHEME (which the `(host, port)` form cannot express), and for grading
+/// [`ConnectionFacts`]'s "leave unchanged on retoken" / "sets both on re-point" semantics
+/// (#95 step 8). Same contract as every `_with_client_id` seam: no session
 /// file, no worker — a caller that genuinely knows nothing about the connection passes
 /// `ConnectionFacts::default()` explicitly.
 pub(crate) fn register_pinned_with_client_id(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     client_id: &str,
     connection: ConnectionFacts,
 ) -> ServerId {
@@ -1019,7 +887,6 @@ pub(crate) fn register_pinned_with_client_id(
         machine_id,
         origin,
         token,
-        pin,
         connection,
         CredentialPolicy::build(),
         &|| client_id.to_owned(),
@@ -1031,19 +898,17 @@ pub(crate) fn register_pinned_with_client_id_and_policy(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     client_id: &str,
     connection: ConnectionFacts,
     policy: CredentialPolicy,
 ) -> ServerId {
-    register_lazy(machine_id, origin, token, pin, connection, policy, &|| client_id.to_owned())
+    register_lazy(machine_id, origin, token, connection, policy, &|| client_id.to_owned())
 }
 
 fn register_lazy(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     connection: ConnectionFacts,
     policy: CredentialPolicy,
     client_id: &dyn Fn() -> String,
@@ -1057,19 +922,6 @@ fn register_lazy(
     let client_id = client_id();
     // A transient/revoked session has no install identity. Never publish a malformed client.
     if client_id.is_empty() { return ServerId::UNSET; }
-    // Recorded BEFORE the client is published, so no request made through the new pointer can
-    // reach `curlio` ahead of the table entry it will look for. Once per (host, port); the
-    // log line below names the pin only when it is new, so a token-only re-registration of the
-    // same server (every profile switch) stays byte-identical to what it always logged.
-    let pinned = pin.is_some_and(nj_net::net::resolve::add);
-    // The NOTE names the family and nothing else. The pin's host is a dashed LAN address and its
-    // `addr` is that address again: `nj_base::eventlog::log`'s scrubber rewrites a bare address but has no
-    // rule for a `192-168-0-10.<hash>.plex.direct` label, so printing either would put the
-    // household's LAN layout into the file users paste into issues.
-    let pin_note = match pin {
-        Some(p) if pinned => format!(" (pinned: {} name resolved locally)", p.family()),
-        _ => String::new(),
-    };
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.load(Ordering::Acquire);
     let floor = FLOOR.load(Ordering::Acquire).min(n);
@@ -1088,12 +940,6 @@ fn register_lazy(
         Some(c) if machine_id.is_empty() => c.machine_id(),
         _ => machine_id,
     };
-    // The same server's remembered key (issue #378), keyed on the same host and port the resolve
-    // table just recorded; a registration with no machine id yet (the boot primary) is covered by
-    // the stored-session projection instead.
-    if let Some(p) = pin {
-        nj_net::net::keypin::bind(grant_machine, p.host(), p.port());
-    }
     let credential_eligible = super::grant::allowed_for(policy, grant_machine, origin);
     let on_grant = super::grant::rests_on_grant(policy, grant_machine, origin);
     let admitted_token = if credential_eligible { token } else { "" };
@@ -1108,13 +954,7 @@ fn register_lazy(
         } else {
             machine_id
         };
-        // A pin ARRIVING on a slot that had none is a re-publication condition too: the pin lives
-        // on the `Client` (immutable there by design), so a same-origin registration that only
-        // swapped the token would leave the control plane resolving through DNS while the media
-        // table already knew the answer. A pin never goes away (same origin ⇒ same pin), so this
-        // is a one-way upgrade and cannot churn.
-        let pin_arrived = pin.is_some() && c.resolve_pin() != pin;
-        if c.origin() != origin || c.machine_id() != mid || pin_arrived {
+        if c.origin() != origin || c.machine_id() != mid {
             // Re-point. The old `Client` stays alive and merely stale for anyone mid-request
             // with it; the fresh one also gets a fresh token generation, so token-baked caches
             // flush without a special case.
@@ -1122,7 +962,7 @@ fn register_lazy(
             // `log_form`: the whole URL, so the scrubber can find the host in it, and a run over
             // https can be told from one over http. See `Origin::log_form`.
             nj_base::eventlog::log(&format!(
-                "catalog: server slot {} re-pointed to {}{pin_note}",
+                "catalog: server slot {} re-pointed to {}",
                 id.0,
                 origin.log_form()
             ));
@@ -1133,11 +973,7 @@ fn register_lazy(
             // The old origin's answer says nothing about the replacement. The activation that
             // proved this address writes its result after `register_origin` returns.
             PROBES[id.0 as usize].store(PROBE_UNKNOWN, Ordering::Release);
-            publish(
-                id,
-                Client::new(id, mid, origin.clone(), admitted_token, &client_id)
-                    .with_resolve_pin(pin.cloned()),
-            );
+            publish(id, Client::new(id, mid, origin.clone(), admitted_token, &client_id));
             ROSTER_GEN.fetch_add(1, Ordering::AcqRel);
         } else {
             c.set_token(admitted_token); // every reference already handed out follows along
@@ -1174,11 +1010,7 @@ fn register_lazy(
     }
     let id = ServerId(n as u16);
     PROBES[n].store(PROBE_UNKNOWN, Ordering::Release);
-    publish(
-        id,
-        Client::new(id, machine_id, origin.clone(), admitted_token, &client_id)
-            .with_resolve_pin(pin.cloned()),
-    );
+    publish(id, Client::new(id, machine_id, origin.clone(), admitted_token, &client_id));
     COUNT.store(n + 1, Ordering::Release); // after the pointer: a visible count implies a live slot
     if let Some(fresh) = populated(id) {
         fresh.apply_connection(connection);
@@ -1191,7 +1023,7 @@ fn register_lazy(
     // Address only — the machineIdentifier is a permanent household fingerprint (see `app::diagnostics`)
     // and the event log is what users send us.
     nj_base::eventlog::log(&format!(
-        "catalog: server slot {} registered at {}{pin_note}",
+        "catalog: server slot {} registered at {}",
         id.0,
         origin.log_form()
     ));
@@ -1212,21 +1044,14 @@ fn register_lazy(
 /// and makes it current when its origin is credential-eligible. An ineligible stored origin is
 /// retained tokenless with an [`Outcome::InsecureOnly`] result, so ordinary endpoint discovery
 /// can repair it without ever making that origin the credentialed current client.
-pub fn install(origin: &Origin, token: &str, pin: Option<&ResolvePin>, connection: ConnectionFacts) {
-    let id = register_origin("", origin, token, pin, connection);
+pub fn install(origin: &Origin, token: &str, connection: ConnectionFacts) {
+    let id = register_origin("", origin, token, connection);
     set_current(id); // eligible session installs retarget; recovery-only metadata is refused
 }
 
-/// **Profile switch.** Blank every live token and hide every non-current slot before the new
-/// profile's grants are registered. Unlike [`revoke_all`], this does not raise [`FLOOR`]:
-/// registering a machine the new profile may use reactivates its stable slot, while an omitted
-/// share stays invisible and its previously handed-out `Client` stays tokenless.
-///
-/// The current slot remains visible but tokenless until its new grant is installed. Keeping that
-/// shell is load-bearing for the lock-free `client()` contract: a reader that sampled CURRENT just
-/// before this write must still resolve the slot rather than panic. The switch response already
-/// proved this primary machine is granted to the new profile, so the caller immediately re-tokens
-/// it while holding auth's activation gate.
+/// Test rig: the seated identity loses every credential while slot numbers stay reusable. The app
+/// itself changes identity through [`revoke_all`], which retires the slots as well.
+#[cfg(test)]
 pub(crate) fn revoke_for_profile_switch() {
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let live: Vec<ServerId> = ids().collect();
@@ -1257,71 +1082,17 @@ pub(crate) fn revoke_for_profile_switch() {
     nj_machine::idle::invalidate();
 }
 
-/// Finish a profile/roster replacement with exactly the slots the caller just installed.
-///
-/// [`revoke_for_profile_switch`] temporarily retains `current` as a tokenless shell so a reader
-/// which sampled its id immediately before the revoke cannot resolve a vanished slot. Once the
-/// replacement grants have been published, that bridge must be removed: the old primary may no
-/// longer be granted at all. This is the commit point that turns the temporary union into the
-/// authoritative roster and, when necessary, moves `current` to the first installed survivor.
+/// Test rig: end a [`revoke_for_profile_switch`] with exactly the slots just installed.
+#[cfg(test)]
 pub(crate) fn finish_profile_switch(installed: &[ServerId]) {
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     commit_installed_roster(installed);
 }
 
-/// **Roster refresh** — the SAME seated identity's roster re-read from plex.tv (the admin's boot
-/// reconcile), committed after `auth::install_roster` re-registered what it lists. Not a
-/// profile switch, and deliberately not [`revoke_for_profile_switch`]: nothing about WHO is asking
-/// changed, so a slot the refresh re-installed keeps its identity — its token was swapped live to
-/// live, in place, which is a credential refresh (`Client::grant_epoch`) and costs no resident art.
-/// Only a slot the refreshed roster no longer lists is retired: its token blanked (the grant is
-/// gone) and hidden, exactly what the switch's revoke-then-commit did to it.
-///
-/// Before this existed the refresh went through the switch path, so an ordinary stored-session
-/// launch whose stored token differed from plex.tv's current grant logged `plex: 2 server(s)
-/// revoked — profile changed`, blanked every client, blinked every poster and refetched every hub.
-pub(crate) fn finish_roster_refresh(installed: &[ServerId]) {
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let dropped: Vec<ServerId> = ids().filter(|id| !installed.contains(id)).collect();
-    for id in &dropped {
-        if let Some(c) = client_for(*id) {
-            c.set_token("");
-        }
-        if let Some(i) = id.index() {
-            PROBES[i].store(PROBE_UNKNOWN, Ordering::Release);
-        }
-    }
-    commit_installed_roster(installed);
-    if !dropped.is_empty() {
-        nj_base::eventlog::log(&format!(
-            "catalog: {} server(s) retired — no longer granted",
-            dropped.len()
-        ));
-    }
-}
-
-/// **Retoken across an identity edge.** Before a registration hands `machine_id`'s live slot a
-/// DIFFERENT token whose identity the caller cannot prove is the seated one (a roster listed with
-/// the account holder's token while another Home profile is seated), revoke the live token first:
-/// the new token then lands blank → live, [`super::Client::grant_epoch`] moves, and nothing
-/// claimed under the seated identity — resident art above all — carries over. The same token, or
-/// no live slot for the machine, changes nothing.
-pub(crate) fn revoke_before_foreign_retoken(machine_id: &str, token: &str) {
-    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(id) = ids().find(|&id| client_for(id).is_some_and(|c| c.machine_id() == machine_id)) else {
-        return;
-    };
-    if client_for(id).is_some_and(|c| c.revoke_unless_same(token)) {
-        if let Some(i) = id.index() {
-            PROBES[i].store(PROBE_UNKNOWN, Ordering::Release);
-        }
-        nj_machine::idle::invalidate();
-    }
-}
-
-/// The shared commit point of [`finish_profile_switch`] and [`finish_roster_refresh`]: `installed`
+/// The commit point of [`finish_profile_switch`]: `installed`
 /// becomes the authoritative roster, and `current` moves to its first eligible survivor when the
 /// old one is not among them. Caller holds [`WRITE`].
+#[cfg(test)]
 fn commit_installed_roster(installed: &[ServerId]) {
     let floor = FLOOR.load(Ordering::Acquire);
     let mut exact = 0u32;
@@ -1387,8 +1158,7 @@ pub(crate) fn revoke_for_user_switch() {
         PROBES[i].store(PROBE_UNKNOWN, Ordering::Release);
         publish(
             id,
-            Client::new(id, old.machine_id(), old.origin().clone(), "", old.client_id())
-                .with_resolve_pin(old.resolve_pin().cloned()),
+            Client::new(id, old.machine_id(), old.origin().clone(), "", old.client_id()),
         );
     }
     ROSTER_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1547,17 +1317,18 @@ mod tests {
         Fresh(g)
     }
 
-    /// The token as the wire would carry it — `with_token` is the only reader of the field.
     fn token_of(c: &Client) -> String {
-        c.with_token("/x")
-            .rsplit('=')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
+        c.current_token()
     }
 
     fn reg(machine_id: &str, host: &str, token: &str) -> ServerId {
         register_with_client_id(machine_id, host, 32400, token, "test-client-id")
+    }
+
+    /// A server naming itself: the live describer that knows a name and nothing about the grant.
+    fn learn_name(id: ServerId, name: &str) {
+        let c = client_for(id).expect("registered");
+        commit_reachability_if_current(id, c, c.token_gen(), true, Some(name), |_| ()).expect("current");
     }
 
     #[test]
@@ -1566,99 +1337,6 @@ mod tests {
         assert_eq!(register_with_client_id("synthetic-machine", "127.0.0.1", 9,
             "synthetic-token", ""), ServerId::UNSET);
         assert!(client_opt().is_none());
-    }
-
-    /// **The offline fix's registry half.** A pinned registration publishes the pin on the
-    /// `Client` (the control plane reads it there) AND records it in `net::resolve` (the media
-    /// plane looks it up by host); a re-point to a new origin APPENDS a second entry and leaves the
-    /// first in place, because a worker mid-stream may still hold the old client and its URL; and
-    /// a token-only re-registration of the same server records nothing new.
-    #[test]
-    fn installing_a_pinned_origin_appends_to_the_resolve_table_and_a_repoint_appends_not_replaces() {
-        let _g = fresh();
-        nj_net::net::resolve::clear();
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        let o1 = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let p1 = ResolvePin::for_origin(&o1, "192.168.0.10").expect("a valid pin");
-        let id = register_pinned_with_client_id("m1", &o1, "tok", Some(&p1), "cid", ConnectionFacts::default());
-        assert!(id.is_set());
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p1), "the client carries it");
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-10.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.10")),
-            "the media plane can find it by host and port"
-        );
-        // a profile switch: same server, new token, no new entry
-        let again = register_pinned_with_client_id("m1", &o1, "tok2", Some(&p1), "cid", ConnectionFacts::default());
-        assert_eq!(again, id);
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p1));
-        // DHCP moved the server and discovery re-pointed the slot: the old entry survives
-        let o2 = Origin::parse("https://192-168-0-20.h4sh.plex.direct:32400").unwrap();
-        let p2 = ResolvePin::for_origin(&o2, "192.168.0.20").unwrap();
-        let moved = register_pinned_with_client_id("m1", &o2, "tok2", Some(&p2), "cid", ConnectionFacts::default());
-        assert_eq!(moved, id, "re-pointed in place");
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p2));
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-10.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.10")),
-            "append-only: the route an old worker captured still resolves"
-        );
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-20.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.20"))
-        );
-        // an unpinned registration carries nothing and records nothing
-        let plain = Origin::http("10.0.0.7", 32400);
-        let pid = register_pinned_with_client_id("m2", &plain, "t", None, "cid", ConnectionFacts::default());
-        assert_eq!(client_for(pid).unwrap().resolve_pin(), None);
-        assert_eq!(nj_net::net::resolve::lookup("10.0.0.7", 32400), None);
-        nj_net::net::resolve::clear();
-    }
-
-    /// **Issue #378, the registry's half of the key table.** A registration that installs a server's
-    /// `ResolvePin` binds its machine to that `host:port` in `net::keypin`, so the key the session
-    /// remembers for the machine becomes the key for the host; a registration with no pin binds
-    /// nothing. (The session half — a stored server bound with no registration — is
-    /// `session::server_key_pin_tests`.)
-    #[test]
-    fn registering_a_pinned_server_gives_its_host_the_key_remembered_for_its_machine() {
-        let _g = fresh();
-        let key_pin = nj_base::spki::pin_from_spki_der(&[7; 8]);
-        let origin = Origin::parse("https://127-0-0-1.h4sh.plex.direct:41004").unwrap();
-        let key = nj_net::net::keypin::key_of(origin.host(), origin.port());
-        let _scoped = nj_net::net::keypin::Scoped::new(key.clone(), "sha256//unused");
-        nj_net::net::keypin::forget_for_test(&key);
-        nj_net::net::keypin::project(vec![("m-keys-bind".into(), key_pin.clone())], &[], false);
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), None, "no host bound yet");
-
-        let pin = ResolvePin::for_origin(&origin, "127.0.0.1").unwrap();
-        register_pinned_with_client_id("m-keys-bind", &origin, "tok", Some(&pin), "cid", ConnectionFacts::default());
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(key_pin));
-
-        let plain = Origin::parse("https://127-0-0-1.h4sh.plex.direct:41005").unwrap();
-        register_pinned_with_client_id("m-keys-bind-2", &plain, "tok", None, "cid", ConnectionFacts::default());
-        let other = nj_net::net::keypin::key_of(plain.host(), plain.port());
-        assert_eq!(nj_net::net::keypin::pin_for_test(&other), None, "no ResolvePin, no binding");
-        nj_net::net::resolve::clear();
-        nj_net::net::keypin::project(Vec::new(), &[], true);
-    }
-
-    /// A pin that arrives on an ALREADY registered origin (a legacy session file re-saved with its
-    /// address, a roster refresh learning it) must reach the control plane: the same origin is
-    /// re-published with the pin rather than only re-tokened, and the slot stays the same.
-    #[test]
-    fn a_pin_arriving_on_a_registered_origin_republishes_the_same_slot() {
-        let _g = fresh();
-        nj_net::net::resolve::clear();
-        let o = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let id = register_pinned_with_client_id("m1", &o, "tok", None, "cid", ConnectionFacts::default());
-        assert_eq!(client_for(id).unwrap().resolve_pin(), None);
-        let p = ResolvePin::for_origin(&o, "192.168.0.10").unwrap();
-        let again = register_pinned_with_client_id("m1", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
-        assert_eq!(again, id, "same slot");
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p), "…now pinned");
-        assert_eq!(count(), 1);
-        nj_net::net::resolve::clear();
     }
 
     /// #95 step 8 / A1: `ConnectionFacts::default()` (both fields `None`) on a same-origin
@@ -1670,7 +1348,7 @@ mod tests {
         let _g = fresh();
         let o = Origin::http("10.0.0.5", 32400);
         let connection = ConnectionFacts::new(Some(Location::Local), Some(IpVersion::V4));
-        let id = register_pinned_with_client_id("m1", &o, "tok", None, "cid",
+        let id = register_pinned_with_client_id("m1", &o, "tok", "cid",
             connection);
         let c = client_for(id).unwrap();
         assert_eq!(c.link(), Some(Location::Local));
@@ -1678,7 +1356,7 @@ mod tests {
         // Same origin, same machine id: `register_lazy` takes the in-place branch. A plain
         // retoken (e.g. a profile switch swapping only the token) knows nothing new about the
         // connection, so it passes `ConnectionFacts::default()`.
-        let again = register_pinned_with_client_id("m1", &o, "tok2", None, "cid",
+        let again = register_pinned_with_client_id("m1", &o, "tok2", "cid",
             ConnectionFacts::default());
         assert_eq!(again, id, "same slot — in place, not a re-point");
         let c = client_for(id).unwrap();
@@ -1693,13 +1371,13 @@ mod tests {
     fn a_repoint_with_some_connection_sets_both_tier_and_ip_on_the_fresh_client() {
         let _g = fresh();
         let o1 = Origin::http("10.0.0.5", 32400);
-        let id = register_pinned_with_client_id("m1", &o1, "tok", None, "cid",
-            ConnectionFacts::new(Some(Location::Relay), Some(IpVersion::V4)));
-        assert_eq!(client_for(id).unwrap().link(), Some(Location::Relay));
+        let id = register_pinned_with_client_id("m1", &o1, "tok", "cid",
+            ConnectionFacts::new(Some(Location::Remote), Some(IpVersion::V4)));
+        assert_eq!(client_for(id).unwrap().link(), Some(Location::Remote));
         // DHCP moved the server: a different origin for the same machine id re-points the slot.
         let o2 = Origin::http("10.0.0.9", 32400);
         let connection = ConnectionFacts::new(Some(Location::Local), Some(IpVersion::V6));
-        let moved = register_pinned_with_client_id("m1", &o2, "tok", None, "cid",
+        let moved = register_pinned_with_client_id("m1", &o2, "tok", "cid",
             connection);
         assert_eq!(moved, id, "re-pointed in place (same slot id)");
         let c = client_for(id).unwrap();
@@ -1710,17 +1388,15 @@ mod tests {
     /// The boot gate registers the stored roster (with machine ids) and then installs the
     /// primary by ORIGIN alone (`install` has no id): that must land in the roster's slot, not a
     /// second one. Written because a device log read as two slots at one origin (it was the
-    /// friend's share pinned to its own LAN label), and the coalescing rule deserved a pin.
+    /// friend's share at its own LAN label), and the coalescing rule deserved a test.
     #[test]
     fn installing_the_primary_after_the_roster_reuses_its_slot() {
         let _g = fresh();
         let o = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let p = ResolvePin::for_origin(&o, "192.168.0.10").unwrap();
-        let roster = register_pinned_with_client_id("m1", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
-        let primary = register_pinned_with_client_id("", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
+        let roster = register_pinned_with_client_id("m1", &o, "tok", "cid", ConnectionFacts::default());
+        let primary = register_pinned_with_client_id("", &o, "tok", "cid", ConnectionFacts::default());
         assert_eq!(primary, roster);
         assert_eq!(count(), 1);
-        nj_net::net::resolve::clear();
     }
 
     /// The table's basic contract: a registration round trips through its id, the reserved UNSET
@@ -1808,7 +1484,7 @@ mod tests {
     fn moving_a_server_to_https_re_points_its_slot() {
         let _g = fresh();
         let reg_at = |o: &Origin, tok: &str| {
-            register_pinned_with_client_id("mach-A", o, tok, None, "test-client-id", ConnectionFacts::default())
+            register_pinned_with_client_id("mach-A", o, tok, "test-client-id", ConnectionFacts::default())
         };
         let plain = Origin::http("10.0.0.1", 32400);
         let id = reg_at(&plain, "tok-a");
@@ -2010,8 +1686,9 @@ mod tests {
     /// The CREDIT is the field that does not merge, and
     /// [`an_authoritative_describe_can_take_a_credit_away_again`] is where that is graded: every
     /// caller of [`describe`] holds a roster row the rule has just answered about, and an empty
-    /// answer is *nobody*. The describer that knows only a name is [`describe_name`], which carries
-    /// the credit through rather than spelling an absence it cannot vouch for.
+    /// answer is *nobody*. The describer that knows only a name is
+    /// [`commit_reachability_if_current`], which carries the credit through rather than spelling an
+    /// absence it cannot vouch for.
     #[test]
     fn the_roster_walks_in_registration_order_and_describing_it_never_blanks_a_known_field() {
         let _g = fresh();
@@ -2029,7 +1706,7 @@ mod tests {
 
         // plex.tv first (owner known, no machine name in this path), then the server itself
         describe(b, "", "friend", GrantEvidence::outside());
-        describe_name(b, "nas-home");
+        learn_name(b, "nas-home");
         let f = facts(b).expect("described");
         assert_eq!(
             (f.name.as_str(), f.handle.as_str(), f.owned),
@@ -2038,7 +1715,7 @@ mod tests {
 
         // and the other order, on the other slot
         describe(a, "mac-mini", "", GrantEvidence::ours());
-        describe_name(a, "");
+        learn_name(a, "");
         let f = facts(a).expect("described");
         assert_eq!(
             (f.name.as_str(), f.handle.as_str(), f.owned),
@@ -2140,85 +1817,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_profile_switch_reactivates_only_the_new_profiles_granted_servers() {
-        let _g = fresh();
-        let ours = reg("mach-A", "10.0.0.1", "owner-a");
-        let share = reg("mach-B", "10.0.0.2", "owner-b");
-        let old_ours: &'static Client = client_for(ours).unwrap();
-        let old_share: &'static Client = client_for(share).unwrap();
-
-        revoke_for_profile_switch();
-
-        assert_eq!(
-            count(),
-            1,
-            "the current slot remains as a lock-free tokenless shell"
-        );
-        assert_eq!(ids().collect::<Vec<_>>(), vec![ours]);
-        assert_eq!(token_of(client_for(ours).unwrap()), "");
-        assert!(client_for(share).is_none());
-        assert_eq!(token_of(old_ours), "");
-        assert_eq!(
-            token_of(old_share),
-            "",
-            "an omitted share loses the old profile's credential"
-        );
-
-        let again = reg("mach-A", "10.0.0.1", "managed-a");
-        assert_eq!(
-            again, ours,
-            "a profile switch preserves the machine's stable slot"
-        );
-        assert_eq!(ids().collect::<Vec<_>>(), vec![ours]);
-        assert_eq!(token_of(client_for(ours).unwrap()), "managed-a");
-        assert!(
-            client_for(share).is_none(),
-            "the ungranted share stays out of every roster walk"
-        );
-        assert_eq!(
-            token_of(old_share),
-            "",
-            "and even a stale reference remains defanged"
-        );
-        assert!(std::ptr::eq(client(), client_for(ours).unwrap()));
-    }
-
-    #[test]
-    fn a_removed_primary_shell_disappears_after_the_surviving_roster_is_committed() {
-        let _g = fresh();
-        let gone = reg("mach-A", "10.0.0.1", "owner-a");
-        let survivor = reg("mach-B", "10.0.0.2", "owner-b");
-        let stale_gone: &'static Client = client_for(gone).unwrap();
-
-        revoke_for_profile_switch();
-        assert_eq!(
-            ids().collect::<Vec<_>>(),
-            vec![gone],
-            "the old current is only a temporary shell"
-        );
-        assert_eq!(reg("mach-B", "10.0.0.2", "fresh-b"), survivor);
-        set_current(survivor);
-        finish_profile_switch(&[survivor]);
-
-        assert_eq!(count(), 1);
-        assert_eq!(ids().collect::<Vec<_>>(), vec![survivor]);
-        assert!(
-            client_for(gone).is_none(),
-            "a revoked primary is absent from the authoritative roster"
-        );
-        assert_eq!(
-            token_of(stale_gone),
-            "",
-            "its already-issued reference stays defanged"
-        );
-        assert!(std::ptr::eq(client(), client_for(survivor).unwrap()));
-        assert_eq!(token_of(client()), "fresh-b");
-    }
-
     /// What a sign-in or a user switch registers: the server by address alone, as the current one.
     fn install_user(origin: &Origin, token: &str) {
-        let id = register_pinned_with_client_id("", origin, token, None, "test-client-id", ConnectionFacts::default());
+        let id = register_pinned_with_client_id("", origin, token, "test-client-id", ConnectionFacts::default());
         set_current(id);
     }
 
@@ -2293,8 +1894,8 @@ mod tests {
 
     /// **A full table answers with a SENTINEL, not with `current()`.** The caller's next line is a
     /// `describe_server`, so the old answer renamed the user's OWN server to whichever share had
-    /// nowhere to go and captioned it "Shared by <friend>" — `auth::install_roster` does exactly
-    /// this pair, and `pms::sync_roster` had to grow a de-duplication guard for the same value.
+    /// nowhere to go and captioned it "Shared by <friend>"; `pms::sync_roster` had to
+    /// grow a de-duplication guard for the same value.
     #[test]
     fn a_registration_that_does_not_fit_is_refused_rather_than_aliased_onto_the_current_server() {
         let _g = fresh();
@@ -2328,7 +1929,7 @@ mod tests {
         assert!(std::ptr::eq(client(), client_for(ours).unwrap()));
     }
 
-    /// [`describe_name`] is for the describer that learned a machine name off the server itself and
+    /// [`commit_reachability_if_current`] learned a machine name off the server itself and
     /// knows nothing about the grant. `owned` has no "unknown" in [`describe`], so that caller had
     /// to pass something and computed it as `handle.is_empty()` — which is the derivation
     /// [`ServerFacts::owned`] documents as wrong, and flipped every handle-less share to "ours" the
@@ -2343,8 +1944,8 @@ mod tests {
         describe(a, "", "", GrantEvidence::outside());
         describe(b, "", "friend", GrantEvidence::outside());
 
-        describe_name(a, "nas-home");
-        describe_name(b, "nas-loft");
+        learn_name(a, "nas-home");
+        learn_name(b, "nas-loft");
 
         assert_eq!(
             facts(a).map(|f| (f.name.as_str(), f.owned)),
@@ -2358,123 +1959,10 @@ mod tests {
 
         // a slot nothing has described is one `install` put there, i.e. the account's own server
         let c = reg("mach-C", "10.0.0.3", "tok-c");
-        describe_name(c, "Mac mini");
+        learn_name(c, "Mac mini");
         assert_eq!(
             facts(c).map(|f| (f.name.as_str(), f.owned)),
             Some(("Mac mini", true))
-        );
-    }
-
-    /// **[`owner_credit`]'s whole table**, one case per row of the doc — the rule this module owns
-    /// and the six screens read through [`ServerFacts::handle`].
-    ///
-    /// The field values are the live 2026-09-03 `/api/v2/resources` shapes with stand-in
-    /// identities: an owned server sends `sourceTitle`/`ownerId` as explicit nulls (`""`/`0` after
-    /// `Resource::grant`), a share sends the owner's handle and their plex.tv account id, and
-    /// `ownerId` shares an id space with `/api/v2/home/users[].id`.
-    #[test]
-    fn a_credit_names_a_person_outside_the_household_and_nobody_else() {
-        const ADMIN: i64 = 111_111;
-        const MANAGED: i64 = 222_222;
-        const FRIEND: i64 = 987_654;
-        let house = [ADMIN, MANAGED];
-
-        // ours — plex.tv names no owner at all, and `owned` says so on its own
-        let own = Grant {
-            owned: true,
-            ..Grant::default()
-        };
-        assert_eq!(owner_credit(own, &house), "");
-
-        // THE REPORTED BUG. Seen through a Plex Home managed profile, the household's own server
-        // is not "owned" and DOES carry a handle — the admin's. Both of plex.tv's household
-        // signals are asserted independently, because each has to carry the case on its own: the
-        // id comparison is the measured one, `home` is the one that still works on a roster whose
-        // `HomeUserRef::id`s a previous build never wrote.
-        let household_server = Grant {
-            owned: false,
-            home: true,
-            owner_id: ADMIN,
-            source_title: "admin",
-        };
-        assert_eq!(owner_credit(household_server, &house), "");
-        assert_eq!(
-            owner_credit(
-                Grant {
-                    home: false,
-                    ..household_server
-                },
-                &house
-            ),
-            "",
-            "the ownerId is enough on its own"
-        );
-        assert_eq!(
-            owner_credit(
-                Grant {
-                    owner_id: 0,
-                    ..household_server
-                },
-                &[]
-            ),
-            "",
-            "and `home` carries it for a session that cannot enumerate its own house"
-        );
-        // …but ONLY then. `home` is undocumented ("Unknown", python-plexapi) and must never be
-        // able to take a credit away from a friend's share on the strength of its name, so the
-        // measured signal silences it the moment the house can answer for itself.
-        assert_eq!(
-            owner_credit(
-                Grant {
-                    owned: false,
-                    home: true,
-                    owner_id: FRIEND,
-                    source_title: "friend",
-                },
-                &house
-            ),
-            "friend",
-            "an enumerable household outranks `home`"
-        );
-
-        // a friend: outside the house, named, and still credited — the case a rule that
-        // over-suppresses would break, which is the only way this change can regress anything
-        let share = Grant {
-            owned: false,
-            home: false,
-            owner_id: FRIEND,
-            source_title: "friend",
-        };
-        assert_eq!(owner_credit(share, &house), "friend");
-        assert_eq!(
-            owner_credit(share, &[]),
-            "friend",
-            "an un-enumerable household does not silence a share"
-        );
-
-        // a share plex.tv has not named yet: no credit rather than an anonymous one
-        assert_eq!(
-            owner_credit(
-                Grant {
-                    source_title: "",
-                    ..share
-                },
-                &house
-            ),
-            ""
-        );
-
-        // `0` is "no id" on BOTH sides and the two zeroes must never meet: a roster entry written
-        // before `HomeUserRef::id` existed carries one, and so does our own server's `ownerId`.
-        assert_eq!(
-            owner_credit(
-                Grant {
-                    owner_id: 0,
-                    ..share
-                },
-                &[0, ADMIN]
-            ),
-            "friend"
         );
     }
 
@@ -2491,7 +1979,7 @@ mod tests {
         let _g = fresh();
         let a = reg("mach-A", "10.0.0.1", "tok-a");
 
-        // what a build without the rule persisted, replayed by `install_roster` at boot
+        // a credit published before the server was known to be ours
         describe(a, "Mac mini", "admin", GrantEvidence::outside());
         assert_eq!(facts(a).map(|f| f.handle.as_str()), Some("admin"));
 
@@ -2517,7 +2005,7 @@ mod tests {
     /// un-attribute one: a server naming itself over `GET /` learned a machine name and nothing
     /// whatever about whose grant this is.
     ///
-    /// The `owned` bug this guards against is a shipped one (see [`describe_name`]); `home` and
+    /// The `owned` bug this guards against is a shipped one; `home` and
     /// `owner_id` are the same fact about the same grant, and dropping them would turn a managed
     /// profile's own household server into an outsider's the moment its friendly name landed.
     #[test]
@@ -2527,7 +2015,7 @@ mod tests {
 
         // a managed profile's view of its own household server: owned by nobody it knows of
         describe(a, "Mac mini", "", GrantEvidence { owned: false, home: true, owner_id: 111_111 });
-        describe_name(a, "nas-loft");
+        learn_name(a, "nas-loft");
 
         assert_eq!(
             facts(a).map(|f| (f.name.as_str(), f.owned, f.home, f.owner_id)),
@@ -2547,15 +2035,11 @@ mod tests {
     /// **An authoritative describe TAKES A CREDIT OFF a server we do not own** — the half that
     /// makes the fix observable at all, and the half a merge cannot express.
     ///
-    /// This is the reported bug's own recovery path. A session file written before the rule
-    /// existed holds the account holder's raw handle against the household's server;
-    /// `auth::refreshed_sources` re-grades it to no-credit and persists that, and
-    /// `auth::install_roster` republishes the roster as `describe(id, name, "", owned=false)` —
-    /// which is exactly `owned:false` with an empty credit. While the credit merged, that call
-    /// was a no-op and the wrong name outlived every correction for the life of the process.
+    /// While the credit merged, `describe(id, name, "", owned=false)` was a no-op and a wrong name
+    /// outlived every correction for the life of the process.
     ///
-    /// `describe_name` is the case that has to keep NOT clearing, and it does so by carrying the
-    /// credit rather than by the merge: a server naming itself over `GET /` knows nothing about
+    /// The name-only landing is the case that has to keep NOT clearing, and it does so by carrying
+    /// the credit rather than by the merge: a server naming itself over `GET /` knows nothing about
     /// the grant and may not un-attribute a share.
     #[test]
     fn an_authoritative_describe_can_take_a_credit_away_again() {
@@ -2583,7 +2067,7 @@ mod tests {
         // …while the describer that knows only a NAME still cannot un-attribute anybody
         let c = reg("mach-C", "10.0.0.3", "tok-c");
         describe(c, "", "friend", GrantEvidence::outside());
-        describe_name(c, "nas-loft");
+        learn_name(c, "nas-loft");
         assert_eq!(
             facts(c).map(|f| (f.name.as_str(), f.handle.as_str(), f.owned)),
             Some(("nas-loft", "friend", false))

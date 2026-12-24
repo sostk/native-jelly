@@ -164,7 +164,7 @@ fn progressive_open(port: u16, path: &str) -> Result<(String, i64), String> {
 }
 
 #[test]
-fn an_hls_open_follows_an_absolute_same_origin_302_and_keeps_the_token() {
+fn an_hls_open_follows_an_absolute_same_origin_302() {
     let _serial = nj_base::testlock::serial();
     let pms = Scripted::start(|head, port| {
         if request_line(head).starts_with("GET /start") {
@@ -175,17 +175,17 @@ fn an_hls_open_follows_an_absolute_same_origin_302_and_keeps_the_token() {
             not_found()
         }
     });
-    let (outcome, _hs) = hls_open_plain(pms.port, "/start?X-Plex-Token=tok");
+    let (outcome, _hs) = hls_open_plain(pms.port, "/start?ApiKey=tok");
     assert_eq!(
         outcome,
-        Ok(("/final/seg.ts?X-Plex-Token=tok".to_string(), 4)),
+        Ok(("/final/seg.ts".to_string(), 4)),
         "the open must land on the Location, and a later reopen must use it"
     );
     let heads = pms.heads();
     assert_eq!(heads.len(), 2, "one redirect, one final GET: {heads:?}");
     assert!(
-        request_line(&heads[1]).starts_with("GET /final/seg.ts?X-Plex-Token=tok "),
-        "a same-origin hop keeps the credential: {}",
+        request_line(&heads[1]).starts_with("GET /final/seg.ts "),
+        "the next hop is asked as its Location spells it: {}",
         request_line(&heads[1])
     );
 }
@@ -261,7 +261,7 @@ fn a_cross_origin_hop_does_not_forward_the_token() {
             &format!("http://127.0.0.1:{cdn_port}/cdn/v.ts?sig=abc"),
         )
     });
-    let outcome = progressive_open(pms.port, "/start?X-Plex-Token=tok");
+    let outcome = progressive_open(pms.port, "/start?ApiKey=tok");
     assert_eq!(outcome, Ok(("/cdn/v.ts?sig=abc".to_string(), 4)));
     let heads = cdn.heads();
     assert_eq!(heads.len(), 1, "{heads:?}");
@@ -306,7 +306,7 @@ fn a_progressive_open_follows_a_302() {
     let opened = open_plain_progressive(
         &mut *hs,
         &origin,
-        "/library/parts/1/file.mp4?X-Plex-Token=tok",
+        "/library/parts/1/file.mp4?ApiKey=tok",
         &mut *aq,
     );
     let outcome = match opened {
@@ -318,7 +318,7 @@ fn a_progressive_open_follows_a_302() {
     assert_eq!(
         outcome,
         Some((
-            "/services/iva/assets/1/video.mp4?X-Plex-Token=tok".to_string(),
+            "/services/iva/assets/1/video.mp4".to_string(),
             8
         ))
     );
@@ -340,7 +340,7 @@ fn an_https_hop_from_the_socket_path_is_routed_to_curl() {
             &format!("https://127.0.0.1:{cdn_port}/cdn/seg.ts?sig=abc"),
         )
     });
-    let outcome = progressive_open(pms.port, "/start?X-Plex-Token=tok");
+    let outcome = progressive_open(pms.port, "/start?ApiKey=tok");
     assert!(
         outcome.is_err(),
         "a plaintext server cannot finish TLS: {outcome:?}"
@@ -379,7 +379,7 @@ fn a_redirected_master_playlist_resolves_its_children_against_the_redirect_targe
     let origin = crate::catalog::Origin::http("127.0.0.1", pms.port as i32);
     let cursor = hls_cursor_open(
         &origin,
-        "/old/master.m3u8?X-Plex-Token=tok",
+        "/old/master.m3u8?ApiKey=tok",
         &mut *aq,
         &mut net,
         false,
@@ -406,7 +406,7 @@ fn an_hls_redirect_off_the_pms_origin_is_refused_before_it_is_dialled() {
     let pms = Scripted::start(move |_head, _port| {
         redirect(302, &format!("http://127.0.0.1:{cdn_port}/cdn/v.ts?sig=abc"))
     });
-    let (outcome, _hs) = hls_open_plain(pms.port, "/start?X-Plex-Token=tok");
+    let (outcome, _hs) = hls_open_plain(pms.port, "/start?ApiKey=tok");
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(cdn.requests().is_empty(), "nothing may reach another origin");
 }

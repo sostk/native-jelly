@@ -1600,12 +1600,10 @@ check-python: check-localization
 	python3 tests/test_harness.py
 	python3 tests/player_pointer.py --selftest
 	python3 tests/test_replay_fixtures.py
-	python3 tests/test_mock_pms_library.py
 	python3 tests/test_mock_jf.py
-	@# The demo library and the screenshot scene manifest (make screenshots). Offline: the cases
-	@# that serve the catalog skip, and say so, where the derived artwork cache is absent.
+	@# The demo library's manifests, its image tool and the screenshot scene manifest
+	@# (make screenshots). Offline.
 	python3 tests/test_demo_library.py
-	python3 tests/test_image_cache_stress.py
 	@# Host-only halves of the opt-in live diagnostics: /proc/interrupt parsing, rate normalization,
 	@# stack aggregation and folded output. Neither command resolves a TV or takes its lock.
 	tools/profile-graphics --selftest
@@ -2003,7 +2001,7 @@ SIM_H ?=
 SIM_WIN = $(if $(and $(SIM_W),$(SIM_H)),NJ_WIN=$(SIM_W)x$(SIM_H),)
 SIM_ENV = NJ_RUNTIME_DIR=$(SIM_DIR) NJ_APP_DIR=$(CURDIR)/pkg $(SIM_WIN)
 SIM_PRE = mkdir -p $(SIM_DIR); test -n "$(SIM_PMS)" || \
-          { echo "no PMS host — set SIM_PMS=<ip> or add PMS_HOST to src/config.local.h"; exit 1; }
+          { echo "no server host — set SIM_PMS=<ip> or add PMS_HOST to src/config.local.h"; exit 1; }
 
 # **The simulator needs its own FFmpeg, and that is what makes it able to STREAM.** `ff.rs` opens
 # the bundled libraries by absolute path out of the app directory, where they are 32-bit ARM ELF —
@@ -2099,7 +2097,7 @@ check-replay: $(if $(filter Darwin,$(shell uname -s)),sim-macos,sim-linux)
 # scene in `tests/screenshots/scenes.json` against the mock server's DEMO LIBRARY (openly licensed
 # films, `tests/demo_library/`), waits for each scene's settled frame, and writes the JPEGs, and
 # the CREDITS.md that goes with them, into `docs/screenshots/` (or `SHOT_OUT=dir`), then the website's
-# `site/credits.html` from the same manifests. No Plex account, no
+# `site/credits.html` from the same manifests. No account, no
 # television, no gitignored file.
 #   make screenshots                         # every scene
 #   make screenshots SHOT_SCENES=home,ux-detail            # some
@@ -2168,11 +2166,9 @@ sim-macos-shot: sim-macos
 	  $(SIM_MACOS_BIN) $(SIM_PMS) $(SIM_PORT)
 	@echo "wrote $(SIM_SHOT)"
 
-# Copy the owner token out of the gitignored header into this instance's root, so the simulator
-# boots straight to a signed-in Home. Same mechanism `tests/run.py` uses on the TV; the value is
-# never echoed. It is a SHORTCUT, not the only way in: plex.tv QR sign-in works on the desktop as
-# of 2026-08-16 (net.rs's candidate list gained macOS's libcurl, and `dynlib!` learned to bind a
-# variadic C function correctly) — this line used to say it could not.
+# Copy the owner token out of the gitignored header into this instance's root,
+# so the simulator boots straight to a signed-in Home. Same mechanism `tests/run.py` uses on the TV; the value is
+# never echoed. It is a SHORTCUT, not the only way in: the Jellyfin sign-in works on the desktop too.
 sim-token: sim-macos-token
 sim-macos-token:
 	@mkdir -p $(SIM_DIR)
@@ -2180,7 +2176,7 @@ sim-macos-token:
 	@test -s $(SIM_DIR)/nativejelly-token || { echo "no PMS_TOKEN in src/config.local.h"; rm -f $(SIM_DIR)/nativejelly-token; exit 1; }
 	@echo "token staged in $(SIM_DIR)"
 
-# `make sim-play` — a REAL playback session on this Mac, with no television and no Plex.
+# `make sim-play` — a REAL playback session on this Mac, with no television and no server.
 #
 # Arms the CLOCK SINK (`rust-modules/src/player/ffi_host.rs`): access units are accepted, discarded,
 # and a presentation clock advances at real time, reporting position at the television's own
@@ -2244,7 +2240,7 @@ macapp-zip:
 # entire barrier to entry — the shapes include a TrueHD default with an AC-3 sibling, a Dolby
 # Vision 8.1 base layer, a PGS bitmap subtitle track and an eight-track audio file with English DTS
 # at ordinal 6, and two of those have no freely-licensed example anywhere. This builds all of them
-# from nothing, lays them out in two Plex-scannable trees, and writes a fixtures.json saying what
+# from nothing, lays them out in two library-scannable trees, and writes a fixtures.json saying what
 # it PROVED about each file. tests/fixtures/README.md is the walkthrough, including the shapes it
 # cannot solve (the three marker_* cases) and why.
 #
@@ -2263,8 +2259,8 @@ fixtures-quick:
 	python3 tests/fixtures/make_fixtures.py --quick --out "$(FIXTURES_OUT)" $(FIXTURES_ARGS)
 
 # ...and the PIPELINE tier's pack, which is a different thing for a different suite. `fixtures`
-# above builds media for the INTEGRATION suite: full-length, laid out in two Plex-scannable trees,
-# because those cases go through a PMS and every duration in them is a Plex constant (the ~90%
+# above builds media for the INTEGRATION suite: full-length, laid out in two library-scannable trees,
+# because those cases go through a server and every duration in them is chosen against it (the ~90%
 # watched threshold that drops a seeded resume point, the marker windows, the Up Next tail).
 # `./tests/run.py` (the DEFAULT tier since 2026-08-22) needs none of that — it serves these files
 # off this machine over HTTP

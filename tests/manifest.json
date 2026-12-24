@@ -1,8 +1,7 @@
 {
   "version": 1,
-  "_comment": "On-device regression matrix for the webOS Plex player. Each case drives the app headless via nativejelly-* triggers inside that install's runtime root (make -s print-rundir FLAVOR=<f>; see README) and asserts on nativejelly-events.log there. This file is INSTALLATION-INDEPENDENT: a case names the SHAPE of the item it needs (`item`, a symbolic key) and never a ratingKey. tests/manifest.local.json — gitignored, copy it from manifest.local.json.example — maps those keys to items on YOUR server and carries the pms host, tv address and test_user with them; run.py merges it over this file at load and refuses to run without it, naming any key it cannot resolve. The X-Plex-Token is read from src/config.local.h at runtime — it is NEVER stored in either file. Cases are derived from a survey of one real library; see library_gaps for combos no item in it could cover.",
-  "_shared_server_comment": "A case or fps scene that needs the app to hold TWO servers' credentials (a friend's SHARED server beside your own — its own machineIdentifier, its own access token, a 401 for anybody else's) declares `\"needs_shared_server\": true` here. That is installation-INDEPENDENT: WHICH server is named in manifest.local.json's optional `shared_server` block, and its access token is resolved from plex.tv at run time (nothing is stored). run.py then writes nativejelly-servers beside nativejelly-token in that install's runtime root — the app parses it in dev::servers() and logs `servers: <n> extra server(s) injected, <n> usable`, never a token. An installation with no `shared_server` SKIPS these entries with the reason printed; it never fails them. `./tests/run.py --shared-server` injects the second server into every case of one run, for bringing a screen up by hand.",
-  "_fps_comment": "On-device UI framerate regression scenes (./tests/run.py --fps, or --fps-player to add the player tier). Each sets its nativejelly-* triggers, runs profiler-OFF, parses the once/sec `loop=<n> route=<r> fps=<n>` heartbeat for its route(+overlay), skips warmup_s samples, and requires the 2nd-lowest loop= >= loop_floor plus whichever of fps_floor / fps_ceiling the scene declares. loop= counts LOOP ITERATIONS (liveness only — a settled screen reads ~62 while swapping nothing); fps= counts FRAMES ACTUALLY SWAPPED and is the only real frame rate here. RENAMED 2026-08-01 with the old name REUSED: a pre-rename log's FPS= is this loop=, and its pres= is this fps=. `item` keys resolve through manifest.local.json exactly like the cases below; detail-transition needs an in-home-catalog (recently-added/on-deck) movie or it FAILs with 'never entered route=detail'. NOTE (who's-watching): a multi-user Plex Home roster boots to the who's-watching PICKER (route=profiles), so any home/detail scene MUST set at least one non-diagnostic nativejelly-* trigger — that marks the boot automated and skips the picker to land on route=home. home-hero continuously pages the carousel with nativejelly-heroosc; home-fold alternates Hero and the first shelf with nativejelly-homefoldosc; home-grid starts in the grid and sweeps its rows. A scene with empty triggers stalls on the picker and FAILs with 'never entered route=home'.",
+  "_comment": "On-device regression matrix for Native Jelly, a Jellyfin client for webOS. Each case drives the app headless via nativejelly-* triggers inside that install's runtime root (make -s print-rundir FLAVOR=<f>; see README) and asserts on nativejelly-events.log there. This file is INSTALLATION-INDEPENDENT: a case names the SHAPE of the item it needs (`item`, a symbolic key) and never an item id or ratingKey. tests/manifest.local.json — gitignored, copy it from manifest.local.json.example — maps those keys to item ids on YOUR server and carries the server and tv addresses; run.py merges it over this file at load and refuses to run without it, naming any key it cannot resolve. The access token is read from src/config.local.h at runtime — it is NEVER stored in either file — and every case plays as the user it belongs to. Cases are derived from a survey of one real library; see library_gaps for combos no item in it could cover.",
+  "_fps_comment": "On-device UI framerate regression scenes (./tests/run.py --fps, or --fps-player to add the player tier). Each sets its nativejelly-* triggers, runs profiler-OFF, parses the once/sec `loop=<n> route=<r> fps=<n>` heartbeat for its route(+overlay), skips warmup_s samples, and requires the 2nd-lowest loop= >= loop_floor plus whichever of fps_floor / fps_ceiling the scene declares. loop= counts LOOP ITERATIONS (liveness only — a settled screen reads ~62 while swapping nothing); fps= counts FRAMES ACTUALLY SWAPPED and is the only real frame rate here. RENAMED 2026-08-01 with the old name REUSED: a pre-rename log's FPS= is this loop=, and its pres= is this fps=. `item` keys resolve through manifest.local.json exactly like the cases below; detail-transition needs an in-home-catalog (recently-added/on-deck) movie or it FAILs with 'never entered route=detail'. NOTE (who's-watching): a stored sign-in with several users boots to the who's-watching PICKER (route=profiles), so any home/detail scene MUST set at least one non-diagnostic nativejelly-* trigger — that marks the boot automated and skips the picker to land on route=home. home-hero continuously pages the carousel with nativejelly-heroosc; home-fold alternates Hero and the first shelf with nativejelly-homefoldosc; home-grid starts in the grid and sweeps its rows. A scene with empty triggers stalls on the picker and FAILs with 'never entered route=home'.",
   "fps_scenes": [
     {
       "name": "poster-scroll-settle",
@@ -192,6 +191,25 @@
       "_fps_ceiling_note": "This screen SETTLES, so once its appear springs, its shelf scroll and the ambient wash's twelve corner springs are done it must fall to the keepalive (0.5/s). 5 leaves room for a late poster landing. (It used to name a band CONDENSE spring too; that band stopped condensing, so anything debugging a ceiling failure here should not go looking for one.) Guards the over-reporting direction: an animator that reports when it should not costs the whole feature and trips no floor anywhere."
     },
     {
+      "name": "filmography-idle",
+      "tier": "ui",
+      "route": "person",
+      "loop_floor": 50,
+      "fps_ceiling": 5,
+      "run_secs": 22,
+      "warmup_s": 8,
+      "item": "movie_cast0_in_both_libraries",
+      "comment": "The Filmography route, at rest. It is a screen-owned modal over the person page, so the heartbeat still says route=person; nativejelly-filmography opens it on the same frame detailok mounts the person store, and nativejelly-personcredits seeds seven departments so the strip is the overflowing one rather than a two-pill row. Reached ONLY this way: the route has no boot trigger that does not go through a cast press.",
+      "triggers": {
+        "nativejelly-detail": "$rk",
+        "nativejelly-detailsec": 1,
+        "nativejelly-detailok": true,
+        "nativejelly-filmography": true,
+        "nativejelly-personcredits": 9
+      },
+      "_fps_ceiling_note": "This route had NO fps scene at all while it grew three clocks: a horizontal scroll spring for its department strip (tab_hscroll), a preview poster on its own settle timer (PV_SETTLE) and an Xfade for the swap. Only the spring reports to ui::idle for free. The ceiling is the direction that catches all three, because an animator that never reports done costs the whole present gate and trips no floor anywhere in the suite. 5 leaves room for a late preview poster landing. There is no FLOOR twin yet and that is a stated gap rather than an oversight: the strip has no oscillator trigger, and a scene with no motion grades nothing."
+    },
+    {
       "name": "collection-page",
       "tier": "ui",
       "route": "collection",
@@ -199,7 +217,7 @@
       "run_secs": 20,
       "warmup_s": 6,
       "item": "collection",
-      "comment": "Direct Collection-page boot on the `collection` item (a MOVIE collection with at least two members that have posters), resolved through manifest.local.json like every other `item`: `$rk` below becomes that collection's ratingKey. The screen loads its header and ordered children through the real collection store and settles after artwork and scroll motion. An installation that maps no collection SKIPS this scene rather than opening a ratingKey its server does not hold, which would settle on the failure read-out and pass the ceiling vacuously. By hand in the simulator against tests/mock_pms.py, the trigger's value is that mock's collection ratingKey, 50001. MEASURED on the dev set 2026-09-28 (main c468aaf8, panel off): loop/s robust_min 61, median 61 (n=13, two runs); fps robust_max 1, median 0 once the page settles.",
+      "comment": "Direct Collection-page boot on the `collection` item (a MOVIE collection with at least two members that have posters), resolved through manifest.local.json like every other `item`: `$rk` below becomes that collection's ratingKey. The screen loads its header and ordered children through the real collection store and settles after artwork and scroll motion. An installation that maps no collection SKIPS this scene rather than opening a ratingKey its server does not hold, which would settle on the failure read-out and pass the ceiling vacuously. By hand in the simulator against tests/mock_jf.py --seed 1, the trigger's value is that mock's collection ratingKey, 5001. MEASURED on the dev set 2026-09-28 (main c468aaf8, panel off): loop/s robust_min 61, median 61 (n=13, two runs); fps robust_max 1, median 0 once the page settles.",
       "triggers": {
         "nativejelly-collection": "$rk"
       },
@@ -214,7 +232,7 @@
       "run_secs": 20,
       "warmup_s": 6,
       "item": "collection_member_movie",
-      "comment": "Detail page of a movie that belongs to a collection with at least two members, so /related carries a collection.related hub and the page draws the collection shelf under its linked heading above Related. detailsec=3 walks focus from the hero to that shelf (hero, cast, the shelf's heading, the shelf: the item needs cast and NO extras, which would add a stop before the heading), which scrolls the page and lifts the heading label with the shelf's focus. On the simulator, mock_pms movie 1041 (a member of collection 50001) has that shape. MEASURED on the dev set 2026-09-28 (main c468aaf8, panel off): loop/s robust_min 60-61, median 61; fps robust_max 1, median 0 once the page settles.",
+      "comment": "Detail page of a movie that belongs to a collection with at least two members, so the page draws the collection shelf under its linked heading above Related. detailsec=3 walks focus from the hero to that shelf (hero, cast, the shelf's heading, the shelf: the item needs cast and NO extras, which would add a stop before the heading), which scrolls the page and lifts the heading label with the shelf's focus. MEASURED on the dev set 2026-09-28 (main c468aaf8, panel off): loop/s robust_min 60-61, median 61; fps robust_max 1, median 0 once the page settles.",
       "triggers": {
         "nativejelly-detail": "$rk",
         "nativejelly-detailsec": 3
@@ -330,7 +348,7 @@
       },
       "comment": "The Playlists tab's grid of the current server's playlists, swept down and up by `keyosc=down` (one row every 350 ms, forward for 3 s from the first row, then back), so the frames sampled are the grid scrolling under a moving focus: the grid scrolls one row pitch per row of focus. A leg is eight or nine presses, so every press moves only when the server holds at least ten rows of six, i.e. at least 60 playlists. With fewer the leg reaches the last row early and its remaining presses are no-ops, so the fps median reads the idle seconds between legs rather than the scroll: on the television with 12 playlists (two rows) it read 12-14/s on both the parent and this change, peaking at 32-43/s once per leg. Added with the Playlists grid's stable element keys.",
       "fps_floor": 20,
-      "_fps_floor_note": "PROVISIONAL until measured on a television session signed in through Jellyfin (`jf::store::current()`) against a server with at least 60 playlists: `SignedIn::capture` (`jf/signed_in.rs:25`) refuses the bare `nativejelly-token` + `nativejelly-jf` dev injection (`app/boot.rs:965-971`), so under dev-token boot `PlaylistsScreen` loads 0 playlists and `keyosc=down` toggles only `STRIP <-> TOOLS` (one ~34-frame `K_APPEAR` fade per 3 s leg, median 13-15 fps on the dev set 2026-12-22, identical to a 0-playlist run). On the host with 60 playlists and a `FocusEngine` + `WithStrip` harness driving the same 350 ms `keyosc=down` cadence across all 10 rows, the grid scrolls smoothly at 60 fps (secs 2-17)."
+      "_fps_floor_note": "PROVISIONAL until measured on a television session signed in through Jellyfin (`jf::store::current()`) against a server with at least 60 playlists: `SignedIn::capture` (`jf/signed_in.rs:25`) refuses a bare injected `nativejelly-token`, so under a dev-token boot `PlaylistsScreen` loads 0 playlists and `keyosc=down` toggles only `STRIP <-> TOOLS` (one ~34-frame `K_APPEAR` fade per 3 s leg, median 13-15 fps on the dev set 2026-12-22, identical to a 0-playlist run). On the host with 60 playlists and a `FocusEngine` + `WithStrip` harness driving the same 350 ms `keyosc=down` cadence across all 10 rows, the grid scrolls smoothly at 60 fps (secs 2-17)."
     },
     {
       "name": "playlists-idle",
@@ -430,20 +448,6 @@
       },
       "comment": "100 push->settle->pop cycles through the real nav path (app::bridge::nav_push/nav_pop/nav_tab), rotating Detail, Person and the Library tab — see dev::scenarios::bench's module doc for why Person opportunistically refreshes from the live cast row rather than being supplied up front, and falls back to Library (logged once) until the first Detail cycle lands cast data. nativejelly-framedrop is required: bench's own worst_ms/frames accounting reads the SAME Instruments stamps frame_drop_line does, which read 0 unarmed. Each `bench:` line carries, per half (open, close), the first frame's cost, the worst Top->Swap and the missed display refreshes; the harness (tests/run.py grade_bench) fails on missed refreshes summed over the run past bench_missed_max, on the last-10-vs-first-10 worst_ms mean drifting past bench_drift_ms, on RSS growing past bench_rss_growth_kb from cycle 10 onward, or on the run stopping short of the `done` line.",
       "_ceiling_note": "bench_missed_max=0 is the frame budget itself: a frame is a visible drop once its present interval spans 1.5 refreshes (25 ms), and none is tolerated. worst_ms is reported, not graded: Top->Swap includes the vsync wait, so a 19 ms worst frame (p50 of the settled cycles) is not a drop, while the former bench_worst_ms=20.0 failed it. MEASURED 2026-09-28 on the television, panel off: 28 missed refreshes in the first 17 cycles before the held-page text prewarm and idle font warming (cycle 1 alone: 7, an 82 ms cold Detail capture frame); 12 in 8 of 100 cycles after (cycle 1: 4). The rest are single frames whose own CPU work is 1-2 ms and which wait 22-39 ms in their first framebuffer command during a held-image phase — GPU/compositor backlog, attributed in docs/backdrop-blur-profiling.md, unfixed, and left failing on purpose rather than hidden by a tolerance."
-    },
-    {
-      "name": "onboard-sources",
-      "tier": "ui",
-      "route": "onboard",
-      "loop_floor": 50,
-      "fps_floor": 50,
-      "run_secs": 18,
-      "warmup_s": 5,
-      "triggers": {
-        "nativejelly-firstrun": true,
-        "nativejelly-onboardosc": true
-      },
-      "comment": "The source picker as the first-run route, using every source the test identity can reach. onboardosc moves the real focus between the bottom action and source list and keeps the present gate continuously awake; both loop and presented frames must remain at or above 50/s. A configured second server may be injected with --shared-server for a heavier local run, but the baseline gate must not disappear when that private fixture is absent."
     },
     {
       "name": "consent-crash",
@@ -635,7 +639,7 @@
       "worst_ceiling_ms": 25,
       "comment": "The Tracks popover's drill-in animation under load: with the Subtitles menu open (nativejelly-menu=1), nativejelly-submenuosc=900 presses one REAL key every 900 ms through the dispatcher (dev::scenarios::submenuosc_next): RIGHT into Style, RIGHT into the Size picker, LEFT, LEFT back to the root, RIGHT into Other languages and LEFT back when the item has more than one subtitle language, LEFT to the Audio tab and RIGHT back. Every key is a push, pop or tab switch, so the sampled frames are the panel RESIZE spring and the page SLIDE (two table layers under one animated clip, text at partial alpha), not a settled menu; a 900 ms period lets each transition settle (~0.5 s) before the next one starts. No fps_floor: the present gate is open for the whole scene (the hardware video plane is bound), so fps= is neither an animator nor an idle grade; loop= and worstframe= are the signals.",
       "_ceiling_note": "25 ms: a frame inside the slide may cost more than a settled one (two layers of rows, the clip, text relayout of both) but no more than 1.5 refreshes at 60 Hz. It passes a 16.7 ms frame and the 20 ms frames of the 50 Hz TV state (docs/agent-reference: tv-fps-50hz), and fails any two-refresh frame (33 ms at 60 Hz), which is a visible hitch in a 300 ms slide. The gate reads the 2nd-highest post-warmup worstframe= (>=5 samples), so one cold glyph-cache frame at the first Style open does not fail it. MEASURED 2026-10-01 (screen on, 90 s legs, guest + mock) across commits 60bf990cc -> 929e28e9a, only the final M_osc leg at 929e28e9a: 25.3-29.5 ms on most legs, 42.0 ms on one; the menu-closed control on the same clip graded 25.5-27.2 ms. The frames over budget are mostly back-buffer waits in glClear that show up with no menu at all, plus the open frame's underlay latch. docs/player-submenus.md 'Device frame-time check' has the breakdown. The ceiling stays a budget the TV does not yet meet.",
-      "_account_free_note": "Runs without any Plex account: tools/tv-session.sh up --guest --mock --screen player=<rk> --arm menu=1 --arm submenuosc=900 --arm framedrop=25, against tests/mock_pms.py started with --media <mockverify dir> (tests/fixtures/make_fixtures.py --only mockverify; its second movie carries an embedded subrip track and a sidecar) or --extra-media <file.mkv> (printed rk=; give it two subtitle languages to include the Other languages leg). The `item` above is the manifest.local.json mapping used by tests/run.py; the mock needs none. docs/player-submenus.md 'Device frame-time check' has the whole sequence.",
+      "_account_free_note": "Runs without any account: tools/tv-session.sh up --guest --mock --screen player=<rk> --arm menu=1 --arm submenuosc=900 --arm framedrop=25, against tests/mock_jf.py started with --media <mockverify dir> (tests/fixtures/make_fixtures.py --only mockverify; its second movie carries an embedded subrip track and a sidecar) or --extra-media <file.mkv> (printed rk=; give it two subtitle languages to include the Other languages leg). The `item` above is the manifest.local.json mapping used by tests/run.py; the mock needs none. docs/player-submenus.md 'Device frame-time check' has the whole sequence.",
       "triggers": {
         "nativejelly-play": "$rk",
         "nativejelly-menu": "1",
@@ -654,7 +658,7 @@
       "worst_ceiling_ms": 25,
       "comment": "The More popover's Quality drill-in under load: with More open (nativejelly-more=1), nativejelly-moreosc=900 presses one REAL key every 900 ms through the dispatcher (dev::scenarios::moreosc_next): RIGHT on the Quality row pushes the rung page, LEFT pops it. Every key is a push or pop, so the sampled frames are the panel RESIZE spring and the page SLIDE, not a settled menu; 900 ms lets each transition settle before the next. No fps_floor (the hardware video plane is bound, so fps= is neither an animator nor an idle grade); loop= and worstframe= are the signals.",
       "_ceiling_note": "25 ms, the same budget and the same 2nd-highest post-warmup worstframe= reading as track-menu-submenu-osc. NOT YET MEASURED ON THE DEVICE: the number is the budget, not a baseline.",
-      "_account_free_note": "Runs without any Plex account: tools/tv-session.sh up --guest --mock --screen player=<rk> --arm more=1 --arm moreosc=900 --arm framedrop=25, against tests/mock_pms.py started with --media <mockverify dir>. The Quality row is absent ONLY under Force Direct Play (the ladder is never empty and does not depend on the item), so the setting must be off; require_log below fails the scene if the page was never pushed. docs/player-submenus.md 'Device frame-time check' has the sequence.",
+      "_account_free_note": "Runs without any account: tools/tv-session.sh up --guest --mock --screen player=<rk> --arm more=1 --arm moreosc=900 --arm framedrop=25, against tests/mock_jf.py started with --media <mockverify dir>. The Quality row is absent ONLY under Force Direct Play (the ladder is never empty and does not depend on the item), so the setting must be off; require_log below fails the scene if the page was never pushed. docs/player-submenus.md 'Device frame-time check' has the sequence.",
       "triggers": {
         "nativejelly-play": "$rk",
         "nativejelly-more": "1",
@@ -743,7 +747,7 @@
         "nativejelly-modalbench": "100,$rk",
         "nativejelly-framedrop": true
       },
-      "comment": "100 present->settle->dismiss cycles through the real modal bridge calls (open_settings/open_account_menu/open_item_menu/open_content_panel, dismiss_surfaces), rotating every Style reachable without a TV-only gesture: Settings (Opaque), the account menu (Sheet), the item menu (Compact, built from a synthetic PmsMovie row through open_item_menu exactly as nav_osc supplies identity directly rather than deriving it from focus) and the About panel (Alert). `nativejelly-modalbench=<n>,<rk>` carries its own ratingKey — deliberately NOT reusing nativejelly-navosc's trigger here, because setting that file also arms navosc's own independent Home<->tab/Detail bounce (`nav_osc = nav_osc_rk.is_some()`), which would race this bench's own nav stack use. The Library menu is NOT in the rotation: it needs a live, already-mounted Library page instance (its SectionAddress/InstanceId) that only push navigation produces, which push-100 already exercises separately — see ModalBench::new's doc for the full reasoning. nativejelly-framedrop is required for the same reason as push-100.",
+      "comment": "100 present->settle->dismiss cycles through the real modal bridge calls (open_settings/open_account_menu/open_item_menu/open_content_panel, dismiss_surfaces), rotating every Style reachable without a TV-only gesture: Settings (Opaque), the account menu (Sheet), the item menu (Compact, built from a synthetic PmsMovie row through open_item_menu exactly as nav_osc supplies identity directly rather than deriving it from focus) and the About panel (Alert). `nativejelly-modalbench=<n>,<rk>` carries its own ratingKey — deliberately NOT reusing nativejelly-navosc's trigger here, because setting that file also arms navosc's own independent Home<->tab/Detail bounce (`nav_osc = nav_osc_rk.is_some()`), which would race this bench's own nav stack use. Library menu and Filmography are NOT in the rotation: both need a live, already-mounted page (a Library page instance's SectionAddress/InstanceId, or a Person page gated on Detail cast data) that only push navigation produces, which push-100 already exercises separately — see ModalBench::new's doc for the full reasoning. nativejelly-framedrop is required for the same reason as push-100.",
       "_ceiling_note": "bench_missed_max=0 for push-100's reason: a missed refresh is a visible drop. MEASURED 2026-09-28 on the television, panel off: 16 missed refreshes in 9 of 100 cycles (worst_ms p50 19.4, p95 28.5). Cycle 1's Settings open is cold (a 34.5 ms surface frame) and its fade then runs GPU-bound at ~25 ms a frame over live Home. The steady misses are single close frames whose draw waits 25-31 ms outside every named span. docs/backdrop-blur-profiling.md has the attribution. Unfixed, and left failing rather than tolerated."
     },
     {
@@ -826,11 +830,12 @@
       "warmup_s": 5,
       "fps_ceiling": 5,
       "worst_ceiling_ms": 40,
-      "comment": "The biography sheet (nativejelly-bio) over the person page. Same gates as about-panel and page-panel. It was the app's only DYNAMIC_BACKDROP glass, re-sourcing its blur every changed present, until 2026-09-19: like every panel it now stands on the latched underlay field (`widgets::panel_ground`), so a ceiling that fails here and holds for the other two is this sheet's own foreground (the paged prose, the rail, the feather), not a refresh cadence. The prose is the server's own: cast[0] of the item needs a biography on the server longer than the header's three lines, or the sheet is never offered and the overlay word never appears. A short one draws no rail and no feather, so choose a person whose biography fills more than one screenful. NOT YET MEASURED on the television; the ceilings are page-panel's, inherited rather than baselined.",
+      "comment": "The biography sheet (nativejelly-bio) over the person page. Same gates as about-panel and page-panel. It was the app's only DYNAMIC_BACKDROP glass, re-sourcing its blur every changed present, until 2026-09-19: like every panel it now stands on the latched underlay field (`widgets::panel_ground`), so a ceiling that fails here and holds for the other two is this sheet's own foreground (the paged prose, the rail, the feather), not a refresh cadence. It seeds its prose with nativejelly-personbio, long enough to page, so the scene does not depend on the server holding a biography for that person. NOT YET MEASURED on the television; the ceilings are page-panel's, inherited rather than baselined.",
       "triggers": {
         "nativejelly-detail": "$rk",
         "nativejelly-detailsec": 1,
         "nativejelly-detailok": true,
+        "nativejelly-personbio": "The biography this scene reads, seeded so that it does not depend on the server. It is deliberately long enough to page: a sheet with one screenful of prose draws no rail and no feather, which is not the frame this scene is grading. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.",
         "nativejelly-bio": true
       }
     },
@@ -896,7 +901,7 @@
         "no_playing_error": true,
         "require_video_bound": true
       },
-      "_quality_note": "THE case this family exists for, and the one a person actually performs by hand: start something on Auto, watch it, pin a rung because Auto picked something they did not want, then hand it back to Auto. Everything is real -- a real PMS, a real /decision, a real JIT encoder, a real ratingKey, real timeline scrobbles -- so what it grades is the INTEGRATION and not a model of it. No `decision` bound: on Auto the answer is the server's and the link's, and asserting one would assert whatever this library and this afternoon's network happened to agree on. What IS deterministic is the routing POLICY, and `quality_switch` grades exactly that: every requested rung produced its `quality: switch` line in order, and the ABR controller stopped when Auto stopped -- `route::hls_abr_control` returns None for any non-Auto quality, so `abr: sample` must cease after the replacement Load, and a pinned stream that kept adapting would be the app overriding a user's explicit choice. The RESUME half is graded only if this run showed Auto adapting before the first switch, because `hls_abr_control` also needs HLS delivery and a live encoder and Auto on a direct-playable item legitimately runs no controller at all -- asserting one unconditionally would fail on somebody's library for a reason that is not a defect. The trigger first observes 12 uninterrupted seconds of Playing; `gap_ms=40000` is then an explicit end-to-end test SLO: the fixed-quality replacement must load, resume playback and expose post-reload evidence within 40 s before the case hands control back to Auto. The 90 s cap leaves another 38 s after the second request for Auto's replacement and the final progress/controller evidence."
+      "_quality_note": "THE case this family exists for, and the one a person actually performs by hand: start something on Auto, watch it, pin a rung because Auto picked something they did not want, then hand it back to Auto. Everything is real -- a real server, a real PlaybackInfo, a real JIT encoder, a real item, real progress reports -- so what it grades is the INTEGRATION and not a model of it. No `decision` bound: on Auto the answer is the server's and the link's, and asserting one would assert whatever this library and this afternoon's network happened to agree on. What IS deterministic is the routing POLICY, and `quality_switch` grades exactly that: every requested rung produced its `quality: switch` line in order, and the ABR controller stopped when Auto stopped -- `route::hls_abr_control` returns None for any non-Auto quality, so `abr: sample` must cease after the replacement Load, and a pinned stream that kept adapting would be the app overriding a user's explicit choice. The RESUME half is graded only if this run showed Auto adapting before the first switch, because `hls_abr_control` also needs HLS delivery and a live encoder and Auto on a direct-playable item legitimately runs no controller at all -- asserting one unconditionally would fail on somebody's library for a reason that is not a defect. The trigger first observes 12 uninterrupted seconds of Playing; `gap_ms=40000` is then an explicit end-to-end test SLO: the fixed-quality replacement must load, resume playback and expose post-reload evidence within 40 s before the case hands control back to Auto. The 90 s cap leaves another 38 s after the second request for Auto's replacement and the final progress/controller evidence."
     },
     {
       "name": "auto_baseline",
@@ -920,97 +925,6 @@
         "require_video_bound": true
       },
       "_quality_note": "The standalone CONTROL: it establishes that playback left alone on Auto runs on this server, independently of the switching mechanism. Deliberately asserts nothing about rungs or controller presence: on an unshaped link what Auto chooses is the server's and the network's business, and a bound here would grade the afternoon. Run with `--verbose` when its `auto:` and `abr: sample` lines are wanted as characterisation; no cross-case fact is silently imported into the switch assertions."
-    },
-    {
-      "name": "offline_play",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline: the television's uplink cut, boot from the stored sign-in, play from the LAN server",
-      "covers": [
-        "offline",
-        "resolve-pin",
-        "stored-session",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "resolve_pin": "v4",
-        "offline": true
-      },
-      "_note": "THE offline case. `session: stored` boots from the install's own sign-in — whose primary is the `https://…plex.direct` name plex.tv advertised, exactly what a household's television persists — and `wan: off` rejects every packet leaving the LAN plus every DNS query, on the set, for this case. What is graded: the boot pinned that name to the stored address (`resolve_pin`), plex.tv was refused and the primary's hubs still landed (`offline`), and a film played and reported progress over the LAN. It plays as the STORED profile, so that profile's history moves; the pre-case unscrobble is on the test user and does not reach it. Needs a sign-in on the install, made with the internet up."
-    },
-    {
-      "name": "offline_play_v6",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline over IPv6: the primary re-pointed to its IPv6 plex.direct origin, then the same play",
-      "covers": [
-        "offline",
-        "resolve-pin",
-        "ipv6",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "primary_ipv6": true,
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "resolve_pin": "v6",
-        "offline": true
-      },
-      "_note": "`offline_play` with the primary moved onto the server's IPv6 `plex.direct` origin: the harness reads that connection (uri + address) off plex.tv and writes it as a nativejelly-servers entry with the same machineIdentifier and a `pin`, which RE-POINTS slot 0 rather than adding a source. On the dev set's libcurl 7.53.1 the resolve entry is the bare v6 literal (brackets arrived in 7.57.0), so this is the run that proves that syntax on the television; the media stream is TLS over v6. Skips with a reason when plex.tv advertises no local IPv6 connection for the server."
-    },
-    {
-      "name": "offline_pick_cached",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline: pick a household profile on the who's-watching screen with plex.tv unreachable, then play",
-      "covers": [
-        "offline",
-        "profiles",
-        "stored-session",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "prime_online": [
-        1,
-        2
-      ],
-      "triggers": {
-        "pickuser": "1"
-      },
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "offline_pick": true
-      },
-      "_note": "The 2026-09-06 outage: with the uplink down the picker could seat nobody, because every pick went to plex.tv's /switch. Now a profile this television has seated online before is seated from the credentials that seating cached (`Session::profiles`; a PIN-protected one on its PIN, checked against a local verifier). `prime_online` seats roster tile 1 and then tile 2 with the link up, so tile 1 is CACHED but NOT ACTIVE (the active profile needs no network — an older shortcut this case must not grade); `pickuser=1` then picks tile 1 with the link cut. Tiles 1 and 2 must be UNPROTECTED profiles — the harness cannot type a PIN it does not know; the protected case is proven on the simulator (`docs/measurements/offline-picker-sim-green-2026-09-06.log`) and by hand. Graded: the pick was seated offline (`offline_pick`), plex.tv was refused and the primary's hubs landed (`offline`), and a film played over the LAN. `expect.offline` is deliberately absent: its positive half wants the primary's hubs, and the play trigger enters the player the moment the seating lands, before Home has fetched a shelf; the offline-seat line is itself the proof plex.tv did not answer."
     },
     {
       "name": "auto_hls_pin_and_back",
@@ -1085,7 +999,7 @@
         "no_playing_error": true,
         "require_video_bound": true
       },
-      "_quality_note": "What it does that no other server case can: it plays a REAL item off a REAL PMS over a link this harness owns, so an Auto assertion here grades the controller rather than the afternoon. The item is the AV1/no-direct-play-audio shape, so Original is infeasible and Auto must run Fixed HLS whatever the link classification says. The squeeze is 2.5 Mbps, which is below the 4000 rung and above the 2000 one, so a controller that adapts has somewhere to go and one that does not is visible as end-to-end acquisition slower than media with the rung unchanged. The first 50 s establish ordinary playback and let any initial bounded excitation settle before the squeeze; they are not a sample-count gate. `min_play_rate_pm` is the same product choice `auto_original_squeeze` states — 1000·(10−3)/10, one reload inside a 10-heartbeat window — and it is the assertion that would notice the controller riding an unaffordable rung instead of leaving it: measured 900 pm here, against 111 pm for the unsupervised Original path this case is the control for."
+      "_quality_note": "What it does that no other server case can: it plays a REAL item off a REAL server over a link this harness owns, so an Auto assertion here grades the controller rather than the afternoon. The item is the AV1/no-direct-play-audio shape, so Original is infeasible and Auto must run Fixed HLS whatever the link classification says. The squeeze is 2.5 Mbps, which is below the 4000 rung and above the 2000 one, so a controller that adapts has somewhere to go and one that does not is visible as end-to-end acquisition slower than media with the rung unchanged. The first 50 s establish ordinary playback and let any initial bounded excitation settle before the squeeze; they are not a sample-count gate. `min_play_rate_pm` is the same product choice `auto_original_squeeze` states — 1000·(10−3)/10, one reload inside a 10-heartbeat window — and it is the assertion that would notice the controller riding an unaffordable rung instead of leaving it: measured 900 pm here, against 111 pm for the unsupervised Original path this case is the control for."
     },
     {
       "name": "auto_seek_after_switch",
@@ -1924,135 +1838,6 @@
         "no_playing_error": true,
         "require_video_bound": true
       }
-    },
-    {
-      "name": "audio_enhancement_normalize",
-      "item": "episode_h264_aac",
-      "kind": "episode",
-      "title": "episode · h264/aac · 1080p · no subtitle — live Normalize Loudness toggle (issue #266) turns a direct play into an enhanced remux",
-      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29): the Guest identity PMS pre-selects an SRT subtitle on that item (`server-selected subtitle: sid=2698 render_idx=2`), and the enhancement rows are withheld by design whenever a subtitle is shown (M4: text subs are not carried into the enhanced progressive MKV; see route/plan.rs's `subtitle_shown` gate on `enhancements_offered`) — so the rows never appeared and the case direct-played without ever exercising the toggle. episode_h264_aac has no subtitle selected for Guest, so the rows are offered. The Audio tab's row layout (track_menu.rs's audio_form) appends the two Plex Pass DSP rows AFTER the audio tracks: `which` names the row, and run.py writes it as a NAMED nativejelly-menupick target (`0,loudness`/`0,boost`), resolved against the panel's own TrackRow identities (TrackMenuState::row_for_audio_target) rather than a row number derived from this item's track count. audio_enhancements_boot is omitted (defaults to \"off\"), so this case starts direct-playing exactly like dp_h264_aac_episode. op_audio_enhancement grades what the toggle produced, never a literal codec: the `decision output:` audio at/before `enhancement: applied` must equal the post-toggle Load's declared audio (PMS answers this item's AAC source with a=aac, and the payload follows /decision's OUTPUT), the video codec must match the pre-toggle `load: v=`/`ff: v=` (a copy, not a re-encode), the post-toggle stream must be start.mkv, and no `ff: open_input failed` may follow (the direct-play demuxer the reload tears down logs `ff: aborted during open_input`).",
-      "covers": [
-        "audio-enhancement-normalize",
-        "enhancement-applied",
-        "enhancement-remux-not-reencode"
-      ],
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement",
-          "which": "normalize_loudness"
-        }
-      ],
-      "expect": {
-        "decision": "directplay",
-        "codec": "h264",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
-    },
-    {
-      "name": "audio_enhancement_normalize_reset",
-      "item": "episode_h264_aac",
-      "kind": "episode",
-      "title": "episode · h264/aac · 1080p · no subtitle — boots with Normalize Loudness forced ON, then releases it back to Original (issue #266)",
-      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29) for the same reason as audio_enhancement_normalize above: Guest has a server-selected SRT subtitle on that item, and a shown subtitle withholds the enhancement rows by design, so the case never reached the toggle it exists to exercise. episode_h264_aac has no subtitle selected for Guest. Boost Dialog / Normalize Loudness is a PERSISTED preference (plex/session.rs's Session::audio_enhancements), not an in-memory-only override like nativejelly-quality — so a harness that ever turns it on must guarantee every later case starts clean regardless of whether its own pick lands. `audio_enhancements_boot: \"loudness\"` forces the preference ON at boot through dev::scenarios::arm_audio_enhancements (the SAME persisting player::set_audio_enhancements call a real pick makes), which also proves the cold-start path: route/plan.rs's cold-start audio branch turns an otherwise direct-playable candidate into an enhanced remux before the first frame, hence expect.decision here is \"transcode\". Picking the SAME derived row again (`settle: \"released\"` selects the release grader) TOGGLES the preference back to NONE through the ordinary commit path — not a second boot trigger — so it re-persists as OFF for real and this case is its own cleanup: no second op, no dependency on run order. Releases straight back to Direct Play since this item's candidate direct-plays (route/decision.rs's EnhancementStep::ReleaseToDirect), and op_audio_enhancement_release grades where it LANDED: `released to Original direct play`, the next stream line is the /library/parts/ Part, no later start.mkv/start.m3u8 stream line (a failed trial rolls back to the enhanced remux) and no status=503 stream line (PR4's first device run met exactly that refusal; the Part is now admitted before the trial, and a refused one becomes the plain remux, which this case fails). The picked row is still the named `loudness` target (this item carries 2 audio tracks, but the trigger names the row rather than deriving a number from that count) — never hardcoded. **Known gap (device, TV, live PMS 1.43.4, Guest, 2026-09-29):** admitting the Part before the trial did not close this case — with the enhanced start.mkv actually playing first (timelines posted on this same session id), the admission's own Part GET still meets HTTP 503, so the release still lands on the plain codec-copy Original remux, not Direct Play; `enhancement: server refused the Original Part (HTTP 503); restoring Original as a remux` is the honest, expected line, and op_audio_enhancement_release fails the case on it exactly as designed — the grader is not weakened, and this stays XFAIL until the server side of the 503 is understood or worked around. Host probes as Guest against the same server and Part identity could not reproduce it (every Part GET came back 200/206, with the remux encoder live, stopped, or abandoned, same session id, identical header keys) — the difference a host cannot create is the posted timelines, so the leading untested hypothesis is that PMS refuses a raw Part on a session it has already seen post `state=playing` timelines (a `session lacking permission to direct play` style refusal), which is untestable from a host because timelines are real watch-history writes.",
-      "covers": [
-        "audio-enhancement-cleanup",
-        "audio-enhancement-cold-start-remux"
-      ],
-      "run_secs": 50,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement",
-          "which": "normalize_loudness",
-          "settle": "released"
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "expect": {
-        "decision": "transcode",
-        "codec": "h264",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": "device, TV, live PMS 1.43.4, Guest, 2026-09-29: releasing the enhancement after the enhanced start.mkv has actually played (timelines posted on this session id) meets a 503 on admit_original_part's own Part GET, so the release lands on the plain codec-copy Original remux instead of Direct Play; host probes as Guest could not reproduce the 503 on the same server/identity, and the leading untested hypothesis is that PMS refuses a raw Part on a session that has posted state=playing timelines, which a host cannot exercise because timelines are watch-history writes."
-    },
-    {
-      "name": "audio_enhancement_burns_server_selected_subtitle",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "movie · h264/ac3 · 1080p · server-selected subtitle — the enhancement burns it in from the first frame instead of withholding the offer (issue #266 M7)",
-      "comment": "Formerly `audio_enhancement_withheld_under_subtitle`, retargeted by M7's 'do it the Plex way' decision: Guest's PMS pre-selects an EMBEDDED subtitle on movie_h264_ac3_1080p (`server-selected subtitle: sid=2698 render_idx=2` — render_idx is non-negative, i.e. an in-container demuxer ordinal per `route/plan.rs`'s `subtitle_effect_of`, not an external sidecar), so this is exactly the shape the old I6 gate used to withhold the enhancement over. `route::plan::enhancement_availability` no longer answers Hidden or Disabled for an embedded subtitle — it answers `Offered(EnhancementRoute::Burn)` — so `audio_enhancements_boot: \"loudness\"` forcing the PERSISTED preference ON at boot (`dev::scenarios::arm_audio_enhancements`, reset back to \"off\" by the same per-case `nativejelly-audioenh` trigger run.py writes for every case, so this case needs no cleanup op of its own) now produces a Burn before the first frame rather than a refusal: one `enhancement: applied boost=0 loudness=1` line, and a stream carrying `subtitleStreamID=2698&subtitles=burn` instead of the ordinary `start.mkv` remux. There is still no menu row to pick — the route decides this at cold start, same as before — so the only operation is `play`, and `op_audio_enhancement_burn` grades the boot log and the resulting stream directly. **This is the one case in this file that actually exercises the M7 burn path against the public synthetic fixture** (`movie_h264_ac3_1080p` already ships 4 embedded SRT tracks in `tests/fixtures/make_fixtures.py`); the newer `audio_enhancement_burns_embedded_subtitle` case below covers the live-pick reconcile instead, but is not runnable yet for want of a subtitle track on its own item. `expect.codec` is `hevc`, not the source's own `h264`: a Burn is a real re-encode (`transcoder.rs`'s cap fields, never `directStreamAudio=1`), and PMS's transcode target list is `hevc,h264` — HEVC first — so the output the demuxer actually opens is HEVC on any server that can encode it. `a_codec` checks one literal string, not a list, so this names the common case rather than accepting either.",
-      "covers": [
-        "audio-enhancement-subtitle-gate",
-        "audio-enhancement-burn"
-      ],
-      "run_secs": 60,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement_burn"
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "setup": {
-        "seed_subtitle": {
-          "track": 0
-        }
-      },
-      "setup_comment": "The case reads a SERVER-selected subtitle, and subtitle_text_srt plays the same part, so the precondition is established here rather than inherited from run order: after the per-case reset, run.py PUTs the first subtitle stream (resolved from live metadata) as the harness identity.",
-      "expect": {
-        "decision": "transcode",
-        "codec": "hevc",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
-    },
-    {
-      "name": "audio_enhancement_burns_embedded_subtitle",
-      "item": "episode_hevc_4k_hdr10_eac3",
-      "kind": "episode",
-      "title": "episode · hevc 4K HDR10 / e-ac3 · embedded subtitle picked mid-play — the enhancement burns it in instead of dropping it (issue #266 M7)",
-      "comment": "The device-level proof of M7's whole point, the opposite of audio_enhancement_withheld_under_subtitle: boots with Normalize Loudness forced ON (`audio_enhancements_boot: \"loudness\"`) against a candidate with no subtitle yet, so the cold-start route is the ordinary enhanced remux and the FIRST `enhancement: applied boost=0 loudness=1` line is logged before the first frame — proving the preference alone is not blocked. The live `subtitle` op then picks an embedded (in-container) text track, which `route::plan::enhancement_availability` now answers `Offered(EnhancementRoute::Burn)` for (never Hidden, never a silent drop): `route::decision::reconcile_enhancement` asks the server for a forced re-encode carrying subtitleStreamID=<id>&subtitles=burn alongside the SAME DSP params, which op_audio_enhancement_burn grades as a SECOND `enhancement: applied .. loudness=1` line plus a post-pick stream that is the explicit burn shape (subtitleStreamID + subtitles=burn), not the enhancement's ordinary start.mkv remux, and no client-rendered sub cue afterward (the subtitle is baked into the picture, not drawn twice). **Not runnable against the public synthetic fixture alone**: `episode_hevc_4k_hdr10_eac3` in `tests/fixtures/make_fixtures.py` still carries no embedded subtitle track, so the picked track depends on a contributor's private `tests/manifest.local.json` mapping this shape to a real library item that has one; that mapping exists and this case has run against it.",
-      "covers": [
-        "audio-enhancement-burn",
-        "audio-enhancement-subtitle-reroute"
-      ],
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "subtitle",
-          "tab": 1,
-          "track": 0,
-          "burn": true
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "expect": {
-        "decision": "transcode",
-        "codec": "hevc",
-        "min_video_width": 3000,
-        "min_timeline_climb_s": 10,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
     },
     {
       "name": "subtitle_text_srt",
@@ -4093,7 +3878,7 @@
       "flac",
       "pcm/lpcm",
       "mp3",
-      "dts-only-at-movie-level (pipeline DTS 5.1 is covered; no mapped Plex item exercises the account/server route)"
+      "dts-only-at-movie-level (pipeline DTS 5.1 is covered; no mapped library item exercises the server route)"
     ],
     "subtitles": [
       "ass/ssa",

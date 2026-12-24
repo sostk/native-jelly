@@ -37,15 +37,12 @@ mod timeline;
 pub(crate) mod capabilities; // what this client plays: device decoders ∩ pipeline limits, beneath the DeviceProfile
 mod transcoder;
 
-// The server's self-description (version + Plex Pass tristate), refreshed by `install` on every
+// The server's self-description (its version), refreshed by `install` on every
 // session path. pub(crate) because it is a DIAGNOSTICS surface with readers outside this layer
-// (`app::diagnostics`, `player::error_shape`) — and deliberately nothing else: see its module doc for
-// why subscription state must never become a routing input.
+// (`app::diagnostics`) — and deliberately nothing else: see its module doc.
 pub(crate) mod serverinfo;
 
-// The plex.tv ACCOUNT surface (login/discovery/home-users) — a separate service from the PMS
-// `Client` above (own host + HTTPS transport), so it's its own `AccountClient`, not an `impl`.
-// pub(crate): the login/boot code (app.rs) + the UI screens construct these directly.
+// The retry ladder's capped geometric delay.
 pub(crate) mod account;
 pub(crate) mod languages;
 pub(crate) mod session;
@@ -79,7 +76,6 @@ pub(crate) mod retry;
 
 // The re-exports are the public surface the call sites import.
 pub(crate) use client::ArtFetch;
-pub(crate) use client::JsonDeadlineOutcome;
 // The one percent-encoder (RFC 3986 unreserved passthrough) — see its doc.
 pub(crate) use client::urlenc_str;
 pub(crate) use client::query_box;
@@ -92,7 +88,7 @@ pub use client::{Client, IpVersion, StreamUrl};
 // `Client` carries; `Scheme` is re-exported beside it because `dev::DevServer` deserializes one
 // straight out of the `nativejelly-servers` trigger.
 #[allow(unused_imports)]
-pub use origin::{plex_direct_literal, url_host, CredentialPolicy, Origin, ResolvePin, Scheme};
+pub use origin::{url_host, CredentialPolicy, Origin, Scheme};
 // The registry surface. `client`/`client_opt`/`install` keep the exact signatures they had as
 // singleton accessors, so every call site outside `plex/` reads unchanged; `client_for`,
 // `register`, `set_current` and `ServerId` are the multi-server additions.
@@ -100,8 +96,8 @@ pub use origin::{plex_direct_literal, url_host, CredentialPolicy, Origin, Resolv
 pub use servers::{
     client, client_for, client_opt, commit_if_current, commit_reachability_if_current,
     count as server_count, current as current_server, describe as describe_server,
-    describe_name as describe_server_name, facts as server_facts, ids as server_ids, install,
-    facts_gen as server_facts_gen, is_household, owner_credit,
+    facts as server_facts, ids as server_ids, install,
+    facts_gen as server_facts_gen, is_household,
     probe_result as server_probe_result, publish_probe_result, register,
     roster_gen as server_roster_gen, same_item, set_current, Grant, GrantEvidence,
     ServerFacts,
@@ -110,8 +106,9 @@ pub use servers::{
 // Sign-out. `pub(crate)` like the function itself: retiring the whole table is `auth::sign_out`'s
 // to call and nothing else's — a caller that merely wants to stop using a server wants
 // `set_current`, and one that wants to forget a share wants plex.tv to stop granting it.
-#[allow(unused_imports)]
-pub(crate) use servers::{finish_profile_switch, finish_roster_refresh, id_of_machine, revoke_before_foreign_retoken, revoke_all, revoke_for_profile_switch, revoke_for_user_switch};
+#[cfg(test)]
+pub(crate) use servers::{finish_profile_switch, revoke_for_profile_switch};
+pub(crate) use servers::{revoke_all, revoke_for_user_switch};
 // The registry as a TEST FIXTURE, for suites outside this module (`route.rs` grades which server a
 // `/:/timeline` POST reaches). `register_for_test` skips the `session::load` the public `register`
 // does — that call mints and PERSISTS a device uuid, which a host test has no business writing —
@@ -132,84 +129,12 @@ pub(crate) use servers::{
 #[allow(unused_imports)]
 pub(crate) use servers::register_pinned_with_client_id;
 
-/// Evidence from the authenticated admission request made when an identity winner is considered
-/// for primary. Reaching `/identity` proves the machine; this proves the exact per-(profile,
-/// machine) token can browse it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EndpointAdmission {
-    Usable,
-    Refused(i32),
-    Http(i32),
-    Timeout,
-    Transport,
-    InsecureOnly,
-    Malformed,
-}
-
-fn classify_endpoint_response(status: i32, parsed: bool) -> EndpointAdmission {
-    if matches!(status, 401 | 403) {
-        EndpointAdmission::Refused(status)
-    } else if !(200..300).contains(&status) {
-        EndpointAdmission::Http(status)
-    } else if parsed {
-        EndpointAdmission::Usable
-    } else {
-        EndpointAdmission::Malformed
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn endpoint_admission_from_reply(status: i32, body: &[u8]) -> EndpointAdmission {
-    classify_endpoint_response(status, serde_json::from_slice::<models::Envelope>(body).is_ok())
-}
-
-/// Validate a freshly reached source with `GET /library/sections`, using the source's own token,
-/// origin and resolve pin through the ordinary PMS client/transport boundary.
-pub(crate) fn admit_source_until(source: &session::SourceRef, client_id: &str,
-    overall_deadline: std::time::Instant) -> EndpointAdmission {
-    let Some(origin) = source.origin() else { return EndpointAdmission::Transport };
-    if !grant::credential_allowed_for(&source.machine_id, &origin) {
-        return EndpointAdmission::InsecureOnly;
-    }
-    let client = Client::new(ServerId::UNSET, &source.machine_id, origin, &source.token, client_id)
-        .with_resolve_pin(source.resolve_pin());
-    let now = std::time::Instant::now();
-    if now >= overall_deadline { return EndpointAdmission::Timeout; }
-    let attempt_budget = if source.tier == Some(probe::Location::Local) {
-        std::time::Duration::from_secs(5)
-    } else {
-        std::time::Duration::from_secs(10)
-    };
-    let deadline = now
-        .checked_add(attempt_budget)
-        .unwrap_or(overall_deadline)
-        .min(overall_deadline);
-    if let Some(j) = client.jf() {
-        return match j.status("/Users/Me", crate::http::Method::Get, None) {
-            Some(status) => classify_endpoint_response(status, true),
-            None => EndpointAdmission::Transport,
-        };
-    }
-    match client.get_json_with_headers_until("/library/sections", &[], deadline) {
-        JsonDeadlineOutcome::Response { reply, parsed } =>
-            classify_endpoint_response(reply.status, parsed.is_some()),
-        JsonDeadlineOutcome::Deadline => EndpointAdmission::Timeout,
-        JsonDeadlineOutcome::Transport => EndpointAdmission::Transport,
-    }
-}
-
 /// A registry-less client for one origin — the Jellyfin sign-in and probe, which talk to a server
 /// before it has a slot.
 pub(crate) fn unregistered_client(origin: Origin, token: &str, client_id: &str) -> Client {
     Client::new(ServerId::UNSET, "", origin, token, client_id)
 }
 
-pub(crate) fn admit_source(source: &session::SourceRef, client_id: &str) -> EndpointAdmission {
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(10))
-        .unwrap_or_else(std::time::Instant::now);
-    admit_source_until(source, client_id, deadline)
-}
 // #95 step 8: connection facts applied AT registration, atomically with the registry write. See
 // `servers::ConnectionFacts`'s doc for why `None` means "leave unchanged" rather than "unknown".
 // `register_origin` took the `ConnectionFacts` parameter directly rather than keeping a
@@ -232,10 +157,9 @@ pub use timeline::{queue_index_of, QueueRow};
 // table, and re-exported here — normal routing and its profile read the same codec and channel
 // limits.
 // `DP_SUBTITLE_CODECS` / `is_dp_subtitle` are the subtitle twin: the formats the client renders.
-// `is_dp_audio_track` checks normal codec/channel eligibility, while `link_policy` constrains
-// the connection. The negotiation types are Jellyfin's PlaybackInfo outcome (`jf::playback`).
+// `is_dp_audio_track` checks normal codec/channel eligibility. The negotiation types are Jellyfin's PlaybackInfo outcome (`jf::playback`).
 #[allow(unused_imports)]
 pub use transcoder::{
     DP_AUDIO_CODECS, DP_SUBTITLE_CODECS, Lane, LanguagePrefs, LinkPolicy, Negotiated, Negotiation, NoAnswer, PlayMethod, PlaybackAsk,
-    Refusal, SubtitleDelivery, is_dp_audio, is_dp_audio_track, is_dp_subtitle, link_policy,
+    Refusal, SubtitleDelivery, is_dp_audio, is_dp_audio_track, is_dp_subtitle,
 };

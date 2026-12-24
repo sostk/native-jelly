@@ -51,10 +51,6 @@ pub(crate) const KIND_COLLECTION: c_int = 4;
 /// (`jf::convert::live_part`), and has no page, watched state or resume point.
 pub(crate) const KIND_CHANNEL: c_int = 5;
 
-pub(crate) fn listable(type_str: &str) -> bool {
-    matches!(type_str, "movie" | "show" | "season" | "episode")
-}
-
 /// Items asked of each hub endpoint, per source. `/hubs?count=` is items-per-hub, so this bounds
 /// a shelf, never the number of shelves.
 const HUB_FETCH_COUNT: i64 = 12;
@@ -65,10 +61,10 @@ const HUB_FETCH_COUNT: i64 = 12;
 #[serde(deny_unknown_fields)]
 pub struct PmsMovie {
     /// WHICH SERVER this row came from. Every other identity on it — `rk`, `show_rk`, `part` — is a
-    /// server-local key that a second server reuses from 1 (docs/shared-servers.md §2 measured the
+    /// server-local key that a second server reuses from 1 (docs/shared-servers.md §1 measured the
     /// collision), so the row is only addressable as the PAIR `(sid, rk)`; see
-    /// [`crate::catalog::same_item`]. Stamped by [`parse_item`] from a value the SPAWNING thread
-    /// captured, never from `plex::current_server()` inside the worker — `parse_item` runs on the
+    /// [`crate::catalog::same_item`]. Stamped by [`jf_row::row`] from a value the SPAWNING thread
+    /// captured, never from `plex::current_server()` inside the worker — `jf_row::row` runs on the
     /// hub, page and person workers, and by the time one of them parses, "the current server" may
     /// already be a different machine than the one whose bytes it is holding.
     #[serde(with = "record::server_id")]
@@ -259,127 +255,8 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-/// Parse one Plex `Metadata` item (from a section listing OR a hub) into a catalog row.
-/// pub(crate): the Library browse store (`browse.rs`) and the person page (`person.rs`) map their
-/// listings with it too.
-///
-/// `sid` is the server the response came from and is **passed in, never looked up**: all three
-/// callers run this on a worker thread, and the house rule (`browse.rs`'s spawn site states it
-/// outright) is that a worker reads no statics. It is also the only correct answer — the current
-/// server can change while a page fetch is in flight, and the rows in hand belong to the machine
-/// that was asked, not to whichever one is current when they finish parsing.
-pub(crate) fn parse_item(it: &crate::catalog::Metadata, sid: ServerId) -> PmsMovie {
-    let mut m = PmsMovie {
-        sid,
-        sec: it.library_section_id,
-        ..Default::default()
-    };
-    m.aired = clean(&it.originally_available_at);
-    m.kind = match it.kind.as_str() {
-        "show" => 1,
-        "season" => 2,
-        "episode" => 3,
-        "collection" => KIND_COLLECTION,
-        _ => 0,
-    };
-    match m.kind {
-        3 => {
-            // episode: parent show = grandparent, season number = parentIndex
-            m.show_rk = clean(&it.grandparent_rating_key);
-            m.season_index = it.parent_index as c_int;
-            m.show_title = clean(&it.grandparent_title);
-            m.ep_index = it.index as c_int;
-        }
-        2 => {
-            // season: parent show = parent, season number = index
-            m.show_rk = clean(&it.parent_rating_key);
-            m.season_index = it.index as c_int;
-            m.show_title = clean(&it.parent_title);
-        }
-        _ => {}
-    }
-    // A COLLECTION HAS NO WATCH OR RESUME STATE of its own, whatever counters the server sends
-    // with it. This is the one place that says so: both flags are false and `resume_ms` is zero
-    // below, and every reader (the poster mark, `resume_frac`, the item menu) trusts the row.
-    //
-    // shows/seasons count leaves (a show with any watched episode is no longer "unwatched");
-    // movies/episodes key on viewCount absence (docs/pms-api.md §2)
-    m.unwatched = match m.kind {
-        1 | 2 => it.viewed_leaf_count == 0 && it.leaf_count > 0,
-        KIND_COLLECTION => false,
-        _ => it.view_count == 0,
-    };
-    // …and DONE is its own question, not the negation of that one: for a container it takes ALL the
-    // leaves, so a show three episodes in is neither (see the `watched` field's doc).
-    m.watched = match m.kind {
-        1 | 2 => it.leaf_count > 0 && it.viewed_leaf_count >= it.leaf_count,
-        KIND_COLLECTION => false,
-        _ => it.view_count > 0,
-    };
-    if m.kind == KIND_COLLECTION {
-        m.child_count = it.child_count.max(0);
-    }
-    m.title = clean(&it.title);
-    m.year = it.year as c_int;
-    m.rating = clean(&it.content_rating);
-    m.dur_ns = if it.duration > 0 {
-        it.duration * 1_000_000
-    } else {
-        0
-    };
-    m.resume_ms = if m.kind == KIND_COLLECTION { 0 } else { it.view_offset };
-    // poster: prefer the show poster for episodes (grandparentThumb) so a landscape
-    // episode still doesn't fill a portrait card
-    let thumb = if it.grandparent_thumb.is_empty() {
-        &it.thumb
-    } else {
-        &it.grandparent_thumb
-    };
-    m.thumb = clean(thumb);
-    // …and the item's OWN thumb, unsubstituted. The line above is right for a POSTER shelf and
-    // wrong for a landscape one, and both exist: an episode's own thumb is a 16:9 still, so Home's
-    // portrait cards want the show poster, while a 420x236 tile wants the still — with the
-    // substitution applied, a search for a show drew the same fanart on every episode in the row.
-    //
-    // Kept as a second field rather than resolved per caller because `parse_item` runs on a worker
-    // and cannot know which shelf will draw the row. Empty on a movie, where `thumb` already IS
-    // the item's own.
-    // **Keyed on the item BEING an episode, not on the show poster existing.** It used to be
-    // `grandparent_thumb.is_empty()`, which is a proxy that fails in the one direction that
-    // matters: an episode whose show has no poster kept its own 16:9 still ONLY in `thumb`, and
-    // `widgets::still_key` prefers `art` over `thumb` — so a landscape tile drew the show's shared
-    // backdrop while the episode's own still sat right there unused, which is the opposite of the
-    // documented still -> art -> poster chain.
-    m.still = if m.kind == 3 {
-        clean(&it.thumb)
-    } else {
-        String::new()
-    };
-    m.art = clean(&it.art);
-    m.summary = clean(&it.summary);
-    m.rk = clean(&it.rating_key);
-    // Media[0]: codecs + Part[0].key (movies/episodes; a show container has none)
-    if let Some(md) = it.media.first() {
-        m.vcodec = clean(&md.video_codec);
-        m.acodec = clean(&md.audio_codec);
-        if let Some(p0) = md.part.first() {
-            m.part = clean(&p0.key);
-        }
-    }
-    // UltraBlurColors -> the ambient gradient. `UltraBlurColors::corners` owns the corner ORDER and
-    // the all-black-envelope guard (shared with the detail store, which keys the same wash off the
-    // LOADED item); `de_ultrablur` already accepted both the array and object shapes PMS returns
-    // (D-1), so blur populates where the old object-only read left it blank.
-    if let Some(blur) = it.ultra_blur_colors.and_then(|u| u.corners()) {
-        m.blur = blur;
-        m.has_blur = true;
-    }
-    m
-}
-
 // The full-library browse path lives in `crate::browse` (the Library screen's per-section
-// PAGED catalog — sparse store + off-thread page fetches via `section_items_query`). This
-// module stays hub-only; `browse` reuses `parse_item` above for its listings.
+// PAGED catalog — sparse store + off-thread page fetches).
 
 // ---- home hubs: each hub is a titled slice of the catalog ----
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -578,7 +455,7 @@ pub(crate) fn hub_item(state: &PmsState, hub: usize, col: usize) -> Option<&PmsM
 /// No reconcile call here, and none is owed anywhere: [`commit`] performs the re-selection and the
 /// repaint itself, at the only moment the catalog those surfaces index into actually moves.
 fn request_refetch_hubs_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapter>, scope: &BrowseScope,
-    launch: &mut dyn FnMut(HubRequest) -> bool) -> crate::stores::EndpointRefreshSet {
+    launch: &mut dyn FnMut(HubRequest) -> bool) {
     // A test reaching this outside `nj_base::testlock::serial()` races some other module's test — see
     // `lib.rs::testlock`.
     #[cfg(test)]
@@ -591,13 +468,11 @@ fn request_refetch_hubs_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapte
     // single-flight latches here cannot double-apply anything — and without it a source whose
     // worker was in flight across this call would stay latched and never fetch again. An
     // authoritative request supersedes any older flight, so release every latch here.
-    let mut endpoints = crate::stores::EndpointRefreshSet::default();
     for s in srcs.iter_mut() {
         s.fetching = false;
-        if let Some(request) = retry_now_with(gen, adapter, s, launch) { endpoints.insert(request); }
+        retry_now_with(gen, adapter, s, launch);
     }
     state.srcs = srcs;
-    endpoints
 }
 
 /// A local, **optimistic** edit to what the shelves say about one item — applied before the write
@@ -757,103 +632,17 @@ struct SourceBuild {
 /// comparison downstream then trusts). A `&'static Client` also pins the exact address this fetch
 /// was aimed at even if the registry re-points that slot mid-request.
 fn fetch_source(c: &crate::catalog::Client, sid: ServerId) -> Option<SourceBuild> {
-    if let Some(j) = c.jf() {
-        // Continue Watching and the shelves need nothing from each other: asked together.
-        let (shelves, cw) = std::thread::scope(|s| {
-            let cw = nj_base::task::beside(s, "home-continue", || j.continue_watching_items(HUB_FETCH_COUNT));
-            (j.home_shelves(HUB_FETCH_COUNT), cw.finish())
-        });
-        let home = shelves?;
-        let mut build = project_jf(&home.shelves, &cw?, sid);
-        build.live_unanswered = !home.live_answered;
-        return Some(build);
-    }
-    let mc = c.home_hubs(HUB_FETCH_COUNT)?;
-    // The Continue Watching shelf comes from the DEDICATED hub (see `project`). Its failure fails
-    // THIS SOURCE (`?`) — nothing of it commits and it retries on its own backoff. Losing the most
-    // important shelf to a transient error would be worse than briefly showing the previous one.
-    let cw = c.continue_watching(HUB_FETCH_COUNT)?;
-    Some(project(&mc, &cw, sid))
-}
-
-/// Project one source's `/hubs` + `/hubs/continueWatching` responses into its [`SourceBuild`].
-/// Pure — no statics, no I/O, no knowledge of any other source; `sid` is the server the two
-/// containers came from, stamped onto every row it builds.
-fn project(
-    mc: &crate::catalog::MediaContainer,
-    cw: &crate::catalog::MediaContainer,
-    sid: ServerId,
-) -> SourceBuild {
-    // need a poster to show it in a shelf
-    let keep = |it: &crate::catalog::Metadata| {
-        if !listable(&it.kind) { return None; }
-        let m = parse_item(it, sid);
-        (!m.title.is_empty() && !m.thumb.is_empty()).then_some(m)
-    };
-    let mut out = SourceBuild::default();
-
-    // Continue Watching comes from the **dedicated** `/hubs/continueWatching` hub, and `/hubs`'s own
-    // `home.continue` / `home.ondeck` pair is skipped entirely. It used to merge that pair by hand
-    // (in-progress items unified with next-up episodes, deduped by ratingKey) to reproduce the
-    // official-app row — the dedicated hub already IS that row, so the merge was reimplementing a
-    // server-side answer.
-    //
-    // The reason it has to be the dedicated one, though, is `removeFromContinueWatching`: measured on
-    // PMS 1.43.3, that action hides an item from `/hubs/continueWatching` and from `home.ondeck` but
-    // **NOT** from `home.continue` (see `plex::Client::remove_from_continue_watching`). Built from the
-    // pair, this shelf would keep drawing a card the server had been told to hide, and the context
-    // menu's Remove row would look broken while the server had done exactly as asked.
-    for hub in cw.hub.iter() {
-        out.cw = hub
-            .metadata
-            .iter()
-            .filter_map(|it| {
-                keep(it).map(|m| CwItem {
-                    last_viewed_at: it.last_viewed_at,
-                    m,
-                })
-            })
-            .collect();
-        if !out.cw.is_empty() {
-            break; // the first hub that has anything in it IS the deck
-        }
-    }
-
-    // Counted up front (not while looping) because `localized_hub_title`'s per-type "Recently
-    // Added Movies" wording is only right for a `home.<type>.recent` hub that names exactly ONE
-    // library — the moment PMS mints a second hub under the SAME identifier (one household with
-    // two TV libraries: `home_keeps_recently_added_rows_for_two_same_type_libraries`), both need
-    // the per-library "Recently Added in {library}" form to stay distinguishable, and neither
-    // hub can tell that from itself alone.
-    let mut hub_identifier_counts: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::new();
-    for hub in &mc.hub {
-        *hub_identifier_counts.entry(hub.hub_identifier.as_str()).or_insert(0) += 1;
-    }
-
-    for hub in &mc.hub {
-        if hub.kind != "mixed" && !listable(&hub.kind) {
-            continue;
-        }
-        if hub.hub_identifier == "home.continue" || hub.hub_identifier == "home.ondeck" {
-            continue; // superseded by the dedicated hub above
-        }
-        let items: Vec<PmsMovie> = hub.metadata.iter().filter_map(&keep).collect();
-        if items.is_empty() {
-            continue;
-        }
-        let library = hub
-            .metadata
-            .iter()
-            .find(|m| !m.library_section_title.is_empty())
-            .map(|m| m.library_section_title.as_str())
-            .unwrap_or("");
-        let identifier_is_unique =
-            hub_identifier_counts.get(hub.hub_identifier.as_str()).copied().unwrap_or(0) <= 1;
-        out.shelves.push(home_shelf(&hub.hub_identifier, &hub.key, &hub.title, library,
-            identifier_is_unique, items));
-    }
-    out
+    let j = c.jf()?;
+    // Continue Watching and the shelves need nothing from each other: asked together. Either one
+    // failing fails THIS SOURCE: nothing of it commits and it retries on its own backoff.
+    let (shelves, cw) = std::thread::scope(|s| {
+        let cw = nj_base::task::beside(s, "home-continue", || j.continue_watching_items(HUB_FETCH_COUNT));
+        (j.home_shelves(HUB_FETCH_COUNT), cw.finish())
+    });
+    let home = shelves?;
+    let mut build = project_jf(&home.shelves, &cw?, sid);
+    build.live_unanswered = !home.live_answered;
+    Some(build)
 }
 
 /// One Home shelf, its heading localized the way every source's is.
@@ -872,10 +661,11 @@ fn home_shelf(id: &str, key: &str, title: &str, library: &str, identifier_is_uni
     }
 }
 
-/// [`project`] for a Jellyfin source: its library shelves (`/Items/Latest` per view) and its
+/// One source's [`SourceBuild`] from its library shelves (`/Items/Latest` per view) and its
 /// Continue Watching deck (`/UserItems/Resume` + `/Shows/NextUp`), rows built straight from the
-/// `BaseItemDto`s. Same rules — listable types only, a row needs a title and a poster, an empty
-/// shelf is dropped, a heading names its library when two shelves share an identifier.
+/// `BaseItemDto`s: listable types only, a row needs a title and a poster, an empty shelf is
+/// dropped, and a heading names its library when two shelves share an identifier. Pure — no
+/// statics, no I/O; `sid` is the server the answers came from, stamped onto every row.
 fn project_jf(
     shelves: &[crate::jf::JfShelf],
     cw: &[crate::jf::models::BaseItemDto],
@@ -1141,7 +931,7 @@ struct Src {
     /// pointer and credential generation are part of the source identity too.
     client: Option<&'static crate::catalog::Client>,
     token_gen: u32,
-    /// **The CREDIT** for this source — `plex::servers::owner_credit`'s answer, stamped onto every
+    /// **The CREDIT** for this source — `plex::ServerFacts::handle`, stamped onto every
     /// shelf and hero row this source contributes. `"friend"` for a borrowed server; **empty when
     /// there is nobody to credit**, which is our own server, the household's own server whichever
     /// Plex Home profile is watching, and a share plex.tv never named. Read from the registry at
@@ -1149,7 +939,7 @@ struct Src {
     ///
     /// [`roster`] groups the uncredited ones first, so an empty string also orders Home. That is
     /// the right answer for the first two cases and the wrong one for the third; it was wrong for
-    /// the third before this field held a credit too (see `docs/shared-servers.md` §13).
+    /// the third before this field held a credit too.
     handle: String,
     state: HubState,
     /// Single flight, PER SOURCE. Cleared only where a landing is taken, where the spawn was
@@ -1536,7 +1326,7 @@ fn sync_roster_with_scope(state: &mut PmsState, scope: &BrowseScope) {
     let want = roster_with_scope(scope);
     let mut srcs = std::mem::take(&mut state.srcs);
     let mut out: Vec<Src> = Vec::with_capacity(want.len());
-    // A retained source whose CREDIT moved — `plex::servers::owner_credit`'s answer, which is what
+    // A retained source whose CREDIT moved — `plex::ServerFacts::handle`, which is what
     // the shelves and the hero pool were stamped with. Updating `Src::handle` alone left the built
     // rows saying the old thing until the next successful hub fetch, and an OFFLINE source never
     // has one: "keep the last good shelves" would then have preserved a wrong attribution for good.
@@ -1634,7 +1424,7 @@ fn landed_ok(s: &mut Src, mut b: SourceBuild) {
 }
 
 /// Record one source's failure: keep whatever it last answered with and arm ITS next attempt.
-fn landed_fail(s: &mut Src) -> crate::stores::EndpointRefresh {
+fn landed_fail(s: &mut Src) {
     s.retry_n = s.retry_n.saturating_add(1);
     s.retry_s = backoff_secs(s.retry_n);
     s.state = HubState::Failed;
@@ -1647,11 +1437,6 @@ fn landed_fail(s: &mut Src) -> crate::stores::EndpointRefresh {
         s.retry_n,
         s.retry_s
     ));
-    // Retrying this Client can recover a transient outage, but not a network-topology change:
-    // after Wi-Fi→LAN the same machine may need a different connection from its plex.tv Resource.
-    // The application owns discovery. Return the request until source locks are released;
-    // the caller propagates it alongside the unchanged store verdict.
-    crate::stores::EndpointRefresh { sid: s.sid }
 }
 
 /// Step one source's retry countdown by `dt` seconds; true when its next attempt is due. Split out
@@ -1667,29 +1452,28 @@ fn retry_due(s: &mut Src, dt: f32) -> bool {
 /// loop would draw no frames while the loading spinner is supposed to be visible.
 /// Keep request admission/state identical when another adapter holds the request instead of
 /// launching a worker. The returned admission decision still controls latch release/backoff.
-fn kick_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, launch: impl FnOnce(HubRequest) -> bool) -> Option<crate::stores::EndpointRefresh> {
+fn kick_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, launch: impl FnOnce(HubRequest) -> bool) {
     if s.fetching {
-        return None; // one in flight already — its spinner is the honest answer
+        return; // one in flight already — its spinner is the honest answer
     }
     // CAPTURE AT THE SPAWN SITE. The worker is handed this server's own `&'static Client` and its
     // slot id; it never asks which server is current, and a slot re-pointed mid-request cannot
     // redirect a fetch that is already out (`plex::servers` leaks each client precisely so that
     // reference stays live).
     let Some(c) = crate::catalog::client_for(s.sid) else {
-        return Some(landed_fail(s));
+        return landed_fail(s);
     };
     let Some(request) = s.begin_request(c, gen,
-        || adapter.next_request.fetch_add(1, Ordering::Relaxed)) else { return None };
+        || adapter.next_request.fetch_add(1, Ordering::Relaxed)) else { return };
     let sid = request.sid;
     let spawned = launch(request);
     if !spawned {
         // nothing will ever fill the mailbox (the thread limit refused us), so release the latch
         // here and back off — `pump` will try again on the ladder.
         s.fetching = false;
-        Some(landed_fail(s))
+        landed_fail(s);
     } else {
         nj_base::eventlog::log(&format!("hubs: source {} fetching (off-thread)", sid.raw()));
-        None
     }
 }
 
@@ -1723,7 +1507,7 @@ pub(crate) fn with_refused_fetches_for_test<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn retry_now_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, launch: &mut dyn FnMut(HubRequest) -> bool) -> Option<crate::stores::EndpointRefresh> {
+fn retry_now_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, launch: &mut dyn FnMut(HubRequest) -> bool) {
     s.retry_n = 0;
     s.retry_s = 0.0;
     kick_with(gen, adapter, s, launch)
@@ -1732,20 +1516,18 @@ fn retry_now_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, launch: &mut dyn 
 /// The Retry control's kick: try every source again NOW, from the bottom of the ladder — a person
 /// who asks for it should never be made to sit out a 30-second automatic wait. A no-op for any
 /// source whose fetch is already in flight.
-fn request_retry(state: &mut PmsState, adapter: &Arc<PmsAdapter>) -> crate::stores::EndpointRefreshSet {
+fn request_retry(state: &mut PmsState, adapter: &Arc<PmsAdapter>) {
     // Same test-only catalog guard as `request_refetch_hubs` — the catalog is `PmsState`, a
     // field of the per-`Bridge` `HubsStore`, not a crate-global; see `lib.rs::testlock` and D5.
     #[cfg(test)]
     nj_base::testlock::assert_held("the pms hub catalog (request_retry)");
     let gen = state.hub_gen;
     let mut srcs = std::mem::take(&mut state.srcs);
-    let mut endpoints = crate::stores::EndpointRefreshSet::default();
     let mut launch = |r| spawn_fetch(adapter, r);
     for s in srcs.iter_mut() {
-        if let Some(request) = retry_now_with(gen, adapter, s, &mut launch) { endpoints.insert(request); }
+        retry_now_with(gen, adapter, s, &mut launch);
     }
     state.srcs = srcs;
-    endpoints
 }
 
 /// Move the worker mailbox into one owned batch. No source or catalog state changes here.
@@ -1760,13 +1542,13 @@ pub(crate) fn take_landings(adapter: &PmsAdapter) -> Vec<Landing> {
 /// offline replay mode: retry scheduling and worker spawning remain live.
 #[cfg(test)]
 fn pump_with_landings(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: f32,
-    take: impl FnOnce() -> Vec<Landing>) -> crate::stores::EndpointRefreshSet {
+    take: impl FnOnce() -> Vec<Landing>) {
     step_landings(state, adapter, Some(dt), take)
 }
 
 /// Test-only compatibility tick for fixtures without a retained directory.
 #[cfg(test)]
-pub(crate) fn tick(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: f32) -> crate::stores::EndpointRefreshSet {
+pub(crate) fn tick(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: f32) {
     // Same test-only catalog guard as `request_refetch_hubs` — the catalog is `PmsState`, a
     // field of the per-`Bridge` `HubsStore`, not a crate-global; see `lib.rs::testlock` and D5.
     #[cfg(test)]
@@ -1781,7 +1563,7 @@ pub(crate) fn tick_with_directory(
     adapter: &Arc<PmsAdapter>,
     dt: f32,
     directory: crate::stores::browse::DirectoryView<'_>,
-) -> crate::stores::EndpointRefreshSet {
+) {
     #[cfg(test)]
     nj_base::testlock::assert_held("the pms hub catalog (owned tick)");
     let mut launch = |r| spawn_fetch(adapter, r);
@@ -1792,7 +1574,7 @@ pub(crate) fn tick_with_directory(
 /// An addressed arrival may update the catalog behind another page, but must not advance retry
 /// timers or start a new hubs fetch there. The visible Home alone owes the store's tick.
 #[cfg(test)]
-fn apply_landing(state: &mut PmsState, adapter: &Arc<PmsAdapter>, landing: &Landing) -> crate::stores::EndpointRefreshSet {
+fn apply_landing(state: &mut PmsState, adapter: &Arc<PmsAdapter>, landing: &Landing) {
     #[cfg(test)]
     nj_base::testlock::assert_held("the pms hub catalog (apply_landing)");
     step_landings(state, adapter, None, || vec![landing.clone()])
@@ -1802,8 +1584,8 @@ fn apply_landing(state: &mut PmsState, adapter: &Arc<PmsAdapter>, landing: &Land
 #[cfg(test)]
 pub(crate) fn land(state: &mut PmsState, adapter: &Arc<PmsAdapter>, landing: &Landing) -> crate::stores::StoreOutcome {
     let before = state.catalog_gen;
-    let endpoints = apply_landing(state, adapter, landing);
-    crate::stores::StoreOutcome { changed: state.catalog_gen != before, endpoints }
+    apply_landing(state, adapter, landing);
+    crate::stores::StoreOutcome::changed(state.catalog_gen != before)
 }
 
 /// Apply one addressed landing under the same retained directory policy the frame publishes.
@@ -1815,9 +1597,9 @@ pub(crate) fn land_with_directory(
 ) -> crate::stores::StoreOutcome {
     let before = state.catalog_gen;
     let mut launch = |r| spawn_fetch(adapter, r);
-    let endpoints = step_landings_with_scope(state, adapter, None, || vec![landing.clone()],
+    step_landings_with_scope(state, adapter, None, || vec![landing.clone()],
         &BrowseScope::retained(directory), &mut launch);
-    crate::stores::StoreOutcome { changed: state.catalog_gen != before, endpoints }
+    crate::stores::StoreOutcome::changed(state.catalog_gen != before)
 }
 
 /// `stores::hubs::HubsStore`'s one door onto every [`HubsCmd`](crate::stores::hubs::HubsCmd) (D3):
@@ -1852,10 +1634,8 @@ fn run_with_scope(
     match cmd {
         HubsCmd::RefetchHubs => {
             let mut launch = |r| spawn_fetch(adapter, r);
-            crate::stores::StoreOutcome {
-                changed: true,
-                endpoints: request_refetch_hubs_with_scope(state, adapter, scope, &mut launch),
-            }
+            request_refetch_hubs_with_scope(state, adapter, scope, &mut launch);
+            crate::stores::StoreOutcome::changed(true)
         }
         HubsCmd::Retry => run_without_browse(state, adapter, cmd),
         HubsCmd::EditItem { sid, rk, edit } => crate::stores::StoreOutcome::changed(
@@ -1870,8 +1650,10 @@ fn run_with_scope(
 fn run_without_browse(state: &mut PmsState, adapter: &Arc<PmsAdapter>, cmd: crate::stores::hubs::HubsCmd) -> crate::stores::StoreOutcome {
     use crate::stores::hubs::HubsCmd;
     match cmd {
-        HubsCmd::Retry =>
-            crate::stores::StoreOutcome { changed: true, endpoints: request_retry(state, adapter) },
+        HubsCmd::Retry => {
+            request_retry(state, adapter);
+            crate::stores::StoreOutcome::changed(true)
+        }
         #[cfg(test)]
         HubsCmd::EditItem { sid, rk, edit } =>
             crate::stores::StoreOutcome::changed(edit_item(state, sid, &rk, edit)),
@@ -1902,44 +1684,40 @@ fn controlled_work_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapter>, c
     use crate::stores::hubs::HubsCmd;
     let before = state.catalog_gen;
     let command = cmd.is_some();
-    let endpoints = match cmd {
+    match cmd {
         Some(HubsCmd::RefetchHubs) => request_refetch_hubs_with_scope(state, adapter, scope, launch),
         Some(HubsCmd::Retry) => {
             let gen = state.hub_gen;
             let mut srcs = std::mem::take(&mut state.srcs);
-            let mut endpoints = crate::stores::EndpointRefreshSet::default();
             for source in srcs.iter_mut() {
-                if let Some(request) = retry_now_with(gen, adapter, source, launch) { endpoints.insert(request); }
+                retry_now_with(gen, adapter, source, launch);
             }
             state.srcs = srcs;
-            endpoints
         }
         Some(HubsCmd::Reset) => {
             reset_with_scope(state, adapter, scope);
-            crate::stores::EndpointRefreshSet::default()
         }
         Some(other) => return run_with_scope(state, adapter, other, scope),
         None => step_landings_with_scope(state, adapter, Some(dt), Vec::new, scope, launch),
-    };
-    crate::stores::StoreOutcome { changed: command || before != state.catalog_gen, endpoints }
+    }
+    crate::stores::StoreOutcome::changed(command || before != state.catalog_gen)
 }
 
 #[cfg(test)]
-fn step_landings(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: Option<f32>, take: impl FnOnce() -> Vec<Landing>) -> crate::stores::EndpointRefreshSet {
+fn step_landings(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: Option<f32>, take: impl FnOnce() -> Vec<Landing>) {
     let mut launch = |r| spawn_fetch(adapter, r);
     step_landings_with(state, adapter, dt, take, &mut launch)
 }
 
 #[cfg(test)]
 fn step_landings_with(state: &mut PmsState, adapter: &Arc<PmsAdapter>, dt: Option<f32>, take: impl FnOnce() -> Vec<Landing>,
-    launch: &mut dyn FnMut(HubRequest) -> bool) -> crate::stores::EndpointRefreshSet {
+    launch: &mut dyn FnMut(HubRequest) -> bool) {
     step_landings_with_scope(state, adapter, dt, take, &BrowseScope::standalone(), launch)
 }
 
 fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Option<f32>, take: impl FnOnce() -> Vec<Landing>,
     scope: &BrowseScope,
-    launch: &mut dyn FnMut(HubRequest) -> bool) -> crate::stores::EndpointRefreshSet {
-    let mut endpoints = crate::stores::EndpointRefreshSet::default();
+    launch: &mut dyn FnMut(HubRequest) -> bool) {
     sync_roster_with_scope(state, scope);
     let landed = take();
     let any_landed = !landed.is_empty();
@@ -1971,7 +1749,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
                 landed_ok(s, b);
                 dirty = true;
             }
-            None => { endpoints.insert(landed_fail(s)); }
+            None => landed_fail(s),
         }
     }
     // Anything but Ready with nothing in flight is a state only a fetch can leave: Failed (with a
@@ -1980,7 +1758,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     if let Some(dt) = dt {
         for s in srcs.iter_mut() {
             if s.state != HubState::Ready && !s.fetching && retry_due(s, dt) {
-                if let Some(request) = kick_with(cur, adapter, s, &mut *launch) { endpoints.insert(request); }
+                kick_with(cur, adapter, s, &mut *launch);
             }
         }
     }
@@ -2012,11 +1790,10 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
             hub_count(state)
         ));
     }
-    endpoints
 }
 
 /// A source that has answered with `n` placeholder rows in one shelf (test fixture). Only the SHAPE
-/// is real — `project` would have dropped these rows for having no title/poster; what the tests
+/// is real — `project_jf` would have dropped these rows for having no title/poster; what the tests
 /// using it assert is the landing/merge bookkeeping, which never looks inside a row.
 ///
 /// Two fields ARE filled, and both because the hero pool reads them: `art`, since `merge` skips a

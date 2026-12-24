@@ -4,6 +4,7 @@
 //! checks rather than spinning.
 
 use super::*;
+use super::test_support::open_until;
 use nj_base::checkpoint::TestCheckpoint;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -111,13 +112,11 @@ fn open_with(
 ) -> Result<(), HttpOpenError> {
     let host = std::ffi::CString::new("127.0.0.1").unwrap();
     let path = std::ffi::CString::new("/seg").unwrap();
-    http_open_until_result(
+    open_until(
         hs,
         host.as_ptr(),
         port as c_int,
         path.as_ptr(),
-        std::ptr::null(),
-        "GET",
         deadline,
         checkpoint,
     )

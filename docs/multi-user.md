@@ -46,7 +46,7 @@ their picture from the first time they are picked.
 | --- | --- | --- |
 | Boot, more than one user kept | Installed as the last active user, landing on *Who's watching?* — unless Automatically Sign In is on | `app/boot.rs` |
 | *Who's watching?* pick | The screen asks the app to check the user's token (`JfAuthCmd::CheckKept`, `GET /Users/Me`); refused → *Sign in as name* again, otherwise `PickJellyfinUser` | `screens/jf_users.rs` |
-| Pick the user already active | Straight to their Home (or first-run Favourites) | `app/jf_login.rs::pick_user` |
+| Pick the user already active | Straight to their Home | `app/jf_login.rs::pick_user` |
 | Pick another user | Active user moves, clients revoked (the server keeps its registry slot, `catalog::revoke_for_user_switch`), server installed again under their token and DeviceId through the sign-in handoff (`bridge::follow_auth_landing`), every page of the previous user dropped | `app/jf_login.rs::pick_user` |
 | Account menu → Add user | Sign-in screen opened as *Add a user* (`Opening::AddUser`): the server's `GET /Users/Public` list, *Other user*, Quick Connect. The sign-in replaces the active user as a pick does, registry slots included | `screens/jf_login.rs`, `app/jf_login.rs::adopt` |
 | Account menu → Sign out of name | Only that user is forgotten and their token revoked; *Who's watching?* if anyone is left, else the sign-in screen with *Recent* | `app/jf_login.rs::sign_out` |

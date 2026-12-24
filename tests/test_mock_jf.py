@@ -1,22 +1,28 @@
 """The seeded Jellyfin mock's contracts, over real HTTP against an in-process server."""
 import json
+import os
+import pathlib
 import struct
+import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 import zlib
 from urllib.parse import quote
 
-from mock_jf import make_server
+import mock_jf
+from mock_jf import (EXTRA_MEDIA_KEY, REFUSED_KEY, V1_KEY, V2_KEY, CatalogLibrary, SeededLibrary as Library,
+                     blurhash, json_bytes, make_server)
 
 # The server is on loopback; a proxy from the environment must not be asked for it.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Server:
-    def __init__(self, seed=1):
-        self.httpd = make_server("127.0.0.1", 0, seed)
+    def __init__(self, seed=1, **media):
+        self.httpd = make_server("127.0.0.1", 0, seed, **media)
         self.httpd.RequestHandlerClass.log_message = lambda *a: None
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
@@ -143,6 +149,12 @@ class SeededLibrary(unittest.TestCase):
         info = json.loads(self.server.raw(f"/Items/{movie}/PlaybackInfo", "POST", {}))
         self.assertEqual(info["MediaSources"][0]["Id"], movie)
 
+    def test_one_film_is_refused_playback_and_the_rest_play(self):
+        answers = {key(m): self.server.raw(f"/Items/{m['Id']}/PlaybackInfo", "POST", {})
+                   for m in self.get(MOVIES)["Items"] if key(m) in (1001, REFUSED_KEY)}
+        self.assertEqual(json.loads(answers[REFUSED_KEY]), {"MediaSources": [], "ErrorCode": "NoCompatibleStream"})
+        self.assertTrue(json.loads(answers[1001])["MediaSources"])
+
     def test_latest_hides_played_items(self):
         rows = self.get(f"/Items/Latest?ParentId={self.views[0]['Id']}&Limit=200")
         self.assertTrue(rows)
@@ -174,6 +186,9 @@ class SeededLibrary(unittest.TestCase):
 
     def test_it_names_itself_a_jellyfin_server(self):
         self.assertEqual(self.get("/System/Info/Public")["ProductName"], "Jellyfin Server")
+        # never the machine's own name: tools/mock-guest.py knows the mock by this one, and a
+        # recording taken against it keeps it
+        self.assertEqual(self.get("/System/Info/Public")["ServerName"], "s00000001")
 
     def test_values_it_cannot_answer_are_recorded(self):
         show = self.library(1, "Series")[0]["Id"]
@@ -219,6 +234,186 @@ class SeededLibrary(unittest.TestCase):
                 self.server.raw(path, method)
             self.assertEqual(caught.exception.code, 404)
         self.assertEqual(self.server.httpd.unknown, [f"{m} {p}" for m, p in asks])
+
+
+PROBED = {"format": {"duration": "150.0"}, "streams": [
+    {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+     "avg_frame_rate": "24/1", "pix_fmt": "yuv420p", "disposition": {"default": 1}},
+    {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 2, "tags": {"language": "eng"}},
+    {"index": 2, "codec_type": "attachment"}]}
+
+
+class PlayableFiles(unittest.TestCase):
+    """ffprobe is stubbed: what is under test is what the mock makes of its answer."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        for name in ("mockverify-v1.mkv", "mockverify-v2.mkv", "clip.mp4"):
+            (self.folder / name).write_bytes(bytes(range(100)))
+        (self.folder / "mockverify-v2.eng.srt").write_text("sidecar")
+        (self.folder / "clip.ass").write_text("styled")
+        real = Library._probe
+        self.addCleanup(setattr, Library, "_probe", real)
+        Library._probe = lambda _, path: PROBED
+        self.server = Server(None, media=self.folder, extra_media=[self.folder / "clip.mp4"])
+        self.addCleanup(self.server.close)
+        self.items = {row["_key"]: row for row in self.server.httpd.library.items.values()}
+
+    def source(self, key):
+        return json.loads(self.server.raw(f"/Items/{self.items[key]['Id']}/PlaybackInfo", "POST", {}))["MediaSources"][0]
+
+    def fetch(self, path, method="GET", asked=None):
+        url = f"http://127.0.0.1:{self.server.httpd.server_address[1]}{path}"
+        request = urllib.request.Request(url, method=method, headers={"Range": asked} if asked else {})
+        try:
+            with OPENER.open(request, timeout=5) as reply:
+                return reply.status, dict(reply.headers), reply.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_each_file_is_an_item_with_the_streams_it_holds(self):
+        self.assertEqual(self.items[V1_KEY]["Type"], "Episode")
+        self.assertEqual([s["Type"] for s in self.source(V1_KEY)["MediaStreams"]], ["Video", "Audio"])
+        film = self.source(V2_KEY)
+        self.assertEqual(film["MediaStreams"][-1]["IsExternal"], True)
+        self.assertEqual(film["DefaultSubtitleStreamIndex"], film["MediaStreams"][-1]["Index"])
+        extra = self.source(EXTRA_MEDIA_KEY)
+        self.assertEqual((extra["Container"], extra["MediaStreams"][-1]["Codec"]), ("mp4", "ass"))
+
+    def test_bytes_are_served_whole_and_by_range(self):
+        path = f"/Videos/{self.items[EXTRA_MEDIA_KEY]['Id']}/stream.mp4?static=true"
+        status, headers, body = self.fetch(path)
+        self.assertEqual((status, headers["Content-Type"], body), (200, "video/mp4", bytes(range(100))))
+        for asked, want, span in [("bytes=10-19", bytes(range(10, 20)), "10-19"),
+                                  ("bytes=90-", bytes(range(90, 100)), "90-99"),
+                                  ("bytes=-5", bytes(range(95, 100)), "95-99"),
+                                  ("bytes=98-500", bytes([98, 99]), "98-99")]:
+            status, headers, body = self.fetch(path, asked=asked)
+            self.assertEqual((status, headers["Content-Range"], body), (206, f"bytes {span}/100", want), asked)
+        for asked in ("bytes=100-", "bytes=5-4", "items=0-1", "bytes=-"):
+            status, headers, _ = self.fetch(path, asked=asked)
+            self.assertEqual((status, headers["Content-Range"]), (416, "bytes */100"), asked)
+        status, headers, body = self.fetch(path, "HEAD")
+        self.assertEqual((status, headers["Content-Length"], body), (200, "100", b""))
+
+    def test_a_sidecar_is_served_where_the_client_builds_its_address(self):
+        row = self.items[V2_KEY]
+        index = self.source(V2_KEY)["MediaStreams"][-1]["Index"]
+        path = f"/Videos/{row['Id']}/{row['Id']}/Subtitles/{index}/0/Stream.srt"
+        self.assertEqual(self.fetch(path)[2], b"sidecar")
+        self.assertEqual(self.fetch(path.replace(f"/{index}/0/", "/0/0/"))[0], 404)
+
+    def test_no_media_leaves_the_seeded_library_as_it_was(self):
+        plain = Server()
+        self.addCleanup(plain.close)
+        mine = self.server.httpd.library.items
+        self.assertTrue(all(mine[iid] == row for iid, row in plain.httpd.library.items.items()))
+
+
+CATALOG = pathlib.Path(__file__).resolve().parent / "demo_library" / "catalog.json"
+
+
+class DemoLibrary(unittest.TestCase):
+    """The screenshot library over empty stand-ins for the derived files: no artwork is needed."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cache = pathlib.Path(folder.name)
+        catalog = json.loads(CATALOG.read_text())
+        assets = json.loads((CATALOG.parent / "assets.json").read_text())["assets"]
+        records = [(m["id"], m) for m in catalog["movies"]] + [(s["id"], s) for s in catalog["shows"]]
+        records += [(f"{s['id']}_{season['index']}_{e['index']}", e) for s in catalog["shows"]
+                    for season in s["seasons"] for e in season["episodes"]]
+        for slug, rec in records:
+            files = [name for field, name in (("poster", "poster.jpg"), ("thumb", "thumb.jpg"), ("art", "art.jpg"),
+                                              ("logo", "logo.png")) if field in rec]
+            files += ["stand-in.mp4"] if rec.get("stand_in") else []
+            (cache / "derived" / slug).mkdir(parents=True, exist_ok=True)
+            for name in files:
+                (cache / "derived" / slug / name).write_bytes(b"")
+        (cache / "src").mkdir()
+        for m in catalog["movies"]:
+            if "media" in m:
+                extension = assets[m["media"]]["url"].rsplit(".", 1)[-1].lower()
+                (cache / "src" / f"{m['media']}.{extension}").write_bytes(b"film")
+        probed = {**PROBED, "format": {"duration": "888.064"}}  # long enough for Sintel's chapters
+        for owner, name, stub in ((Library, "_probe", lambda _, path: probed),
+                                  (CatalogLibrary, "_blur_of", staticmethod(lambda path: "000000"))):
+            cls.addClassCleanup(setattr, owner, name, owner.__dict__[name])
+            setattr(owner, name, stub)
+        cls.cache, cls.catalog = cache, catalog
+        cls.lib = CatalogLibrary(CATALOG, cache)
+        cls.rows = {row["_key"]: row for row in cls.lib.items.values()}
+
+    def names(self, answer):
+        return [row["Name"] for row in answer["Items"]] if isinstance(answer, dict) else [r["Name"] for r in answer]
+
+    def test_the_keys_the_scenes_name(self):
+        self.assertEqual([self.rows[k]["Name"] for k in (102, 105, 2011002, 2011003)],
+                         ["Sintel", "Tears of Steel", "Gran Dillama", "Llamigos"])
+        self.assertEqual(self.rows[102]["_file"].name, "sintel-film.mp4")
+
+    def test_continue_watching_opens_on_the_hero_and_newest_is_by_date_added(self):
+        movies = self.lib.views[0]["Id"]
+        self.assertEqual(self.names(self.lib.get("/UserItems/Resume", {"parentid": movies}))[:2], ["Sintel", "Spring"])
+        self.assertEqual(self.names(self.lib.get("/Items/Latest", {"parentid": movies, "limit": "3"})),
+                         ["Singularity", "Charge", "Sprite Fright"])
+
+    def test_a_collection_keeps_its_custom_order(self):
+        box = next(r for r in self.lib.of("BoxSet") if r["Name"] == "Blender Open Movies")
+        self.assertEqual(self.names(self.lib.get("/Items", {"parentid": box["Id"]}))[:3],
+                         ["Singularity", "Charge", "Wing It!"])
+
+    def deck(self, lib):
+        return self.names(lib.get("/UserItems/Resume", {"parentid": lib.views[0]["Id"]}))
+
+    def test_hero_heads_continue_watching_and_the_rest_keep_their_order(self):
+        for film in self.catalog["hero_alternatives"]:
+            with self.subTest(hero=film):
+                lib = CatalogLibrary(CATALOG, self.cache, hero=film)
+                name = lib.by_slug[film]["Name"]
+                self.assertEqual(self.deck(lib), [name] + [n for n in self.deck(self.lib) if n != name])
+
+    def test_an_unknown_hero_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no-such-film"):
+            CatalogLibrary(CATALOG, self.cache, hero="no-such-film")
+
+    def test_derived_artwork_is_served_and_a_missing_picture_is_a_404(self):
+        with unittest.mock.patch.dict(os.environ, {"NJ_DEMO_CACHE": str(self.cache)}):
+            server = Server(None, catalog=CATALOG)
+        self.addCleanup(server.close)
+        film = self.lib.by_slug[self.catalog["hero"]]["Id"]
+        bare = next(row["Id"] for row in self.lib.of("Movie") if "Logo" not in row["ImageTags"])
+        scaled = []
+        with unittest.mock.patch.object(mock_jf.subprocess, "check_output",
+                                        lambda argv: scaled.append(argv) or b"a picture"):
+            self.assertEqual(server.raw(f"/Items/{film}/Images/Primary?maxWidth=300&maxHeight=450"), b"a picture")
+            for path in (f"/Items/{bare}/Images/Logo?maxWidth=600", f"/Items/{'9' * 32}/Images/Primary"):
+                with self.subTest(path), self.assertRaisesRegex(urllib.error.HTTPError, "404"):
+                    server.raw(path)
+        self.assertEqual(len(scaled), 1)
+        self.assertIn("poster.jpg", " ".join(scaled[0]))
+
+    def test_two_runs_answer_the_same_bytes(self):
+        other = CatalogLibrary(CATALOG, self.cache)
+        for lib_path in (("/UserItems/Resume", {}), ("/Items/Latest", {}),
+                         ("/Items", {"recursive": "true", "includeitemtypes": "Movie,Series,BoxSet"})):
+            with self.subTest(lib_path[0]):
+                answers = [json_bytes(lib.get(lib_path[0], {"parentid": lib.views[0]["Id"], **lib_path[1]}))
+                           for lib in (self.lib, other)]
+                self.assertEqual(*answers)
+        self.assertEqual(json_bytes(list(self.lib.items)), json_bytes(list(other.items)))
+
+
+class BlurHash(unittest.TestCase):
+    def test_a_flat_picture_is_its_own_average_and_nothing_else(self):
+        # the size flag (4x3), then past the peak digit the average colour in four
+        hashed = blurhash(bytes([255, 0, 0]) * 64, 8, 8)
+        self.assertEqual((hashed[0], hashed[2:6], len(hashed)), ("L", "TI:j", 28))
 
 
 class FixedAnswers(unittest.TestCase):

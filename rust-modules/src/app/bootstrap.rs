@@ -136,8 +136,9 @@ pub(crate) fn validate_admission(value: &serde_json::Value, client: u32) -> Resu
 /// offer and the persisted per-server answers. Even the no-offer boot serializes these fields,
 /// so pre-consent recordings cannot provide canonical initial input. Name the new census here
 /// to refuse those artifacts at the shape boundary and permit a genuine fresh recording.
+/// V7 / SessionInitV6 drops the fields of the retired account flow.
 /// V6 / SessionInitV5 adds the captured language preference; controlled System resolves to en-US/24-hour.
-pub(crate) const SHAPE: &str = "ControlledHomeInitV6{locale:capturedSessionPreference_systemEnUS24,version:u32,session:SessionInitV5,consent:Consent,home:HubsInitialV1,clock_start:u32,entropy:Captured(Option<[u8;16]>)|Seeded(u32),primary_client:u32,automated:bool,settings:Option<root|privacy|legal>,triggers:[str]};HomeEffectsV1{from:MachineId,kind:Fx,payload:complete_supported_payload};OwnedInputV1{ms:u32,dt_us:u32,source:Source,body:InputKind};DiscoveryResultV1{epoch:u32,source:u32,sid:u16,client:u32,token_gen:u32,name:str,what:Sections|Counts}";
+pub(crate) const SHAPE: &str = "ControlledHomeInitV7{locale:capturedSessionPreference_systemEnUS24,version:u32,session:SessionInitV6,consent:Consent,home:HubsInitialV1,clock_start:u32,entropy:Captured(Option<[u8;16]>)|Seeded(u32),primary_client:u32,automated:bool,settings:Option<root|privacy|legal>,triggers:[str]};HomeEffectsV1{from:MachineId,kind:Fx,payload:complete_supported_payload};OwnedInputV1{ms:u32,dt_us:u32,source:Source,body:InputKind};DiscoveryResultV1{epoch:u32,source:u32,sid:u16,client:u32,token_gen:u32,name:str,what:Sections|Counts}";
 #[cfg(test)]
 pub(crate) const PRE_SETTINGS_SHAPE: &str = "ControlledHomeInitV1{version:u32,session:SessionInit,consent:Consent,home:HubsInitialV1,clock_start:u32,entropy:Captured(Option<[u8;16]>)|Seeded(u32),primary_client:u32,automated:bool,triggers:[str]};HomeEffectsV1{from:MachineId,kind:Fx,payload:complete_supported_payload};OwnedInputV1{ms:u32,dt_us:u32,source:Source,body:InputKind};DiscoveryResultV1{epoch:u32,source:u32,sid:u16,client:u32,token_gen:u32,name:str,what:Sections|Counts}";
 
@@ -231,8 +232,7 @@ impl Initial {
         if !self.home.validate_boot() { return Err("unsupported populated Home initial state"); }
         if s.phase != crate::auth::Phase::Idle || s.epoch != 1 || s.next_req != 0
             || !s.pending.is_empty() || s.pending_commit.is_some() || s.pending_erase.is_some()
-            || !s.inbox.is_empty() || s.pump_pending || s.signin_active || s.apply_pending
-            || s.active_profile.is_some() || s.profile_scope.0 != 0 {
+            || s.profile_scope.0 != 0 {
             return Err("initial state is not a pre-effect boot");
         }
         let BootstrapAuthority::DevPms { primary, extras } = &s.authority else {

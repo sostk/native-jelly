@@ -1985,9 +1985,8 @@ impl TableView {
             .map_or(0, |at| at.si as usize)
     }
 
-    /// **One row, for an in-place edit** — a read-out that changes while the list does not (the
-    /// Subtitles panel's Color value), so a press re-writes that row alone instead of rebuilding
-    /// every section. `None` past the end. The caller must not change the row's height class.
+    /// **One row, for an in-place edit**, for the layout tests. `None` past the end.
+    #[cfg(test)]
     pub(crate) fn row_mut(&mut self, gi: i32) -> Option<&mut Row> {
         self.rev = next_rev();
         usize::try_from(gi).ok().and_then(|gi| row_mut_in(&mut self.sections, gi))

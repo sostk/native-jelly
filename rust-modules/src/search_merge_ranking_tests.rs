@@ -3,44 +3,39 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
+use crate::catalog::rendezvous_test_support::{guid, listed};
+use crate::jf::models::BaseItemDto;
 
-/// The wire's hub order is NOT the drawn order: the server reranks its hubs per query (`sta`
-/// puts people first, `star` puts films first), and a shelf that moved under the user's focus
-/// mid-word is the bug `KINDS` exists to prevent. Both person hubs feed ONE shelf, and every
-/// hub this screen does not draw is dropped rather than mis-filed.
+/// A Jellyfin search answer: title groups by type, in the order the server's groups are kept, and
+/// the matching people.
+fn found(titles: Vec<BaseItemDto>, people: Vec<BaseItemDto>) -> crate::jf::JfSearch {
+    let groups = crate::jf::SEARCH_GROUPS.iter()
+        .map(|(kind, _, _)| (*kind, titles.iter().filter(|it| it.kind == *kind).cloned().collect()))
+        .collect();
+    crate::jf::JfSearch { groups, people }
+}
+
+/// The drawn order is KINDS, not the order an answer lists things in: a shelf that moved under
+/// the user's focus mid-word is the bug `KINDS` exists to prevent. Every matching person feeds
+/// ONE shelf.
 #[test]
 fn hubs_map_onto_the_fixed_shelf_order_and_actor_plus_director_are_one_shelf() {
-    let mut mc = MediaContainer::default();
-    let mut director = hub("director", "director");
-    director.directory = vec![Tag {
-        tag: "Nick Park".into(),
-        id: 7,
-        ..Default::default()
-    }];
-    let mut actor = hub("actor", "actor");
-    actor.directory = vec![Tag {
-        tag: "Peter Sallis".into(),
-        id: 6059,
-        ..Default::default()
-    }];
-    let mut movie = hub("movie", "movie");
-    movie.metadata = vec![meta("movie", "1971", "A Close Shave")];
-    let mut album = hub("album", "album");
-    album.metadata = vec![meta("album", "9", "Not A Shelf")];
-    // wire order: people first, then a film, then a hub with no shelf at all
-    mc.hub = vec![actor, director, movie, album];
+    let answer = found(
+        vec![listed("Movie", 1971, "A Close Shave")],
+        vec![listed("Person", 6059, "Peter Sallis"), listed("Person", 7, "Nick Park")],
+    );
 
-    let p = project(&mc, ServerId::UNSET, NO_FAVS);
+    let p = project_jf(&answer, ServerId::UNSET, NO_FAVS);
     assert_eq!(p[0].len(), 1, "Movies");
     assert!(p[1].is_empty() && p[2].is_empty(), "TV Shows / Episodes");
     assert_eq!(
         p[3].iter().map(|i| i.title()).collect::<Vec<_>>(),
         ["Peter Sallis", "Nick Park"],
-        "actor and director are ONE shelf, in hub order"
+        "actor and director are ONE shelf, in the answer's order"
     );
     assert!(p[4].is_empty(), "Collections");
 
-    // …and the drawn order is KINDS, whatever the wire said
+    // …and the drawn order is KINDS
     let sh = merge_favs(&[Source {
         status: Status::Answered,
         items: p,
@@ -176,41 +171,6 @@ fn ranking_is_stable_so_each_servers_own_order_survives_the_pass() {
     );
 }
 
-/// **A tag that straddles the two is favourite-ranked, and its count stays grant-wide.** The
-/// bit is OR'd at both folds; the number is summed at both. Those are different operations on
-/// one row and conflating them is how "12 films" would silently become 5.
-#[test]
-fn a_tag_in_a_favourite_and_a_non_favourite_library_ranks_favourite_and_keeps_its_whole_count()
-{
-    let sid = ServerId::from_raw(0);
-    let tag = |section: i64, count: i64| crate::catalog::Tag {
-        tag: "Wallace Shawn".into(),
-        tag_key: "gid-1".into(),
-        id: 921,
-        count,
-        library_section_id: section,
-        ..Default::default()
-    };
-    let mc = crate::catalog::MediaContainer {
-        hub: vec![crate::catalog::Hub {
-            hub_identifier: "actor".into(),
-            kind: "actor".into(),
-            directory: vec![tag(9, 5), tag(1, 3)],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let favs = [(sid, 1i64, true), (sid, 9i64, false)];
-    let p = project(&mc, sid, &favs);
-    let people = &p[3];
-    assert_eq!(people.len(), 1, "one person, folded across the two sections");
-    let Item::Tag(t) = &people[0] else {
-        panic!("a person is a Tag row")
-    };
-    assert!(t.fav, "one favourite section is enough to rank the row");
-    assert_eq!(t.count, 8, "…and the count is every credit, both sections");
-}
-
 /// **The cap bounds what is DRAWN, not what is COUNTED.** The fill used to `break` out the
 /// moment the shelf was full, so once the favourite pass had filled it a later duplicate could
 /// no longer augment an already displayed tag — a person's total silently became however many
@@ -288,120 +248,6 @@ fn an_unclassified_row_ranks_as_a_favourite_rather_than_being_demoted() {
     );
 }
 
-/// **A person in two libraries is one person.** The server answers per library SECTION, so the
-/// same actor comes back twice with the same identity and each section's own `count` — which
-/// drew the same face twice, and would have reported 5 credits for someone with 8 had the
-/// duplicate simply been dropped. Device-observed before it was fixed.
-#[test]
-fn a_tag_that_arrives_once_per_library_section_folds_into_one_row_with_the_counts_summed() {
-    let mut mc = MediaContainer::default();
-    let mut actor = hub("actor", "actor");
-    actor.directory = vec![
-        // the Movies section: no artwork on this row
-        Tag {
-            tag: "Wallace Shawn".into(),
-            id: 921,
-            tag_key: "gid-1".into(),
-            count: 5,
-            ..Default::default()
-        },
-        // …and the TV Shows section, same person, and this is the row with a headshot
-        Tag {
-            tag: "Wallace Shawn".into(),
-            id: 4471,
-            tag_key: "gid-1".into(),
-            count: 3,
-            thumb: "/t.jpg".into(),
-            ..Default::default()
-        },
-        // a different person who happens to share the FIRST one's local id in another section
-        Tag {
-            tag: "Dee Wallace".into(),
-            id: 921,
-            tag_key: "gid-2".into(),
-            count: 2,
-            ..Default::default()
-        },
-    ];
-    mc.hub = vec![actor];
-
-    let p = project(&mc, ServerId::UNSET, NO_FAVS);
-    assert_eq!(
-        p[3].iter().map(|i| i.title()).collect::<Vec<_>>(),
-        ["Wallace Shawn", "Dee Wallace"],
-        "one row per PERSON, and a shared local id does not merge two of them"
-    );
-    let Item::Tag(first) = &p[3][0] else {
-        panic!("a person is a Tag row")
-    };
-    assert_eq!(
-        first.count, 8,
-        "the section counts are summed, not taken from whichever came first"
-    );
-    assert_eq!(
-        first.thumb, "/t.jpg",
-        "a section with no artwork must not blank a face another supplied"
-    );
-}
-
-/// A hub answers in `Metadata[]` OR `Directory[]` depending on its TYPE (`Hub::directory`), and
-/// the two become different `Item` variants. The numeric tag id is carried as a string and left
-/// EMPTY when the server sent none — a literal "0" would address a person that does not exist.
-#[test]
-fn a_directory_hub_becomes_a_tag_hit_and_a_metadata_hub_a_card() {
-    let sid = ServerId::from_raw(3);
-    let mut mc = MediaContainer::default();
-    let mut people = hub("actor", "actor");
-    people.directory = vec![
-        Tag {
-            tag: "Peter Sallis".into(),
-            tag_key: "5d7768268718ba001e311be6".into(),
-            id: 6059,
-            thumb: "https://metadata-static.plex.tv/x.jpg".into(),
-            count: 4,
-            ..Default::default()
-        },
-        // a COLLECTION-shaped entry: no tagKey, no thumb, no numeric id — only a listing key
-        Tag {
-            tag: "Aardman".into(),
-            key: "/library/sections/1/all?collection=6068".into(),
-            ..Default::default()
-        },
-    ];
-    let mut movie = hub("movie", "movie");
-    movie.metadata = vec![meta("movie", "1971", "A Close Shave")];
-    mc.hub = vec![people, movie];
-
-    let p = project(&mc, sid, NO_FAVS);
-    let Item::Media(m) = &p[0][0] else {
-        panic!("a Metadata[] row must be a card")
-    };
-    assert_eq!(
-        (m.rk.as_str(), m.sid),
-        ("1971", sid),
-        "the row is stamped with the server that ANSWERED"
-    );
-    let Item::Tag(t) = &p[3][0] else {
-        panic!("a Directory[] row must be a tag hit")
-    };
-    assert_eq!(
-        (t.id.as_str(), t.tag_key.as_str(), t.count, t.sid),
-        ("6059", "5d7768268718ba001e311be6", 4, sid)
-    );
-    let Item::Tag(c) = &p[3][1] else {
-        panic!("a Directory[] row must be a tag hit")
-    };
-    assert!(
-        c.id.is_empty(),
-        "id 0 is 'the server sent none', never the person numbered 0"
-    );
-    assert!(c.tag_key.is_empty() && c.thumb.is_empty());
-    assert_eq!(
-        c.key, "/library/sections/1/all?collection=6068",
-        "the only handle a collection gives you"
-    );
-}
-
 /// Sources are taken ROUND ROBIN, so a second server's best match sits second rather than
 /// twenty-fifth — and a source that has not answered (pending) or cannot (failed) contributes
 /// nothing at all instead of a gap.
@@ -455,65 +301,28 @@ fn a_person_shelf_counts_people_and_everything_else_counts_results() {
     assert_eq!(Kind::Collection.count_label(3), "3 results");
 }
 
-/// **`includeCollections=1` hands the Collections shelf full rows**, and those are KIND-4 cards
-/// carrying both of a collection's ids: the ratingKey (`/library/collections/{rk}`, what the page
-/// loads) and the tag id (`index`, a DIFFERENT number — docs/pms-api.md §2b). The rest of the
-/// response is unchanged by the flag, so a film on the same answer is still an ordinary card.
+/// **A BoxSet is a collection hit**: a KIND-4 card carrying both of a collection's ids, the
+/// ratingKey the page loads and the tag id (`IndexNumber`). A film on the same answer is still an
+/// ordinary card.
 #[test]
 fn collection_rows_become_kind_four_hits_and_other_rows_stay_ordinary_cards() {
     let sid = ServerId::from_raw(3);
-    let mut collection = hub("collection", "collection");
-    collection.metadata = vec![Metadata {
-        index: 7,
-        child_count: 12,
-        library_section_id: 1,
-        thumb: "/library/collections/50007/composite/1700000000".into(),
-        ..meta("collection", "50007", "Aardman Shorts")
-    }];
-    let mut movie = hub("movie", "movie");
-    movie.metadata = vec![meta("movie", "1971", "A Close Shave")];
-    let mc = MediaContainer { hub: vec![collection, movie], ..Default::default() };
+    let collection = BaseItemDto {
+        index_number: Some(7),
+        child_count: Some(12),
+        ..listed("BoxSet", 50007, "Aardman Shorts")
+    };
+    let answer = found(vec![collection, listed("Movie", 1971, "A Close Shave")], Vec::new());
 
-    let p = project(&mc, sid, NO_FAVS);
+    let p = project_jf(&answer, sid, NO_FAVS);
     let Item::Collection(hit) = &p[4][0] else { panic!("a collection row is a collection hit") };
     assert_eq!(hit.item.kind, crate::catalog_fetch::KIND_COLLECTION);
-    assert_eq!((hit.item.sid, hit.item.rk.as_str(), hit.item.sec), (sid, "50007", 1));
+    assert_eq!((hit.item.sid, hit.item.rk.as_str(), hit.item.sec), (sid, "50007", 0));
     assert_eq!((hit.tag, hit.item.child_count), (7, 12));
-    assert_eq!(hit.item.thumb, "/library/collections/50007/composite/1700000000");
+    assert_eq!(hit.item.thumb, format!("/library/metadata/50007/thumb/{}-p", guid(50007)));
     assert_eq!(p[4][0].title(), "Aardman Shorts");
     // (what `hit.route()` makes of these fields -- `ContentArg::Collection(..)`, the screen
     // registry's -- is graded in `screens/search/tests.rs`, which may name the screens.)
     let Item::Media(film) = &p[0][0] else { panic!("a film stays an ordinary card") };
     assert_eq!((film.kind, film.rk.as_str()), (0, "1971"));
-}
-
-/// A server that IGNORES the flag still answers tag-shaped `Directory[]` rows — no ratingKey.
-/// Once folded they land as the same collection hit a full row makes: a thumb-less kind-4 row
-/// with the tag's name, section and count, routed by section + tag id. With no section or no tag
-/// id there is nothing to resolve, so there is no route.
-#[test]
-fn a_tag_shaped_collection_hit_routes_by_section_and_tag_id() {
-    let sid = ServerId::from_raw(3);
-    let mut collection = hub("collection", "collection");
-    collection.directory = vec![Tag {
-        tag: "Aardman Shorts".into(),
-        id: 7,
-        library_section_id: 1,
-        count: 12,
-        key: "/library/sections/1/all?collection=7".into(),
-        ..Default::default()
-    }];
-    let mc = MediaContainer { hub: vec![collection], ..Default::default() };
-    let p = project(&mc, sid, NO_FAVS);
-    let Item::Collection(hit) = &p[4][0] else { panic!("a folded collection tag is a collection hit") };
-    assert_eq!(hit.item.kind, crate::catalog_fetch::KIND_COLLECTION);
-    assert_eq!((hit.item.rk.as_str(), hit.item.thumb.as_str(), hit.item.child_count), ("", "", 12));
-    assert_eq!(p[4][0].title(), "Aardman Shorts");
-    // the three fields the route is built from (its `ContentArg` is graded in
-    // `screens/search/tests.rs`, which may name the screens)
-    assert_eq!((hit.item.sid, hit.item.sec, hit.tag), (sid, 1, 7));
-    assert!(hit.route().is_some(), "a tag and a section are enough to route by");
-    let no_section = crate::search::CollectionHit { item: PmsMovie { sec: 0, ..hit.item.clone() }, ..hit.clone() };
-    assert!(no_section.route().is_none(), "no section");
-    assert!(crate::search::CollectionHit { tag: 0, ..hit.clone() }.route().is_none(), "no tag id");
 }

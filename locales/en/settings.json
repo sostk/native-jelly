@@ -117,10 +117,6 @@
     "value": "Account",
     "description": "Settings, account, onboarding or privacy UI: settings.account.title"
   },
-  "settings.account.change_profile": {
-    "value": "Change profile",
-    "description": "Settings, account, onboarding or privacy UI: settings.account.change_profile"
-  },
   "settings.account.sign_in": {
     "value": "Sign in",
     "description": "Settings, account, onboarding or privacy UI: settings.account.sign_in"
@@ -140,14 +136,6 @@
   "settings.profiles.title": {
     "value": "Who's watching?",
     "description": "Settings, account, onboarding or privacy UI: settings.profiles.title"
-  },
-  "settings.onboard.title": {
-    "value": "Which libraries do you want?",
-    "description": "Settings, account, onboarding or privacy UI: settings.onboard.title"
-  },
-  "settings.onboard.start": {
-    "value": "Start watching",
-    "description": "Settings, account, onboarding or privacy UI: settings.onboard.start"
   },
   "settings.done": {
     "value": "Done",
@@ -281,11 +269,11 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.product.title"
   },
   "settings.consent.crash.body": {
-    "value": "If Native Jelly crashes, or signing in fails, it can send technical details that help find and fix the problem. Reports may include the signal, code addresses, thread information and device compatibility details, or which sign-in step failed and how the connection answered, plus a random crash report identifier, created when you turn this on and deleted when you turn it off or delete all local data, so that repeated crashes under one crash report identifier are counted once rather than once each. They never include titles, account names, searches, server names or addresses, tokens, subtitle text, or the product analytics identifier.",
+    "value": "When this is on, Native Jelly sends technical details that help find and fix a problem when it crashes or playback fails: for example the signal, code addresses, thread information, the kind of failure, the app version and the television model.\n\nEach report carries a random Crash report ID. It tells a problem on many televisions apart from one that keeps happening on the same television. It is created when you turn this on, and deleted when you turn it off or delete all local data.\n\nReports never include titles, account names, searches, server names or addresses, tokens, subtitle text, or the Analytics ID.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.crash.body"
   },
   "settings.consent.product.body": {
-    "value": "Native Jelly can share which screens and features are used and broad sign-in and playback outcomes. Reports carry a random Analytics ID, created when you turn this on and deleted when you turn it off or delete all local data, and can include the app version, webOS version, television model and SoC, and whether a selected server is local, remote or relayed. They never include titles, account names, searches, server names or addresses, tokens, subtitle text, or exact viewing history.",
+    "value": "When this is on, Native Jelly sends which screens and features are used and broad playback outcomes, with technical details such as the app and webOS versions, the television model and SoC, and whether the selected server is local or remote.\n\nEach report carries a random Analytics ID. It is created when you turn this on, and deleted when you turn it off or delete all local data.\n\nReports never include titles, account names, searches, server names or addresses, tokens, subtitle text, or exact viewing history.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.product.body"
   },
   "settings.consent.crash.row": {
@@ -377,11 +365,11 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_detail"
   },
   "settings.consent.errors_subtitle": {
-    "value": "The random identifier attached to crash and error reports from this sign-in, and how to have those reports deleted.",
+    "value": "The random identifier attached to crash and error reports from this television, and how to have those reports deleted.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.errors_subtitle"
   },
   "settings.consent.analytics_subtitle": {
-    "value": "The random identifier attached to product analytics from this sign-in, and how to have those events deleted.",
+    "value": "The random identifier attached to product analytics from this television, and how to have those events deleted.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.analytics_subtitle"
   },
   "settings.consent.policy_subtitle": {
@@ -501,7 +489,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local"
   },
   "settings.legal.privacy.local_body": {
-    "value": "Native Jelly stores the address, name, identifier and version of the Jellyfin server you signed in to, and for each person signed in on this television (up to twelve, listed on the Who's watching? screen) their user name, user identifier and profile picture tag there, the access token that server issued to this television and the device identifier it was issued under. It never stores your password. It also keeps downloaded artwork (posters, backdrops, cast images and the profile pictures of the people signed in, cached as bounded files for reuse across restarts), each person's Home library choices and recent searches, kept apart from everyone else's, your playback quality, Direct Play and app language preferences, and local technical logs: a small rotating event log and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Jellyfin server. Delete all local data in Settings signs out and removes Native Jelly data from this television.",
+    "value": "Native Jelly stores the address, name, identifier and version of the Jellyfin server you signed in to, and for each person signed in on this television (up to twelve, listed on the Who's watching? screen) their user name, user identifier and profile picture tag there, the access token that server issued to this television and the device identifier it was issued under. It never stores your password. It also keeps downloaded artwork (posters, backdrops, cast images and the profile pictures of the people signed in, cached as bounded files for reuse across restarts), each person's Home library choices, recent searches, last library, sort choices and subtitle timing adjustments, kept apart from everyone else's, your playback quality, Direct Play and app language preferences, and local technical logs: a small rotating event log and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Jellyfin server. Delete all local data in Settings signs out and removes Native Jelly data from this television.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local_body"
   },
   "settings.legal.privacy.crashes": {
@@ -509,7 +497,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.crashes"
   },
   "settings.legal.privacy.crashes_body": {
-    "value": "If enabled, technical crash details are sent to Sentry in Germany. They can include the signal, code addresses, thread information and device compatibility details. Each report carries a random Crash report ID created on this television when you turned crash reports on, so that repeated crashes under one Crash report ID are counted once rather than once each. It is not derived from your account, your television or anything about you, and it is never sent with product analytics. Settings shows it as your Crash report ID while crash reports are on.",
+    "value": "If enabled, technical details are sent to Sentry in Germany when Native Jelly crashes or playback fails. A crash report can include the signal, code addresses, thread information and the last steps of the app going to the background and returning. A playback error report can include the kind of failure, broad classes for delivery, quality and buffering, and the last steps of playback; if the server refused to play the item, also the class of its answer and the video and audio codecs. Both include the app and webOS versions and the television model and hardware.\n\nEach report carries a random Crash report ID, created on this television when you turned crash reports on. It tells a problem on many televisions apart from one that keeps happening on the same television. It is not derived from your account, your television or anything about you, and it is never sent with product analytics. Settings shows it while crash reports are on.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.crashes_body"
   },
   "settings.legal.privacy.analytics": {
@@ -517,7 +505,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.analytics"
   },
   "settings.legal.privacy.analytics_body": {
-    "value": "If enabled, screen and feature events and broad sign-in and playback outcomes are sent to PostHog in Germany with a random Analytics ID created when you turned product analytics on. Settings shows that identifier as your Analytics ID while product analytics is on. Sign-in events from before you answered are held in memory and sent only if you choose to share.",
+    "value": "If enabled, screen and feature events and broad playback outcomes are sent to PostHog in Germany, with technical details such as the app and webOS versions, the television model and SoC, and whether the selected server is local or remote.\n\nEach event carries a random Analytics ID, created when you turned product analytics on. Settings shows it while product analytics is on.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.analytics_body"
   },
   "settings.legal.privacy.excluded": {
@@ -541,7 +529,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices"
   },
   "settings.legal.privacy.choices_body": {
-    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. A one-off sign-in problem report is sent only when you press Send report. Delete all local data removes what Native Jelly stored on this television; it does not reach anything already sent. To ask what crash reports or product analytics hold for your installation, or to have them deleted, ask through the contact below and quote your Crash report ID or Analytics ID from Settings, or the Report ID shown after a one-off report. Each identifier is the only handle its reports carry. Turning a category off deletes its identifier from this television, and so does Delete all local data; reports already sent keep the old one, so copy it down first if you intend to ask for their deletion.",
+    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. Turning one off deletes its identifier from this television. Delete all local data deletes both identifiers, along with everything else Native Jelly stored on this television. Neither reaches reports that have already been sent.\n\nTo ask what crash reports or product analytics hold for your installation, or to have them deleted, ask through the contact below and quote your Crash report ID or Analytics ID from Settings. It is the only handle those reports carry, so copy it down before you turn a category off if you intend to ask for their deletion.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices_body"
   },
   "settings.legal.privacy.processing": {
@@ -994,14 +982,6 @@
     "value": "Allowed on this network when a secure connection fails.",
     "description": "Sub-line under a server's unencrypted-connection switch when it is on but no plaintext connection is in use. One line, no wrap (about 685px at most): keep it short."
   },
-  "settings.login.send_report": {
-    "value": "Send report",
-    "description": "Settings, consent or sign-in UI: settings.login.send_report"
-  },
-  "settings.login.close": {
-    "value": "Close",
-    "description": "Settings, consent or sign-in UI: settings.login.close"
-  },
   "settings.login.unknown_device": {
     "value": "unknown set",
     "description": "Settings, consent or sign-in UI: settings.login.unknown_device"
@@ -1036,14 +1016,6 @@
   "settings.legal.privacy.plaintext_body": {
     "description": "In-app privacy disclosure, aligned with PRIVACY.md.",
     "value": "When you enter an address without http:// or https://, Native Jelly tries plain http first for an address on your home network and https first for a domain name, and falls back to the other if the first does not answer. Over http, your password, access token and everything Native Jelly exchanges with the server travel over the network without encryption. Enter the full https:// address for a server you reach over the internet. Native Jelly sends nothing that signs you in over plain http until you allow it for that server. It asks once; the answer covers that server at that address only. Each time it connects, it first checks that the same server answers there. The answers are kept when you sign out; Settings › Unencrypted connections turns each one off, and Delete all local data removes them."
-  },
-  "settings.legal.privacy.signin_body": {
-    "description": "In-app privacy disclosure, aligned with PRIVACY.md.",
-    "value": "If signing in fails, the same channel can carry a sign-in problem report: which sign-in step failed (or which fixed kind of failure inside the app stopped it), how the connection answered (an error class with its HTTP status or network error number), rounded try counts and durations, how many codes were shown, and, when a sign-in could not be saved, a storage failure class, which key-service step it stopped at and the key service's own numeric error code, fixed storage-helper failure stages and error codes, storage-candidate errno numbers (never file paths or owners), the app version and when it happened. It never includes your account name, tokens, PIN, sign-in code or network addresses. With crash reports on, it is sent automatically under your Crash report ID, and the sign-in screen shows its Report ID. Otherwise it is sent only if you press Send report on the sign-in screen, once, without any Crash report ID and with a random Report ID that identifies only that one report."
-  },
-  "settings.consent.preview.incident": {
-    "value": "\n\nSign-in problem report (automatically only when error reporting is on; otherwise only when you press Send report, and then without the crash report identifier):\n",
-    "description": "Heading in the crash-report preview above the sign-in problem report sample. Privacy disclosure: keep the conditions exact. 'Send report' names the button."
   },
   "settings.consent.placeholder.address": {
     "value": "address",

@@ -383,8 +383,7 @@ fn the_headless_stand_in_shows_the_case_the_ordering_rule_turns_on() {
 }
 
 /// **A corrected credit re-stamps rows already on an OPEN page**, which is the sixth and last
-/// surface that draws the "Shared by …" decision (`plex::servers::owner_credit`,
-/// `docs/shared-servers.md` §13).
+/// surface that draws the "Shared by …" decision (`plex::ServerFacts::handle`).
 ///
 /// `AltCopy::owner` is a COPY of the registry's credit, taken when the cross-source resolve
 /// landed. When a roster refresh re-grades that credit — the household's own server ceasing to
@@ -495,11 +494,9 @@ fn a_re_described_source_restamps_the_credit_on_an_open_page() {
 /// every empty credit into the "This account" row regardless.
 ///
 /// So the assertion here is that the household server and the unnamed share are drawn the SAME,
-/// and that is recorded as wrong rather than as satisfactory. It is one of the two empty-credit
-/// readers (`pms::roster`'s Home grouping is the other) that `docs/shared-servers.md` carries as a
-/// scoped follow-up: fixing it means teaching this panel the three-state relation, which is
-/// derivable from the evidence now but is a change to what "This account" MEANS on a user-facing
-/// row, and nobody has asked for that yet.
+/// and that is recorded as wrong rather than as satisfactory: fixing it means teaching this panel
+/// the three-state relation, which is derivable from the evidence now but is a change to what
+/// "This account" MEANS on a user-facing row, and nobody has asked for that yet.
 ///
 /// What this test does pin down is the half that IS now decided: the two servers are told apart by
 /// their evidence at the registry, so the fix has something to read when it is written.
@@ -559,7 +556,7 @@ fn an_unnamed_external_share_is_drawn_like_the_household_and_that_is_the_open_bu
         drawn,
         [own_account(), own_account(), "friend"],
         "the unnamed share reads as this account, exactly as the household's does — the \
-         empty-credit bug `docs/shared-servers.md` carries, unchanged and out of scope here"
+         empty-credit bug, unchanged and out of scope here"
     );
 }
 

@@ -613,14 +613,6 @@ pub(crate) struct DevServer {
     /// Public, like the machine name: it is the string every browsing surface says out loud.
     #[serde(default, alias = "sourceTitle", alias = "source_title")]
     pub(crate) handle: String,
-    /// The literal to dial `host` at WITHOUT resolving it — the `Connection.address` plex.tv
-    /// advertises beside a `plex.direct` `uri`, which is what a stored session persists. This is
-    /// how a headless run puts a pinned TLS origin through the registry (`/tmp/nativejelly-nowan`
-    /// beside it is the offline reproduction). It is validated exactly as a session's address is
-    /// ([`crate::catalog::ResolvePin::for_origin`]): a value the `host` label does not encode pins
-    /// nothing. Omitted: no pin, unchanged behaviour for every overlay written before it existed.
-    #[serde(default, alias = "address_pin", alias = "resolve")]
-    pub(crate) pin: String,
 }
 
 fn default_port() -> i64 {
@@ -700,13 +692,6 @@ impl DevServer {
         }
         crate::catalog::probe::dial_port(self.port)
             .map(|p| crate::catalog::Origin::new(self.scheme, &self.host, p))
-    }
-
-    /// The resolve pin for [`DevServer::origin`], from the `pin` field — `None` when absent or
-    /// when the label does not encode it.
-    pub(crate) fn resolve_pin(&self) -> Option<crate::catalog::ResolvePin> {
-        let origin = self.origin()?;
-        crate::catalog::ResolvePin::for_origin(&origin, &self.pin)
     }
 }
 

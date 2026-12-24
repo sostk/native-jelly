@@ -51,7 +51,7 @@ fn main() {
 /// and `ci/check-package.py` fails the build if they ever disagree: LG accepts nothing else in a
 /// package, so the published number has to stay exactly `X.Y.Z`. But a release commit leaves the
 /// tree AT the version it just published, so every developer build after it reported that number
-/// as its own — to `X-Plex-Version` on the account's authorized-devices list, to Sentry as the
+/// as its own — to the server's device list, to Sentry as the
 /// release `nativejelly@X.Y.Z`, to PostHog as `app_version`, and on the diagnostics panel that is
 /// meant to be photographed into a bug report. A crash from somebody's working tree landed on the
 /// shipped release's tally and nothing downstream could separate the two.
@@ -93,7 +93,7 @@ fn main() {
 /// maintenance line" number the `-dev` suffix would, dated instead of merely suffixed:
 /// `0.7.0-nightly-20260919` rather than `0.7.0-dev`. The date comes from `NJ_NIGHTLY_DATE`
 /// (`YYYYMMDD`, validated by [`is_nightly_date`]) because a bare channel name cannot tell two
-/// nightly cuts of the same commit-less trunk apart — X-Plex-Version, the Sentry release and the
+/// nightly cuts of the same commit-less trunk apart — the server's device list, the Sentry release and the
 /// diagnostics panel all need that to distinguish "today's nightly" from "yesterday's" the way
 /// `NJ_BUILD_SHA` cannot (trunk moves several times a day; the reported version is what a bug
 /// report actually names).

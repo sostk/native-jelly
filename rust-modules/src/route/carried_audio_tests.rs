@@ -1,7 +1,6 @@
 //! Issue #266: `CarriedAudio` — the frozen audio-track snapshot that replaced the four
 //! independent `audio_sid`/`audio_ordinal`/`acodec`/`immersive` fields it now carries together.
-//! The offering policy has its own file (`plan_audio_enhancement_tests.rs`); these tests pin the
-//! surrounding mechanics: what
+//! These tests pin what
 //! `from_stream` actually reads off a `metadata::Stream`, and that `None` — "server default,
 //! facts unknown" — survives every projection/pending/candidate round trip unchanged rather than
 //! being turned into a confident `Some` by a struct-literal default somewhere along the way.
@@ -21,7 +20,6 @@ fn from_stream_eac3_joc_is_immersive() {
         codec: "eac3".into(),
         channels: 6,
         profile: "dolby digital plus + dolby atmos".into(),
-        can_normalize_loudness: true,
         ..Default::default()
     };
     let carried = CarriedAudio::from_stream(&s, 2);
@@ -29,7 +27,6 @@ fn from_stream_eac3_joc_is_immersive() {
     assert_eq!(carried.ordinal, 2);
     assert_eq!(carried.codec, "eac3");
     assert_eq!(carried.channels, 6);
-    assert!(carried.can_normalize_loudness);
     assert!(carried.immersive, "a JOC profile must read as immersive");
 }
 
@@ -42,12 +39,10 @@ fn from_stream_ac3_not_immersive() {
         codec: "ac3".into(),
         channels: 6,
         profile: String::new(),
-        can_normalize_loudness: false,
         ..Default::default()
     };
     let carried = CarriedAudio::from_stream(&s, 0);
     assert_eq!(carried.codec, "ac3");
-    assert!(!carried.can_normalize_loudness);
     assert!(!carried.immersive, "plain AC-3 is never Atmos");
 }
 
@@ -75,7 +70,6 @@ fn none_round_trips_publication_projection_pending() {
         ordinal: 0,
         codec: "aac".into(),
         channels: 2,
-        can_normalize_loudness: false,
         immersive: false,
     });
     install_route_projection(&mut installed, &projection);

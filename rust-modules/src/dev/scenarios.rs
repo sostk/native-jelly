@@ -47,8 +47,6 @@ pub(crate) mod poster_gate;
 #[cfg(feature = "devtriggers")]
 pub(crate) mod restart_watch;
 #[cfg(feature = "devtriggers")]
-pub(crate) mod tls_selftest;
-#[cfg(feature = "devtriggers")]
 pub(crate) mod toast_probe;
 
 /// The dev triggers read ONCE at boot and consulted by the loop every frame after (each is
@@ -70,7 +68,6 @@ pub(crate) struct DevFlags {
     pub(crate) alert_boot: bool,
     pub(crate) account_osc: bool,
     pub(crate) consent_osc: bool,
-    pub(crate) onboard_osc: bool,
     pub(crate) nav_osc: bool,
     pub(crate) nav_osc_rk: String,
     /// `nativejelly-nobudget`: read at boot, applied to the one `Budget` at boot, and kept here so
@@ -85,7 +82,6 @@ pub(crate) struct DevFlags {
 pub(crate) struct Scenarios {
     #[cfg(feature = "devtriggers")]
     pub(crate) poster_gate: poster_gate::Scene,
-    pub(crate) pick_user: Option<usize>,
     pub(crate) home_osc_last: u32,
     pub(crate) hero_osc_last: u32,
     pub(crate) home_fold_osc_last: u32,
@@ -108,8 +104,6 @@ pub(crate) struct Scenarios {
     pub(crate) account_osc_down: bool,
     pub(crate) consent_osc_last: u32,
     pub(crate) consent_osc_down: bool,
-    pub(crate) onboard_osc_last: u32,
-    pub(crate) onboard_osc_right: bool,
     pub(crate) nav_osc_last: u32,
     pub(crate) marker_tried: bool,
     pub(crate) press_tried: bool,
@@ -144,7 +138,7 @@ pub(crate) struct Scenarios {
     pub(crate) menu_tried: bool,
     pub(crate) menupick_tried: bool,
     /// dev: the row `/tmp/nativejelly-menupick` still owes the track menu, as its RAW second field
-    /// (an absolute row number, or a named Audio-tab target such as `"boost"`/`"loudness"` — see
+    /// (an absolute row number, or `"track:N"` — see
     /// `menupick_arm`'s doc): the panel opens and is picked on separate frames, so the pick is
     /// carried here until the surface it names exists.
     pub(crate) menupick_target: Option<String>,
@@ -219,12 +213,6 @@ pub(crate) fn pms_origin() -> Option<crate::catalog::Origin> {
     nj_base::devtrig::read("pms-origin").and_then(|s| crate::catalog::Origin::parse(s.trim()))
 }
 
-nj_base::devtrig::latched_flag! {
-    /// `/tmp/nativejelly-jf` — the injected primary (`nativejelly-token` at `nativejelly-pms-origin`, or
-    /// the configured host) is a Jellyfin server and the token a Jellyfin access token. Absent in
-    /// shipping builds.
-    pub(crate) fn jf_armed = "jf";
-}
 nj_base::devtrig::latched_flag! { pub(crate) fn imagecache_stats_armed = "imagecache-stats"; }
 nj_base::devtrig::latched_flag! {
     /// `/tmp/nativejelly-imgtrace` — per-image poster timeline and every picture-lost event
@@ -234,11 +222,6 @@ nj_base::devtrig::latched_flag! {
 nj_base::devtrig::latched_flag! {
     /// RAM-only control leg for cache performance comparisons; absent in shipping builds.
     pub(crate) fn imagecache_bypass_armed = "imagecache-bypass";
-}
-
-/// `/tmp/nativejelly-pickuser=<index>` — force the boot picker and auto-select that roster tile.
-pub(crate) fn pickuser_index() -> Option<usize> {
-    nj_base::devtrig::read("pickuser").and_then(|s| s.parse().ok())
 }
 
 /// `/tmp/nativejelly-stillclock=<ms>` — see [`screenshot::arm_stillclock`].
@@ -335,47 +318,6 @@ pub(crate) fn arm_noidle() {
     }
 }
 
-/// `/tmp/nativejelly-audioenh=off|boost|loudness` — force the PERSISTED Boost Dialog / Normalize
-/// Loudness preference (issue #266) at boot, harness-only.
-///
-/// Every other boot override here (`dev::playback_quality_override`, `arm_glassload`, …) is
-/// deliberately in-memory-only, so a test can never mutate a real person's saved preference. This
-/// one is the one exception, and on purpose: `player::set_audio_enhancements` is the SAME call a
-/// person's own track-menu pick makes (it both updates the live route and re-persists through the
-/// storage worker), and an on-device harness case needs the persisted value itself pinned before
-/// boot, not just the in-memory copy — one case proves the cold-start "a saved preference turns an
-/// otherwise-direct-playable route into a remux" path (`route::plan`'s cold-start audio branch) by
-/// booting with the preference already ON, and the very next boot must not inherit whatever a
-/// FAILED previous case's toggle left behind. A toggle-based reset cannot promise that: if the
-/// pick never lands, the preference is stuck at whatever the last successful toggle set it to.
-/// Forcing the value at boot, every time, is what makes a case's starting preference a property of
-/// the manifest instead of of history — the same argument `run_case`'s per-case viewOffset reset
-/// already makes for resume position.
-///
-/// `off` clears both flags; `boost`/`loudness` sets exactly one (never both — no case here needs
-/// both at once, and a value this test-only can grow a second name later without breaking the
-/// existing ones). An unrecognised value is ignored rather than guessed at.
-pub(crate) fn arm_audio_enhancements() {
-    let Some(v) = nj_base::devtrig::read("audioenh") else { return };
-    let a = match v.trim() {
-        "off" => crate::catalog::AudioEnhancements::NONE,
-        "boost" => crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-        "loudness" => crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-        #[allow(unused_variables)]
-        other => {
-            #[cfg(feature = "devtriggers")]
-            nj_base::eventlog::log(&format!("audioenh: unrecognised value {other:?} — ignored"));
-            return;
-        }
-    };
-    crate::player::set_audio_enhancements(a);
-    #[cfg(feature = "devtriggers")]
-    nj_base::eventlog::log(&format!(
-        "audioenh: forced boost_dialog={} normalize_loudness={} by /tmp/nativejelly-audioenh",
-        a.boost_dialog, a.normalize_loudness,
-    ));
-}
-
 /// `/tmp/nativejelly-nobudget` — the frame budget's A/B CONTROL LEG (spec §8.1, phase 11).
 ///
 /// Present, admission is what it was before phase 11: the `Poster` quota of three per frame and
@@ -452,10 +394,6 @@ pub(crate) fn acctosc_armed() -> bool {
 pub(crate) fn consentosc_armed() -> bool {
     nj_base::devtrig::flag("consentosc")
 }
-/// `/tmp/nativejelly-onboardosc`.
-pub(crate) fn onboardosc_armed() -> bool {
-    nj_base::devtrig::flag("onboardosc")
-}
 /// `/tmp/nativejelly-navosc[=<ratingKey>]`.
 pub(crate) fn navosc_value() -> Option<String> {
     nj_base::devtrig::read("navosc")
@@ -523,10 +461,6 @@ pub(crate) fn framedrop_value() -> Option<String> {
 /// neighbours, instead of every frame. `None` when unarmed.
 pub(crate) fn framering_ms() -> Option<f64> {
     nj_base::devtrig::read("framering").map(|s| s.parse().ok().filter(|v: &f64| *v > 0.0).unwrap_or(17.0))
-}
-/// `/tmp/nativejelly-firstrun`.
-pub(crate) fn firstrun_armed() -> bool {
-    nj_base::devtrig::flag("firstrun")
 }
 /// `/tmp/nativejelly-acct[=<ms>]` — auto-open the profile menu (headless capture of the popover).
 /// `None` when unarmed; `Some(None)` opens it as soon as Home is up; `Some(Some(ms))` waits until
@@ -1147,8 +1081,7 @@ fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
 /// one it asked for — by SERVER and key, since two servers in one household both number from 1.
 ///
 /// **The `start` line stays where it always was, at the DISPATCH**, not at the request. The
-/// harness's offline cases key on it (`tests/run.py`'s `resolve_pin`: the IPv6 re-point must
-/// PRECEDE `nativejelly-play: … start`), and moving a line earlier is exactly the kind of change
+/// harness grades ordering against it, and moving a line earlier is exactly the kind of change
 /// that turns an ordering assertion into a coin toss. The request gets its own `… request` line,
 /// which carries no `start` and so cannot be mistaken for one.
 ///
@@ -1390,14 +1323,10 @@ fn menu_arm(app: &mut App, fr: &mut Frame) {
 }
 
 /// `/tmp/nativejelly-menupick=<tab>,<target>`: `target` is either an absolute `TableView` row
-/// number (the original contract), on the Audio tab a NAMED target — `"boost"`/`"loudness"` —
-/// resolved through the panel's own [`crate::appkit::track_menu::TrackRow`] identities
-/// (`TrackMenuState::row_for_audio_target`), or on the Subtitles tab `"track:N"`, the N-th track in
+/// number, or on the Subtitles tab `"track:N"`, the N-th track in
 /// page order (root tracks, then those behind Other languages), committed by its own index
 /// (`TrackMenuState::sub_track_for_target` / `commit_sub_track`). A name survives a track-count change a hand-written
-/// row number does not: `audio_enhancement_arm` below writes one instead of deriving the row
-/// itself, which is the issue #266 PR4 fix this trigger inherits (see
-/// `TrackMenuState::row_for_audio_target`'s doc for that history). An unrecognized name logs a
+/// row number does not. An unrecognized name logs a
 /// clear line and commits nothing, same shape as the existing "row already active" no-commit log.
 fn menupick_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.menupick_tried && matches!(app.route(), AppArg::Player) && fr.now.wrapping_sub(app.t0) > 7000 {
@@ -1949,35 +1878,6 @@ pub(crate) fn controlled_each_frame(app: &mut App, fr: &mut Frame) -> bool {
 // (`page_of`/`host_page_updates`, which page owns focus, which phase runs) stays in `run.rs`: it
 // governs production per-page work too (`update_home_chrome`) and is not itself a dev arm.
 // =================================================================================================
-
-/// `/tmp/nativejelly-pickuser=<index>` — auto-select that roster tile once the who's-watching
-/// picker is up. Called from `app::run::update` at the position the arm always occupied.
-pub(crate) fn pickuser_tick(app: &mut App) {
-    if !(matches!(app.route(), AppArg::Profiles)
-        && app.scenarios.pick_user.is_some()
-        && app.bridge.auth_read().0.phase == crate::auth::Phase::Profiles
-        && !app.bridge.auth_read().0.users.is_empty())
-    {
-        return;
-    }
-    let idx = app.scenarios.pick_user.take().unwrap();
-    // **Ask the SAME question `screens::profiles::ProfilesScreen::select` asks before acting**,
-    // because this call site cannot reach that method to ask it FOR us — see the phase-9 report
-    // this arm's comment used to carry for the full account of why a protected roster index
-    // refuses here rather than attempting a PIN-less switch plex.tv would refuse anyway.
-    let protected = app.bridge.auth_read().0.users.get(idx).map(|u| u.protected).unwrap_or(false);
-    if protected {
-        nj_base::eventlog::log(&format!(
-            "pickuser: roster index {idx} is PROTECTED — refusing rather than attempting \
-             a PIN-less switch plex.tv would refuse anyway; this trigger has no door onto \
-             the owned picker's own PIN pad yet"
-        ));
-    } else {
-        nj_base::eventlog::log(&format!("pickuser: auto-selecting roster index {idx}"));
-        crate::app::bridge::execute_session_command(&mut app.pages,
-            crate::auth::SessionCmd::SelectProfile { index: idx, pin: None });
-    }
-}
 
 /// `/tmp/nativejelly-navosc` — bounce the route Home↔Library (or Home↔a named detail page) on a
 /// timer. Called from `app::run::land_results` at the position the arm always occupied.
@@ -2576,20 +2476,6 @@ pub(crate) fn consent_osc_tick(app: &mut App, now: u32, dt: f32) {
     }
 }
 
-/// `/tmp/nativejelly-onboardosc` — sweep the first-run sources editor's focus.
-pub(crate) fn onboard_osc_tick(app: &mut App, now: u32, dt: f32) {
-    if app.scenarios.dev.onboard_osc && matches!(app.route(), AppArg::Onboard) {
-        nj_machine::idle::invalidate();
-        if now.wrapping_sub(app.scenarios.onboard_osc_last) > 520 {
-            app.scenarios.onboard_osc_last = now;
-            let key = if app.scenarios.onboard_osc_right { Key::Right } else { Key::Left };
-            app.scenarios.onboard_osc_right = !app.scenarios.onboard_osc_right;
-            let tick = Tick { ms: now, dt_us: (dt * 1_000_000.0) as u32 };
-            app.inputs.extend(crate::app::bridge::script_key(key, tick));
-        }
-    }
-}
-
 /// `/tmp/nativejelly-detailosc` — sweep the detail page's focus down↔up.
 pub(crate) fn detail_osc_tick(app: &mut App, now: u32) {
     if app.scenarios.dev.detail_osc && matches!(app.route(), AppArg::Content(crate::screens::registry::ContentArg::Detail { .. })) {
@@ -2652,8 +2538,7 @@ pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>
     None
 }
 
-// The sign-in trouble arms (`nativejelly-signinfail`, `nativejelly-readout`), the consent-state boot
-// override (`nativejelly-consentstate`) and the harness-driven test are READ by modules below this
-// layer — `auth`, `telemetry`, the login screen — and only read trigger files, so their reads
-// moved down beside them (`auth::scripted`, `telemetry::consent::state_override`,
+// The consent-state boot override (`nativejelly-consentstate`) and the harness-driven test are READ
+// by modules below this layer — `telemetry`, the login screen — and only read trigger files, so
+// their reads moved down beside them (`telemetry::consent::state_override`,
 // `screens::login::harness_driven`) instead of being reached up into from here.

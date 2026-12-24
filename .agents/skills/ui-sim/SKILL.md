@@ -32,7 +32,7 @@ simulators run at once, each with its own instance root, so parallel agents neve
 
 ```sh
 make sim-macos                 # build with host FFmpeg (cargo; no NDK or cross toolchain)
-make sim-macos-token           # stage the PMS token into the instance root (once per root)
+make sim-macos-token           # stage the server token into the instance root (once per root)
 make sim-macos-shot            # headless: boot, settle, write ONE png, exit
 make sim-macos-run             # interactive: opens a window, Ctrl-C to quit
 ```
@@ -41,7 +41,7 @@ The historical `sim`, `sim-token`, `sim-shot`, and `sim-run` names remain macOS 
 
 ### Windows 11 through WSLg
 
-The Windows entry point is `tools/sim.ps1`. It builds an optimized UI/Plex simulator inside the
+The Windows entry point is `tools/sim.ps1`. It builds an optimized UI simulator inside the
 existing Ubuntu 22.04 WSL distribution, keeps Cargo output and runtime state on WSL's Linux
 filesystem, and opens the SDL/OpenGL window through WSLg:
 
@@ -61,11 +61,11 @@ override those with `-TargetDir`, `-RuntimeDir`, and `-AssetDir`; quoted paths c
 supported. These three overrides are absolute Linux paths inside WSL, keeping Cargo and runtime
 files off the Windows-mounted checkout. `-StageToken` copies the token from gitignored
 `src/config.local.h` without printing it.
-The staged token persists in that runtime directory, so use a fresh `-RuntimeDir` for QR sign-in
-after staging one. `-PmsHost` overrides the header's PMS host.
+The staged token persists in that runtime directory, so use a fresh `-RuntimeDir` for the sign-in screen
+after staging one. `-PmsHost` overrides the header's server host.
 
 This path deliberately calls `make sim-wsl`, the Windows-facing compatibility alias for the native
-Linux `make sim-linux` target. Both skip bundled host FFmpeg. UI, sign-in, Plex browsing,
+Linux `make sim-linux` target. Both skip bundled host FFmpeg. UI, sign-in, browsing,
 screenshots and remote commands work; playback reaches the existing host "no video path" result.
 Use macOS `make sim-macos` when the demux/clock-sink simulation is required.
 
@@ -143,7 +143,7 @@ Three things, and notably no webOS NDK and no nightly:
 2. **rustup + stable.** Not nightly. `rust-modules/.cargo/config.toml` carries `[unstable]
    build-std`, which looks like it forces nightly, but that table is gated and stable cargo ignores
    it — it only applies to the ARM cross-build, which passes `cargo +nightly` explicitly.
-3. `src/config.local.h` for the PMS host and token. Gitignored, so a fresh clone has none: pass
+3. `src/config.local.h` for the server host and token. Gitignored, so a fresh clone has none: pass
    `SIM_PMS=<ip>` and write the token into `$SIM_DIR/nativejelly-token` by hand.
 
 ## Boot into a specific screen
@@ -193,7 +193,7 @@ A desktop keyboard also works directly in `make sim-macos-run`: arrows, RETURN, 
 have always accepted keyboard keys), plus space=pause, `p`=play, `s`=stop, backspace=BACK.
 
 **`back` at a ROOT is the platform's root press** (`tv::home::go_home`) — Home's root, the
-who's-watching picker and the QR sign-in — and it does not end the process. **On the simulator it
+who's-watching picker and the sign-in screen — and it does not end the process. **On the simulator it
 is a LOG LINE and nothing else** (`gohome: no LS2 bus off-device …`): there is no webOS launcher to
 hand a Mac window to, so the screen does not change and a `back` too many looks like a key that did
 nothing. That is the one part of this behaviour the simulator is structurally blind to; whether the
@@ -217,7 +217,7 @@ sign-in may legitimately have advanced by the time the app is foregrounded again
 
 `make screenshots` regenerates every image under `docs/screenshots/`, and the website's close-up
 stills and link-preview card under `site/media/`, from a committed scene manifest, against the
-mock server's demo library — no Plex account, no television, no gitignored file:
+mock server's demo library — no account, no television, no gitignored file:
 
 ```sh
 make demo-library                     # fetch (sha256-pinned, ~390 MB once) + derive; screenshots runs it too
@@ -231,8 +231,8 @@ make screenshots SHOT_HERO_VARIANTS=1 # also home-hero-<film>.jpg for each hero 
 
 - **Scenes are target STATES, reached by triggers.** `tests/screenshots/scenes.json` names each
   state, the triggers that reach it, the event-log lines that prove it was reached (`expect`)
-  and the files it becomes. No key is sent. `tools/screenshots.py` arms `token`, `plextv` (plex.tv
-  replaced by the mock) and `stillclock` itself on every scene, and refuses a run whose log shows
+  and the files it becomes. No key is sent. `tools/screenshots.py` arms `token` and
+  `stillclock` itself on every scene, and refuses a run whose log shows
   a `BADTRIGGER`, a trigger that gave up, or a request the mock could not answer.
 - **An output is a file, a crop and a size.** An output's `dest` is `docs` (default,
   `docs/screenshots/`) or `site` (`site/media/`). A scene may render supersampled
@@ -285,7 +285,7 @@ make screenshots SHOT_HERO_VARIANTS=1 # also home-hero-<film>.jpg for each hero 
 
 Layout and spacing · focus and navigation · route transitions and the page cross-fade · every
 screen (home, library grid, detail, person, menus, popovers, the failure read-out) · the entire
-Plex data layer against a real PMS — browse, metadata, seasons, cast, images, sort/filter · idle
+data layer against a real Jellyfin server — browse, metadata, seasons, cast, images, sort/filter · idle
 and repaint behaviour · anything reachable by keys or clicks. **Modals are drawn with the frame cache
 OFF** (`frame cache: CopyTexSubImage error=0x500 — cache off`), so a sim capture cannot show a
 fault in the cached host path a modal card is served from; only the TV can.
@@ -324,13 +324,6 @@ Report these ONLY from the device, via the **`tv-session`** skill (and `wake-tv`
   **Nothing decodes**, every heartbeat still carries `sim=1`, and no number taken here is a device
   measurement.
 - **The video plane and UI transparency.** The wayland non-opaque trick is webOS-only.
-- ~~**plex.tv sign-in.**~~ **This one is FIXED as of 2026-08-16 and is no longer a limitation.**
-  The candidate list gained macOS's `libcurl.4.dylib` (which the dyld shared cache answers with no
-  install), and `dynlib!` learned to bind a variadic C function correctly — Apple's ARM64 ABI puts
-  variadic arguments on the stack, so the old non-variadic `curl_easy_setopt` binding SIGSEGV'd
-  inside libcurl the instant it could open one. The QR flow, discovery and the who's-watching
-  roster all run here now. `make sim-macos-token` is still the faster way into a known server, and is
-  what headless recipes should keep using.
 - **Anything that smelled like a platform difference.** If a bug appears only in the simulator,
   suspect the simulator first — the seam is real code and it has had real bugs (a missing core-
   profile VAO drew nothing at all; a synthetic key layout mismatch swallowed every FIFO token).

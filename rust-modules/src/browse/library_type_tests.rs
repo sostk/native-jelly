@@ -314,10 +314,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             for body in [
-                r#"{"MediaContainer":{"totalSize":121,"Metadata":[{"ratingKey":"unsorted"}],"Meta":{"Type":[{"active":false,"Sort":[{"key":"titleSort","title":"Title"}]},{"active":true,"Sort":[{"key":"show.titleSort,episode.index","descKey":"show.titleSort:desc,episode.index","title":"Show","defaultDirection":"asc"}]}]}}}"#,
-                r#"{"MediaContainer":{"totalSize":121,"Metadata":[{"type":"episode","ratingKey":"11","title":"Episode","thumb":"/episode/still","grandparentThumb":"/show/poster"}]}}"#,
-                r#"{"MediaContainer":{"totalSize":121,"Metadata":[{"type":"episode","ratingKey":"71"}]}}"#,
-                r#"{"MediaContainer":{"totalSize":121,"Metadata":[{"type":"episode","ratingKey":"91"}]}}"#,
+                r#"{"TotalRecordCount":121,"Items":[{"Id":"000000000000aaaaaaaaaaaaaaaaaaaa","Type":"Episode","Name":"unsorted"}]}"#,
+                r#"{"TotalRecordCount":121,"Items":[{"Id":"000000000000baaaaaaaaaaaaaaaaaaa","Type":"Episode","Name":"Episode","ImageTags":{"Primary":"still"},"SeriesId":"000000000000eaaaaaaaaaaaaaaaaaaa","SeriesPrimaryImageTag":"poster"}]}"#,
+                r#"{"TotalRecordCount":121,"Items":[{"Id":"0000000000047aaaaaaaaaaaaaaaaaaa","Type":"Episode"}]}"#,
+                r#"{"TotalRecordCount":121,"Items":[{"Id":"000000000005baaaaaaaaaaaaaaaaaaa","Type":"Episode"}]}"#,
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = String::new();
@@ -326,41 +326,43 @@ mod tests {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
-        let sid = crate::catalog::register_for_test("library-type-fixture", "127.0.0.1", port, "", "fixture");
+        let sid = crate::catalog::register_for_test("library-type-fixture", "127.0.0.1", port, "jf", "fixture");
         let client = crate::catalog::client_for(sid).unwrap();
+        crate::jf::seat::register_with(client.origin(),
+            crate::jf::seat::Seat { user_id: "user-types".into(), ..Default::default() });
+        crate::catalog::rendezvous_test_support::guid(2); // the library the listing is of
         let state = SecState { library_type: LibraryType::Episodes, unwatched: true, ..Default::default() };
         let filters = state.query_filters(SecKind::Show);
         let first = SectionQuery { section_key: 2, sort: "", filters: &filters, start: 0, size: 60, include_meta: true };
         let ListingPage { items, total, sorts, .. } = fetch_listing_page(client, sid, &first, true, None, &[], &|| true);
         assert_eq!(total, 121);
         assert_eq!(items[0].rk, "11", "the unsorted discovery page must never be published");
-        assert_eq!(items[0].still, "/episode/still");
-        assert_eq!(items[0].thumb, "/show/poster");
+        let art = |n, tag| format!("/library/metadata/{n}/thumb/{}-{tag}", crate::catalog::rendezvous_test_support::guid(n));
+        assert_eq!(items[0].still, art(11, "still"));
+        assert_eq!(items[0].thumb, art(14, "poster"));
         let sorts = sorts.unwrap();
-        assert_eq!(sorts[0].key, "show.titleSort,episode.index");
+        assert_eq!(sorts[0].key, "showOrder");
         let ascending = sorts[0].query(false);
         let next = SectionQuery { start: 60, sort: &ascending, include_meta: false, ..first };
         let ListingPage { items, total, .. } = fetch_listing_page(client, sid, &next, true, None, &[], &|| true);
         assert_eq!(items[0].rk, "71");
         assert_eq!(total, 121);
         let descending = sorts[0].query(true);
-        assert_eq!(descending, "show.titleSort:desc,episode.index");
+        assert_eq!(descending, "showOrder:desc");
         let reversed = SectionQuery { start: 0, sort: &descending, ..next };
         assert_eq!(fetch_listing_page(client, sid, &reversed, true, None, &[], &|| true).items[0].rk, "91");
         let requests: Vec<String> = (0..4).map(|_| rx.recv().unwrap()).collect();
         for request in &requests {
-            assert!(request.contains("type=4"), "{request}");
-            assert!(request.contains("unwatched=1"), "{request}");
-            assert!(!request.contains("unwatchedLeaves"), "{request}");
-            assert!(request.contains("X-Plex-Container-Size=60"), "{request}");
+            assert!(request.contains("IncludeItemTypes=Episode&"), "{request}");
+            assert!(request.contains("Filters=IsUnplayed"), "{request}");
+            assert!(request.contains("Limit=60"), "{request}");
+            assert!(request.contains("SortBy=SeriesSortName%2CParentIndexNumber%2CIndexNumber%2CSortName&"), "{request}");
         }
-        assert!(requests[0].contains("includeMeta=1"));
-        assert!(requests[0].contains("X-Plex-Container-Start=0"));
-        assert!(!requests[1].contains("includeMeta=1"));
-        assert!(requests[1].contains("sort=show.titleSort%2Cepisode.index&"));
-        assert!(requests[2].contains("sort=show.titleSort%2Cepisode.index&"));
-        assert!(requests[2].contains("X-Plex-Container-Start=60"));
-        assert!(requests[3].contains("sort=show.titleSort%3Adesc%2Cepisode.index&"));
+        assert!(requests[0].contains("StartIndex=0&"));
+        assert!(requests[1].contains("SortOrder=Ascending"));
+        assert!(requests[2].contains("SortOrder=Ascending"));
+        assert!(requests[2].contains("StartIndex=60&"));
+        assert!(requests[3].contains("SortOrder=Descending"));
         server.join().unwrap();
     }
 

@@ -280,12 +280,6 @@ mod tests {
         vec![
             DiagEvent::AppLaunch,
             DiagEvent::RouteEntered { screen: "home" },
-            DiagEvent::SignInStarted,
-            DiagEvent::SignInCompleted,
-            DiagEvent::SignInFailed {
-                kind: schema::SignInFailure::Authorization,
-            },
-            DiagEvent::SignInCancelled,
             DiagEvent::FeatureUsed {
                 feature: schema::Feature::Pause,
             },

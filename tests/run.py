@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
 """
-On-device regression harness for the webOS Plex player (plex-native-poc).
+On-device regression harness for Native Jelly, a Jellyfin client for webOS.
 
 The matrix is split in two: manifest.json holds the installation-independent case definitions,
 and the gitignored manifest.local.json (see manifest.local.json.example) maps each case's
-symbolic `item` key to a ratingKey on this server and supplies the PMS host, TV address and
-test user. load_manifest merges them and fails with the missing key if the overlay is absent.
+symbolic `item` key to an item id on your Jellyfin server and supplies the server address, the
+TV address and the test user's name. load_manifest merges them and fails with the missing key if the overlay is absent.
 
 The matrix is a SUPERSET of what any one library can exercise, so an `item` key the overlay
-cannot resolve -- absent, or left as the example's `<ratingKey>` placeholder -- SKIPS the cases
+cannot resolve -- absent, or left as the example's `<item id>` placeholder -- SKIPS the cases
 and fps scenes that need it and runs the rest, printing what it gave up. Only the values no run
-of any size can proceed without (pms.host, tv, test_user.id, a malformed shared_server) are still
-fatal. Before 2026-08-22 a single unmappable shape killed all 21 cases, which meant the suite ran
+of any size can proceed without (pms.host, tv, and for a server-tier run test_user) are still fatal. Before 2026-08-22 a single unmappable shape killed all 21 cases, which meant the suite ran
 for exactly one library in the world -- see tests/README.md, "Running it against your own library".
 
 For each case in manifest.json this driver:
   1. closes the running app on the TV (luna-send closeByAppId + fuser -k, via `make kill`);
-  2. establishes the item's resume point server-side -- AFTER the close, so a live
-     timeline_thread can't re-scrobble over it. ALWAYS clears it first (/:/unscrobble), then
-     seeds `setup.viewOffset_ms` if the case declares one. The offset lives on the SERVER and
+  2. establishes the item's track selection and resume point server-side -- AFTER the close, so
+     a live timeline_thread can't report over them. ALWAYS clears the resume point first (marks
+     the item unplayed), then seeds `setup.viewOffset_ms` if the case declares one. The offset lives on the SERVER and
      outlives the run, and the app reports progress every 10s while playing, so an unreset case
      inherits whatever the last case -- or the last RUN -- left on that rk, and `resume_ns`
      resumes anything past 10s. One item is shared by five cases and another by three, so
@@ -41,12 +40,13 @@ exactly ONE of them: the flavour comes from --flavor, else the overlay's `flavou
 Makefile's own default, and every path that follows is ASKED FOR rather than restated
 (`make -s print-rundir` / `print-eventlog`). See resolve_flavour.
 
-Security: the PMS X-Plex-Token is read from src/config.local.h at runtime and is NEVER
-printed, logged, or written to any file. The TV ssh creds already live in the committed
-tools/tv-ssh (the published dev-mode password), so we shell out to `make` /
-tools/tv-ssh for device I/O. A run that also needs a SECOND server (a friend's shared one)
-resolves that server's own access token from plex.tv with the same owner token -- again
-storing nothing; see resolve_shared_server.
+Identity and security: the harness plays as whoever the access token in src/config.local.h
+(PMS_TOKEN) belongs to, and every case writes that user's watch state. So the overlay names the
+test user (`test_user`), and before each case, FPS sign-in and write the server is asked whose
+token that is: any other user, an unset name or an administrator account is refused. The token is read at runtime and is NEVER
+printed, logged, or written to any file on the host. The TV ssh creds already live in the
+committed tools/tv-ssh (the published dev-mode password), so we shell out to `make` /
+tools/tv-ssh for device I/O.
 
 Usage:
   ./tests/run.py --list                 # list cases and what they cover
@@ -61,6 +61,7 @@ No third-party deps -- Python 3 stdlib only (macOS system python3 is fine).
 """
 
 import argparse
+import contextlib
 import atexit
 import datetime as datetime_module
 import functools
@@ -76,7 +77,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------------------
@@ -148,8 +148,7 @@ ALL_TRIGGERS = [
     "nativejelly-tabglassdim", "nativejelly-flattabs", "nativejelly-groundlog",
     # boot-flow and full-screen route triggers.  The list is documentary (cleanup is glob-based),
     # but keeping the real names here makes a new performance scene grep-discoverable.
-    "nativejelly-heroidx", "nativejelly-pickuser", "nativejelly-firstrun",
-    "nativejelly-onboardosc", "nativejelly-consent", "nativejelly-consentosc",
+    "nativejelly-heroidx", "nativejelly-consent", "nativejelly-consentosc",
     "nativejelly-settings", "nativejelly-settingsosc", "nativejelly-acct", "nativejelly-acctosc",
     # itemmenu snaps into the grid and opens the press-and-hold card context menu
     # (route=home overlay=itemmenu: the menu is a ModalStack surface since UI-restructure phase 10)
@@ -182,46 +181,58 @@ TYPE43_SPAM = re.compile(r"smp_cb type=43 num=0 str=\s*$")
 def _die_no_overlay(extra=""):
     sys.exit(f"missing test configuration: {MANIFEST_LOCAL}\n"
              f"  This file is gitignored — it maps the manifest's symbolic item keys to the\n"
-             f"  ratingKeys on YOUR server, and carries the PMS host, TV address and test user.\n"
+             f"  item ids on YOUR server, and carries the server and TV addresses.\n"
              f"  Create it with:  cp {MANIFEST_LOCAL_EXAMPLE} {MANIFEST_LOCAL}\n"
              f"  then replace every <placeholder> in it.{extra}")
 
 
-def _item_rk(items, key):
-    """The ratingKey for a symbolic item key, or None when this installation has nothing of that
-    shape. An UNEDITED `<ratingKey>` placeholder reads exactly like an absent key -- both say "I
-    have no such item" -- because the dominant path for anyone who is not the maintainer is to copy
-    the example and fill in the few shapes they can actually find. Reading only the ABSENT branch
-    would move the death from here to the stray-placeholder guard below and change nothing."""
+def app_key(item_id):
+    """The integer key the app logs and takes for a Jellyfin item id: its first 13 hex digits
+    (`jf::ids::intern` in rust-modules/src/jf/ids.rs)."""
+    return str(max(int(item_id[:13], 16), 1))
+
+
+def _item_id(items, key):
+    """The Jellyfin item id for a symbolic item key (32 hex digits, lower case, no dashes), or None
+    when this installation has nothing of that shape. An UNEDITED `<item id>` placeholder reads
+    exactly like an absent key -- both say "I have no such item" -- because the dominant path for
+    anyone who is not the maintainer is to copy the example and fill in the few shapes they can
+    actually find. Reading only the ABSENT branch would move the death from here to the
+    stray-placeholder guard below and change nothing. Anything else that is not an id is None too."""
     v = items.get(key)
-    if v is None or (isinstance(v, str) and v.startswith("<")):
+    if not isinstance(v, str):
         return None
-    return str(v)
+    v = v.replace("-", "").lower()
+    return v if re.fullmatch(r"[0-9a-f]{32}", v) else None
 
 
 def _item_missing_reason(items, key):
-    return (f"no `items` entry for {key!r}" if key not in items
-            else f"`items.{key}` is still the template placeholder")
+    if key not in items:
+        return f"no `items` entry for {key!r}"
+    if str(items[key]).startswith("<"):
+        return f"`items.{key}` is still the template placeholder"
+    return f"`items.{key}` is not a Jellyfin item id (32 hex digits)"
 
 
 def _resolve_items(entries, items):
-    """Turn each entry's symbolic `item` key into the concrete `rk` the rest of the runner uses.
+    """Turn each entry's symbolic `item` key into the concrete `item_id` (the server's) and `rk`
+    (the app's key for it) the rest of the runner uses.
 
-    An unresolvable key marks the entry `skip` and leaves `rk` ABSENT, rather than killing the run:
+    An unresolvable key marks the entry `skip` and leaves both ABSENT, rather than killing the run:
     the matrix is a superset of what any one library can exercise, and a library that covers 14 of
     the 21 shapes should run those 14 and say what it gave up. Leaving `rk` absent rather than
     setting a sentinel is deliberate -- every consumer of case["rk"] sits behind the skip filter in
     main(), so a partition that is ever wrong fails with a KeyError naming the case instead of
-    quietly driving the television at ratingKey 0."""
+    quietly driving the television at key 0."""
     for e in entries:
         key = e.get("item")
         if key is None:
             continue                      # an fps scene that needs no library item
-        rk = _item_rk(items, key)
-        if rk is None:
+        item_id = _item_id(items, key)
+        if item_id is None:
             e["skip"] = _item_missing_reason(items, key)
             continue
-        e["rk"] = rk
+        e["item_id"], e["rk"] = item_id, app_key(item_id)
 
 
 def load_manifest(pipeline_only=False, tv_override=None, for_listing=False):
@@ -280,29 +291,25 @@ def load_manifest(pipeline_only=False, tv_override=None, for_listing=False):
                 continue    # nothing downstream of a listing dials either of them
             _die_no_overlay(f"\n  (no {field!r} block)")
         manifest[field] = local[field]
+    # The only user the server tier may write as (`Server.require_test_user`). Absent is carried as
+    # absent, so a listing still works and a run refuses; there is no default.
+    manifest["test_user"] = local.get("test_user")
     # WHICH INSTALL to drive, and optional: absent means the Makefile's own default. An
     # installation that always tests one build says so once, here, instead of typing --flavor on
     # every invocation. Not validated here on purpose — the Makefile owns the whitelist and its
     # parse-time $(error) names both the bad value and the allowed set on the first query.
     if "flavour" in local:
         manifest["flavour"] = local["flavour"]
-    # test_user is optional by design: leaving it out runs as the owner (with a warning).
-    if "test_user" in local:
-        manifest["test_user"] = local["test_user"]
-    # shared_server is optional the same way: an installation with no second server simply omits it,
-    # and any case that needs one is SKIPPED (not failed) with the reason printed. What is NOT
-    # optional is naming the server well enough to look up on plex.tv -- a block with neither
-    # machine_id nor name resolves to nothing, and would otherwise fail later as a mystery.
-    if "shared_server" in local:
-        ss = local["shared_server"]
-        if not (ss.get("machine_id") or ss.get("name")):
-            _die_no_overlay("\n  (`shared_server` needs a `machine_id` (preferred) or a `name` to "
-                            "match against your plex.tv resources)")
-        manifest["shared_server"] = ss
 
     items = local.get("items", {})
     _resolve_items(manifest["cases"], items)
     _resolve_items(manifest.get("fps_scenes", []), items)
+    # `session: stored` boots from whatever sign-in the install holds: whoever that is would have
+    # their watch state written, and nothing here can ask which user it is.
+    for c in manifest["cases"]:
+        if c.get("session") == "stored":
+            c["skip"] = ("refused: `session: stored` plays as whoever is signed in on the install, "
+                         "which is not checked against `test_user`")
     # The two places an item key appears NESTED rather than as a case's own `item`: the successor
     # a credits marker auto-advances into is both reset server-side and asserted on by ratingKey.
     # An unresolvable one skips ITS OWN case and nothing else -- before this, a library with no
@@ -310,34 +317,31 @@ def load_manifest(pipeline_only=False, tv_override=None, for_listing=False):
     for c in manifest["cases"]:
         setup = c.get("setup", {})
         if "also_reset" in setup:
-            resolved = [(k, _item_rk(items, k)) for k in setup["also_reset"]]
-            for k, rk in resolved:
-                if rk is None:
+            resolved = [(k, _item_id(items, k)) for k in setup["also_reset"]]
+            for k, item_id in resolved:
+                if item_id is None:
                     c.setdefault("skip", _item_missing_reason(items, k) + " (setup.also_reset)")
-            setup["also_reset"] = [rk for _, rk in resolved if rk is not None]
+            setup["also_reset"] = [item_id for _, item_id in resolved if item_id is not None]
         for op in c.get("operations", []):
             key = op.get("expect_up_next")
             if key:
-                rk = _item_rk(items, key)
-                if rk is None:
+                item_id = _item_id(items, key)
+                if item_id is None:
                     c.setdefault("skip", _item_missing_reason(items, key) + " (expect_up_next)")
                 else:
-                    op["expect_up_next"] = rk
+                    op["expect_up_next"] = app_key(item_id)
 
-    # A copied-but-unedited template fails LOUDLY here rather than as a 404 from plex.tv or as a
-    # case that never plays: every value in the example is bracketed, and none is ever legitimate.
-    # `items.*` is deliberately NOT in this list any more: a bracketed ratingKey is the honest
-    # answer of somebody whose library has nothing of that shape, and it now skips the cases that
-    # need it. The values below stay fatal because no run of any size can proceed without them.
-    ss = manifest.get("shared_server", {})
+    # A copied-but-unedited template fails LOUDLY here rather than as a case that never plays:
+    # every value in the example is bracketed, and none is ever legitimate.
+    # `items.*` is deliberately NOT in this list any more: a bracketed id is the honest answer of
+    # somebody whose library has nothing of that shape, and it now skips the cases that need it.
+    # The values below stay fatal because no run of any size can proceed without them.
     # `.get` on both, for `for_listing`'s sake: with no overlay at all neither key was ever
     # installed above, and a listing must still print. A real run cannot reach here without them —
     # the `_die_no_overlay` calls above are what guarantee that, which is why this stays a lookup
     # and not a second requirement check.
     stray = [f"{k}={v}" for k, v in
              [("pms.host", manifest.get("pms", {}).get("host")), ("tv", manifest.get("tv"))]
-             + ([("test_user.id", manifest["test_user"].get("id"))] if "test_user" in manifest else [])
-             + [(f"shared_server.{k}", ss.get(k)) for k in ("machine_id", "name", "host")]
              if isinstance(v, str) and v.startswith("<")]
     if stray:
         sys.exit(f"{MANIFEST_LOCAL} still holds template placeholders: {', '.join(stray)}\n"
@@ -367,224 +371,20 @@ def read_token():
     except OSError as e:
         sys.exit(f"cannot read {CONFIG_LOCAL_H}: {e}\n"
                  f"(this file is gitignored and holds the PMS token; create it locally)")
-    m = re.search(r'#define\s+PMS_TOKEN\s+"([^"]+)"', txt)
+    # the header is C: a define inside a comment defines nothing (a string is kept whole, so the
+    # `//` of a URL is not read as one)
+    code = re.sub(r'("(?:\\.|[^"\\\n])*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or " ",
+                  txt, flags=re.S)
+    m = re.search(r'^[ \t]*#[ \t]*define[ \t]+PMS_TOKEN[ \t]+"([^"]+)"', code, re.M)
     if not m:
         sys.exit(f"no PMS_TOKEN macro found in {CONFIG_LOCAL_H}")
     return m.group(1)
 
 
-CID = "nativejelly-test-harness"  # stable X-Plex-Client-Identifier for the plex.tv calls below
-
-
-def _pms_machine_id(host, port, admin_token):
-    """The server's machineIdentifier (needed to look up its shared_servers on plex.tv)."""
-    url = f"http://{host}:{port}/?X-Plex-Token={admin_token}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.load(resp)["MediaContainer"]["machineIdentifier"]
-
-
-def fetch_managed_user_token(admin_token, host, port, user_id):
-    """Resolve a Plex Home managed user's PER-SERVER access token from the owner's
-    shared_servers list (keyed by userID), so test playback runs as that user and its watch
-    history never touches the owner's real account. Uses only the admin token already on hand --
-    no new secret is stored. Returns the token string (never printed) or exits on failure."""
-    import xml.etree.ElementTree as ET
-    mid = _pms_machine_id(host, port, admin_token)
-    url = f"https://plex.tv/api/servers/{mid}/shared_servers"
-    req = urllib.request.Request(url, headers={
-        "X-Plex-Token": admin_token, "X-Plex-Client-Identifier": CID})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        root = ET.fromstring(resp.read())
-    for s in root.findall("SharedServer"):
-        if s.get("userID") == str(user_id):
-            tok = s.get("accessToken")
-            if tok:
-                return tok
-            sys.exit(f"managed user {user_id} is shared but has no accessToken")
-    sys.exit(f"managed user {user_id} has no shared_servers entry on this server "
-             f"(share the libraries with it first, or run with --owner)")
-
-
-# ---------------------------------------------------------------------------
-# The SECOND server (a friend's shared server) — resolved, never stored
-# ---------------------------------------------------------------------------
-# A shared server is a separate authority: its own machineIdentifier and its own per-(user,server)
-# accessToken, and the account token gets a 401 from it. So a run that has to reach two servers
-# needs two credentials, which one nativejelly-token file cannot carry -- that is what
-# nativejelly-servers (app: dev::servers) exists for.
-#
-# The overlay NAMES the server; it never holds its token. plex.tv's resource list is keyed by the
-# owner's account token, which the harness already reads from src/config.local.h for everything
-# else, and each entry carries that account's accessToken for that server. Same bargain as
-# fetch_managed_user_token: one secret in one gitignored place, everything else derived at runtime.
-def _plextv_resources(admin_token):
-    """Every server this account can reach — owned AND shared with it — from plex.tv."""
-    url = "https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1"
-    req = urllib.request.Request(url, headers={
-        "Accept": "application/json",
-        "X-Plex-Token": admin_token,
-        "X-Plex-Client-Identifier": CID})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.load(resp)
-
-
-def _server_resources(res):
-    return [r for r in res if "server" in (r.get("provides") or "")]
-
-
-def _is_ipv4(addr):
-    parts = (addr or "").split(".")
-    return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
-
-
-def pick_connection(hit):
-    """Best (address, port, how) plex.tv offers for this server, or None.
-
-    `local` does NOT mean "on the TV's network" for a server someone SHARED with you -- it means
-    on the OWNER's. A real shared server in this account advertises `10.9.9.5:32400 local=true`
-    (the friend's LAN, unroutable from here) alongside its public address, so ranking `local` first
-    the way the app's own sign-in does would hand the TV an address it can never reach and turn a
-    credentials test into a mystery timeout. Hence: for an OWNED server local wins; for a shared one
-    the public address does, and `local` is demoted below it.
-
-    Within a rank, a dotted quad beats a hostname, because the app's media transport (stream.rs)
-    has no DNS at all. Relay last: it is TLS-only. Either way the caller PRINTS what it picked --
-    `shared_server.host` in the overlay is the override, and for most shares it is the right answer.
-    """
-    owned = bool(hit.get("owned"))
-    conns = [c for c in (hit.get("connections") or []) if c.get("address")]
-    if not conns:
-        return None
-
-    def rank(c):
-        if c.get("relay"):
-            tier = 3
-        elif c.get("local"):
-            tier = 0 if owned else 2
-        else:
-            tier = 1
-        return (tier, 0 if _is_ipv4(c["address"]) else 1)
-
-    best = min(conns, key=rank)
-    how = "relay" if best.get("relay") else ("LAN" if best.get("local") else "remote")
-    return best["address"], int(best.get("port") or 32400), f"{how}, {best.get('protocol', '?')}"
-
-
-def stored_primary_machine_id(tv):
-    """The `machine_id` of the install's stored primary, read off its session file on the set —
-    so the IPv6 re-point names THAT server and not merely the first owned one plex.tv lists."""
-    r = ssh(tv, f"cat /media/developer/{APPID}-auth.json 2>/dev/null || cat /media/internal/.{APPID}-auth.json")
-    try:
-        return json.loads(r.stdout).get("server", {}).get("machine_id", "")
-    except (ValueError, AttributeError):
-        return ""
-
-
-def primary_ipv6_server(admin_token, machine_id=""):
-    """The owned server's LOCAL IPv6 connection as a nativejelly-servers entry — same machine id as
-    the stored primary (so the registry re-points slot 0 rather than adding a source), the
-    `plex.direct` uri as the https host, and the advertised address as the `pin` the app dials it
-    at with no resolver. Refuses with the reason when plex.tv advertises no such connection: an
-    IPv6 case that quietly ran over v4 would grade nothing about v6."""
-    owned = [r for r in _server_resources(_plextv_resources(admin_token)) if r.get("owned")]
-    if machine_id:
-        owned = [r for r in owned if r.get("clientIdentifier") == machine_id]
-    for hit in owned:
-        for c in hit.get("connections") or []:
-            uri = c.get("uri") or ""
-            addr = c.get("address") or ""
-            if not c.get("local") or c.get("relay") or ":" not in addr or ".plex.direct" not in uri:
-                continue
-            host = uri.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[0]
-            return {"name": hit.get("name") or "", "machine_id": hit["clientIdentifier"],
-                    "host": host, "port": int(c.get("port") or 32400), "scheme": "https",
-                    "tier": "local", "token": hit.get("accessToken") or admin_token, "pin": addr}
-    sys.exit("primary_ipv6: plex.tv advertises no local IPv6 plex.direct connection for an owned "
-             "server (is the server's host on a v6 LAN, and does PMS see it?)")
-
-
-def resolve_shared_server(admin_token, spec):
-    """Turn the overlay's `shared_server` block into the credentials the TV needs.
-
-    Returns {name, machine_id, host, port, token}; the token is resolved from plex.tv and is NEVER
-    printed. Exits, naming what it could not resolve, on anything unresolvable -- an unreachable
-    plex.tv, a server no longer shared with this account, or a server with no address the TV could
-    use. A silent fallback here would run the case against ONE server and pass it.
-    """
-    want_mid, want_name = spec.get("machine_id"), spec.get("name")
-    try:
-        res = _server_resources(_plextv_resources(admin_token))
-    except Exception as e:
-        sys.exit(f"cannot resolve the second server: plex.tv /resources failed ({e})\n"
-                 f"  (this call needs internet; the rest of the harness is LAN-only)")
-
-    def matches(r):
-        if want_mid:
-            return r.get("clientIdentifier") == want_mid
-        return (r.get("name") or "").lower() == (want_name or "").lower()
-
-    hit = next((r for r in res if matches(r)), None)
-    if hit is None:
-        # The ONE place a share's name and machineIdentifier still reach stdout, and deliberately:
-        # they are the answer to the question this exit asks, which is "put one of these in your
-        # gitignored overlay". It is a fatal exit before anything runs, not a run transcript — but
-        # it is still pasteable, so it says so.
-        known = "\n".join(f"    {r.get('name')!r}  machine_id={r.get('clientIdentifier')}  "
-                          f"{'owned' if r.get('owned') else 'shared with you'}" for r in res)
-        sys.exit(f"shared_server {want_mid or want_name!r} is not in this account's plex.tv "
-                 f"resources (is it still shared with you?). Servers this account can reach:\n"
-                 f"{known or '    (none)'}\n"
-                 f"  (a 'shared with you' row names somebody else's machine — copy what you need "
-                 f"into {os.path.basename(MANIFEST_LOCAL)}, don't paste this list into an issue.)")
-
-    token = hit.get("accessToken")
-    if not token:
-        sys.exit(f"shared_server {hit.get('name')!r} has no accessToken on plex.tv — the share was "
-                 f"probably revoked; re-accept it, or drop the block from {MANIFEST_LOCAL}")
-
-    host, port = spec.get("host"), spec.get("port")
-    if not host:
-        best = pick_connection(hit)
-        if best is None:
-            sys.exit(f"shared_server {hit.get('name')!r} advertises no connection at all on plex.tv."
-                     f"\n  Set `shared_server.host` (and `port`) in {MANIFEST_LOCAL} to an address "
-                     f"the TV can route to.")
-        host, port, how = best
-        # Loud on purpose. The app streams over plain HTTP to a numeric IP (stream.rs: no DNS, no
-        # TLS), so anything but a LAN address may resolve, be picked, and still be unreachable from
-        # the TV — which would read as "the second server's credentials did not work".
-        if how.split(",")[0] != "LAN":
-            print(f"    NOTE: plex.tv offers no LAN address for {hit.get('name')!r} — using "
-                  f"{host}:{port} ({how}). The TV's transport is plain HTTP to a numeric IP; set "
-                  f"`shared_server.host`/`port` in {os.path.basename(MANIFEST_LOCAL)} if it cannot "
-                  f"reach that.")
-    return {
-        "name": spec.get("name") or hit.get("name") or "shared",
-        "machine_id": hit.get("clientIdentifier") or want_mid or "",
-        # The OWNER's plex.tv handle, straight off the resource. It is what every browsing surface
-        # says out loud (the Sources list, the Library chip), and it is also what tells the app this
-        # is somebody else's server at all: empty means owned. Public, unlike the token below.
-        "handle": hit.get("sourceTitle") or "",
-        "host": host,
-        "port": int(port or 32400),
-        "token": token,
-    }
-
-
-def shared_servers_json(cfg, entry):
-    """The nativejelly-servers payload for this case/scene, or None if it wants one server.
-
-    Opt-in, never blanket: a case declares `needs_shared_server` in manifest.json (or the whole run
-    passes --shared-server). Injecting a second server into every case would change what Home shows
-    for cases that say nothing about it.
-    """
-    srv = cfg.get("shared_server")
-    if not srv:
-        return None
-    if not (cfg.get("shared_all") or entry.get("needs_shared_server")):
-        return None
-    return json.dumps([srv], separators=(",", ":"))
+def token_command():
+    """The shell command that hands the app the harness's identity: the access token, read from
+    stdin. The value is on no command line."""
+    return f"cat > {RUNDIR}/nativejelly-token"
 
 
 def sh_squote(s):
@@ -596,19 +396,13 @@ def sh_squote(s):
 # Device I/O
 # ---------------------------------------------------------------------------
 _WAN_CUT = False
-# Did the tool's own probe from the television confirm the LAST cut (`resolve plex.tv -> FAIL`)?
-# Read by `a_offline_roster` as the negative control when the app's log cannot carry one: with a
-# managed profile active the server-roster refresh is skipped, and an automated boot never raises
-# the picker whose home-user refresh would fail instead. Reset per case, not on `on`, because the
-# verdict is graded after the restore.
-_WAN_CUT_VERIFIED = False
 
 
 def tv_wan(state, ttl_s=None):
     """Cut or restore the television's uplink through `tools/tv-session.sh wan`, which owns the
     netfilter recipe and the on-device watchdog. Never raises on `on`: a restore that cannot reach
     the set must not mask the failure that got us here, and the watchdog covers that case."""
-    global _WAN_CUT, _WAN_CUT_VERIFIED
+    global _WAN_CUT
     argv = [os.path.join(REPO_ROOT, "tools", "tv-session.sh"), "wan", state]
     if state == "off":
         argv.append(str(int(ttl_s or 900)))
@@ -620,49 +414,10 @@ def tv_wan(state, ttl_s=None):
         if r.returncode != 0:
             sys.exit(f"wan off failed (rc={r.returncode}): {(r.stderr or '').strip()}")
         _WAN_CUT = True
-        _WAN_CUT_VERIFIED = "resolve plex.tv -> FAIL" in (r.stdout or "")
     else:
         _WAN_CUT = False
         if r.returncode != 0:
             print(f"    WARNING: wan on returned rc={r.returncode}; the on-device watchdog restores it")
-
-
-def stored_session_reason(tv):
-    """Why `session: stored` cases cannot run on this install, or None when a stored sign-in
-    exists in one of the two places `paths::session_candidates` reads for a flavoured install.
-    Returned rather than raised: whether an unmet precondition SKIPS the affected cases or aborts
-    the whole batch is the caller's call, not this probe's — a batch that also has cases which
-    don't need a stored session must not die for want of one that a few of them do."""
-    r = ssh(tv, f"test -s /media/developer/{APPID}-auth.json || test -s /media/internal/.{APPID}-auth.json")
-    if r.returncode != 0:
-        return (f"needs a signed-in session on {APPID} (none at /media/developer/{APPID}-auth.json) "
-                f"— sign in on that install once, with the internet up, and rerun")
-    return None
-
-
-def partition_stored_sessions(cases, reason):
-    """Split `cases` into (still-runnable, skipped-for-stored-session) given `reason` — the
-    string `stored_session_reason()` returned, or None when a stored sign-in is present. Pure and
-    TV-independent, so the skip-vs-run decision is unit-testable without an ssh mock: the bug this
-    guards against (a missing stored session taking the whole batch down via an uncaught
-    `SystemExit`) is a property of what ends up in `cases`, not of any device state."""
-    if not reason:
-        return cases, []
-    stored = [c for c in cases if c.get("session") == "stored"]
-    if not stored:
-        return cases, []
-    return [c for c in cases if c.get("session") != "stored"], stored
-
-
-def require_stored_session(tv, name):
-    """A `session: stored` case needs a sign-in ON THE INSTALL. Refused with the reason rather
-    than silently running as the injected identity, which would be the false pass the attribute
-    exists to prevent. This is the single-case belt to the batch-level suspenders in main(): a
-    case reaching here whose batch-level check already found the session missing is a bug, not a
-    new thing to discover, so it still refuses loudly rather than playing as the wrong identity."""
-    reason = stored_session_reason(tv)
-    if reason:
-        sys.exit(f"{name}: `session: stored` {reason}")
 
 
 def ssh_argv(tv, remote_cmd):
@@ -672,10 +427,10 @@ def ssh_argv(tv, remote_cmd):
     return [TV_SSH, "ssh", f"root@{tv}", remote_cmd]
 
 
-def ssh(tv, remote_cmd, timeout=30):
+def ssh(tv, remote_cmd, timeout=30, input=None):
     """Run a command on the TV, the same way the Makefile does (tools/tv-ssh)."""
     cmd = ssh_argv(tv, remote_cmd)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input)
 
 
 class MaliIrqSampler:
@@ -859,188 +614,135 @@ def resolve_flavour(args, manifest):
     return FLAVOUR
 
 
-def _pms_request(url, token, ok_label, fail_label, method=None):
-    """Send one harness request to PMS and log the outcome with the token redacted from `url`
-    (`X-Plex-Token` rides the query string). True iff PMS answered without an HTTP error; failures
-    are logged, never raised. `method` None is urllib's default (GET). The single place a PMS URL
-    is printed, so no caller can log it unredacted."""
-    redacted = url.replace(token, "<token>")
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, method=method), timeout=15) as resp:
-            print(f"    {ok_label}: {redacted} -> {resp.status}")
-            return True
-    except Exception as e:
-        print(f"    WARN: {fail_label} ({redacted}): {e}")
-        return False
+# The harness's own calls to the server, as the identity the app under test is given.
+class Server:
+    """One Jellyfin server and the access token of the user every case plays as. No call raises:
+    a failure is logged and answered with False or None, so one bad item does not end a run."""
+
+    def __init__(self, host, port, token, test_user):
+        self.base, self.token, self.test_user = f"http://{host}:{port}", token, test_user
+        self._user = None
+
+    def call(self, label, path, body=None, method=None):
+        """(True, the decoded answer or None) or (False, None). `method` None is urllib's default:
+        GET, or POST with a body. The token rides a header, so `path` is safe to print."""
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers={
+            "Authorization": ('MediaBrowser Client="Native Jelly tests", Device="test host", '
+                              f'DeviceId="nativejelly-test-harness", Version="1", Token="{self.token}"'),
+            "Content-Type": "application/json", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as resp:
+                answer = resp.read()
+                print(f"    {label}: {request.get_method()} {path} -> {resp.status}")
+                return True, json.loads(answer) if answer else None
+        except Exception as e:
+            print(f"    WARN: {label} failed ({request.get_method()} {path}): {e}")
+            return False, None
+
+    def require_test_user(self):
+        """Exit unless the token is the overlay's test user's, and that user no administrator.
+        Asked afresh every time; an answer that cannot be read refuses too. No name is printed."""
+        name = self.test_user
+        if not isinstance(name, str) or not name or name.startswith("<"):
+            sys.exit(f"refusing to run: {MANIFEST_LOCAL} names no `test_user` — the name of the user, "
+                     f"kept for testing, whose token is in src/config.local.h")
+        ok, me = self.call("identity", "/Users/Me")
+        if not ok or not isinstance(me, dict):
+            sys.exit("refusing to run: the server did not say whose token src/config.local.h holds")
+        if me.get("Name") != name:
+            sys.exit("refusing to run: the token in src/config.local.h is not the `test_user`'s, and "
+                     "a case would write another person's watch state")
+        if (me.get("Policy") or {}).get("IsAdministrator") is not False:
+            sys.exit("refusing to run: the `test_user` is an administrator, or the server did not "
+                     "say; use an ordinary account kept for testing")
+        self._user = me["Id"]
+
+    def clear_progress(self, item_id):
+        """Clear an item's resume point and watched flag, by marking it unplayed."""
+        self.require_test_user()
+        ok, _ = self.call("progress reset", f"/UserPlayedItems/{item_id}?userId={self._user}",
+                          method="DELETE")
+        return ok
+
+    def set_progress(self, item_id, time_ms):
+        """Seed an item's resume point."""
+        self.require_test_user()
+        ok, _ = self.call("progress set", f"/UserItems/{item_id}/UserData?userId={self._user}",
+                          {"PlaybackPositionTicks": time_ms * 10_000})
+        return ok
+
+    def source(self, item_id, what):
+        """The item's first media source, or None (logged)."""
+        ok, item = self.call(what, f"/Items/{item_id}")
+        sources = (item or {}).get("MediaSources") or []
+        if ok and not sources:
+            print(f"    WARN: {what}: item {item_id} has no media source")
+        return sources[0] if sources else None
+
+    def select_streams(self, item_id, source_id, audio, subtitle):
+        """Have the server remember a track selection, the way a player's progress report does."""
+        self.require_test_user()
+        report = {"ItemId": item_id, "MediaSourceId": source_id, "PositionTicks": 0,
+                  "AudioStreamIndex": audio, "SubtitleStreamIndex": subtitle}
+        if audio is None:
+            del report["AudioStreamIndex"]
+        ok = all([self.call("stream selection", path, report)[0]
+                  for path in ("/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped")])
+        return ok
 
 
-def _streams_of(part, stream_type):
-    """A Part's streams of one `streamType` (1 video, 2 audio, 3 subtitle -- docs/pms-api.md), in
-    server order."""
-    return [s for s in (part.get("Stream") or []) if int(s.get("streamType", 0) or 0) == stream_type]
+def _streams_of(source, kind):
+    """A media source's streams of one `Type` (Video, Audio, Subtitle), in server order."""
+    return [s for s in (source.get("MediaStreams") or []) if s.get("Type") == kind]
 
 
-def pms_unscrobble(host, port, rk, token):
-    """Clear an item's resume point (and watched flag) via /:/unscrobble. Token never printed.
-
-    This is the ONLY thing that actually resets a viewOffset. `PUT /:/progress?time=0` looks like
-    it should and returns 200, but PMS ignores it and the old offset survives -- verified against
-    the live server (so does time=1). Do not "simplify" this back into a progress PUT.
-    """
-    q = urllib.parse.urlencode({
-        "key": rk,
-        "identifier": "com.plexapp.plugins.library",
-        "X-Plex-Token": token,
-    })
-    url = f"http://{host}:{port}/:/unscrobble?{q}"
-    return _pms_request(url, token, "progress reset", "unscrobble failed")
+def default_audio_stream(source):
+    """The index of the file's own default audio track, else of its first; None with no audio."""
+    audio = _streams_of(source, "Audio")
+    chosen = next((s for s in audio if s.get("IsDefault")), audio[0] if audio else None)
+    return None if chosen is None else int(chosen["Index"])
 
 
-def pms_put_progress(host, port, rk, time_ms, token):
-    """Seed an item's resume point (viewOffset) via PUT /:/progress. Token never printed."""
-    q = urllib.parse.urlencode({
-        "key": rk,
-        "identifier": "com.plexapp.plugins.library",
-        "time": str(time_ms),
-        "state": "stopped",
-        "X-Plex-Token": token,
-    })
-    url = f"http://{host}:{port}/:/progress?{q}"
-    return _pms_request(url, token, "progress set", "progress PUT failed", method="PUT")
-
-
-def pms_default_audio_stream(part):
-    """Pick the audio stream id a Part's declared default/first track names, from the `Stream`
-    list `pms_reset_streams` fetched. streamType 2 = audio (docs/pms-api.md). Prefers the
-    server's current pick (`selected`), then the file's own default flag, then whichever audio
-    stream sorts first -- the same fallback order a fresh (never-switched) play would land on.
-    Returns None if the part carries no audio stream at all (skip audioStreamID rather than send
-    a bogus one)."""
-    audio = _streams_of(part, 2)
-    for s in audio:
-        if int(s.get("selected", 0) or 0) == 1:
-            return int(s["id"])
-    for s in audio:
-        if int(s.get("default", 0) or 0) == 1:
-            return int(s["id"])
-    return int(audio[0]["id"]) if audio else None
-
-
-def _pms_item_parts(host, port, rk, token, what):
-    """Every Part of an item's first Media, from its live metadata; [] (logged, never raised)
-    when the GET fails or the item has no Part. `what` names the caller in the WARN lines."""
-    meta_url = f"http://{host}:{port}/library/metadata/{rk}?X-Plex-Token={token}"
-    req = urllib.request.Request(meta_url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.load(resp)
-    except Exception as e:
-        print(f"    WARN: {what} metadata GET failed (rk={rk}): {e}")
-        return []
-    metas = data.get("MediaContainer", {}).get("Metadata") or []
-    if not metas:
-        print(f"    WARN: {what}: no metadata for rk={rk}")
-        return []
-    parts = [p for media in (metas[0].get("Media") or []) for p in (media.get("Part") or [])]
-    if not parts:
-        print(f"    WARN: {what}: rk={rk} has no Part")
-    return parts
-
-
-def pms_resolve_subtitle_stream(part, spec):
-    """Resolve a manifest `seed_subtitle` spec to a subtitle stream id from a Part's live
-    `Stream` list (streamType 3), never from an id written in a tracked file: `{"track": N}` is
-    the Nth subtitle stream in server order, `{"language": "en"}` the first whose languageCode
-    or language tag starts with that code (case-insensitive; "en" matches "eng"). None if it
-    resolves to nothing."""
-    subs = _streams_of(part, 3)
+def resolve_subtitle_stream(source, spec):
+    """Resolve a manifest `seed_subtitle` spec to a subtitle stream index from a source's live
+    `MediaStreams`, never from an index written in a tracked file: `{"track": N}` is the Nth
+    subtitle stream in server order, `{"language": "en"}` the first whose language starts with
+    that code (case-insensitive; "en" matches "eng"). None if it resolves to nothing."""
+    subs = _streams_of(source, "Subtitle")
     if "track" in spec:
         n = int(spec["track"])
-        return int(subs[n]["id"]) if 0 <= n < len(subs) else None
+        return int(subs[n]["Index"]) if 0 <= n < len(subs) else None
     want = str(spec.get("language", "")).lower()
     if not want:
         return None
     for s in subs:
-        have = str(s.get("languageCode") or s.get("language") or "").lower()
-        if have.startswith(want) or want.startswith(have) and have:
-            return int(s["id"])
+        have = str(s.get("Language") or "").lower()
+        if have and (have.startswith(want) or want.startswith(have)):
+            return int(s["Index"])
     return None
 
 
-def _pms_put_streams(host, port, part_id, token, params, label):
-    q = {"allParts": "1", "X-Plex-Token": token, **params}
-    url = f"http://{host}:{port}/library/parts/{part_id}?{urllib.parse.urlencode(q)}"
-    return _pms_request(url, token, label, f"{label} PUT failed", method="PUT")
-
-
-def pms_seed_subtitle(host, port, rk, token, spec, parts=None):
-    """Select a subtitle stream on the item's Part(s) as the harness identity, resolved from live
-    metadata (`pms_resolve_subtitle_stream`). Establishes a case's own precondition (e.g. a
-    "server-selected subtitle") so it does not depend on what an earlier case left behind. Same
-    PUT shape as `pms_reset_streams`; True iff every Part was seeded. `parts` is the item's Parts
-    when the caller already fetched them (stream ids do not change under a selection PUT), else
-    fetched here."""
-    if parts is None:
-        parts = _pms_item_parts(host, port, rk, token, "subtitle-seed")
-    if not parts:
-        return False
-    ok = True
-    for part in parts:
-        sid = pms_resolve_subtitle_stream(part, spec)
-        if part.get("id") is None:
-            continue
-        if not sid:
-            print(f"    WARN: subtitle-seed: {spec} resolves to no subtitle stream (rk={rk})")
-            ok = False
-            continue
-        ok = _pms_put_streams(host, port, part["id"], token,
-                              {"subtitleStreamID": str(sid)}, "subtitle seed") and ok
-    return ok
-
-
-def apply_stream_setup(host, port, case, token):
-    """A case's PART-level stream state, in the only order that is order-independent: reset to
-    the declared default (unless `stream_reset` is false), THEN seed `setup.seed_subtitle`."""
+def apply_stream_setup(server, case):
+    """A case's remembered track selection: the item's defaults (subtitles off, audio on the file's
+    default track) unless `stream_reset` is false, or `setup.seed_subtitle`'s track on top. The
+    server keeps a selection until something changes it, so a crashed run's live pick would
+    otherwise become the next run's silent starting state."""
     reset = case.get("stream_reset", True)
     spec = case.get("setup", {}).get("seed_subtitle")
     if not reset and not spec:
         return
-    # One metadata GET serves both steps: the reset PUT changes which stream is selected, never
-    # which streams the Part has.
-    parts = _pms_item_parts(host, port, case["rk"], token, "stream setup")
-    if reset:
-        pms_reset_streams(host, port, case["rk"], token, parts=parts)
+    source = server.source(case["item_id"], "stream setup")
+    if source is None:
+        return
+    subtitle = -1
     if spec:
-        pms_seed_subtitle(host, port, case["rk"], token, spec, parts=parts)
-
-
-def pms_reset_streams(host, port, rk, token, parts=None):
-    """Restore an item's PART-level audio/subtitle selection to its declared default -- subtitles
-    OFF (`subtitleStreamID=0`) and audio on its server-selected/default/first track -- via the
-    same `PUT /library/parts/<id>?...&allParts=1` shape the app itself sends from a live pick
-    (`Client::select_streams`, rust-modules/src/plex/library.rs; docs/pms-api.md "track
-    switching"). Selection is server state that PMS keeps until something else changes it: a
-    crashed run's live subtitle pick (or a case that deliberately switches one) otherwise
-    persists past that run and becomes the NEXT run's silent starting state, for the TEST
-    identity the harness token belongs to -- not just for the case that set it. Called only with
-    the harness's own (never the owner's) token. Returns True iff every Part on the item was
-    reset; failures are logged (never raised) so one bad rk does not abort the whole case. `parts` is
-    the item's Parts when the caller already fetched them, else fetched here."""
-    if parts is None:
-        parts = _pms_item_parts(host, port, rk, token, "stream-reset")
-    if not parts:
-        return False
-    ok = True
-    for part in parts:
-        part_id = part.get("id")
-        if part_id is None:
-            continue
-        q = {"subtitleStreamID": "0"}
-        audio_id = pms_default_audio_stream(part)
-        if audio_id is not None:
-            q["audioStreamID"] = str(audio_id)
-        ok = _pms_put_streams(host, port, part_id, token, q, "stream reset") and ok
-    return ok
+        subtitle = resolve_subtitle_stream(source, spec)
+        if subtitle is None:
+            print(f"    WARN: subtitle-seed: {spec} resolves to no subtitle stream (rk={case['rk']})")
+            subtitle = -1
+    server.select_streams(case["item_id"], source["Id"],
+                          default_audio_stream(source) if reset else None, subtitle)
 
 
 # ---------------------------------------------------------------------------
@@ -1121,14 +823,6 @@ def triggers_for_case(case, url_base=None):
     gst_debug = case.get("gst_trace", {}).get("debug")
     if gst_debug:
         files.append(("nativejelly-gstlog", gst_debug))
-    # issue #266 PR4 review: force the PERSISTED Boost Dialog / Normalize Loudness preference at
-    # boot on EVERY case, not just the two that exercise it — `dev::scenarios::arm_audio_enhancements`
-    # calls the real persisting setter, so a case's starting preference is a property of the
-    # manifest instead of of whatever a PREVIOUS case's (or a real person's) toggle left behind. A
-    # case opts into a non-off start with `"audio_enhancements_boot": "loudness"` (used by the
-    # reset case below to prove the cold-start "a saved preference forces a remux" path);
-    # everything else gets `"off"`.
-    files.append(("nativejelly-audioenh", case.get("audio_enhancements_boot", "off")))
     # Arbitrary extra dev triggers, `{"name": content}` → `nativejelly-<name>` in the runtime root
     # (`null` for a bare flag). For the one-run experiments a trigger exists for — `sinkmax`,
     # `nofps` — without teaching the harness a key per knob; the case's own triggers above win on
@@ -1187,27 +881,12 @@ def triggers_for_case(case, url_base=None):
             files.append(("nativejelly-menupick", f'{op["tab"]},{op["row"]}'))
         elif kind == "subtitle":
             files.append(("nativejelly-menupick", f'{op["tab"]},{subtitle_menupick_target(op)}'))
-        elif kind == "audio_enhancement":
-            # issue #266: the Boost Dialog / Normalize Loudness rows live on the Audio tab (0),
-            # appended after the audio tracks (`track_menu.rs`'s `audio_form`). `menupick` names
-            # them rather than stating a row: `TrackRow`/`TrackMenuState::row_for_audio_target`
-            # resolve "boost"/"loudness" through the SAME row map `on_ok` dispatches on, so the
-            # trigger is correct regardless of the item's own track count — the derived-row-number
-            # dance this replaced (PR4's fix for a row hardcoded against a wrong track count) is
-            # gone; there is no track count to get wrong any more.
-            which = op.get("which", "normalize_loudness")
-            name = "boost" if which == "boost_dialog" else "loudness"
-            files.append(("nativejelly-menupick", f'0,{name}'))
         elif kind == "pause_resume":
             files.append((
                 "nativejelly-autopause",
                 f'delay={int(op.get("delay_ms", 0))},hold={int(op["hold_ms"])}',
             ))
-        # "play", startup "resume" and "audio_enhancement_burn" (when it names no "row" — a
-        # cold-start proof against an item whose subtitle is already server-selected) need no extra
-        # trigger: the last of those grades the boot-forced preference the `nativejelly-audioenh`
-        # trigger above already wrote, and there is no menu row to pick — the candidate becomes an
-        # enhanced Burn before the first frame (resume rides the seeded viewOffset).
+        # "play" and startup "resume" need no extra trigger (resume rides the seeded viewOffset).
     return files
 
 
@@ -1225,7 +904,7 @@ def key_inject_for_case(case):
     return None
 
 
-def apply_triggers(tv, files, extra=None):
+def apply_triggers(tv, files, token=None):
     """Clear every nativejelly-* trigger in THIS install's runtime root (sparing the *.log files),
     then create the ones this case needs, in one ssh round-trip. GLOB-based, not an enumerated list,
     so a newly-added app trigger can never bleed between scenes — a stale nativejelly-novsync would
@@ -1238,9 +917,8 @@ def apply_triggers(tv, files, extra=None):
     directory called `nativejelly-debug` would read as an armed trigger to `dev::any_trigger_present`
     and silently suppress the other install's who's-watching picker).
 
-    `extra` is a raw shell command — or a list of them — appended to the same round-trip, for a
-    trigger whose VALUE must not reach stdout (a PMS token) and so cannot go through the printed
-    `files` list. Both credential triggers ride it: nativejelly-token and nativejelly-servers.
+    `token` is the access token to hand the app. It goes to nativejelly-token on the same
+    round-trip's stdin, not through `files`, whose values are printed and are on the command line.
     """
     # The root has to EXIST and be world-writable before anything is written into it. Two uids
     # write here and neither can be made to go second: this ssh is ROOT and arms triggers before the
@@ -1262,10 +940,9 @@ def apply_triggers(tv, files, extra=None):
             parts.append(f"touch {RUNDIR}/{name}")
         else:
             parts.append(f"printf '%s' {sh_squote(content)} > {RUNDIR}/{name}")
-    for cmd in ([extra] if isinstance(extra, str) else (extra or [])):
-        if cmd:
-            parts.append(cmd)
-    ssh(tv, "; ".join(parts))
+    if token:
+        parts.append(token_command())
+    ssh(tv, "; ".join(parts), input=token)
 
 
 # ---------------------------------------------------------------------------
@@ -1276,7 +953,6 @@ def filter_log(raw):
     return [ln for ln in raw.splitlines() if not TYPE43_SPAM.search(ln)]
 
 
-RE_DECISION = re.compile(r"decision: part=.* -> (DIRECT PLAY|TRANSCODE)")
 # Grades the codec NAME, not the raw AV_CODEC_ID: that enum renumbers between FFmpeg
 # majors (H264 is 28 / 27, HEVC 174 / 173 / 172 across n3.3 / 6 / 9), so asserting the
 # number quietly made this suite a test of which FFmpeg the app happened to be using.
@@ -1299,14 +975,10 @@ RE_SUBCUE = re.compile(r"sub cue \[\d+\.\.\d+ms\]\s+len=(\d+)")
 # track and pushed it to the render store (ff.rs decode_bitmap_cue). Distinct from the text
 # `sub cue` signal — image subs carry no text, only geometry.
 RE_IMGCUE = re.compile(r"image cue \[\d+ms\]\s+\d+x\d+ at \d+,\d+")
-# the `stream: host=.. path=<url>` line the demux logs when it opens the media URL -- the
-# ground truth of direct-play (`/library/parts/..`) vs transcode (`/transcode/universal/..`).
-# This is the ONLY universal decision signal: the smart/fast direct-play path in build_stream
-# short-circuits and never logs a `decision:` line (that is emitted only when server_decision
-# runs), so keying solely on `decision:` false-FAILs every plain direct-play case.
-# NON-greedy up to the FIRST path= — the transcode URL is
-# `path=/video/:/transcode/..start.mkv?path=%2Flibrary..`, and a greedy .* would grab the
-# inner (URL-encoded) query param instead of the real request path.
+# the `stream: <origin> path=<url>` line the engine logs when it opens the media URL -- the ground
+# truth of direct play (`/Videos/{id}/stream.<ext>?static=true`, the file's own bytes) vs a
+# conversion (the server's `TranscodingUrl`: the same route without `static=true`, or an HLS
+# playlist). NON-greedy up to the FIRST path=, so a `path=` inside the query cannot be taken for it.
 RE_STREAM_PATH = re.compile(r"stream:.*?path=(\S+)")
 # The Load payload's DECLARATION, as `player::engine` writes it once per streamed playback:
 #   load: v=H264 a="AC3" fps=24.000 dv=present:0 P0/0 el:0 atmos:0
@@ -1339,62 +1011,13 @@ RE_SMP_SOURCE_INFO = re.compile(r"smp_cb type=4 num=-?\d+ str=(\{.*\})")
 # readiness fact available and exactly what the badly interleaved first fixture never reached.
 RE_AUDIO_FEED = re.compile(r"\bfeed a#(\d+)\s+sz=(\d+)\s+fed=(-?\d+)\s+reply=(.)\s+qbytes=(\d+)")
 RE_VIDEO_FEED = re.compile(r"\bfeed v#(\d+)\s+sz=(\d+)\s+fed=(-?\d+)\s+reply=(.)\s+qbytes=(\d+)")
-# the media URL carries the secret X-Plex-Token; strip it from anything we print/log.
-RE_TOKEN = re.compile(r"(X-Plex-Token=)[^&\s]+")
+# the media URL carries the access token; strip it from anything we print/log.
+RE_TOKEN = re.compile(r"((?:ApiKey|api_key|X-Plex-Token)=)[^&\s]+")
 
 
 def redact(s):
-    """Never let the PMS token reach stdout: replace any X-Plex-Token=<v> with <token>."""
+    """Never let the access token reach stdout: replace any `ApiKey=<v>` with <token>."""
     return RE_TOKEN.sub(r"\1<token>", s)
-
-
-# ---------------------------------------------------------------------------
-# Saying which server, without saying WHOSE
-# ---------------------------------------------------------------------------
-# The app already holds itself to a contract here -- `dev.rs`'s `DevServer::describe`, and the
-# `describe_redacts_everything_identifying_about_someone_elses_server` test that pins it: a SHARED
-# server names nothing that identifies it or its owner (no name, no handle, no address, no
-# machineIdentifier), only a stable non-reversible `ref=` so two lines about one server can be
-# correlated inside a single log. An OWNED server is the user's own machine and is unchanged.
-#
-# This harness prints to stdout, and a harness transcript is exactly as pasteable into an issue or a
-# PR body as an event log -- four PR bodies leaked these fields on 2026-08-14 and had to be redacted
-# after the fact, which a public repository does not really allow. So the two formatters below are
-# the same contract on this side of the wire, deliberately producing the SAME text the event log
-# does, so a transcript line and a device line about one server read as one server.
-def server_ref(machine_id):
-    """`dev.rs`'s `DevServer::reference`, byte for byte: FNV-1a over the machineIdentifier, low 24
-    bits, six hex digits. Not a cryptographic choice -- a legibility one. Matching the app's
-    arithmetic exactly is the point: the harness and the TV then agree on one tag per server, and
-    `dev.rs`'s `the_shared_reference_is_the_same_tag_the_harness_prints` pins the whole line to a
-    literal so the two copies cannot drift."""
-    h = 0xCBF29CE484222325
-    for b in (machine_id or "").encode():
-        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return f"{h & 0xFFFFFF:06x}"
-
-
-def describe_server(s):
-    """One RESOLVED server, for stdout. Redacted iff it is somebody else's (see above).
-
-    `handle` is the owner's plex.tv handle (`sourceTitle`), and empty means owned -- the same field,
-    with the same meaning, that `DevServer::describe` branches on.
-    """
-    if s.get("handle"):
-        port_set = "true" if int(s.get("port") or 0) > 0 else "false"
-        return f"SHARED ref={server_ref(s.get('machine_id'))} port_set={port_set}"
-    return f"{s.get('name')!r} @ {s.get('host')}:{s.get('port')} (machine_id={s.get('machine_id')})"
-
-
-def describe_spec(spec):
-    """The overlay's `shared_server` BLOCK, before anything is resolved (`--list`).
-
-    Offline there is no `sourceTitle` to branch on, so ownership is unknown -- and the stricter rule
-    is the safe one to guess. The `ref=` is the same tag a real run will print when the block names
-    a `machine_id`, so `--list` and the run correlate; matched-by-name has nothing to hash.
-    """
-    mid = spec.get("machine_id")
-    return f"SHARED ref={server_ref(mid)}" if mid else "SHARED ref=? (matched by name)"
 
 
 def codec_ids(lines):
@@ -1443,30 +1066,23 @@ def find(lines, needle):
 # ---------------------------------------------------------------------------
 # Assertions -- each returns (ok: bool, evidence: str)
 # ---------------------------------------------------------------------------
+# A media stream URL, by its path: what the file's own bytes and a conversion are asked from.
+RE_MEDIA_ROUTE = re.compile(r"/videos/[0-9a-f-]+/(?:stream(?:\.\w+)?|master\.m3u8|main\.m3u8)$", re.I)
+
+
 def a_decision(lines, expected):
     want = "DIRECT PLAY" if expected == "directplay" else "TRANSCODE"
-    # Primary signal: the actual URL the demux opened. This is emitted on EVERY playback,
-    # unlike `decision:` which the smart direct-play fast path skips. `/library/parts/..`
-    # is a raw file GET (direct play); `/transcode/universal/..` is a server transcode.
+    # The actual URL the demux opened, which is emitted on EVERY playback. A subtitle or other
+    # stream line is not on a media route.
     for ln in lines:
         m = RE_STREAM_PATH.search(ln)
         if m:
-            path = m.group(1)
-            if "/transcode/" in path:
-                got = "TRANSCODE"
-            elif "/library/parts/" in path:
-                got = "DIRECT PLAY"
-            else:
-                continue  # a subtitle/other stream line -- not the media decision
+            path, _, query = m.group(1).partition("?")
+            if not RE_MEDIA_ROUTE.search(path):
+                continue
+            got = "DIRECT PLAY" if "static=true" in query.split("&") else "TRANSCODE"
             return (got == want), f"stream path -> {got} (want {want}) :: {redact(ln.strip())}"
-    # Fallback: the explicit `decision:` line (only server_decision emits it -- transcode
-    # items and the local-heuristic path).
-    for ln in lines:
-        mm = RE_DECISION.search(ln)
-        if mm:
-            got = mm.group(1)
-            return (got == want), f"decision={got} (want {want}) :: {redact(ln.strip())}"
-    return False, "no `stream: ... path=` or `decision: ... ->` line found"
+    return False, "no `stream: ... path=` line for a media stream"
 
 
 def a_codec(lines, expected, min_width, size=None):
@@ -1498,99 +1114,6 @@ def a_no_error(lines):
     return True, "no `smp_cb type=18` / `Playing error`"
 
 
-def a_resolve_pin(lines, want="any"):
-    """The registry dialled the primary's `plex.direct` name at the address plex.tv advertised
-    beside it, with no resolver: `catalog: server slot N registered at … (pinned: v4 name resolved
-    locally)`. The line is written once per pin, when it is NEW, so it is the boot's own statement
-    that offline mode had something to stand on. Its absence means the stored session's address
-    does not match its name (or the file predates the field) — DNS as before, which is exactly
-    what an offline case must not pass on. The line names the FAMILY and nothing else: the
-    app's scrubber rewrites every host to `<host>`, and a dashed `plex.direct` label is a LAN
-    address spelled sideways, so neither the name nor the address is ever in a log.
-
-    `want` narrows the family: `"v6"` demands a v6 pin (the `primary_ipv6` case would otherwise
-    be satisfied by the v4 pin the stored session registers first, before the re-point), `"v4"`
-    the reverse, anything else either. For `v6` the pin must also be on the CURRENT server
-    before the play starts — the re-point line must precede `nativejelly-play: … start` — which
-    is the ordering that proves the stream was dispatched on the re-pointed slot (the `stream:`
-    line itself cannot say, its host being scrubbed)."""
-    marker = " name resolved locally)"
-    hits = [(i, ln) for i, ln in enumerate(lines) if "(pinned: " in ln and marker in ln]
-    if want in ("v4", "v6"):
-        hits = [(i, ln) for i, ln in hits if f"(pinned: {want} " in ln]
-    # the PRIMARY's slot, when the play start names it: a share pinned to its own LAN label is
-    # a pin too, and must not stand in for the server the case actually plays from
-    slot = primary_slot(lines)
-    if slot is not None:
-        mine = [(i, ln) for i, ln in hits if f"server slot {slot} " in ln]
-        hits = mine or []
-    if not hits:
-        return False, f"no `(pinned: … name resolved locally)` line{' for ' + want if want in ('v4', 'v6') else ''}: nothing was pinned"
-    i, ln = hits[-1]
-    if want == "v6":
-        start = next((j for j, l in enumerate(lines) if "nativejelly-play: " in l and " start" in l), None)
-        if start is None or start < i:
-            return False, f"the v6 pin landed AFTER the play started (or no start line): {ln.strip()}"
-        if "re-pointed" not in ln:
-            return False, f"the v6 pin did not re-point the primary's slot: {ln.strip()}"
-    return True, ln.strip()
-
-
-def primary_slot(lines):
-    """The registry slot the boot's PRIMARY landed in — the `server=N` of the direct-play trigger's
-    own start line, which names the slot the play was dispatched on. Slots are never reused after a
-    sign-out, so a hardcoded 0 would be wrong on the second sign-in of a process."""
-    for ln in lines:
-        m = re.search(r"nativejelly-play: rk=\d+ server=(\d+) start", ln)
-        if m:
-            return int(m.group(1))
-    return None
-
-
-def a_offline_roster(lines):
-    """Three halves of "the internet was really down and it did not matter": the boot's roster
-    refresh reached for plex.tv and was refused (the negative control — a cut that did not cut
-    would refresh silently); the PRIMARY's source landed its hubs (`hubs: source N ok`, the
-    positive half, N being the slot the play was dispatched on); and that same source never
-    FAILED a hub fetch, which is what a DNS-dependent origin does within seconds of the refusal."""
-    # The SERVER roster refresh runs only for the owner's profile; with a managed profile
-    # active it is skipped, and the negative control is then the picker's HOME-USER refresh
-    # failing, or a pick seated from the cache — which only happens when plex.tv did not answer.
-    # …and when the boot makes NO plex.tv call at all (a managed profile active, picker
-    # suppressed), the tool's own probe from the set is the control — `tv_wan` records it.
-    roster = (find(lines, "plex.tv unreachable, keeping the stored roster")
-              or find(lines, "roster refresh failed — keeping cached roster")
-              or find(lines, "-> ok (offline, cached credentials)"))
-    if roster is None and _WAN_CUT_VERIFIED:
-        roster = "(the app made no plex.tv call this boot; the cut was verified from the set: resolve plex.tv -> FAIL)"
-    if roster is None:
-        return False, "no `plex.tv unreachable` / `roster refresh failed` / offline-seat line, and the tool did not verify the cut: plex.tv was reachable"
-    slot = primary_slot(lines)
-    if slot is None:
-        return False, "no `nativejelly-play: … server=N start` line: which slot was the primary?"
-    landed = find(lines, f"hubs: source {slot} ok")
-    if landed is None:
-        return False, f"the primary (slot {slot}) never landed its hubs offline"
-    failed = find(lines, f"hubs: source {slot} FAILED")
-    if failed is not None:
-        return False, f"the primary's hub fetch failed offline :: {failed.strip()}"
-    return True, f"{roster.strip()} ; {landed.strip()}"
-
-
-def a_offline_pick(lines):
-    """The who's-watching pick was seated from this television's cached credentials — the line
-    `auth::seat_offline` writes — and not through plex.tv, which the `offline` assertion beside
-    this proves was unreachable. A `-> failed` on the same profile is the 2026-09-06 outage."""
-    ok = find(lines, "-> ok (offline, cached credentials)")
-    if ok is not None:
-        return True, ok.strip()
-    failed = find(lines, "auth: switch '")
-    if failed is not None:
-        return False, f"the pick was not seated from the cache :: {failed.strip()}"
-    # Say what the picker DID do: every auth/pick line, so the verdict carries its own evidence.
-    saw = " | ".join(ln.strip() for ln in lines
-                     if any(k in ln for k in ("auth: ", "pickuser", "boot: ")))
-    return False, f"no `auth: switch` line at all: the picker never took the pick :: {saw}"
 
 
 def a_video_bound(lines):
@@ -1661,7 +1184,7 @@ def a_play_rate(lines, floor_pm):
 
 
 def a_timeline_post(lines):
-    """At least one /:/timeline progress report reached PMS.
+    """At least one progress report reached the server.
 
     a_timeline_climb reads the 1Hz heartbeat now, so this is what keeps the SERVER-side
     reporting path (threads::timeline_thread -> route::report_timeline -> viewOffset and
@@ -1670,8 +1193,8 @@ def a_timeline_post(lines):
     """
     ts = timeline_secs(lines)
     if not ts:
-        return False, "no `timeline playing t=` line — progress never reported to PMS"
-    return True, f"{len(ts)} timeline report(s) to PMS, last t={ts[-1][0]}s"
+        return False, "no `timeline playing t=` line — progress never reported to the server"
+    return True, f"{len(ts)} timeline report(s) to the server, last t={ts[-1][0]}s"
 
 
 # ---- pipeline-tier assertions ----
@@ -1688,10 +1211,10 @@ def a_stream_path(lines, fixture, hls_entry=False):
     `nativejelly-play=<rk>` pointing at a library item — and `/__abr/<rung>/master.m3u8` says so.
 
     `a_decision` cannot be reused and must not be relaxed to cover this: it classifies the opened
-    path as DIRECT PLAY or TRANSCODE by matching `/library/parts/` or `/transcode/`, and
-    `continue`s on anything else — so a local path falls through both arms and off the end as
-    "no line found". Its two substrings are the whole content of the direct-play-vs-transcode
-    decision and are exactly right for the tier that grades one.
+    path as DIRECT PLAY or TRANSCODE only on the server's media routes, and `continue`s on
+    anything else — so a local path falls off the end as "no line found". Those routes are the
+    whole content of the direct-play-vs-transcode decision and are exactly right for the tier
+    that grades one.
 
     What this catches instead is a case grading a stream it was never pointed at: a stale
     `nativejelly-play=<rk>` from a by-hand session fires from its own branch in `app.rs` and would
@@ -2007,15 +1530,16 @@ def _parsed(pattern, fields, lines, numeric=True):
 # The LINK CONDITIONER — a real server over a link this harness controls.
 #
 # The synthetic tier shapes its own fixture server, which is why it can grade a rung. The server
-# tier could not: it plays a real item off a real PMS over whatever the LAN happens to be doing,
+# tier could not: it plays a real item off a real server over whatever the LAN happens to be doing,
 # so an Auto assertion there would grade the afternoon. `tools/netcond.py` closes that — one
 # shared token bucket, live-switchable under an open transfer — and this is its lifecycle.
 #
 # **The binary decides whether any of this is reachable, and the harness can only read that.**
 # The app's primary server is `nj_run(PMS_HOST, PMS_PORT)` (`src/main.c`) plus the injected
-# `nativejelly-token`; `nativejelly-servers` is strictly ADDITIVE and cannot move the primary. So the
-# link is conditioned only if the DEPLOYED BINARY was built with `PMS_PORT` pointing at the proxy
-# rather than at the server. When it was not, a case that declares `link_profile` SKIPS with that
+# `nativejelly-token`; `nativejelly-servers` is strictly ADDITIVE and cannot move the primary, and an
+# extra must be at the primary's origin (elsewhere it gets no Jellyfin seat, `app/boot.rs`, and
+# sends nothing). So the link is conditioned only if the DEPLOYED BINARY was built with `PMS_PORT`
+# pointing at the proxy rather than at the server. When it was not, a case that declares `link_profile` SKIPS with that
 # reason spelled out — it must never run unconditioned and report a pass, because "Auto held a
 # rung it could afford" and "Auto was never squeezed" produce the same green.
 # ---------------------------------------------------------------------------
@@ -3673,12 +3197,6 @@ def a_no_demux_failure(lines):
 # still grades.
 AUDIO_NATIVE_SWITCH_LINES = ("route transition: native audio idx=", "audio switch (native)")
 AUDIO_RETRANSCODE_LINES = ("route transition: user retranscode", "re-transcode:")
-# issue #266: `route/decision.rs`'s `retranscode_as` logs this ONLY when `EnhancementOutcome`
-# becomes `Applied` — the server demonstrably ran the DSP params, not merely accepted a request a
-# source-copy would have produced anyway (`EnhancementOutcome`'s own doc). `decision output: v=..
-# a=..` is the SAME call's statement of what the negotiated codecs actually are.
-RE_ENHANCEMENT_APPLIED = re.compile(r"enhancement: applied boost=(\d) loudness=(\d)")
-RE_DECISION_OUTPUT = re.compile(r"decision output: v=(\S+) a=(\S+)")
 
 
 def _find_any(lines, needles):
@@ -3733,246 +3251,6 @@ def op_audio_transcode(lines):
     return True, f"transcode switch OK (video copied, {cs[-1][0] if cs else '?'}) :: {rl_t.strip()}"
 
 
-# LG's buffer-feed audio vocabulary (`player::engine::audio_payload_codec`) back to the PMS codec
-# names a `decision output:` line uses, so the two can be compared.
-LOAD_AUDIO_TO_PMS = {"ac3": "ac3", "ac3 plus": "eac3", "aac": "aac", "dts": "dts"}
-# The Load vocabulary's video names back to the demuxer's (`ff: v=#0 codec=..`).
-LOAD_VIDEO_TO_FF = {"h264": "h264", "h265": "hevc", "hevc": "hevc"}
-
-
-def _video_codec(line):
-    """The video codec a `load: v=..` or `ff: v=#0 codec=..` line states, in the demuxer's names;
-    None for any other line."""
-    m = RE_CODEC.search(line)
-    if m:
-        return m.group(1).lower()
-    m = RE_LOAD.search(line)
-    if m:
-        v = m.group(1).lower()
-        return LOAD_VIDEO_TO_FF.get(v, v)
-    return None
-
-
-def _enhancement_miss(lines, hit_label, fallback_msg, refused_marker=None, refused_label=None):
-    """The shared "the expected line never showed up" preamble for the #266 audio-enhancement
-    graders below: check whether the trigger fired but the app logged no commit — either
-    `menupick: row .. already active — no commit` (the same marker `op_audio_switch`/`op_subtitle`
-    check) or `menupick: unknown target ".." — no commit` (the row for boost/loudness was never
-    offered, `dev/scenarios.rs`'s `arm_audio_enhancements` menupick handler) — then, if the caller
-    has one, whether the server explicitly refused/ignored the request, before falling back to the
-    caller's own generic message. `hit_label` names the missing line for the no-commit message;
-    `fallback_msg` is returned verbatim when neither more specific cause is found."""
-    no_commit = next((ln for ln in lines if "menupick: " in ln and "no commit" in ln), None)
-    if no_commit is not None:
-        return False, f"no `{hit_label}` line :: {no_commit.strip()}"
-    if refused_marker is not None:
-        refused = find(lines, refused_marker)
-        if refused is not None:
-            return False, f"{refused_label} :: {refused.strip()}"
-    return False, fallback_msg
-
-
-def op_audio_enhancement(lines):
-    """A live Boost Dialog / Normalize Loudness toggle (issue #266), asked for mid-play through
-    the SAME single-shot `nativejelly-menupick` mechanism `op_audio_switch`/`op_subtitle` use.
-
-    Graded in order:
-    1. The ask reached the server and TOOK EFFECT: the app's own `enhancement: applied boost=..
-       loudness=1` line, printed only on `EnhancementOutcome::Applied` (`route/decision.rs`'s
-       `retranscode_as`), so a request the server merely accepted (or silently ignored) fails.
-    2. The Load was declared with the audio the server actually negotiated: the `decision output:`
-       audio codec at/before the applied line (`retranscode_as` logs its own codecs first) equals
-       the post-toggle `load: .. a=".."` codec. Invariant I4: the payload follows /decision's
-       OUTPUT, never the source or a literal — PMS 1.43.4 answers a DSP param over an AAC source
-       with `a=aac`, over AC-3 with `ac3`.
-    3. The route is a REMUX, not a re-encode: the video codec after the toggle (`ff: v=`, else the
-       post-toggle `load: v=`) equals the codec before it (the last `ff: v=`/`load: v=` before the
-       applied line — a direct-play start may be torn down before it ever logged `ff: v=`).
-    4. The post-toggle stream is `start.mkv` (`TranscodeDelivery::ProgressiveMkv`), the one
-       delivery PMS answers a DSP param with; an HLS re-encode under a fixed rung would be
-       `start.m3u8`, a different, non-enhanced contract by design.
-    5. No `ff: open_input failed` after the applied line. The demuxer the reload tears down logs
-       `ff: aborted during open_input` instead (`ff::open_input_failure_note`), so this line is
-       only ever a source that really would not open.
-    """
-    hit = find(lines, "enhancement: applied boost=")
-    if hit is None:
-        return _enhancement_miss(
-            lines, "enhancement: applied",
-            "no `enhancement: applied boost=.. loudness=..` line (toggle never took effect)",
-            refused_marker="enhancement: refused/ignored by server",
-            refused_label="the server refused/ignored the enhancement")
-    m = RE_ENHANCEMENT_APPLIED.search(hit)
-    if not m or m.group(2) != "1":
-        return False, f"applied line does not show loudness=1 :: {hit.strip()}"
-    hit_i = lines.index(hit)
-    before, after = lines[:hit_i + 1], lines[hit_i + 1:]
-
-    dec = next((ln for ln in reversed(before) if RE_DECISION_OUTPUT.search(ln)), None)
-    if dec is None:
-        return False, f"no `decision output:` line at/before the toggle :: {hit.strip()}"
-    negotiated = RE_DECISION_OUTPUT.search(dec).group(2).lower()
-    load = next((ln for ln in after if RE_LOAD.search(ln)), None)
-    if load is None:
-        return False, f"no post-toggle `load: v=.. a=\"..\"` line :: {hit.strip()}"
-    declared_raw = RE_LOAD.search(load).group(2).lower()
-    declared = LOAD_AUDIO_TO_PMS.get(declared_raw, declared_raw)
-    if declared != negotiated:
-        return False, (f"Load declared audio {declared_raw!r} but the server negotiated "
-                       f"{negotiated!r} :: {dec.strip()} / {load.strip()}")
-
-    pre = next((c for c in map(_video_codec, reversed(before)) if c), None)
-    if pre is None:
-        return False, f"no pre-toggle `load: v=`/`ff: v=` line to compare the video against :: {hit.strip()}"
-    post_line = (next((ln for ln in after if RE_CODEC.search(ln)), None)
-                 or next((ln for ln in after if RE_LOAD.search(ln)), None))
-    post = _video_codec(post_line) if post_line else None
-    if post != pre:
-        return False, (f"video was RE-ENCODED across the enhancement toggle ({pre} -> {post}); "
-                       f"expected a copy (remux) :: {(post_line or hit).strip()}")
-
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None or "start.mkv" not in RE_STREAM_PATH.search(stream).group(1):
-        return False, (f"the post-toggle stream is not start.mkv (not a remux) :: "
-                       f"{redact((stream or hit).strip())}")
-    failed = next((ln for ln in after if "ff: open_input failed" in ln), None)
-    if failed is not None:
-        return False, f"a source failed to open after the toggle :: {failed.strip()}"
-    return True, (f"enhancement applied as a {post} remux declaring {declared_raw} audio "
-                  f"(negotiated {negotiated}) :: {hit.strip()} / {redact(stream.strip())}")
-
-
-def op_audio_enhancement_release(lines):
-    """The `audio_enhancement_normalize_reset` case's own settle grade: this case boots with
-    `nativejelly-audioenh=loudness` forcing the PERSISTED preference ON before the first frame (via
-    `dev::scenarios::arm_audio_enhancements` -> `player::set_audio_enhancements`, the SAME real
-    setter a person's pick calls) — proving the cold-start `route/plan.rs` path (a saved
-    preference turns an otherwise direct-playable candidate into an enhanced remux before route
-    ever runs) — then picks the SAME row `op_audio_enhancement` picks, which `on_ok` TOGGLES: from
-    ON, that reconciles the preference back to NONE. `enhancement_step` releases a directly-
-    playable candidate straight back to it (`route/decision.rs`'s `EnhancementStep::ReleaseToDirect`
-    -> `recover_auto_to_original_for(.. EnhancementReleased)`). Because the toggle goes through the
-    ordinary commit path (not a second boot trigger), it also re-persists the preference as OFF for
-    real — the case ends idempotent with no second op needed.
-
-    Graded on where the release actually LANDED, not on the line announcing it: `enhancement:
-    released to Original direct play`, then the next `stream: .. path=` is the item's
-    `/library/parts/` Part, no later `start.mkv`/`start.m3u8` stream line (a failed trial rolls
-    back to the enhanced remux the release was leaving), and no `status=503` stream line after the
-    release (the refusal PR 4's first device run met). The Part is admitted before the trial
-    (`route::decision::admit_original_part`); a server that refuses it gets the plain remux, logged
-    `enhancement: released to Original remux`, which this case — whose item direct-plays — fails.
-    """
-    hit = find(lines, "enhancement: released to Original")
-    if hit is None:
-        return _enhancement_miss(
-            lines, "enhancement: released",
-            "no `enhancement: released to Original ..` line (release never took effect)")
-    after = lines[lines.index(hit) + 1:]
-    refused = find(lines, "server refused the Original Part")
-    if refused is not None:
-        return False, f"the server refused the Original Part :: {redact(refused.strip())}"
-    if "released to Original direct play" not in hit:
-        return False, f"the release did not land on direct play :: {hit.strip()}"
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None:
-        return False, f"no `stream: .. path=` line after the release :: {hit.strip()}"
-    if not RE_STREAM_PATH.search(stream).group(1).startswith("/library/parts/"):
-        return False, f"the release's stream is not the Original Part :: {redact(stream.strip())}"
-    later = next((ln for ln in after if RE_STREAM_PATH.search(ln)
-                  and re.search(r"start\.(mkv|m3u8)", RE_STREAM_PATH.search(ln).group(1))), None)
-    if later is not None:
-        return False, (f"a transcode stream followed the release (the trial rolled back) :: "
-                       f"{redact(later.strip())}")
-    refusal = next((ln for ln in after if "stream:" in ln and "status=503" in ln), None)
-    if refusal is not None:
-        return False, f"the server answered 503 after the release :: {redact(refusal.strip())}"
-    return True, (f"enhancement released to Original direct play on the Part :: "
-                  f"{hit.strip()} / {redact(stream.strip())}")
-
-
-def op_audio_enhancement_burn(lines):
-    """The M7 device proof (issue #266): an EMBEDDED subtitle on screen while the audio
-    enhancement's persisted preference is ON must not silently withdraw the offer the way I6 used
-    to — `route::plan::enhancement_availability` now answers `Offered(EnhancementRoute::Burn)` for
-    this combination, and PMS is asked for a forced re-encode carrying BOTH the DSP params and an
-    explicit `subtitleStreamID=<id>&subtitles=burn` — never the old
-    `subtitles=embedded`/`=sidecar`/`=auto` shapes M4 measured. Two manifest shapes reach this
-    grader:
-
-    * A COLD START (`{"op": "audio_enhancement_burn"}`, no live pick): the item already carries a
-      server-selected embedded subtitle, so `route/plan.rs`'s cold-start branch computes
-      `Offered(Burn)` before the first frame and logs exactly ONE `enhancement: applied` line
-      (`route::decision::log_enhancement_outcome`, the same helper `retranscode_as` below calls —
-      before that helper existed, the cold-start branch classified the outcome but never logged it,
-      so this manifest shape had no line to grade at all).
-    * A LIVE RECONCILE (`{"op": "subtitle", "burn": true}`): the boot-time preference decorates an
-      otherwise-bare candidate as an ordinary enhanced remux first (one `enhancement: applied` line
-      with no subtitle in the picture), then the pick reroutes it to a burn
-      (`route::decision::reconcile_enhancement`), producing a SECOND `enhancement: applied` line.
-
-    Both are graded the same way, off the LAST `enhancement: applied boost=.. loudness=..` line and
-    the stream state after it:
-    1. The (last) applied line shows `loudness=1` — the DSP survives whichever path got here; a
-       route-flavour change (Remux -> Burn) must never silently drop the preference (I6/M7's whole
-       point).
-    2. The post-line stream path carries `subtitleStreamID=<id>` and `subtitles=burn` — the explicit
-       M7 shape, not `=auto`/`=embedded`/`=sidecar`.
-    3. The post-line stream is NOT `start.mkv` (`TranscodeDelivery::ProgressiveMkv`, the
-       enhancement's ordinary remux) — a burn denies the remux flavour too
-       (`enhancement_policy`'s `remux: !force_burn`), so it must show a re-encoded delivery instead.
-    4. No client-side `sub cue [..] len=N` line for the picked track AFTER the burn lands — once
-       PMS bakes the subtitle into the picture the client must not ALSO draw it, or the viewer would
-       see it twice.
-    """
-    hits = [ln for ln in lines if RE_ENHANCEMENT_APPLIED.search(ln)]
-    if not hits:
-        return _enhancement_miss(
-            lines, "enhancement: applied",
-            "no `enhancement: applied boost=.. loudness=..` line at all (boot-forced preference "
-            "never took effect)",
-            refused_marker="enhancement: refused/ignored by server",
-            refused_label="the server refused/ignored the enhancement")
-    hit = hits[-1]
-    m = RE_ENHANCEMENT_APPLIED.search(hit)
-    if not m or m.group(2) != "1":
-        return False, f"re-applied line does not show loudness=1 :: {hit.strip()}"
-    # `hit` is the LAST `enhancement: applied` line by content, but a live-reconcile manifest logs
-    # TWO identical such lines (the cold-start remux, then the burn reroute); `lines.index(hit)`
-    # would silently return the FIRST occurrence and grade the wrong (pre-reroute) stream. Find the
-    # actual position of the LAST matching line instead of the first equal-text one.
-    hit_index = next(i for i in range(len(lines) - 1, -1, -1)
-                      if RE_ENHANCEMENT_APPLIED.search(lines[i]))
-    after = lines[hit_index + 1:]
-
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None:
-        return False, f"no post-pick `stream: .. path=` line :: {hit.strip()}"
-    path = RE_STREAM_PATH.search(stream).group(1)
-    if "subtitleStreamID=" not in path or "subtitles=burn" not in path:
-        return False, (f"post-pick stream is not the explicit burn shape "
-                       f"(want subtitleStreamID=..&subtitles=burn) :: {redact(stream.strip())}")
-    # Both the remux and the re-encode flavor can be served from `start.mkv`
-    # (`TranscodeDelivery::ProgressiveMkv`); the endpoint alone cannot tell them apart. The query
-    # fields `transcoder.rs`'s `transcode_query` sets DO (transcoder.rs:311-324): a remux carries
-    # `directStreamAudio=1` and no cap, a re-encode carries `videoResolution=`+`maxVideoBitrate=`
-    # and never `directStreamAudio`.
-    if "directStreamAudio=1" in path:
-        return False, (f"post-pick stream is the ordinary enhanced remux (directStreamAudio=1, no "
-                       f"re-encode cap), not a burn re-encode :: {redact(stream.strip())}")
-    if "videoResolution=" not in path or "maxVideoBitrate=" not in path:
-        return False, (f"post-pick stream is not the re-encode shape a burn always carries (want "
-                       f"videoResolution=..&maxVideoBitrate=..) :: {redact(stream.strip())}")
-
-    late_cue = next((ln for ln in after
-                     if RE_SUBCUE.search(ln) and int(RE_SUBCUE.search(ln).group(1)) > 0), None)
-    if late_cue is not None:
-        return False, (f"a client-rendered sub cue appeared after the burn landed (double "
-                       f"subtitles) :: {late_cue.strip()}")
-    return True, (f"enhancement re-applied as an explicit burn, DSP preserved :: "
-                  f"{hit.strip()} / {redact(stream.strip())}")
-
-
 def subtitle_menupick_target(op):
     """The `nativejelly-menupick` second field for a `subtitle` op. `"track": N` names the N-th
     (0-based) TRACK of the Subtitles panel in PAGE order (`TrackMenuState::sub_track_for_target`):
@@ -4017,12 +3295,13 @@ def op_resume_directplay(lines, offset_s):
 def op_resume_transcode(lines, offset_s):
     hit = None
     for ln in lines:
-        m = re.search(r"resume\(transcode\): restart at offset (\d+)s", ln)
+        # The negotiation may start the encoder at the offset itself, or the engine restarts it.
+        m = re.search(r"resume\(transcode\): (?:restart at offset|the encoder already starts at) (\d+)s", ln)
         if m:
             hit = (int(m.group(1)), ln)
             break
     if hit is None:
-        return False, "no `resume(transcode): restart at offset <s>s` line"
+        return False, "no `resume(transcode): … <s>s` line"
     got, ln = hit
     if abs(got - offset_s) > max(15, offset_s * 0.1):
         return False, f"resume offset {got}s != expected ~{offset_s}s :: {ln.strip()}"
@@ -4177,10 +3456,9 @@ def teardown(tv):
       inherits a resume point on that rk — the exact contamination ee07506 removed between
       cases, reintroduced at the seam between runs. It is also what "I see FPS tests running"
       looks like from the outside, long after the suite printed its summary.
-    * THE INJECTED TOKENS STAY in the runtime root's nativejelly-token and nativejelly-servers: real
-      per-(user,server) PMS access tokens -- and the second file carries someone ELSE'S server's
-      too -- world-readable, on a device with a rooted sshd and a committed password. The normal
-      path did clear them; every abnormal one left them. Both are covered because the wipe is a
+    * THE INJECTED TOKEN STAYS in the runtime root's nativejelly-token: the test user's access
+      token, world-readable, on a device with a rooted sshd and a committed password. The normal
+      path did clear it; every abnormal one left it. Both are covered because the wipe is a
       GLOB over <runtime root>/nativejelly-*, which is exactly why a new credential trigger needs
       no change here; a credential file named anything else would need one.
     * ssh CLIENTS. Per-case reaping covers a case that ends normally, but not the harness dying
@@ -4566,12 +3844,6 @@ def evaluate(case, lines):
     if exp.get("no_playing_error", True):
         results.append(("no_error", *a_no_error(lines)))
     results.append(("presented_rate", *a_presented_rate(lines, exp)))
-    if exp.get("resolve_pin"):
-        results.append(("resolve_pin", *a_resolve_pin(lines, exp["resolve_pin"])))
-    if exp.get("offline"):
-        results.append(("offline", *a_offline_roster(lines)))
-    if exp.get("offline_pick"):
-        results.append(("offline_pick", *a_offline_pick(lines)))
 
     # per-operation assertions
     for op in case["operations"]:
@@ -4604,14 +3876,6 @@ def evaluate(case, lines):
             results.append(("audio_native", *op_audio_native(lines)))
         elif k == "audio_switch":
             results.append(("audio_transcode", *op_audio_transcode(lines)))
-        elif k == "audio_enhancement" and op.get("settle") == "released":
-            results.append(("audio_enhancement_release", *op_audio_enhancement_release(lines)))
-        elif k == "audio_enhancement":
-            results.append(("audio_enhancement", *op_audio_enhancement(lines)))
-        elif k == "audio_enhancement_burn":
-            results.append(("audio_enhancement_burn", *op_audio_enhancement_burn(lines)))
-        elif k == "subtitle" and op.get("burn"):
-            results.append(("audio_enhancement_burn", *op_audio_enhancement_burn(lines)))
         elif k == "subtitle" and op.get("image"):
             results.append(("image_subtitle", *op_image_subtitle(lines)))
         elif k == "subtitle":
@@ -4631,7 +3895,7 @@ def report_case(passed, results, elapsed, run_secs, stopped_early, settled, verb
     This was copied from `run_case` into the synthetic runner and the copy dropped the
     redaction — harmless for a tier that injects no token, but the point of having ONE printer
     is that the property cannot be lost by a copy. The evidence strings are arbitrary log lines
-    and opened URLs; `redact()` is a no-op on anything that carries no `X-Plex-Token=`.
+    and opened URLs; `redact()` is a no-op on anything that carries no credential parameter.
     """
     for label, ok, evidence in results:
         mark = "PASS" if ok else "FAIL"
@@ -4647,48 +3911,7 @@ def report_case(passed, results, elapsed, run_secs, stopped_early, settled, verb
         print(f"       stopped early — settled: {redact(settled)}")
 
 
-def prime_online(case, cfg, files):
-    """`prime_online: [tile, ...]` — seat each roster tile ONCE, in order, with the uplink up,
-    and close the app after each. The offline picker seats a profile from the credentials its
-    last ONLINE seating cached (`Session::profiles`), so a case that grades the offline pick has
-    to make the seating happen on this install — otherwise it grades whether somebody happened
-    to use that profile since the last sign-in. Listing a SECOND tile last is what makes the
-    offline pick of the first one go through the cache rather than the same-user shortcut: the
-    active profile needs no network at all, which is a different (older) path.
-
-    Each launch is the case's own trigger set with `pickuser` overridden, so the play trigger
-    rides along exactly as it will offline; runs before `wan: off` cuts the link."""
-    tv = cfg["tv"]
-    tiles = case["prime_online"]
-    if tiles is True:
-        tiles = [int((case.get("triggers") or {}).get("pickuser", 0))]
-    def seated(_case, lines):
-        # Either road seats the profile online: the plex.tv switch, or the same-user shortcut
-        # when the tile was already the active profile (which also writes the record).
-        ok = (find(lines, "-> ok (per-user server token)") is not None
-              or find(lines, "already active — no switch needed") is not None)
-        return ok, [("primed", ok, "seated online")]
-    for tile in tiles:
-        print(f"    prime: seating roster tile {tile} online once, so the cache holds it ...")
-        primed = [(n, c) for n, c in files if n != "nativejelly-pickuser"]
-        primed.append(("nativejelly-pickuser", str(tile)))
-        apply_triggers(tv, primed)
-        lines, _, _, _ = stream_case(case, cfg, 60, early=True, inject=None, evaluator=seated)
-        make(["kill", f"TV={tv}"], timeout=40)
-        ok, _ = seated(case, lines)
-        if not ok:
-            # Say what the launch DID do: the lines that decide this, verbatim (already scrubbed).
-            for ln in lines:
-                if any(k in ln for k in ("auth: ", "pickuser", "boot: ")):
-                    print(f"      prime saw: {ln.strip()}")
-            raise RuntimeError(f"prime_online: roster tile {tile} was not seated online (is the "
-                               "uplink up, and does the stored roster hold that tile?)")
-    print("    prime: done")
-
-
-def run_case(case, cfg, token, verbose, cond=None):
-    global _WAN_CUT_VERIFIED
-    _WAN_CUT_VERIFIED = False
+def run_case(case, cfg, server, verbose, cond=None):
     name = case["name"]
     tv = cfg["tv"]
     run_secs = case.get("run_secs", 60)
@@ -4696,96 +3919,49 @@ def run_case(case, cfg, token, verbose, cond=None):
     print(f"    covers: {', '.join(case.get('covers', []))}")
     require_tv(tv, name)
 
-    # 1. close the app first (so a live timeline_thread can't overwrite the viewOffset).
-    # ONLY needed when this case seeds one: that race is the entire purpose of the close, and
-    # `make run-stream` closes the app again anyway right before it relaunches. Skipping the
-    # redundant round-trip (it carries its own `sleep 2`) saves ~3s on the 14 cases that seed
-    # nothing. Ordering still holds for the ones that do — the previous case's app is killed
-    # here, before the seed below.
-    # EVERY case seeds, including the ones that mean "from the start" (viewOffset_ms 0). The
-    # resume point is SERVER-side and persists across cases and across whole runs: the app's
-    # timeline reporter posts progress every 10s while playing, so a case that just played an item
-    # for 20s leaves a 20s offset on it, and `metadata::resume_ns` resumes anything past 10s.
-    # Left implicit, five different cases share one item and three share another, so "play from the
-    # start" silently became "resume from wherever the previous case stopped" — a different code
-    # path than the one under test, varying with suite order and with the PREVIOUS run's ending.
-    # Seeding unconditionally is what makes a case's starting position a property of the manifest
-    # instead of of history.
+    # Before anything of the case: the app under test writes as this token's user too.
+    server.require_test_user()
+
+    # 1. close the app first (so a live timeline_thread can't overwrite the server's state).
+    # `make run-stream` closes the app again anyway right before it relaunches; this close is for
+    # the setup below.
     setup = case.get("setup", {})
     offset_ms = setup.get("viewOffset_ms", 0)
     # The close is what makes the seed stick: the PREVIOUS case's app is still running, and its
-    # timeline_thread would re-scrobble over the value we are about to write.
+    # timeline_thread would report over the values we are about to write.
     make(["kill", f"TV={tv}"], timeout=40)
 
-    # 2. establish the resume point AFTER the close. Reset first, ALWAYS: unscrobble is the only
-    # call that actually clears a viewOffset (a time=0 progress PUT returns 200 and changes
-    # nothing -- see pms_unscrobble), and resetting even before a seed keeps the starting state a
-    # function of the manifest alone rather than of whatever was there before.
-    pms_unscrobble(cfg["pms"]["host"], cfg["pms"]["port"], case["rk"], token)
+    # 2. establish the server's state AFTER the close: the track selection first, since setting it
+    # reports a position, then the resume point. EVERY case clears the resume point, including the
+    # ones that mean "from the start" (viewOffset_ms 0). It is SERVER-side and persists across
+    # cases and across whole runs: the app's timeline reporter posts progress every 10s while
+    # playing, so a case that just played an item for 20s leaves a 20s offset on it, and
+    # `metadata::resume_ns` resumes anything past 10s. Left implicit, five different cases share
+    # one item and three share another, so "play from the start" silently became "resume from
+    # wherever the previous case stopped" — a different code path than the one under test, varying
+    # with suite order and with the PREVIOUS run's ending. Seeding unconditionally is what makes a
+    # case's starting position a property of the manifest instead of of history.
+    apply_stream_setup(server, case)
+    server.clear_progress(case["item_id"])
     if offset_ms > 0:
-        pms_put_progress(cfg["pms"]["host"], cfg["pms"]["port"], case["rk"], offset_ms, token)
+        server.set_progress(case["item_id"], offset_ms)
     # A case that AUTO-ADVANCES plays a second item this run, and that item's resume point is
     # server state exactly like the first one's -- left alone, the successor starts wherever a
     # previous run stopped it, which is the same history-dependence `setup.viewOffset_ms` exists
     # to kill. Declared per case rather than inferred, so the manifest still says what it starts from.
-    for rk in setup.get("also_reset", []):
-        pms_unscrobble(cfg["pms"]["host"], cfg["pms"]["port"], rk, token)
+    for item_id in setup.get("also_reset", []):
+        server.clear_progress(item_id)
 
-    # A crashed run's live subtitle/audio PUT (`Client::select_streams`) is PART state on PMS,
-    # not viewOffset, so the unscrobble above does not touch it: it persists past that run and
-    # silently becomes the NEXT run's starting selection instead of the manifest's declared
-    # shape. Reset it to the item's default -- subtitles off, audio on its server-selected/first
-    # track -- for the TEST identity, unless the case's own precondition is what PMS currently has
-    # selected (`"stream_reset": false`), and then a case that NEEDS a selection establishes it
-    # itself (`setup.seed_subtitle`; see audio_enhancement_burns_server_selected_subtitle).
-    apply_stream_setup(cfg["pms"]["host"], cfg["pms"]["port"], case, token)
-
-    # 3. clear + set triggers, and inject the effective PMS token in the SAME round-trip.
-    # The token rides `extra=` rather than `files` so its value never reaches stdout — the only
-    # reason it used to need a round-trip of its own. Ordering is what matters and is preserved:
-    # nativejelly-token is cleared by the glob wipe that opens the command, and rewritten after it.
-    # Always required — the binary carries no baked token, so nativejelly-token in the runtime root
-    # is the only way an automated run gets PMS access.
+    # 3. clear + set triggers, and inject the token in the SAME round-trip, on its stdin, so its
+    # value reaches no command line and no output. Ordering is what matters: nativejelly-token is
+    # cleared by the glob wipe that opens the command, and rewritten after it. Always required —
+    # the binary carries no baked token, so nativejelly-token in the runtime root is the only way
+    # an automated run gets server access.
     files = triggers_for_case(case)
-    # `session: stored` — boot from the install's own signed-in session instead of the injected
-    # identity. The injected token installs the compiled PMS_HOST as a PLAINTEXT origin, which
-    # never touches the `plex.direct` name a real sign-in persists, so an offline case graded
-    # through it would be a false pass by construction. The install must therefore hold a sign-in
-    # already (refused with the reason otherwise), and that sign-in's profile is who plays — the
-    # one case family where the owner's history can move.
-    stored = case.get("session") == "stored"
-    if stored:
-        require_stored_session(tv, name)
-    inject = bool(cfg.get("inject_token")) and not stored
-    extras = []
-    if inject:
-        extras.append(f"printf '%s' '{token}' > {RUNDIR}/nativejelly-token")
-    # …and, for a case that declares it needs one, the SECOND server's credentials — same rules:
-    # value never on stdout, cleared by the glob wipe above and again by teardown().
-    srv_json = shared_servers_json(cfg, case)
-    if case.get("primary_ipv6"):
-        # The same server re-registered at its IPv6 `plex.direct` origin with its pin: the
-        # registry keys on machineIdentifier, so this RE-POINTS slot 0 rather than adding a
-        # source, and the case plays over v6 with no resolver. Built from plex.tv's own answer.
-        # The OWNER's token: plex.tv answers about the identity that asks, and a managed test
-        # user gets a 401 from `/api/v2/resources`. The stored session plays as the owner anyway.
-        srv_json = json.dumps([primary_ipv6_server(read_token(), stored_primary_machine_id(tv))],
-                              separators=(",", ":"))
-    if srv_json:
-        extras.append(f"printf '%s' {sh_squote(srv_json)} > {RUNDIR}/nativejelly-servers")
-    apply_triggers(tv, files, extra=extras)
+    apply_triggers(tv, files, token=server.token)
     shown = ", ".join(n + ("=" + c if c is not None else "") for n, c in files)
     print(f"    triggers: {shown}")
-    if inject:
-        print(f"    nativejelly-token: <{cfg['user_label']}, redacted>")
-    elif stored:
-        print(f"    session: the install's own stored sign-in (no token injected)")
-    if case.get("primary_ipv6"):
-        print("    nativejelly-servers: <the primary's IPv6 plex.direct origin + pin, token redacted>")
-    if srv_json and not case.get("primary_ipv6"):
-        # said the way the APP says it (`describe_server`): a share is a `ref=` tag and nothing
-        # else. The token was never printed here and still is not.
-        print(f"    nativejelly-servers: <{describe_server(cfg['shared_server'])}, token redacted>")
+    print("    nativejelly-token: <config.local.h, redacted>")
 
     # 4. run + grade the log as it streams (run_secs is the cap, not the runtime)
     early, why = early_exit_allowed(case, cfg)
@@ -4801,10 +3977,6 @@ def run_case(case, cfg, token, verbose, cond=None):
     # itself after a TTL whatever happens to this process; the explicit `on` below is the prompt
     # half of that promise, and teardown() repeats it.
     wan_off = case.get("wan") == "off"
-    if case.get("prime_online"):
-        prime_online(case, cfg, files)
-        # the priming launches wrote their own trigger sets; put the case's back
-        apply_triggers(tv, files, extra=extras)
     if wan_off:
         tv_wan("off", ttl_s=run_secs + 120)
     try:
@@ -4827,10 +3999,10 @@ def run_case(case, cfg, token, verbose, cond=None):
 
 
 # ---------------------------------------------------------------------------
-# The PIPELINE tier — the player, with no Plex behind it at all.
+# The PIPELINE tier — the player, with no server behind it at all.
 #
-# The 21 cases above drive `nativejelly-play=<ratingKey>`, i.e. the whole chain: plex.tv auth, the
-# PMS `/decision`, library metadata, the PlayQueue, markers, resume, the timeline reporter. That
+# The server cases above drive `nativejelly-play=<ratingKey>`, i.e. the whole chain: PlaybackInfo,
+# library metadata, the play queue, markers, resume, the progress reporter. That
 # is the right shape for what they grade — SELECTION — and it is also why they need somebody's
 # library and cannot run for anyone else.
 #
@@ -5176,7 +4348,7 @@ def run_pipeline_suite(cases, cfg, srv, url_base, verbose, skipped=()):
         summary.append((c["name"], passed, [l for l, ok, _ in results if not ok]))
 
     print("\n" + "=" * 72)
-    print("SUMMARY  (pipeline tier — no Plex)")
+    print("SUMMARY  (pipeline tier — no server)")
     print("=" * 72)
     npass = nfail = 0
     for nm, passed, fails in summary:
@@ -5818,32 +4990,28 @@ def grade_required_log(scene, lines):
     return True, " | required log line(s) present: " + ", ".join(repr(w) for w in want)
 
 
-def fps_scene_needs_token(scene, has_shared_server=False):
+def fps_scene_needs_token(scene):
     """Whether this scene must cross the signed-in boot gate.
 
     A fresh debug install has no stored session. Every route-specific FPS scene except the login
     spinner therefore needs the same temporary test identity as the player tier; otherwise the app
-    correctly lands on QR sign-in and the harness misreports zero samples for Home/Detail/etc. A
-    shared-server scene also needs the primary credential even if a future one intentionally uses
-    the login route.
+    correctly lands on the sign-in page and the harness misreports zero samples for
+    Home/Detail/etc.
     """
-    return has_shared_server or scene.get("route") != "login"
+    return scene.get("route") != "login"
 
 
-def fps_run_needs_token(scenes, has_shared_server):
-    """Whether an FPS run must resolve the test identity BEFORE its first scene.
+def fps_run_needs_token(scenes):
+    """Whether an FPS run must read the token BEFORE its first scene.
 
-    Until 2026-09-02 the run resolved one only for the player tier or a shared-server config, so a
-    plain `./tests/run.py --fps` booted every route scene to QR sign-in and graded "never entered
-    this screen" on 19 of 23 (device-reproduced on an untouched base). The per-scene predicate
-    already said those scenes need one; this is the run-level fold of it, over the scenes that
-    were actually SELECTED -- the player tier is not a separate input, because every player scene
-    is a non-login route and so already answers through the per-scene predicate, while
+    Until 2026-09-02 the run read one only for the player tier, so a plain `./tests/run.py --fps`
+    booted every route scene to sign-in and graded "never entered this screen" on 19 of 23
+    (device-reproduced on an untouched base). The per-scene predicate already said those scenes
+    need one; this is the run-level fold of it, over the scenes that were actually SELECTED --
     `--fps-player --filter login-spinner` selects nothing that needs one and must not demand a
     `src/config.local.h` it will never use.
     """
-    return bool(has_shared_server
-                or any(fps_scene_needs_token(s, has_shared_server) for s in scenes))
+    return any(fps_scene_needs_token(s) for s in scenes)
 
 
 def fps_trigger_files(scene):
@@ -5897,24 +5065,18 @@ def run_fps_scene(scene, cfg, token, *, extra_triggers=(), capture=None,
     thr = frame_ceiling_threshold(scene)
     if thr is not None and not any(n == "nativejelly-framedrop" for n, _ in files):
         files.append(("nativejelly-framedrop", thr))
-    # clears every nativejelly-* (incl. nativejelly-profile) then writes this scene's. Player-tier
-    # scenes actually decode video, so they need the test-user token too — appended to the same
-    # round-trip via extra= so its value stays off stdout, exactly like the playback cases.
-    extras = []
-    srv_json = shared_servers_json(cfg, scene)
+    # clears every nativejelly-* (incl. nativejelly-profile) then writes this scene's. A scene
+    # that signs in gets the token too, in the same round-trip and on its stdin, exactly like the
+    # playback cases.
+    signin = None
     # Route-specific scenes need to cross the signed-in boot gate even on a fresh debug install.
     # The login spinner is the one deliberate exception: its contract is the signed-out route.
-    # A scene about the SECOND server needs the primary credential for the same reason.
-    if fps_scene_needs_token(scene, bool(srv_json)) and cfg.get("inject_token"):
-        extras.append(f"printf '%s' '{token}' > {RUNDIR}/nativejelly-token")
-    if srv_json:
-        extras.append(f"printf '%s' {sh_squote(srv_json)} > {RUNDIR}/nativejelly-servers")
-    apply_triggers(tv, files, extra=extras)
+    if fps_scene_needs_token(scene) and token:
+        cfg["server"].require_test_user()
+        signin = token
+    apply_triggers(tv, files, token=signin)
     shown = ", ".join(n + ("=" + c if c is not None else "") for n, c in files)
     print(f"    triggers: {shown or '(none)'}   run {run_secs}s, skip first {warmup} sample(s)")
-    if srv_json:
-        # same redaction as the playback cases — see `describe_server`.
-        print(f"    nativejelly-servers: <{describe_server(cfg['shared_server'])}, token redacted>")
 
     if before_run:
         before_run()
@@ -6259,39 +5421,6 @@ def case_suite(case):
     return "codec" if ops <= {"play"} else "logic"
 
 
-def setup_shared(manifest, cfg, args, entries, what):
-    """Resolve the second server if this run needs it. Returns (entries_to_run, skipped_names).
-
-    Three states, and they are deliberately different:
-      * nothing wants a second server  -> no plex.tv call at all (the common case stays LAN-only);
-      * something wants one and the overlay describes it -> resolve now, loudly, before the TV is
-        touched, so a revoked share fails as itself instead of as an empty screen mid-suite;
-      * something wants one and the overlay has no `shared_server` -> SKIP those entries with the
-        reason printed. Not a failure: an installation with no friend's server is a normal
-        installation, and the rest of the matrix is still meaningful there. `--shared-server` is
-        the exception -- it was asked for explicitly, so it exits instead of silently doing nothing.
-    """
-    cfg["shared_all"] = args.shared_server
-    named = [e for e in entries if e.get("needs_shared_server")]
-    if not (args.shared_server or named):
-        return entries, []
-    spec = manifest.get("shared_server")
-    if not spec:
-        msg = (f"no `shared_server` block in {MANIFEST_LOCAL} — see manifest.local.json.example "
-               f"(it names a server shared with your account; the token is resolved from plex.tv)")
-        if args.shared_server:
-            sys.exit(f"--shared-server: {msg}")
-        print(f"NOTE: {msg}\n      skipping {len(named)} {what}(s) that need a second server: "
-              f"{', '.join(e['name'] for e in named)}")
-        return [e for e in entries if not e.get("needs_shared_server")], [e["name"] for e in named]
-    cfg["shared_server"] = resolve_shared_server(read_token(), spec)
-    # The header line of the whole run, and the one most likely to be pasted somewhere. `handle`
-    # decides: a share is a `ref=` tag (`describe_server`), your own second machine is unchanged.
-    print(f"second server: {describe_server(cfg['shared_server'])} "
-          f"— access token resolved from plex.tv, never printed")
-    return entries, []
-
-
 def main():
     # LIVE OUTPUT. This suite drives a television for ten to twenty minutes, and Python
     # block-buffers stdout the moment it is not a tty — so piping it to a file or a log viewer
@@ -6303,7 +5432,7 @@ def main():
         sys.stderr.reconfigure(line_buffering=True)
     except AttributeError:  # pragma: no cover — pre-3.7
         pass
-    ap = argparse.ArgumentParser(description="webOS Plex player on-device regression harness")
+    ap = argparse.ArgumentParser(description="Native Jelly on-device regression harness")
     ap.add_argument("--build", action="store_true", help="cargo + make + make deploy before running")
     ap.add_argument("--filter", "--only", dest="filter", default=None,
                     help="run only cases or FPS scenes whose name contains this substring")
@@ -6313,6 +5442,10 @@ def main():
                          "play-only decision + Load-payload cases). Default: every case. "
                          "NB distinct from fps_scenes' ui|player 'tier'.")
     ap.add_argument("--list", action="store_true", help="list cases and exit")
+    ap.add_argument("--test-user-token", action="store_true",
+                    help="write the src/config.local.h token to a pipe if it is the overlay's "
+                         "`test_user`'s, else say why and exit 1; no case, no television "
+                         "(tools/tv-session.sh)")
     ap.add_argument("--extra-trigger", action="append", default=[], metavar="NAME[=CONTENT]",
                     help="arm one more nativejelly-* trigger for every fps scene of this run (e.g. "
                          "nativejelly-cpuprof, nativejelly-framedrop=20). A profiler trigger disqualifies "
@@ -6336,23 +5469,6 @@ def main():
                     help="don't stop a case as soon as it passes — run the full manifest run_secs. "
                          "Slower by design: it widens the window for a LATE `Playing error` to show "
                          "up, which early exit trades away for speed.")
-    ap.add_argument("--owner", action="store_true",
-                    help="run as the config.local.h OWNER token (default: run as the overlay's "
-                         "test_user, so watch history stays off your real account)")
-    ap.add_argument("--print-test-token", action="store_true",
-                    help="resolve manifest.local.json's test_user to its per-server Plex token, "
-                         "print it to stdout and exit -- no cases, no television, no TV lock. "
-                         "This is the identity-resolution half of the --owner/test_user split "
-                         "above, exposed standalone so tools/tv-session.sh's `up --guest` can "
-                         "reuse it instead of re-deriving the plex.tv shared_servers call: a "
-                         "guest boot must resolve the REAL managed-user token or refuse, never "
-                         "fall through to the owner's (see the 2026-09-10 postmortem in that "
-                         "script's header — a silent fallback wrote real progress into the "
-                         "household account and unscrobbling it also reset the item's viewCount).")
-    ap.add_argument("--shared-server", action="store_true",
-                    help="inject the overlay's `shared_server` credentials into EVERY case/scene of "
-                         "this run, not just the ones declaring needs_shared_server. For bringing "
-                         "up a second-server screen by hand; exits if the overlay has no such block")
     ap.add_argument("--fps", action="store_true",
                     help="run the FPS regression suite (UI tier: home/detail, no video needed)")
     ap.add_argument("--fps-player", action="store_true",
@@ -6368,10 +5484,10 @@ def main():
     # redundant, kept because it is what every recipe written between this tier landing and the
     # inversion says, and because naming the default explicitly is never wrong.
     ap.add_argument("--server", "--integration", dest="server", action="store_true",
-                    help="run the SERVER tier instead of the default synthetic one: the 21 "
-                         "library-backed cases driven through the whole Plex chain (plex.tv auth, "
-                         "/decision, direct-play vs transcode, markers, resume, timeline). Needs a "
-                         "PMS, a token and a filled-in manifest.local.json")
+                    help="run the SERVER tier instead of the default synthetic one: the "
+                         "library-backed cases driven through the whole Jellyfin chain "
+                         "(PlaybackInfo, direct play vs transcode, markers, resume, progress "
+                         "reports). Needs a server, a token and a filled-in manifest.local.json")
     ap.add_argument("--pipeline", action="store_true",
                     help="run the synthetic pipeline tier — the DEFAULT, so this flag is a no-op "
                          "kept for the recipes that name it")
@@ -6382,27 +5498,15 @@ def main():
                     help="port for the fixture HTTP server (default: pick a free one). Pin it when "
                          "a firewall rule names a port")
     args = ap.parse_args()
-    if args.print_test_token:
-        # Standalone: this mode answers one question (what token is the managed test user's?)
-        # and touches nothing else -- no case selection, no TV lock, no launch. Reject every flag
-        # that implies one of those instead of silently ignoring it, so a copy-pasted command line
-        # fails loudly rather than quietly running the wrong thing.
-        conflicting = [f for f, v in [
-            ("--list", args.list), ("--server", args.server), ("--fps", args.fps),
-            ("--fps-player", args.fps_player), ("--pipeline", args.pipeline),
-            ("--owner", args.owner), ("--build", args.build),
-        ] if v]
-        if conflicting:
-            sys.exit(f"--print-test-token is standalone and cannot combine with {', '.join(conflicting)}")
-        manifest = load_manifest(pipeline_only=False, tv_override=args.tv)
-        test_user = manifest.get("test_user")
-        if not test_user:
-            sys.exit("no test_user in manifest.local.json -- nothing to resolve as a guest "
-                     "identity (add a test_user block, see manifest.local.json.example; or boot "
-                     "as the owner explicitly instead of asking for a guest)")
-        pms = manifest["pms"]
-        token = fetch_managed_user_token(read_token(), pms["host"], pms["port"], test_user["id"])
-        print(token)
+    if args.test_user_token:
+        if sys.stdout.isatty():
+            sys.exit("--test-user-token writes the token to a pipe, never to a terminal")
+        # the caller reads stdout as the token, so nothing else may reach it
+        with contextlib.redirect_stdout(sys.stderr):
+            token, manifest = read_token(), load_manifest()
+            Server(manifest["pms"]["host"], manifest["pms"]["port"], token,
+                   manifest.get("test_user")).require_test_user()
+        sys.stdout.write(token)
         return 0
     if args.graphics_profile and not (args.fps or args.fps_player):
         sys.exit("--graphics-profile operates on one deterministic FPS scene; combine it with "
@@ -6439,7 +5543,7 @@ def main():
         # may be no address at all. Nothing on a listing path dials it — and a RUN cannot reach
         # here without one, because `load_manifest` still exits for that case.
         "tv": args.tv or manifest.get("tv", ""),
-        # server-tier only: the synthetic tier talks to no PMS and `load_manifest` does not
+        # server-tier only: the synthetic tier talks to no server and `load_manifest` does not
         # synthesize the key for it.
         "pms": manifest.get("pms", {}),
         "no_early": args.no_early,
@@ -6493,8 +5597,7 @@ def main():
     if args.list:
         for c in manifest["cases"]:
             ops = "+".join(o["op"] for o in c["operations"])
-            mark = "  [+2nd server]" if c.get("needs_shared_server") else ""
-            mark += f"  [SKIP: {c['skip']}]" if c.get("skip") else ""
+            mark = f"  [SKIP: {c['skip']}]" if c.get("skip") else ""
             print(f"{c['name']:32s} suite={case_suite(c):6s} rk={c.get('rk', 'SKIP'):<5} "
                   f"{ops:20s} {', '.join(c.get('covers', []))}{mark}")
         for s in manifest.get("fps_scenes", []):
@@ -6518,34 +5621,18 @@ def main():
                 gates += f" stall_ceiling_ms={s['stall_ceiling_ms']}"
             if s.get("coldopen_ceiling_ms") is not None:
                 gates += f" coldopen_ceiling_ms={s['coldopen_ceiling_ms']}"
-            mark = "  [+2nd server]" if s.get("needs_shared_server") else ""
-            mark += f"  [SKIP: {s['skip']}]" if s.get("skip") else ""
+            mark = f"  [SKIP: {s['skip']}]" if s.get("skip") else ""
             print(f"fps:{s['name']:28s} tier={s.get('tier','ui'):6s} {tag:16s} {gates}{mark}")
         print(f"\ninstall: {APPID} [{FLAVOUR}] — runtime root {RUNDIR}")
-        # Offline, so this reports what the OVERLAY says — nothing is resolved and plex.tv is not
-        # called. It is still the answer to "will the [+2nd server] entries above actually run".
-        # `describe_spec` rather than `describe_server` for exactly that reason: with no resolved
-        # `sourceTitle` there is no way to tell a share from your own second machine here, and the
-        # stricter reading is the safe one to guess.
-        ss = manifest.get("shared_server")
-        if ss:
-            print(f"\nsecond server: {describe_spec(ss)} — configured; its access token "
-                  f"is resolved from plex.tv at run time")
-        else:
-            print(f"\nsecond server: not configured in {os.path.basename(MANIFEST_LOCAL)} — any "
-                  f"[+2nd server] entry above is SKIPPED (and --shared-server exits)")
         return 0
 
-    # PIPELINE tier — the player with no Plex behind it. Placed here, after --list and before
+    # PIPELINE tier — the player with no server behind it. Placed here, after --list and before
     # everything that reads a token, because none of what follows applies: no identity to resolve,
-    # no second server, no ratingKey to reset.
+    # no ratingKey to reset.
     if not server_tier:
         if args.suite:
             sys.exit("--suite selects among the SERVER tier's cases; pass --server with it. "
                      "(The synthetic tier is the default and has no logic/codec split.)")
-        if args.owner or args.shared_server:
-            sys.exit("--owner / --shared-server are identities on a PMS; the default tier talks to "
-                     "no server. Pass --server if you meant the library-backed cases.")
         root, pcases = fixtures_root, pipeline_cases
         if args.filter:
             pcases = [c for c in pcases if args.filter in c["name"]]
@@ -6593,7 +5680,7 @@ def main():
         # substitution reads scene["rk"] directly, and the KeyError landed in the batch's blanket
         # `except` as `[FAIL] ERROR: 'rk'` -- a false FAILURE, indistinguishable from a regression.
         selected, fps_skipped = partition_skips(selected)
-        scenes, _skipped = setup_shared(manifest, cfg, args, selected, "scene")
+        scenes = selected
         # Bail BEFORE read_token() and arm_teardown(): arming commits to driving the television,
         # and its cleanup closes the app on every exit path -- including this one. A run with
         # nothing left to grade must not close an app somebody is watching (the same reason
@@ -6606,18 +5693,10 @@ def main():
             names = ", ".join(scene["name"] for scene in scenes)
             sys.exit("--graphics-profile requires exactly one reproducible scene; "
                      f"--only/--filter currently selected {len(scenes)}: {names}")
-        token = None
-        # A second-server scene needs the FIRST server's token too, whatever its tier: without it
-        # the app boots to QR sign-in and the scene grades a screen it never reached.
-        if fps_run_needs_token(scenes, bool(cfg.get("shared_server"))):
-            admin_token = read_token()
-            test_user = manifest.get("test_user")
-            if args.owner or not test_user:
-                token, cfg["inject_token"] = admin_token, True  # no baked token in the binary
-            else:
-                token = fetch_managed_user_token(admin_token, cfg["pms"]["host"],
-                                                 cfg["pms"]["port"], test_user["id"])
-                cfg["inject_token"] = True
+        token = read_token() if fps_run_needs_token(scenes) else None
+        if token:
+            cfg["server"] = Server(cfg["pms"]["host"], cfg["pms"]["port"], token, manifest.get("test_user"))
+            cfg["server"].require_test_user()   # before the television is touched
         print(f"install: {APPID} [{FLAVOUR}] — triggers and log under {RUNDIR}")
         acquire_tv_lock(cfg["tv"], f"tests/run.py --fps ({len(scenes)} scenes) [{FLAVOUR}]")
         arm_teardown(cfg["tv"])
@@ -6638,59 +5717,17 @@ def main():
                      + "\n  ".join(f"{n}  <- {r}" for n, r in item_skipped))
         sys.exit(f"no cases match --filter {args.filter!r} / --suite {args.suite!r}")
 
-    admin_token = read_token()  # owner token from config.local.h; never printed
-
-    # Resolve the identity every case plays as. Default = the overlay's test_user, so
-    # playback + timeline scrobbles land on that user's history and the owner's real account
-    # stays clean. --owner opts back into the owner token. Neither token is ever printed.
-    test_user = manifest.get("test_user")
-    if args.owner or not test_user:
-        token = admin_token
-        cfg["user_label"] = "owner (config.local.h)"
-        cfg["inject_token"] = True  # the binary has NO baked token; every identity is injected
-        if not args.owner:
-            print("NOTE: no test_user in manifest.local.json -> running as OWNER "
-                  "(history WILL be affected)")
-    else:
-        token = fetch_managed_user_token(admin_token, cfg["pms"]["host"], cfg["pms"]["port"],
-                                         test_user["id"])
-        cfg["user_label"] = f'{test_user.get("title", "managed")} (id={test_user["id"]})'
-        cfg["inject_token"] = True
+    # Every case plays as the user this token belongs to, and writes that user's watch state.
+    server = Server(cfg["pms"]["host"], cfg["pms"]["port"], read_token(),  # never printed
+                    manifest.get("test_user"))
+    server.require_test_user()   # before the television is touched
     print(f"install: {APPID} [{FLAVOUR}] — triggers and log under {RUNDIR}")
-    print(f"test identity: {cfg['user_label']}  (playback + watch-history isolation)")
-
-    # The second server, if anything selected needs one. AFTER the identity above and before the TV
-    # is touched: it can exit, and an exit here still leaves an app nobody has driven yet alone.
-    cases, shared_skipped = setup_shared(manifest, cfg, args, cases, "case")
-    if not cases:
-        sys.exit("no selected case can run: "
-                 + (f"{len(item_skipped)} skipped for want of a library item, " if item_skipped else "")
-                 + f"{len(shared_skipped)} for want of a second server "
-                 + f"(see {MANIFEST_LOCAL})")
+    print("test identity: the overlay's test_user  (its watch state IS written)")
 
     acquire_tv_lock(cfg["tv"], f"tests/run.py ({len(cases)} cases) [{FLAVOUR}]")
     arm_teardown(cfg["tv"])
     if args.build:
         do_build(cfg["tv"])
-
-    # `session: stored` cases need a sign-in already on the install (see stored_session_reason).
-    # That is a property of the INSTALL, not of any one case, so it is checked once here — same
-    # shape as the link conditioner below — and an unmet precondition SKIPS just those cases
-    # instead of aborting the whole batch (`sys.exit` inside a per-case `run_case` is NOT caught
-    # by that loop's `except Exception`, so one offline case used to take the other 34 down with
-    # it). A `--filter`/`--suite` that selected ONLY stored-session cases still gets a loud exit
-    # naming the reason, so the operator sees why nothing ran rather than a quiet "0 passed".
-    stored_reason = None
-    if any(c.get("session") == "stored" for c in cases):
-        stored_reason = stored_session_reason(cfg["tv"])
-    cases, stored_skipped = partition_stored_sessions(cases, stored_reason)
-    if stored_skipped:
-        print(f"stored session UNAVAILABLE — {stored_reason}")
-        for c in stored_skipped:
-            print(f"    SKIP {c['name']}: `session: stored` {stored_reason}")
-        if not cases:
-            sys.exit(f"every case matching --filter {args.filter!r} / --suite {args.suite!r} "
-                     f"is `session: stored` and none can run: {stored_reason}")
 
     # The link conditioner, started ONCE for the tier — the binary points at its port for every
     # case, conditioned or not, so it cannot be a per-case resource. `usable` decides whether a
@@ -6713,7 +5750,7 @@ def main():
     summary = []
     for c in cases:
         try:
-            passed, results, _ = run_case(c, cfg, token, args.verbose, cond=cond)
+            passed, results, _ = run_case(c, cfg, server, args.verbose, cond=cond)
         except Exception as e:  # keep the batch going; record the failure
             print(f"    ERROR running {c['name']}: {e}")
             passed, results = False, [("harness", False, str(e))]
@@ -6746,14 +5783,9 @@ def main():
     # quotable without the skips beside it.
     for name, reason in item_skipped:
         print(f"  [SKIP] {name}  <- {reason}")
-    for name in shared_skipped:
-        print(f"  [SKIP] {name}  <- needs a second server; none configured in "
-              f"{os.path.basename(MANIFEST_LOCAL)}")
     for c in link_skipped:
         print(f"  [SKIP] {c['name']}  <- needs a conditioned link: {cond.why}")
-    for c in stored_skipped:
-        print(f"  [SKIP] {c['name']}  <- `session: stored` {stored_reason}")
-    nskip = len(shared_skipped) + len(item_skipped) + len(link_skipped) + len(stored_skipped)
+    nskip = len(item_skipped) + len(link_skipped)
     tail = f", {nskip} skipped" if nskip else ""
     print(f"\n{npass} passed, {real_fail} failed, {nxfail} known-gap of {len(summary)}{tail}")
     return 0 if real_fail == 0 else 1

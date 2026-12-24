@@ -37,8 +37,8 @@
 ///
 /// Deliberately **not** `Debug`, for `crate::dev::DevServer`'s reason one step removed: `url` is a free
 /// string, and while the pipeline tier's own URLs carry no credentials, the field is the same
-/// shape as `route::url()` — which for a real playback carries `X-Plex-Token` in its query. A
-/// derived `Debug` is how that reaches a log the day someone points this trigger at a PMS part.
+/// shape as `route::url()` — which for a real playback carries the token in its query. A
+/// derived `Debug` is how that reaches a log the day someone points this trigger at a server file.
 #[derive(serde::Deserialize, Clone)]
 pub(crate) struct PlayUrl {
     /// `http://<dotted-quad>:<port>/<path>`. **A dotted quad, not a hostname** — `stream.rs` does

@@ -932,56 +932,46 @@ fn stored_preferences(transport: &mut dyn client::Transport) -> Value {
     snapshot.state.public.preferences
 }
 
-/// **Issue #380: a learned server key belongs to the account that learned it.** The key rides in
-/// the PUBLIC preferences (a pin write must stay a public-only edit, no keymanager reseal), and
-/// ClearTenure retains preferences whole, so sign-out has to drop it by name. Through the real
-/// helper backend: a learned key is stored, sign-out leaves the record naming no server, "Delete
-/// all local data" leaves it that way, and the next account to sign in on this television opens
-/// a session with no key.
+/// A record written by an earlier version still carries `server_key_pins` in its public
+/// preferences. It opens with every other setting intact, and sign-out removes the key by name
+/// (`ClearTenure` retains every other public preference).
 #[test]
-fn helper_signout_forgets_the_learned_server_keys_and_the_next_account_inherits_none() {
+fn helper_record_with_old_server_key_pins_opens_and_signout_removes_them() {
     let mut backend = nj_platform::storage::backend::Backend::new(
         Db8::default(), state::Flavor::Stable, "com.sostk.nativejelly.storage".into());
     let mut transport = |request: Request| Ok(backend.dispatch(request));
     let session = Session { language: nj_platform::i18n::Preference::Be, ..fixture() };
     commit_fresh(&session, &mut transport);
 
-    // A pin write: public-only, the auth half untouched.
-    let learned = Session {
-        server_key_pins: vec![ServerKeyPin {
-            machine_id: "machine".into(),
-            pin: nj_base::spki::pin_from_spki_der(b"synthetic spki"),
-            extensions: Default::default(),
-        }],
-        ..session.clone()
-    };
-    let client::Load::Present(before) = client::load_with(&mut transport).unwrap() else { panic!("helper snapshot") };
-    assert!(matches!(
-        persistence::commit_session_with(&learned, false, SaveAuthority::PublicOnly, 4, &mut transport),
-        persistence::CanonicalCommit::Durable { .. }));
-    let client::Load::Present(after) = client::load_with(&mut transport).unwrap() else { panic!("helper snapshot") };
-    assert_eq!(before.state.auth_envelope, after.state.auth_envelope, "a pin write reseals nothing");
-    assert!(stored_preferences(&mut transport).get("server_key_pins").is_some(), "the key is stored");
+    let client::Load::Present(snapshot) = client::load_with(&mut transport).unwrap() else { panic!("helper snapshot") };
+    let mut public = snapshot.state.public.clone();
+    public.preferences["server_key_pins"] =
+        serde_json::json!([{"machine_id": "machine", "pin": "sha256//synthetic"}]);
+    let seeded = client::commit_with(&mut transport, Some((&snapshot.db_rev, snapshot.state.expected())),
+        state::Generation([7; 16]),
+        WireMutation::UpdatePreferences { payload: serde_json::to_value(&public).unwrap() });
+    assert!(matches!(seeded, Ok(Response::Commit { status: CommitStatus::Committed, .. })), "{seeded:?}");
+    assert!(stored_preferences(&mut transport).get("server_key_pins").is_some(), "the old key is stored");
 
-    // Sign-out.
+    let persistence::CanonicalRead::Opened { session: opened, .. } = persistence::load_helper_with(&mut transport) else {
+        panic!("a record with the old key opens")
+    };
+    assert_eq!(opened.client_id, session.client_id);
+    assert_eq!(opened.account_token, session.account_token);
+    assert_eq!(opened.language, session.language);
+    assert_eq!(opened.auto_sign_in, session.auto_sign_in);
+    assert_eq!(opened.last_library, session.last_library);
+
     assert!(matches!(persistence::commit_clear_with(&mut transport), persistence::CanonicalCommit::Durable { .. }));
     let kept = stored_preferences(&mut transport);
-    assert!(kept.get("server_key_pins").is_none(), "sign-out must forget every learned key: {kept}");
+    assert!(kept.get("server_key_pins").is_none(), "sign-out removes the old key: {kept}");
     assert_eq!(kept["language"], "be", "the install-wide language is still retained");
 
-    // "Delete all local data" follows sign-out and must leave the record just as clean.
-    assert!(matches!(persistence::reset_cleared_language_with(&mut transport),
-        persistence::CanonicalCommit::Durable { .. }));
-    assert!(stored_preferences(&mut transport).get("server_key_pins").is_none());
-
-    // Another account signs in on this television.
-    let other = Session { client_id: "another-account".into(), ..fixture() };
-    commit_fresh(&other, &mut transport);
-    assert!(stored_preferences(&mut transport).get("server_key_pins").is_none());
-    let persistence::CanonicalRead::Opened { session: opened, .. } = persistence::load_helper_with(&mut transport) else {
-        panic!("the new account's session opens")
-    };
-    assert!(opened.server_key_pins.is_empty(), "no key carried over from the previous account");
+    // The flat file format reads it too, and writing it back changes nothing.
+    let mut flat = serde_json::to_value(&session).unwrap();
+    flat["server_key_pins"] = serde_json::json!([{"machine_id": "machine", "pin": "sha256//synthetic"}]);
+    let read: Session = serde_json::from_value(flat.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), flat);
 }
 
 #[test]

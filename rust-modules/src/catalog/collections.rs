@@ -4,7 +4,7 @@
 //! use the collection's `index`. The helpers here keep those identities explicit and centralize
 //! the live-observed joins between collection rows, hubs and member `Collection[]` tags.
 
-use super::client::{Client, JsonStatusOutcome, QueryBuilder};
+use super::client::Client;
 use super::models::{MediaContainer, Metadata};
 use super::ServerId;
 
@@ -27,8 +27,7 @@ impl CollectionRef {
         Self { sid, rk: rk.to_owned(), sec, tag: 0, name: name.to_owned() }
     }
 
-    /// A link that knows only the collection's tag id within a section (a member's
-    /// `collection.related` hub, a tag-shaped search hit).
+    /// A link that knows only the collection's tag id within a section.
     pub(crate) fn by_tag(sid: ServerId, sec: i64, tag: i64, name: &str) -> Self {
         Self { sid, rk: String::new(), sec, tag, name: name.to_owned() }
     }
@@ -64,55 +63,19 @@ pub(crate) enum CollectionOutcome<T = MediaContainer> {
 }
 
 impl Client {
-    /// `GET /library/sections/{section}/collections`, paged with both required parameters.
+    /// A library's collections, one page. A sign-in that is gone reads as a failed request.
     pub(crate) fn section_collections(
         &self,
         section: i64,
         start: i64,
         size: i64,
     ) -> CollectionOutcome {
-        if let Some(j) = self.jf() { return j.section_collections(section, start, size); }
-        let path = QueryBuilder::new(format!("/library/sections/{section}/collections"))
-            .int("X-Plex-Container-Start", start)
-            .int("X-Plex-Container-Size", size)
-            .build();
-        self.collection_get(&path)
+        self.jf().map_or(CollectionOutcome::Transport, |j| j.section_collections(section, start, size))
     }
 
-    /// `GET /library/metadata/{ratingKey}` for one collection's metadata.
+    /// One collection's metadata. Its members are read through `Jf::collection_members`.
     pub(crate) fn collection(&self, rating_key: &str) -> CollectionOutcome {
-        if let Some(j) = self.jf() { return j.collection(rating_key); }
-        self.collection_get(&format!("/library/metadata/{rating_key}"))
-    }
-
-    /// `GET /library/collections/{ratingKey}/children`, paged with both required parameters.
-    /// A Jellyfin server's members are read through `Jf::collection_members` instead.
-    pub(crate) fn collection_children(
-        &self,
-        rating_key: &str,
-        start: i64,
-        size: i64,
-    ) -> CollectionOutcome {
-        let path = QueryBuilder::new(format!("/library/collections/{rating_key}/children"))
-            .int("X-Plex-Container-Start", start)
-            .int("X-Plex-Container-Size", size)
-            .build();
-        self.collection_get(&path)
-    }
-
-    fn collection_get(&self, path: &str) -> CollectionOutcome {
-        match self.get_json_status(path) {
-            JsonStatusOutcome::Transport => CollectionOutcome::Transport,
-            JsonStatusOutcome::Response {
-                status: 401 | 403, ..
-            } => CollectionOutcome::Denied,
-            JsonStatusOutcome::Response { status: 404, .. } => CollectionOutcome::Missing,
-            JsonStatusOutcome::Response {
-                status: 200..=299,
-                parsed: Some(page),
-            } => CollectionOutcome::Ok(page),
-            JsonStatusOutcome::Response { .. } => CollectionOutcome::Transport,
-        }
+        self.jf().map_or(CollectionOutcome::Transport, |j| j.collection(rating_key))
     }
 }
 
@@ -127,31 +90,6 @@ pub(crate) fn resolve_tag<'a>(rows: &'a [Metadata], tag_id: i64, title: &str) ->
                 .then(|| rows.iter().find(|row| row.title == title))
                 .flatten()
         })
-}
-
-/// A member's own-collection hub from `/library/metadata/{rk}/related`:
-/// `collection.related.{section}.{n}`, whose `key` filters its section by the collection's TAG id
-/// (`/library/sections/{s}/all?type=1&tagId={tag}&sort=…`). Answers `(section, tag)` — the section
-/// from the key's path, else the identifier's first segment, else 0; the tag from `tagId`, else 0
-/// (the collection store then resolves by title alone). Any other hub answers `None`.
-pub(crate) fn related_collection_hub(hub_identifier: &str, key: &str) -> Option<(i64, i64)> {
-    let tail = hub_identifier.strip_prefix("collection.related")?;
-    if !(tail.is_empty() || tail.starts_with('.')) {
-        return None;
-    }
-    let (path, query) = key.split_once('?').unwrap_or((key, ""));
-    let section = path
-        .strip_prefix("/library/sections/")
-        .and_then(|rest| rest.split('/').next())
-        .and_then(|s| s.parse().ok())
-        .or_else(|| tail.strip_prefix('.')?.split('.').next()?.parse().ok())
-        .unwrap_or(0);
-    let tag = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("tagId="))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    Some((section, tag))
 }
 
 #[cfg(test)]
@@ -240,30 +178,10 @@ mod tests {
         assert!(at("", 0).is_identityless() && !at("", 7).is_identityless() && !at("1", 0).is_identityless());
     }
 
-    #[test]
-    fn a_related_collection_hub_names_its_section_and_tag() {
-        assert_eq!(
-            related_collection_hub(
-                "collection.related.2.1",
-                "/library/sections/3/all?type=1&tagId=812&sort=originallyAvailableAt,year:nullsLast"
-            ),
-            Some((3, 812)),
-            "the key's own section and tag win"
-        );
-        assert_eq!(
-            related_collection_hub("collection.related.2.1", ""),
-            Some((2, 0)),
-            "a keyless hub still names its section; the store resolves the title"
-        );
-        assert_eq!(related_collection_hub("collection.relatedness", "/x"), None);
-        assert_eq!(related_collection_hub("movie.similar.1", "/x"), None);
-    }
-
-    // Dev-only: this fixture drives a plaintext loopback PMS with a real client that carries a
+    // Dev-only: this fixture drives a plaintext loopback server with a real client that carries a
     // token, which a store build's `CredentialPolicy::HttpsOnly` refuses before the request ever
     // reaches the wire (see `http::credential_transport_allowed`) — the connection this test
-    // waits on then never arrives. See `client.rs`'s
-    // `malformed_2xx_remains_a_response_after_its_deadline_passes` for the same gating.
+    // waits on then never arrives.
     #[cfg(feature = "devtriggers")]
     fn outcome_for(status: &str) -> Option<CollectionOutcome> {
         // The agent sandbox denies loopback binds; the coordinator and ordinary host suite run
@@ -273,14 +191,16 @@ mod tests {
         };
         let port = listener.local_addr().unwrap().port();
         let status = status.to_string();
+        let guid = crate::catalog::rendezvous_test_support::guid(420);
+        let item = guid.clone();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept collection request");
             let mut request = [0u8; 4096];
             let n = socket.read(&mut request).expect("read collection request");
             let request = String::from_utf8_lossy(&request[..n]);
-            assert!(request.starts_with("GET /library/metadata/420"));
+            assert!(request.starts_with(&format!("GET /Items/{item}?userId=u1 ")), "{request}");
             assert!(request.contains("Accept: application/json"));
-            let body = r#"{"MediaContainer":{}}"#;
+            let body = "{}";
             write!(
                 socket,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -288,13 +208,9 @@ mod tests {
             )
             .expect("write collection response");
         });
-        let client = Client::new(
-            ServerId::UNSET,
-            "fixture",
-            Origin::http("127.0.0.1", port as i32),
-            "",
-            "cid",
-        );
+        let origin = Origin::http("127.0.0.1", port as i32);
+        crate::jf::seat::register_with(&origin, crate::jf::seat::Seat { user_id: "u1".into(), ..Default::default() });
+        let client = Client::new(ServerId::UNSET, "fixture", origin, "tok", "cid");
         let outcome = client.collection("420");
         server.join().unwrap();
         Some(outcome)

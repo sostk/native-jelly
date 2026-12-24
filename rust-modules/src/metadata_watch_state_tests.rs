@@ -140,7 +140,7 @@ fn an_optimistic_watch_flip_reaches_the_item_its_episodes_and_the_season_tabs_co
 ///   never be reached;
 /// * it must match on the ROW's `sid`, not the page's. Both servers number their ratingKeys
 ///   from 1, so a bare-key walk would flip a tile because a *share's* item happened to share its
-///   number (`docs/shared-servers.md` §2);
+///   number (`docs/shared-servers.md` §1);
 /// * and the verdict must survive the arms below it, or the function reports "nothing here was
 ///   about that item" having just edited a tile.
 #[test]

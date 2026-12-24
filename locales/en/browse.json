@@ -199,14 +199,6 @@
     "value": "Direct Stream",
     "description": "browse detail direct_stream"
   },
-  "browse.detail.hardware_needs": {
-    "value": "hardware conversion needs",
-    "description": "browse detail hardware_needs"
-  },
-  "browse.detail.tonemap_needs": {
-    "value": "tone-mapping needs",
-    "description": "browse detail tonemap_needs"
-  },
   "browse.home.continue": {
     "value": "Continue",
     "description": "browse home continue"
@@ -366,10 +358,6 @@
   "browse.home.loading": {
     "value": "Loading your library…",
     "description": "browse home loading"
-  },
-  "browse.login.failed": {
-    "value": "Couldn’t sign in",
-    "description": "browse login failed"
   },
   "browse.person.eyebrow": {
     "value": "PERSON",
@@ -650,48 +638,6 @@
     },
     "description": "browse diagnostics stalled"
   },
-  "browse.auth.timeout": {
-    "value": "Sign-in timed out — try again.",
-    "description": "browse auth timeout"
-  },
-  "browse.auth.no_servers": {
-    "value": "This Jellyfin account has no server yet.",
-    "description": "browse auth no_servers"
-  },
-  "browse.auth.refused": {
-    "value": "Your Jellyfin server refused the connection — check its network access settings.",
-    "description": "browse auth refused"
-  },
-  "browse.auth.plex_unreachable": {
-    "value": "Couldn’t reach Jellyfin. Check your internet connection. An internet connection is needed to sign in.",
-    "description": "browse auth plex_unreachable"
-  },
-  "browse.auth.switch_failed": {
-    "value": "Couldn't switch profile — check the connection.",
-    "description": "browse auth switch_failed"
-  },
-  "browse.auth.offline_profile": {
-    "value": "No internet connection. Pick this profile once while online, and it will work offline.",
-    "description": "browse auth offline_profile"
-  },
-  "browse.auth.insecure": {
-    "value": "Found your Jellyfin server, but couldn't connect to it securely (HTTPS). Check that your server allows secure connections, then try again.",
-    "description": "browse auth insecure"
-  },
-  "browse.auth.no_access": {
-    "value": "{profile} has no server access",
-    "args": {
-      "profile": "str"
-    },
-    "description": "browse auth no_access"
-  },
-  "browse.auth.no_source_access": {
-    "value": "{profile} has no access to this server",
-    "args": {
-      "profile": "str"
-    },
-    "description": "browse auth no_source_access"
-  },
   "browse.kind.episodes": {
     "value": "Episodes",
     "description": "browse kind episodes"
@@ -791,10 +737,6 @@
   "browse.diagnostics.remote": {
     "value": "remote",
     "description": "Diagnostics panel: remote"
-  },
-  "browse.diagnostics.relay": {
-    "value": "relay",
-    "description": "Diagnostics panel: relay"
   },
   "browse.diagnostics.unknown_link": {
     "value": "link unknown",
@@ -1444,149 +1386,6 @@
       "key": "str"
     }
   },
-  "browse.auth.discovery_trouble": {
-    "value": "Jellyfin isn't responding. Still trying…",
-    "description": "browse auth discovery_trouble"
-  },
-  "browse.auth.signin_refused": {
-    "value": "Jellyfin didn't accept this sign-in. Try again.",
-    "description": "browse auth signin_refused"
-  },
-  "browse.auth.servers_unreachable": {
-    "value": "The directory listed your servers, but none of them answered. Make sure your Jellyfin server is on and online, then try again.",
-    "description": "browse auth servers_unreachable"
-  },
-  "browse.auth.plex_tls": {
-    "value": "This TV couldn't make a secure connection to the Jellyfin server. Check the TV's date and time, then try again.",
-    "description": "browse auth plex_tls"
-  },
-  "browse.auth.plex_unavailable": {
-    "value": "The Jellyfin server is having trouble right now, so it wasn't checked. Try again in a few minutes.",
-    "description": "browse auth plex_unavailable"
-  },
-  "browse.auth.profile_signin_refused": {
-    "value": "The server refused {profile}’s sign-in. Try again.",
-    "description": "browse auth profile_signin_refused",
-    "args": {
-      "profile": "str"
-    }
-  },
-  "browse.auth.server_profile_refused": {
-    "value": "{server} refused {profile}. Try again.",
-    "description": "browse auth server_profile_refused",
-    "args": {
-      "profile": "str",
-      "server": "str"
-    }
-  },
-  "browse.auth.switch_invalid": {
-    "value": "Couldn't switch profile — the server sent an invalid response.",
-    "description": "browse auth switch_invalid"
-  },
-  "browse.auth.plex_dns_retry": {
-    "value": {
-      "one": "This TV couldn't find the Jellyfin server, so it wasn't checked. We tried once. Check the TV's internet connection, then try again.",
-      "other": "This TV couldn't find the Jellyfin server, so it wasn't checked. We tried {count} times. Check the TV's internet connection, then try again."
-    },
-    "description": "Discovery failed after this many attempts; complete retry explanation and remedy",
-    "args": {
-      "count": "i64"
-    }
-  },
-  "browse.auth.plex_connect_retry": {
-    "value": {
-      "one": "This TV couldn't reach the Jellyfin server, so it wasn't checked. We tried once. Check the TV's internet connection, then try again.",
-      "other": "This TV couldn't reach the Jellyfin server, so it wasn't checked. We tried {count} times. Check the TV's internet connection, then try again."
-    },
-    "description": "Discovery failed after this many attempts; complete retry explanation and remedy",
-    "args": {
-      "count": "i64"
-    }
-  },
-  "browse.auth.plaintext_offer": {
-    "value": "Your Jellyfin server is on this network but can’t be reached securely. Select Connect to connect without encryption.",
-    "description": "browse auth plaintext_offer"
-  },
-  "browse.auth.plaintext_allowed": {
-    "value": "Your Jellyfin server is on this network but can’t be reached securely. Select Try again to connect without encryption.",
-    "description": "browse auth plaintext_allowed"
-  },
-  "browse.auth.plaintext_declined_signin": {
-    "value": "You chose not to connect to your Jellyfin server without encryption. Select Try again to be asked again.",
-    "description": "browse auth plaintext_declined_signin"
-  },
-  "browse.auth.plaintext_revoked_signin": {
-    "value": "Unencrypted connections to your Jellyfin server are off. Select Try again to be asked again.",
-    "description": "browse auth plaintext_revoked_signin"
-  },
-  "browse.auth.plaintext_declined_signed_in": {
-    "value": "You chose not to connect to your Jellyfin server without encryption. Allow it in Settings → Unencrypted connections.",
-    "description": "browse auth plaintext_declined_signed_in"
-  },
-  "browse.auth.plaintext_revoked_signed_in": {
-    "value": "Unencrypted connections to your Jellyfin server are off. Turn them on in Settings → Unencrypted connections.",
-    "description": "browse auth plaintext_revoked_signed_in"
-  },
-  "browse.auth.plaintext_shared_offer": {
-    "value": "{owner}’s server is on this network but can’t be reached securely. Select Connect to connect without encryption.",
-    "description": "browse auth plaintext_shared_offer",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_allowed": {
-    "value": "{owner}’s server is on this network but can’t be reached securely. Select Try again to connect without encryption.",
-    "description": "browse auth plaintext_shared_allowed",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_declined_signin": {
-    "value": "You chose not to connect to {owner}’s server without encryption. Select Try again to be asked again.",
-    "description": "browse auth plaintext_shared_declined_signin",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_revoked_signin": {
-    "value": "Unencrypted connections to {owner}’s server are off. Select Try again to be asked again.",
-    "description": "browse auth plaintext_shared_revoked_signin",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_declined_signed_in": {
-    "value": "You chose not to connect to {owner}’s server without encryption. Allow it in Settings → Unencrypted connections.",
-    "description": "browse auth plaintext_shared_declined_signed_in",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_revoked_signed_in": {
-    "value": "Unencrypted connections to {owner}’s server are off. Turn them on in Settings → Unencrypted connections.",
-    "description": "browse auth plaintext_shared_revoked_signed_in",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_remote": {
-    "value": "Your Jellyfin server answered only without encryption, from outside this network. Check Remote Access in its settings.",
-    "description": "browse auth plaintext_remote"
-  },
-  "browse.auth.plaintext_shared_remote": {
-    "value": "{owner}’s server answered only without encryption, from outside this network. Its Remote Access needs checking.",
-    "description": "browse auth plaintext_shared_remote",
-    "args": {
-      "owner": "str"
-    }
-  },
-  "browse.auth.plaintext_shared_insecure": {
-    "value": "{owner}’s server answered only without encryption. Its owner can check it allows secure connections.",
-    "description": "browse auth plaintext_shared_insecure",
-    "args": {
-      "owner": "str"
-    }
-  },
   "browse.preferences.stale": {
     "value": "Your profile or preferences changed. Reload settings and try again.",
     "description": "Account preferences: stale error"
@@ -1610,38 +1409,6 @@
   "browse.preferences.invalid_preference": {
     "value": "This preference value is not supported.",
     "description": "Account preferences: invalid preference error"
-  },
-  "browse.auth.roster_unreachable": {
-    "value": "Couldn’t load profiles — check the connection.",
-    "description": "Read-out on the profile picker when the household's profiles could not be loaded."
-  },
-  "browse.auth.roster_refused": {
-    "value": "Switching profiles isn’t available from this profile.",
-    "description": "Read-out on the profile picker when the server refuses to list profiles for the current profile."
-  },
-  "browse.auth.switch_retry": {
-    "value": "Couldn't switch profile. Try again.",
-    "description": "Profile picker error after a profile switch could not be completed."
-  },
-  "browse.auth.authority_failed": {
-    "value": "Couldn't change session authority. Try again.",
-    "description": "Sign-in error when the app could not switch which server or account the session is based on."
-  },
-  "browse.auth.finish_failed": {
-    "value": "Couldn't finish sign-in. Try again.",
-    "description": "Sign-in error when the final sign-in step could not be completed."
-  },
-  "browse.auth.start_failed": {
-    "value": "Couldn't start sign-in. Try again.",
-    "description": "Sign-in error when the sign-in process could not begin."
-  },
-  "browse.auth.rediscover_failed": {
-    "value": "Couldn't restart server discovery. Try again.",
-    "description": "Sign-in error when the search for Jellyfin servers could not be restarted."
-  },
-  "browse.auth.signed_out": {
-    "value": "You're signed out — sign in to use profiles.",
-    "description": "Sign-in read-out when profiles were requested but no account is signed in."
   },
   "browse.extra.behind_the_scenes": {
     "value": "Behind the Scenes",

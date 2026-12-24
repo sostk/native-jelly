@@ -66,7 +66,7 @@
 //! source, resolved rather than given; [`Person::guid`] is the `tagKey` (on Jellyfin, the person
 //! item's id) and is what the profile is asked by. Keep all three; do not collapse them.
 use crate::catalog::{ServerId, Tag};
-use crate::catalog_fetch::{parse_item, PmsMovie};
+use crate::catalog_fetch::PmsMovie;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
@@ -157,7 +157,7 @@ impl Src {
     /// Did this source actually put a tile on the page?
     ///
     /// **Not the same question as `landed`,** and the difference is a visible flash. A `/media`
-    /// response can succeed and still yield nothing: [`split_by_type`] keeps only `movie` and `show`
+    /// response can succeed and still yield nothing: [`split_jf_by_type`] keeps only `movie` and `show`
     /// rows, so a person credited on this server in episodes alone lands *successfully* with two
     /// empty shelves. Reading that as "the page has something to show" draws the empty read-out over
     /// a share that is still resolving, and its films then pop in on top of the words.
@@ -595,7 +595,7 @@ fn local_id(t: &Tag) -> String {
 /// Merge every source's shelves into the pair the screen draws. PURE — no statics, no I/O — which
 /// is what makes the order, the budget and the parallel captions gradeable on the host.
 ///
-/// Sources are taken in [`sources`] order and each keeps its own rows: [`split_by_type`] stamped
+/// Sources are taken in [`sources`] order and each keeps its own rows: [`split_jf_by_type`] stamped
 /// every `PmsMovie` with the `ServerId` it came from, so a card opens on the right machine however
 /// far down the merged shelf it lands (`ui::person`'s activation reads `mm.sid`, and `Art::Poster`
 /// resolves the artwork on that server too).
@@ -1116,12 +1116,8 @@ fn maybe_spawn(state: &mut PersonState, adapter: &Arc<PersonAdapter>, i: usize) 
             ),
             K_MEDIA => Landing::Media(
                 catch_unwind(|| {
-                    if let Some(j) = c.jf() {
-                        let items = j.person_items(&arg[0])?;
-                        return Some(MediaLanding { shelves: split_jf_by_type(&items, sid) });
-                    }
-                    let mc = c.person_media(&arg[0])?;
-                    Some(MediaLanding { shelves: split_by_type(&mc, sid) })
+                    let items = c.jf()?.person_items(&arg[0])?;
+                    Some(MediaLanding { shelves: split_jf_by_type(&items, sid) })
                 })
                 .unwrap_or(None),
             ),
@@ -1175,35 +1171,9 @@ pub(crate) fn roles_from(
         .collect()
 }
 
-/// Split a `/library/people/{id}/media` container into the Movies and Shows shelves **by each
-/// row's own `type`**, counting the REAL totals past the [`SHELF_MAX`] tile cap.
-///
-/// The container's `viewGroup` cannot be used for this and is the whole reason this function is
-/// named and tested: verified live 2026-07-29, person 6059's response carries `viewGroup:"movie"`
-/// over five movies AND one show. Anything that is neither a `movie` nor a `show` is dropped —
-/// the page has exactly two shelves and they are labelled, so silently filing an episode under
-/// "Shows" would put a landscape still in a portrait poster slot.
-///
-/// `sid` is the server the response came from, stamped onto every row — the fact that survives
-/// [`merge_shelves`] and lets a card three sources deep open on the right machine.
-pub(crate) fn split_by_type(mc: &crate::catalog::MediaContainer, sid: ServerId) -> [Shelf; NSHELF] {
-    let mut out: [Shelf; NSHELF] = Default::default();
-    for it in &mc.metadata {
-        let sh = match it.kind.as_str() {
-            "movie" => &mut out[0],
-            "show" => &mut out[1],
-            _ => continue,
-        };
-        sh.total += 1;
-        if sh.items.len() < SHELF_MAX {
-            sh.items.push(parse_item(it, sid));
-        }
-    }
-    out
-}
-
-/// [`split_by_type`] for a Jellyfin filmography: `Movie` rows to the Movies shelf, `Series` to
-/// Shows, rows built straight from the `BaseItemDto`s.
+/// A filmography split into the Movies and Shows shelves: `Movie` rows to Movies, `Series` to
+/// Shows, anything else dropped, counting the REAL totals past the [`SHELF_MAX`] tile cap. `sid`
+/// is the server the answer came from, stamped onto every row.
 pub(crate) fn split_jf_by_type(items: &[crate::jf::models::BaseItemDto], sid: ServerId) -> [Shelf; NSHELF] {
     let mut out: [Shelf; NSHELF] = Default::default();
     for it in items {
@@ -1704,18 +1674,17 @@ mod tests {
         owner.reset();
     }
 
-    /// The shelves are filled from each ROW's `type`, never from the container's `viewGroup` —
-    /// verified live against person 6059, whose response is `viewGroup:"movie"` over five movies
-    /// and one show. Reading the container would have filed that show under Movies.
+    /// The shelves are filled from each ROW's own type: a filmography lists films and shows in
+    /// one answer.
     #[test]
     fn media_rows_are_shelved_by_their_own_type_not_the_containers_view_group() {
-        let mut mc = MediaContainer::default();
-        mc.metadata = vec![
-            row("movie", "1", "A Movie"),
-            row("show", "1975", "A Show"),
-            row("movie", "2", "Another Movie"),
+        use crate::catalog::rendezvous_test_support::listed;
+        let answer = [
+            listed("Movie", 1, "A Movie"),
+            listed("Series", 1975, "A Show"),
+            listed("Movie", 2, "Another Movie"),
         ];
-        let s = split_by_type(&mc, S0);
+        let s = split_jf_by_type(&answer, S0);
         assert_eq!(
             s[0].items.iter().map(|m| m.rk.as_str()).collect::<Vec<_>>(),
             ["1", "2"]
@@ -1735,13 +1704,13 @@ mod tests {
     /// Unknown types (season/episode/clip) are dropped rather than filed under a wrong label.
     #[test]
     fn shelves_are_capped_at_the_shelf_cap_and_drop_unknown_types() {
-        let mut mc = MediaContainer::default();
-        for i in 0..(SHELF_MAX + 5) {
-            mc.metadata.push(row("movie", &i.to_string(), "m"));
-        }
-        mc.metadata.push(row("episode", "e1", "an episode"));
-        mc.metadata.push(row("season", "s1", "a season"));
-        let s = split_by_type(&mc, S0);
+        use crate::catalog::rendezvous_test_support::listed;
+        let mut answer: Vec<_> = (0..(SHELF_MAX + 5))
+            .map(|i| listed("Movie", i as u32 + 1, "m"))
+            .collect();
+        answer.push(listed("Episode", 901, "an episode"));
+        answer.push(listed("Season", 902, "a season"));
+        let s = split_jf_by_type(&answer, S0);
         assert_eq!(s[0].items.len(), SHELF_MAX);
         assert_eq!(
             s[0].total,
@@ -2537,7 +2506,7 @@ mod tests {
     }
 
     /// The same flash from the other side. A `/media` response can SUCCEED and still put no tile on
-    /// the page — `split_by_type` keeps only `movie` and `show` rows, so a person credited here in
+    /// the page — `split_jf_by_type` keeps only films and shows, so a person credited here in
     /// episodes alone lands exactly like that. Read as "we have something to show", it draws the
     /// empty read-out over a share still resolving, whose films then pop in on top of the words.
     #[test]

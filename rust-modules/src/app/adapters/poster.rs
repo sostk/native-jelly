@@ -1,6 +1,6 @@
 //! The application's SOURCE half of image caching (restructure spec §10): interning
-//! `(server, path, w, h, png)` into an opaque [`PosterKey`] (a slot index), the transcode request
-//! path and its token, the fetch + decode workers, the disk tier (`imgcache`), the prefetch gate
+//! `(server, path, w, h, png)` into an opaque [`PosterKey`] (a slot index), the artwork request
+//! path, the fetch + decode workers, the disk tier (`imgcache`), the prefetch gate
 //! and the slot LRU. It delivers a decoded image as `tex::PosterReady` and holds NO texture: GL
 //! residency is the library's [`crate::ui::tex::TexCache`], reached through `ui::tex`'s free
 //! functions, and the seam between the two halves is the key. The library never names this
@@ -31,19 +31,16 @@
 //!
 //! ## Every entry point names a SERVER, and none of them assumes one
 //!
-//! Artwork is per-server in the strongest sense: `/photo/:/transcode?url=…` is a path on ONE
-//! PMS, its `url=` is that server's own thumb key, and the token baked into it is that server's
-//! grant. With a friend's shared server merged into one Home, "the current server" is the wrong
-//! host for half the tiles on screen — so a [`ServerId`] rides every call, sits in the slot as
-//! the other half of its identity, and is what the worker dials. Nothing in this file reads
+//! Artwork is per-server in the strongest sense: an artwork request is a path on ONE server, for
+//! an item of that server. With several servers merged into one Home, "the current server" is the
+//! wrong host for half the tiles on screen — so a [`ServerId`] rides every call, sits in the slot
+//! as the other half of its identity, and is what the worker dials. Nothing in this file reads
 //! `plex::client()`; a caller that genuinely means "the server I am browsing" says so by passing
 //! `plex::current_server()`, at the call site, where it is visible.
 //!
-//! The server is a FIELD on the slot, not a prefix on the key, deliberately: keys already run
-//! ~140 bytes (an ordinary relative thumb) to ~177 (an absolute headshot — see [`built_key`])
-//! into a fixed [`PT_KEYLEN`]-byte array (see [`Pslot::key`]), and a `u16` compare is also the
+//! The server is a FIELD on the slot, not a prefix on the key, deliberately: keys go into a
+//! fixed [`PT_KEYLEN`]-byte array (see [`Pslot::key`]), and a `u16` compare is also the
 //! cheaper half of the per-frame identity scan, so it goes first.
-mod refresh;
 mod trace;
 mod trickplay;
 
@@ -193,7 +190,7 @@ enum Touch {
 
 #[derive(Clone, Copy)]
 struct Pslot {
-    // Full /photo/:/transcode request path = store key. NB set_key TRUNCATES to KEY_MAX bytes +
+    // Full artwork request path = store key. NB set_key TRUNCATES to KEY_MAX bytes +
     // NUL: a key at/over PT_KEYLEN would never match its probe again (the text.rs glyph cache had
     // this exact bug at 96 — fixed with klen there), so every frame would miss, claim a fresh slot
     // and evict a real poster — the whole store thrashing over one tile. `poster_key` now REFUSES
@@ -202,9 +199,8 @@ struct Pslot {
     // the number.
     key: [u8; PT_KEYLEN],
     /// Which server this art was asked of — the OTHER half of the slot's identity, and what the
-    /// worker dials. Two servers can hand out the same `/photo/:/transcode?url=/library/metadata/
-    /// 42/thumb/…` path (their rating keys are both server-local integers from 1), so a key alone
-    /// names a slot only while there is one server.
+    /// worker dials. Two servers can hold the same item, so the same path: a key alone names a slot
+    /// only while there is one server.
     srv: ServerId,
     pw: c_int,
     ph: c_int,
@@ -477,31 +473,11 @@ fn is_transient(outcome: &crate::catalog::ArtFetch) -> bool {
 /// wrong picture, and the wrong token on the fetch that filled it. The `srv` compare goes first
 /// because this runs for every slot of every probe of every visible tile.
 ///
-/// Does `s` hold the same PICTURE `key` asks for — same server, same request once its credential
-/// is set aside? The token is part of the request bytes (a worker fetches exactly the key), but it
-/// is not part of what the server returns: two grants for one identity get the same pixels. So a
-/// resident slot answers a draw whose key differs only in `X-Plex-Token`, and [`lookup`] re-keys
-/// it; whether the IDENTITY behind that token still matches is [`Pslot::grant_epoch`]'s question.
+/// Does `s` hold the same PICTURE `key` asks for — same server, same request? An artwork request
+/// names no credential (`jf::images::jf_image_path`), so the request is the picture; whether the
+/// IDENTITY that filled the slot still matches is [`Pslot::grant_epoch`]'s question.
 fn same_art(s: &Pslot, srv: ServerId, key: &[u8]) -> bool {
-    if s.state == P_EMPTY || s.srv != srv {
-        return false;
-    }
-    // One memcmp settles the common case (an unchanged credential); only a key that differs pays
-    // for the two token scans.
-    let held = key_bytes(s);
-    held == key || sans_token(held) == sans_token(key)
-}
-
-/// `key` without its trailing credential. [`crate::catalog::Client::with_token`] appends
-/// `X-Plex-Token=` as the LAST parameter of every built request (the test pinning the token to the
-/// end of the key holds that); a percent-encoded `url=` value cannot contain a literal `=`, so the
-/// last occurrence is the parameter. A key with no token is returned whole.
-fn sans_token(key: &[u8]) -> &[u8] {
-    const TOKEN: &[u8] = b"X-Plex-Token=";
-    match key.windows(TOKEN.len()).rposition(|w| w == TOKEN) {
-        Some(i) if i > 0 && matches!(key[i - 1], b'&' | b'?') => &key[..i - 1],
-        _ => key,
-    }
+    s.state != P_EMPTY && s.srv == srv && key_bytes(s) == key
 }
 
 struct Store {
@@ -537,7 +513,7 @@ fn set_key(s: &mut Pslot, key: &str) {
     nj_base::cbuf::set_bytes(&mut s.key, key);
 }
 
-// (server, path, w, h, png) → built transcode path, memoised. resolve_tex_wh_on re-derives the key for
+// (server, path, w, h, png) → built request path, memoised. resolve_tex_wh_on re-derives the key for
 // every visible art tile every frame (~25-40 tiles × 60fps); the QueryBuilder + token clone behind
 // image_transcode_path was ~15k heap allocs/sec of steady-state waste for keys that never change.
 // MAIN-thread only (all poster_key callers are draw paths).
@@ -589,8 +565,14 @@ impl KeyMemo {
         if by_path.get(path).is_some_and(|e| e.0 == gen) {
             return &by_path[path].1;
         }
-        // MISS (or a moved token): now the owned key is worth paying for.
-        by_path.insert(path.to_owned(), (gen, build()));
+        // MISS (or a moved token): now the owned key is worth paying for. An empty answer is "no
+        // request stands for this path yet" (its item is not known), so it is not remembered.
+        let built = build();
+        if built.is_empty() {
+            by_path.remove(path);
+            return "";
+        }
+        by_path.insert(path.to_owned(), (gen, built));
         &by_path[path].1
     }
 }
@@ -638,14 +620,10 @@ pub(crate) fn resident_art_survives_for_test(sid: ServerId, change: impl FnOnce(
 }
 
 /// The built request path for `(srv, path, w, h, png)` — the store key — memoised. `None` for an
-/// unknown server, an empty path, or a path the slot array cannot hold ([`KEY_MAX`]: a path that
+/// unknown server, an empty path, a path whose item is not known yet, or a path the slot array cannot hold ([`KEY_MAX`]: a path that
 /// cannot survive the round trip is worse than no path, since the stored key would never equal
 /// the probe that built it and every frame would claim a fresh slot and evict a real poster).
 /// MAIN thread; borrows the memo, so the key is consumed before the next call.
-///
-/// Headroom today, worth stating so a future shape can be judged against it: a headshot key
-/// measures ~177 bytes of the 255 (54 fixed + 89 encoded URL + 34 of token), an ordinary relative
-/// thumb ~140.
 fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option<&'static str> {
     if path.is_empty() {
         return None;
@@ -662,6 +640,9 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
         if crate::jf::trickplay::Request::parse(path).is_some() { return path.to_owned(); }
         transcode_request(c, path, w, h, png)
     });
+    if s.is_empty() {
+        return None;
+    }
     if s.len() > KEY_MAX {
         warn_key_refused(s.len());
         return None;
@@ -669,7 +650,7 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
     Some(s)
 }
 
-/// The transcoder request for `path` drawn in a `w`×`h` logical box — the one builder behind
+/// The artwork request for `path` drawn in a `w`×`h` logical box — the one builder behind
 /// every store key.
 /// Supersampled simulator renders (`surface::render_scale`, 1 on a television) ask the server
 /// for the pixels they will draw; the logical box stays the caller's.
@@ -847,7 +828,7 @@ fn reset_residency_log_for_test() {
     st.at = None;
 }
 
-/// The clearLogo transcode request box (was two bare literals inside the old `logo_tex`).
+/// The clearLogo artwork request box (was two bare literals inside the old `logo_tex`).
 /// `minSize=1` means COVER, not fit, so a 1:1 source comes back ~600×600 and a 5:1 one ~1200×240 —
 /// both comfortably above anything [`crate::ui::hero_logo`] draws (900×268 worst case), so a hero
 /// logo is always a downscale. Mirrored in `img.rs`'s decode-budget table; change both together.
@@ -1065,29 +1046,11 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
     let cache_gen = nj_platform::imgcache::generation();
     let (token_gen, grant_epoch) = crate::catalog::client_for(srv)
         .map_or((0, 0), |c| (c.token_gen(), c.grant_epoch()));
-    // hit? Matched on the picture and the identity, not the token string: discovery re-registering
-    // a stored server under plex.tv's current grant for the same user moves `token_gen` (and the
-    // key's `X-Plex-Token`) but not the art — the owner's "every poster blinks when the server is
-    // reached" (imgtrace `cause=key_changed`, 2026-09-30).
+    // hit? Matched on the picture and the identity: a re-registration that moves `token_gen` moves
+    // neither, so it redraws nothing.
     for i in 0..PT_CAP {
         if g.slots[i].cache_gen == cache_gen && g.slots[i].grant_epoch == grant_epoch && same_art(&g.slots[i], srv, key_s.as_bytes()) {
-            // Same identity, refreshed credential: carry the fresh request so any later fetch of
-            // this slot (a re-arm after eviction, a retry) dials with the grant now in force.
-            let key_changed = key_bytes(&g.slots[i]) != key_s.as_bytes();
-            if g.slots[i].token_gen != token_gen || key_changed {
-                // A parked transient failure (a 401 under the stored token, typically) was the OLD
-                // credential's answer. Its backoff says nothing about the fresh grant: make the
-                // retry due now, so the P_RETRY branch below re-arms it on this draw — through the
-                // same card-motion gate every other re-arm passes — instead of after up to 30 s.
-                if g.slots[i].state == P_RETRY && key_changed {
-                    g.slots[i].attempts = 0;
-                    g.slots[i].server_errors = 0;
-                    g.slots[i].retry_at = Some(crate::app::clock::now());
-                    g.slots[i].retry_wake_sent = false;
-                }
-                set_key(&mut g.slots[i], key_s);
-                g.slots[i].token_gen = token_gen;
-            }
+            g.slots[i].token_gen = token_gen;
             if touch == Touch::Draw {
                 g.clock = g.clock.wrapping_add(1);
                 let (c, f) = (g.clock, g.frame);
@@ -1698,8 +1661,7 @@ impl ArtFail {
 /// whichever failed first and hide the other for the rest of the process. [`crate::catalog::MAX_SERVERS`]
 /// is 16, so the extra dimension is one `u32` of bits per slot.
 ///
-/// **What is deliberately NOT in the line: the key.** It is a `/photo/:/transcode?…` path ending in
-/// `&X-Plex-Token=…` (see [`poster_key`], and the test that pins the token to the end of it), and
+/// **What is deliberately NOT in the line: the key.** It names an item and its artwork, and
 /// `nj_base::eventlog::redact_tokens`' own doc states the policy that backstop exists to make redundant — no
 /// call site formats a URL into a log line in the first place. The server is named by its registry
 /// SLOT NUMBER, the handle `catalog: server slot N registered at …` already prints, and by nothing
@@ -1727,13 +1689,8 @@ fn warn_fetch_failed(srv: ServerId, cause: ArtFail) {
     }
 }
 
-/// Cumulative network attempts, including stale refreshes. No URL or credential is logged.
+/// Cumulative network attempts. No URL or credential is logged.
 static FETCHES: AtomicU64 = AtomicU64::new(0);
-
-fn fetch_image(client: &crate::catalog::Client, path: &str) -> Option<Vec<u8>> {
-    FETCHES.fetch_add(1, Ordering::Relaxed);
-    client.fetch_built(path)
-}
 
 /// The slowest artwork shrink so far, in microseconds: a line reaches the event log only when a
 /// shrink beats it, so a session leaves a handful of lines that bound what shrinking costs a
@@ -1765,13 +1722,12 @@ pub(crate) fn log_cache_stats() {
     ));
 }
 
-/// What [`load_art`] produced: the decoded art (if any), the disk key to refresh when the hit
-/// was stale, and whether a failure is one that can change.
+/// What [`load_art`] produced: the decoded art (if any), where it came from, and whether a failure
+/// is one that can change.
 struct Loaded<T> {
     art: Option<T>,
     /// The art came from the disk tier (a hit that decoded), not the network.
     from_disk: bool,
-    stale: Option<nj_platform::imgcache::DiskKey>,
     transient: bool,
     /// The transient failure was the server's own error ([`is_server_error`]).
     server_error: bool,
@@ -1787,7 +1743,7 @@ fn load_art<T>(
     cache_gen: u64,
     mut decode: impl FnMut(&[u8]) -> Option<T>,
 ) -> Loaded<T> {
-    let mut out = Loaded { art: None, from_disk: false, stale: None, transient: false, server_error: false };
+    let mut out = Loaded { art: None, from_disk: false, transient: false, server_error: false };
     let disk = if crate::dev::scenarios::imagecache_bypass_armed() {
         None
     } else {
@@ -1795,13 +1751,10 @@ fn load_art<T>(
     };
     if let Some(k) = &disk {
         if let Some(cached) = nj_platform::imgcache::read_at(cache_gen, k) {
-            match decode(&cached.bytes) {
+            match decode(&cached) {
                 Some(art) => {
                     out.art = Some(art);
                     out.from_disk = true;
-                    if cached.stale {
-                        out.stale = Some(k.clone());
-                    }
                     return out;
                 }
                 None => nj_platform::imgcache::remove_at(cache_gen, k),
@@ -1857,7 +1810,6 @@ fn poster_worker() {
         trace::worker_start(idx, gen);
         let (mut w, mut h) = (0, 0);
         let mut px = std::ptr::null_mut();
-        let mut stale = None;
         let mut transient = false;
         let mut server_error = false;
         // Revoked servers cannot use disk as a route around sign-out. Keep this client snapshot
@@ -1902,7 +1854,6 @@ fn poster_worker() {
                     (px, w, h) = (p, dw, dh);
                 }
                 trace::disk(idx, gen, if loaded.from_disk { "hit" } else { "net" });
-                stale = loaded.stale.map(|k| (client, k));
                 server_error = loaded.server_error;
                 transient = loaded.transient && !server_error;
             }
@@ -1935,11 +1886,6 @@ fn poster_worker() {
             } else { false }
         };
         if !accepted && !px.is_null() { img::img_free(px); }
-        if accepted {
-            if let Some((client, key)) = stale {
-                refresh::enqueue(client, key_s, key, cache_gen, token_gen);
-            }
-        }
     }
 }
 
@@ -1960,7 +1906,6 @@ pub(crate) fn init() {
         .filter_map(|_| nj_base::task::spawn("poster", poster_worker))
         .collect();
     store().workers = handles;
-    refresh::init();
 }
 
 pub(crate) fn shutdown() {
@@ -1969,7 +1914,6 @@ pub(crate) fn shutdown() {
         g.quit = true;
     }
     CV.notify_all();
-    refresh::shutdown();
     let handles = std::mem::take(&mut store().workers);
     for h in handles {
         // these park in `stream::http_get`, whose socket nothing outside the call can reach —
@@ -2008,6 +1952,20 @@ mod tests {
     //! `poster_key` only formats a string.
     use super::*;
 
+    /// A page opened by a key no answer has listed yet (a boot trigger names items that way) has
+    /// no Jellyfin id to ask for: nothing is requested, and nothing is remembered for when the id
+    /// is learned.
+    #[test]
+    fn art_whose_item_is_not_known_yet_is_neither_asked_for_nor_remembered() {
+        let (_fresh, sid, _) = one_server();
+        const RK: u32 = 987_654;
+        let src = format!("/library/metadata/{RK}/thumb");
+        // `built_key` itself: `key_for` would list the item first
+        assert_eq!(built_key(sid, &src, 2, 2, false), None, "nothing to ask for yet");
+        crate::catalog::rendezvous_test_support::guid(RK);
+        assert!(built_key(sid, &src, 2, 2, false).is_some_and(|k| k.starts_with("/Items/")), "asked once the id is known");
+    }
+
     #[test]
     fn demand_waits_for_decoded_bytes_in_both_queues_to_drain() {
         let mut slots = [Pslot::ZERO; PT_CAP];
@@ -2024,17 +1982,6 @@ mod tests {
         assert!(!decode_admitted(&slots, DECODE_BACKLOG_MAX));
     }
 
-    /// A synthetic headshot URL of the SHAPE the server really returns for a `/hubs/search`
-    /// `actor` row: absolute, on Plex's metadata CDN, with a 32-hex digest. A made-up digest
-    /// rather than a captured one, so nothing here is a record of who is in anyone's library —
-    /// the LENGTH is what the encoding and the [`KEY_MAX`] headroom are graded on, and it matches.
-    const HEADSHOT: &str =
-        "https://metadata-static.plex.tv/a/people/0123456789abcdef0123456789abcdef.jpg";
-    /// The same, encoded — every `:` and `/` gone, which is the whole reason the PMS photo
-    /// transcoder can be handed a third-party URL as a query VALUE.
-    const HEADSHOT_ENC: &str =
-        "https%3A%2F%2Fmetadata-static.plex.tv%2Fa%2Fpeople%2F0123456789abcdef0123456789abcdef.jpg";
-
     /// A registry holding exactly one server, emptied again on the way out. The reset on DROP is
     /// the load-bearing half: an owned `BrowseStore::pump` adopts every registered slot as a source
     /// and spawns a discovery worker for it, so a server left behind here would have another module's tests
@@ -2046,6 +1993,15 @@ mod tests {
             reset_key_memo();
         }
     }
+    /// Seat `sid` as a signed-in Jellyfin server and make the items these fixtures draw known
+    /// (`key_for` adds the ones a test names itself).
+    fn seat_with_items(sid: ServerId) {
+        crate::jf::seat::register(crate::catalog::client_for(sid).unwrap().origin());
+        for rk in [42, 43, 4242, 4243, 4244] {
+            crate::catalog::rendezvous_test_support::guid(rk);
+        }
+    }
+
     /// `register_for_test`, not the public `register`: the latter resolves the device id through
     /// `session::load`, which mints and PERSISTS a uuid on a host that has no session file.
     fn one_server() -> (Fresh, ServerId, &'static str) {
@@ -2060,105 +2016,43 @@ mod tests {
             tok,
             "cid-poster-test",
         );
+        seat_with_items(sid);
         (Fresh(g), sid, tok)
     }
 
     /// Build a key through the real [`built_key`] — the same call `lookup` makes for a draw —
     /// so these grade the string a draw actually receives, not a reimplementation of it.
     fn key_for(srv: ServerId, src: &str, w: c_int, h: c_int, png: c_int) -> String {
+        // the item the path names is one the app has listed
+        if let Some(rk) = src.strip_prefix("/library/metadata/").and_then(|t| t.split('/').next()?.parse().ok()) {
+            crate::catalog::rendezvous_test_support::guid(rk);
+        }
         built_key(srv, src, w, h, png != 0).unwrap_or("").to_owned()
     }
 
-    /// **Search's `Directory[]` half, and the reason this file needed no second image route.** An
-    /// `actor` result's `thumb` is an absolute `https://metadata-static.plex.tv/…` URL on a host
-    /// `stream.rs` can never reach — it has neither DNS nor TLS. It does not need to: the URL goes
-    /// in as the `url=` VALUE, percent-encoded whole, and the request still goes to our own PMS,
-    /// which fetches it over TLS on our behalf. Verified live against PMS 1.43.3 (2026-08-14):
-    /// `200 image/jpeg`, exactly the requested 300×300.
-    ///
-    /// The assertions that matter are that nothing survives raw — a bare `://` or `?` in a query
-    /// value would end the `url` parameter early and hand the server a truncated address — and
-    /// that the token still lands at the end, on the outer request rather than inside `url=`.
+    /// A thumb path is asked for as the item's image at the drawn size, anonymously: the
+    /// request is the store key, so it names no credential.
     #[test]
-    fn an_absolute_headshot_is_percent_encoded_into_the_url_parameter() {
+    fn a_relative_thumb_is_asked_for_as_a_jellyfin_image() {
         let (_g, sid, tok) = one_server();
-        let k = key_for(sid, HEADSHOT, 300, 300, 0);
-
-        assert!(
-            k.starts_with("/photo/:/transcode?width=300&height=300&minSize=1&url="),
-            "wrong request shape: {k}"
+        let guid = crate::catalog::rendezvous_test_support::guid(42);
+        assert_eq!(
+            key_for(sid, "/library/metadata/42/thumb/1778526065", 250, 375, 0),
+            format!("/Items/{guid}/Images/Primary?maxWidth=250&maxHeight=375&quality=90&tag=1778526065")
         );
-        assert!(
-            k.contains(&format!("url={HEADSHOT_ENC}&")),
-            "the absolute URL is not encoded whole: {k}"
-        );
-        assert!(
-            !k.contains("://"),
-            "a raw scheme separator would truncate the url parameter: {k}"
-        );
-        assert!(
-            k.ends_with(&format!("&X-Plex-Token={tok}")),
-            "the token belongs to the OUTER request: {k}"
-        );
-
-        // The headroom the doc quotes, pinned. A headshot key is the longest shape the store holds
-        // today; if a future one crosses KEY_MAX it is refused rather than truncated (below), so
-        // this failing means artwork silently became skeletons, not that anything corrupted.
-        assert!(
-            k.len() <= KEY_MAX,
-            "a headshot key must fit a slot: {} bytes",
-            k.len()
-        );
+        // png=1 is the clearLogo flavour
+        let logo = key_for(sid, "/library/metadata/42/clearLogo", LOGO_REQ_W, LOGO_REQ_H, 1);
+        assert!(logo.contains("/Images/Logo?") && logo.ends_with("&format=Png"), "{logo}");
+        assert!(!logo.contains(tok), "{logo}");
     }
 
-    /// The other half of "keep the existing path untouched": a PMS-relative key is encoded by the
-    /// same rule and comes out the same shape it always did. Both kinds reach the transcoder
-    /// through one code path, and this is what says so.
-    #[test]
-    fn a_relative_thumb_still_takes_the_old_path() {
-        let (_g, sid, _) = one_server();
-        let k = key_for(sid, "/library/metadata/42/thumb/1778526065", 250, 375, 0);
-        assert!(
-            k.starts_with("/photo/:/transcode?width=250&height=375&minSize=1&url="),
-            "wrong request shape: {k}"
-        );
-        assert!(
-            k.contains("url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1778526065&"),
-            "relative key mis-encoded: {k}"
-        );
-
-        // png=1 is the clearLogo flavour — the one thing that changes the shape — and it must not
-        // have moved either.
-        let logo = key_for(
-            sid,
-            "/library/metadata/42/clearLogo",
-            LOGO_REQ_W,
-            LOGO_REQ_H,
-            1,
-        );
-        assert!(
-            logo.contains("&format=png&"),
-            "the transparent flavour lost its format: {logo}"
-        );
-    }
-
-    /// **A tag-shaped `/hubs/search` `collection` row (a request without `includeCollections=1`)
-    /// carries no `thumb` at all** (verified live — no
-    /// `ratingKey` either; only `key` and a tag `id`), so an empty source stops being a rarity and
-    /// becomes a whole shelf of them. It must produce NO request: `…&url=&X-Plex-Token=…` is a
-    /// `404 text/html` from this server (measured), and every one of them would burn a slot as
-    /// `P_FAILED` until the LRU walked back to it.
-    ///
-    /// The empty key is the store's existing "nothing to fetch" convention — the same answer an
-    /// unregistered server gets — so the tile draws its skeleton face and no prefetch budget is
-    /// spent on it.
+    /// An empty source (a row with no artwork) is no request: the store's "nothing to fetch"
+    /// answer, the same an unregistered server gets, so the tile draws its skeleton face and no
+    /// prefetch budget is spent on it.
     ///
     /// It asserts only the BUILDER, and that limit is the host boundary rather than an oversight:
-    /// calling `poster_get_wh`/`poster_warm` here — even on the empty key they return early for —
-    /// makes `lookup` reachable from the test binary, and through it `gfx::delete_tex`. The link
-    /// then fails with `Undefined symbols … _glDeleteTextures`, because `-dead_strip` was the only
-    /// reason this suite got away without a GL context at all. Their empty-key early exits are
-    /// asserted in prose at their definitions instead.
+    /// calling `poster_get_wh`/`poster_warm` here makes `lookup` reachable from the test binary,
+    /// and through it `gfx::delete_tex`, which does not link without a GL context.
     #[test]
     fn an_empty_thumb_yields_no_request_at_all() {
         let (_g, sid, _) = one_server();
@@ -2180,11 +2074,12 @@ mod tests {
     #[test]
     fn a_path_too_long_for_a_slot_is_refused_rather_than_truncated() {
         let (_g, sid, _) = one_server();
-        // Everything around the source, measured: build with a one-character source and subtract
-        // it. The filler is alphanumeric, so it passes through `enc` one byte per byte.
-        let overhead = key_for(sid, "x", 300, 300, 0).len() - 1;
+        // Everything around the artwork's tag, measured: build with a one-character tag and
+        // subtract it. The filler is alphanumeric, so it is encoded one byte per byte.
+        let tagged = |len: usize| format!("/library/metadata/42/thumb/{}", "a".repeat(len));
+        let overhead = key_for(sid, &tagged(1), 300, 300, 0).len() - 1;
 
-        let exact = key_for(sid, &"a".repeat(KEY_MAX - overhead), 300, 300, 0);
+        let exact = key_for(sid, &tagged(KEY_MAX - overhead), 300, 300, 0);
         assert_eq!(
             exact.len(),
             KEY_MAX,
@@ -2198,7 +2093,7 @@ mod tests {
             "a key the gate accepts must survive a slot intact"
         );
 
-        let over = key_for(sid, &"a".repeat(KEY_MAX - overhead + 1), 300, 300, 0);
+        let over = key_for(sid, &tagged(KEY_MAX - overhead + 1), 300, 300, 0);
         assert_eq!(
             over, "",
             "one byte past what a slot holds must be refused, not handed out"
@@ -2226,7 +2121,7 @@ mod tests {
     fn only_a_key_that_survives_a_slot_is_fetchable() {
         assert!(!is_fetchable(""), "an empty key names no request");
         assert!(
-            is_fetchable("/photo/:/transcode?url=x"),
+            is_fetchable("/Items/a/Images/Primary?tag=x"),
             "an ordinary key is fetchable"
         );
         assert!(
@@ -2299,46 +2194,6 @@ mod tests {
             });
             assert!(kept, "re-registering the same server for the same user blanked its art ({grant})");
         }
-    }
-
-    /// A tile whose fetch under the STORED token was answered transiently (a 401 is transient, see
-    /// `transient_status`) sits in `P_RETRY` with a grown backoff. When the same user's fresh grant
-    /// re-keys that slot, the backoff belongs to the credential that failed, not to the new one:
-    /// the draw that finds it must fetch again at once, not wait out up to 30 s.
-    #[test]
-    fn a_retokened_retry_slot_fetches_with_the_fresh_grant_at_once() {
-        let (_fresh, sid, _tok) = one_server();
-        crate::ui::card_motion::begin_frame(crate::app::clock::now());
-        let src = "/library/metadata/42/thumb";
-        let stale = key_for(sid, src, 2, 2, 0);
-        {
-            let c = crate::catalog::client_for(sid).unwrap();
-            let mut g = store();
-            g.slots = [Pslot::ZERO; PT_CAP];
-            let slot = &mut g.slots[0];
-            slot.srv = sid;
-            slot.cache_gen = nj_platform::imgcache::generation();
-            slot.token_gen = c.token_gen();
-            slot.grant_epoch = c.grant_epoch();
-            set_key(slot, &stale);
-            slot.state = P_RETRY;
-            slot.attempts = 5;
-            slot.retry_at = Some(crate::app::clock::now().wrapping_add(30_000));
-        }
-        let again = crate::catalog::register_for_test(
-            "poster-test", "127.0.0.1", 32400, "tok-plex-tv-grant-for-the-same-user", "cid-poster-test");
-        assert_eq!(again, sid);
-        let fresh = key_for(sid, src, 2, 2, 0);
-        assert_ne!(fresh, stale);
-        lookup(sid, &fresh, Touch::Draw);
-        {
-            let g = store();
-            let s = &g.slots[0];
-            assert_eq!(s.state, P_WANT, "the fresh grant waited out the old grant's backoff");
-            assert_eq!(s.attempts, 0, "the old grant's failures are not the new one's");
-            assert_eq!(key_bytes(s), fresh.as_bytes());
-        }
-        store().slots = [Pslot::ZERO; PT_CAP];
     }
 
     /// The line [`discovery_retokening_the_stored_server_keeps_its_resident_art`] must not blur:
@@ -2688,7 +2543,7 @@ mod tests {
         let mut item = crate::catalog_fetch::PmsMovie::default();
         item.sid = sid;
         item.thumb = "/library/metadata/42/thumb".into();
-        item.still = "/library/metadata/42/still".into();
+        item.still = "/library/metadata/4244/thumb".into();
         crate::ui::widgets::resolve_card_art(crate::ui::Painter::recording(), rect,
             &crate::ui::widgets::Art::Poster(Some(crate::screens::registry::tile_facts::of(&item))));
         assert!(store().slots.iter().all(|s| s.state == P_EMPTY), "text prewarming must not start poster work");
@@ -2699,8 +2554,8 @@ mod tests {
             let painter = crate::ui::Painter::root().translate(if frame == 0 { 0.0 } else { 80.0 }, 0.0);
             let facts = crate::screens::registry::tile_facts::of(&item);
             for art in [crate::ui::widgets::Art::Poster(Some(facts)), crate::ui::widgets::Art::Still(Some(facts)),
-                crate::ui::widgets::Art::Thumb { sid: sid.raw(), key: "/test-thumb", res: (250, 375) },
-                crate::ui::widgets::Art::Person { sid: sid.raw(), key: "/test-person", res: (250, 250) }] {
+                crate::ui::widgets::Art::Thumb { sid: sid.raw(), key: "/library/metadata/4242/thumb", res: (250, 375) },
+                crate::ui::widgets::Art::Person { sid: sid.raw(), key: "/library/metadata/4243/thumb", res: (250, 250) }] {
                 crate::ui::widgets::resolve_card_art(painter, rect, &art);
             }
             // Frame 0 is `Unknown`; frame 1 jumped 80 px in 16 ms (`Moving`, 5000 px/s); frame 2 held.
@@ -3542,6 +3397,7 @@ mod tests {
         let sid = crate::catalog::register_for_test(
             "poster-test", "127.0.0.1", server.port, "tok-poster-test", "cid-poster-test");
         let _fresh = Fresh(_g);
+        seat_with_items(sid);
         let path = key_for(sid, "/library/metadata/42/thumb", 2, 2, 0);
         {
             let mut g = store();
@@ -3608,7 +3464,7 @@ mod tests {
     fn a_wave_of_failures_shares_its_redraw() {
         let (_fresh, sid, _) = one_server();
         let paths: Vec<String> = (0..9)
-            .map(|i| key_for(sid, &format!("/library/metadata/{i}/thumb"), 2, 2, 0))
+            .map(|i| key_for(sid, &format!("/library/metadata/{}/thumb", 100 + i), 2, 2, 0))
             .collect();
         store().slots = [Pslot::ZERO; PT_CAP];
         crate::app::clock::set_replay(10_000);
@@ -3773,14 +3629,12 @@ mod tests {
         }
     }
 
-    /// **The two-server identity rule.** Rating keys are server-local integers from 1, so our own
-    /// server and a friend's share hand out the SAME `/photo/:/transcode?url=/library/metadata/
-    /// 42/thumb/…` path for two different films. With the key alone deciding a hit, the second
-    /// one drawn shows the first one's picture — from a slot that was filled using the other
-    /// server's token.
+    /// **The two-server identity rule.** Two servers can hold the same item and artwork, so the
+    /// same request path: with the key alone deciding a hit, one server's tile would be drawn from
+    /// a slot filled by the other.
     #[test]
     fn two_servers_asking_for_the_same_art_path_do_not_share_a_slot() {
-        const KEY: &str = "/photo/:/transcode?width=250&height=375&minSize=1&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1";
+        const KEY: &str = "/Items/abc/Images/Primary?maxWidth=250&maxHeight=375&quality=90&tag=t";
         let (a, b) = (ServerId::from_raw(0), ServerId::from_raw(1));
         let mut s = Pslot {
             state: P_READY,
@@ -3804,7 +3658,7 @@ mod tests {
         assert!(!same_art(
             &s,
             a,
-            b"/photo/:/transcode?width=250&height=375&minSize=1&url=%2Fother"
+            b"/Items/def/Images/Primary?maxWidth=250&maxHeight=375&quality=90&tag=t"
         ));
 
         // eviction only flips the state — the key bytes and the server stay behind, so an EMPTY
@@ -3814,15 +3668,6 @@ mod tests {
             ..s
         };
         assert!(!same_art(&evicted, a, KEY.as_bytes()));
-
-        // The credential is not the picture: the same request under a refreshed grant is the same
-        // art (whether the identity behind it still matches is `grant_epoch`'s question), and a
-        // token never makes two different pictures one.
-        set_key(&mut s, &format!("{KEY}&X-Plex-Token=old-grant"));
-        assert!(same_art(&s, a, format!("{KEY}&X-Plex-Token=fresh-grant").as_bytes()));
-        assert!(!same_art(&s, b, format!("{KEY}&X-Plex-Token=fresh-grant").as_bytes()));
-        assert!(!same_art(&s, a,
-            b"/photo/:/transcode?width=250&height=375&minSize=1&url=%2Fother&X-Plex-Token=old-grant"));
     }
 
     /// The memo's twin of the rule above, plus the generation half. Both are about serving a path

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve a synthetic guest for tests/mock_pms.py without using a Plex account token."""
+"""Resolve a synthetic guest for tests/mock_jf.py without using an account token."""
 import argparse
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ def configured_origin(config):
     if not host or not port or not re.fullmatch(r"[A-Za-z0-9.-]+", host[1]):
         raise ValueError("mock guest requires explicit PMS_HOST and PMS_PORT in config.local.h")
     if not 1 <= int(port[1]) <= 65535:
-        raise ValueError("invalid mock PMS port")
+        raise ValueError("invalid mock port")
     return f"http://{host[1]}:{int(port[1])}"
 
 
@@ -38,13 +38,14 @@ def resolve(config):
             raise ValueError("mock identity response too large")
         return json.loads(body)
 
-    identity = get("/identity").get("MediaContainer", {})
-    user = get("/api/v2/user")
-    if (identity.get("version") != "1.41.0.0000-synthetic"
-            or user.get("uuid") != "demo-user" or user.get("username") != "demo"):
-        raise ValueError("configured server is not the synthetic mock PMS")
+    identity = get("/System/Info/Public")
+    # A real server answers this one only to a token, and none is sent.
+    user = get("/Users/Me")
+    if (identity.get("Id") != "b" * 32 or identity.get("ServerName") != "s00000001"
+            or user.get("Id") != "a" * 32 or user.get("Name") != "suser0001"):
+        raise ValueError("configured server is not the synthetic mock")
     # This value is fabricated, never an account or per-server access token. The mock accepts
-    # arbitrary nonempty tokens; a real PMS cannot authenticate it even if misconfigured later.
+    # arbitrary nonempty tokens; a real server cannot authenticate it even if misconfigured later.
     return MOCK_TOKEN
 
 
@@ -67,12 +68,12 @@ def selftest():
                     seen.append((self.path, dict(self.headers)))
                     if state["redirect"]:
                         self.send_response(302)
-                        self.send_header("Location", "/api/v2/user")
+                        self.send_header("Location", "/Users/Me")
                         self.end_headers()
                         return
-                    body = ({"MediaContainer": {"version": "real" if state["real"]
-                             else "1.41.0.0000-synthetic"}} if self.path == "/identity"
-                            else {"uuid": "demo-user", "username": "demo"})
+                    body = ({"Id": "c" * 32 if state["real"] else "b" * 32, "ServerName": "s00000001"}
+                            if self.path == "/System/Info/Public"
+                            else {"Id": "a" * 32, "Name": "suser0001"})
                     data = json.dumps(body).encode()
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
@@ -89,8 +90,8 @@ def selftest():
                                       f'#define PMS_PORT {server.server_port}\n'
                                       '#define PMS_TOKEN "MUST-NOT-BE-READ-OR-SENT"\n')
                     self.assertEqual(resolve(config), MOCK_TOKEN)
-                    self.assertEqual([p for p, _ in seen], ["/identity", "/api/v2/user"])
-                    self.assertTrue(all("X-Plex-Token" not in h for _, h in seen))
+                    self.assertEqual([p for p, _ in seen], ["/System/Info/Public", "/Users/Me"])
+                    self.assertTrue(all("Authorization" not in h for _, h in seen))
                     state["real"] = True
                     with self.assertRaisesRegex(ValueError, "not the synthetic"):
                         resolve(config)
@@ -123,7 +124,7 @@ def main():
     try:
         token = resolve(args.config)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, urllib.error.URLError):
-        parser.exit(1, "mock guest refused: configured PMS must answer as tests/mock_pms.py\n")
+        parser.exit(1, "mock guest refused: configured server must answer as tests/mock_jf.py\n")
     print(token)
     return 0
 

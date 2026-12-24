@@ -55,28 +55,9 @@ pub(crate) enum DiagEvent {
     RouteEntered {
         screen: &'static str,
     },
-    /// plex.tv sign-in finished and the app reached Home or the profile picker. A user-initiated
-    /// flow is bracketed by `started` and exactly one completed/failed/cancelled event; failures
-    /// carry only the fixed coarse stage, never server text or an account value.
-    SignInCompleted,
-    SignInStarted,
-    SignInFailed {
-        kind: SignInFailure,
-    },
-    SignInCancelled,
     FeatureUsed {
         feature: Feature,
     },
-    /// **The server refused, or silently ignored, a Plex Pass audio DSP request** (issue #266) —
-    /// distinct from [`Feature::AudioEnhancement`], which fires on the PRESS regardless of what
-    /// the server does with it. The two knobs asked for, never which track, which server, or the
-    /// server's own decision text. Fires where `route::plan`/`route::decision` grade
-    /// `EnhancementOutcome::Refused` (`plan::enhancement_fallback` returning `Retry`).
-    EnhancementRefused {
-        boost_dialog: bool,
-        normalize_loudness: bool,
-    },
-
     // ---- playback -----------------------------------------------------------------------------
     //
     // Playback lifecycle events for one attempt, joined by `playback_id`. Without that join a funnel cannot
@@ -166,11 +147,6 @@ pub(crate) enum Feature {
     /// on" — and it is deliberately the whole of it: the denominator is a topology fact about an
     /// account, which this channel does not carry and is not the place to start carrying.
     LibrarySwitch,
-    /// **A viewer flipped a Boost dialog / Normalize loudness row** (issue #266, Plex Pass only —
-    /// the row is absent without it, so this event cannot fire on an account this build never
-    /// showed the toggle to). Fires from the Audio tab's `on_ok`, one bit at a time, never which
-    /// way it went or which track — see [`DiagEvent::EnhancementRefused`] for the server's answer.
-    AudioEnhancement,
     /// **A viewer set the Next episode preference** (Settings → Video & playback) to one of its
     /// three modes. The mode is the whole payload: a closed set of three codes, fired once per
     /// change, never per playback and never with anything about what was playing.
@@ -179,25 +155,6 @@ pub(crate) enum Feature {
     /// five lengths. The length is the whole payload: a closed set of five codes, fired once per
     /// durable change, never per press and never with anything about what was playing.
     SkipInterval(crate::catalog::session::SkipInterval),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SignInFailure {
-    PinCreate,
-    Authorization,
-    Discovery,
-    Other,
-}
-
-impl SignInFailure {
-    fn code(self) -> &'static str {
-        match self {
-            Self::PinCreate => "pin_create",
-            Self::Authorization => "authorization",
-            Self::Discovery => "discovery",
-            Self::Other => "other",
-        }
-    }
 }
 
 impl Feature {
@@ -210,7 +167,6 @@ impl Feature {
             Self::SkipIntro => "skip_intro",
             Self::SkipCredits => "skip_credits",
             Self::LibrarySwitch => "library_switch",
-            Self::AudioEnhancement => "audio_enhancement",
             Self::NextEpisode(mode) => match mode {
                 crate::catalog::session::NextEpisodeMode::Countdown => "next_episode_countdown",
                 crate::catalog::session::NextEpisodeMode::AfterCredits => "next_episode_after_credits",
@@ -269,7 +225,7 @@ pub(crate) struct UsageEnvelope {
 /// Compatibility dimensions shared by every usage event in one process.
 ///
 /// These values come from the app build, nyx's platform-owned inventory files, and the coarse
-/// classification of the winning Plex connection. They are intentionally the fields needed to
+/// classification of the server connection. They are intentionally the fields needed to
 /// correlate playback failures with a shipped webOS/API/SoC class and connection path. There is no
 /// serial, MAC-derived LGUDID, network address, account value or Plex identity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -281,8 +237,8 @@ pub(crate) struct UsageContext {
     pub device_model: String,
     pub soc: String,
     pub hardware_revision: String,
-    /// `local` / `remote` / `relay` / `unknown`. **Absent, not `unknown`, on an event with no one
-    /// server** — `app.launch`, `route.entered`, `signin.*` — since an account with N servers has
+    /// `local` / `remote` / `unknown`. **Absent, not `unknown`, on an event with no one
+    /// server** — `app.launch`, `route.entered` — since an account with N servers has
     /// no single connection to report for those. Present (possibly `unknown`, when the winning
     /// client hasn't classified its link yet) on every event captured through
     /// [`UsageEnvelope::capture_for_snapshot`]. `#[serde(default)]` keeps an older spooled envelope,
@@ -362,7 +318,6 @@ impl UsageContext {
             let connection = match link {
                 Some(crate::catalog::probe::Location::Local) => "local",
                 Some(crate::catalog::probe::Location::Remote) => "remote",
-                Some(crate::catalog::probe::Location::Relay) => "relay",
                 None => "unknown",
             };
             let ip = match ip {
@@ -397,7 +352,7 @@ impl UsageContext {
             device_model: "<device model class>".into(),
             soc: "<SoC/platform class>".into(),
             hardware_revision: "<hardware revision class>".into(),
-            server_connection: Some("<local / remote / relay / unknown>".into()),
+            server_connection: Some("<local / remote / unknown>".into()),
             ip_version: Some("<v4 / v6 / unknown>".into()),
             rtkmem: "<ok / missing / n/a>".into(),
             install: "<devmode / homebrew / unknown>".into(),
@@ -527,22 +482,9 @@ pub(crate) fn serialize(e: DiagEvent) -> (&'static str, Vec<(&'static str, Value
         DiagEvent::RouteEntered { screen } => {
             ("route.entered", vec![("screen", Value::Str(screen))])
         }
-        DiagEvent::SignInCompleted => ("signin.completed", Vec::new()),
-        DiagEvent::SignInStarted => ("signin.started", Vec::new()),
-        DiagEvent::SignInFailed { kind } => {
-            ("signin.failed", vec![("kind", Value::Str(kind.code()))])
-        }
-        DiagEvent::SignInCancelled => ("signin.cancelled", Vec::new()),
         DiagEvent::FeatureUsed { feature } => (
             "feature.used",
             vec![("feature", Value::Str(feature.code()))],
-        ),
-        DiagEvent::EnhancementRefused { boost_dialog, normalize_loudness } => (
-            "enhancement.refused",
-            vec![
-                ("boost_dialog", Value::Str(if boost_dialog { "true" } else { "false" })),
-                ("normalize_loudness", Value::Str(if normalize_loudness { "true" } else { "false" })),
-            ],
         ),
         DiagEvent::PlaybackRequested { playback_id } => (
             "playback.requested",
@@ -650,18 +592,7 @@ pub(crate) const EVENT_SPECS: &[EventSpec] = &[
         name: "route.entered",
         fields: &[F { key: "screen", domain: "one of a fixed list of screen names" }],
     },
-    EventSpec { name: "signin.completed", fields: &[] },
-    EventSpec { name: "signin.started", fields: &[] },
-    EventSpec { name: "signin.failed", fields: &[F { key: "kind", domain: "`pin_create` / `authorization` / `discovery` / `other`" }] },
-    EventSpec { name: "signin.cancelled", fields: &[] },
     EventSpec { name: "feature.used", fields: &[F { key: "feature", domain: "one of a fixed list of feature names" }] },
-    EventSpec {
-        name: "enhancement.refused",
-        fields: &[
-            F { key: "boost_dialog", domain: "`true` / `false`" },
-            F { key: "normalize_loudness", domain: "`true` / `false`" },
-        ],
-    },
     EventSpec { name: "playback.requested", fields: &[F { key: "playback_id", domain: PLAYBACK_ID }] },
     EventSpec {
         name: "playback.started",
@@ -743,8 +674,8 @@ pub(crate) const CONTEXT_SPECS: &[F] = &[
     },
     F {
         key: "server_connection",
-        domain: "`local` / `remote` / `relay` / `unknown` — omitted entirely on an event with no \
-                  one server, such as `app.launch`, `route.entered` or a `signin.*` event",
+        domain: "`local` / `remote` / `unknown` — omitted entirely on an event with no \
+                  one server, such as `app.launch` or `route.entered`",
     },
     F {
         key: "ip_version",
@@ -822,18 +753,8 @@ mod tests {
         let all = vec![
             DiagEvent::AppLaunch,
             DiagEvent::RouteEntered { screen: "home" },
-            DiagEvent::SignInCompleted,
-            DiagEvent::SignInStarted,
-            DiagEvent::SignInFailed {
-                kind: SignInFailure::Authorization,
-            },
-            DiagEvent::SignInCancelled,
             DiagEvent::FeatureUsed {
                 feature: Feature::Pause,
-            },
-            DiagEvent::EnhancementRefused {
-                boost_dialog: true,
-                normalize_loudness: false,
             },
             DiagEvent::PlaybackRequested { playback_id: 7 },
             DiagEvent::PlaybackStarted {
@@ -873,12 +794,7 @@ mod tests {
             match e {
                 DiagEvent::AppLaunch => {}
                 DiagEvent::RouteEntered { .. } => {}
-                DiagEvent::SignInCompleted => {}
-                DiagEvent::SignInStarted => {}
-                DiagEvent::SignInFailed { .. } => {}
-                DiagEvent::SignInCancelled => {}
                 DiagEvent::FeatureUsed { .. } => {}
-                DiagEvent::EnhancementRefused { .. } => {}
                 DiagEvent::PlaybackRequested { .. } => {}
                 DiagEvent::PlaybackStarted { .. } => {}
                 DiagEvent::PlaybackFailed { .. } => {}

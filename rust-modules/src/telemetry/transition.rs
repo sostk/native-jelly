@@ -31,10 +31,6 @@ pub(crate) fn commit(previous: &Consent, next: &Consent) {
         crate::telemetry::crashreport::discard_pending_before_opt_in();
     }
     crate::telemetry::consent::install(next.clone());
-    // Sign-in events held while the question was unanswered (`diag::event`) go through the
-    // ordinary gate now that the decision is published: a "yes" lets them through with their
-    // original stamp, a "no" drops them, and either way the held queue is empty afterwards.
-    crate::diag::replay_deferred();
     if !next.errors {
         super::playback::clear_error_trace();
     }
@@ -68,17 +64,11 @@ fn persist_record_off_thread(next: Consent) {
 /// clear, like [`commit`]'s write, is queued off the frame thread rather than run inline.
 ///
 /// This is sign-out and Delete all local data, not a withdrawal, so the spool is ERASED rather
-/// than purged per category: a one-off report the departing account pressed Send for goes with it
-/// (`spool::purge_all_local`), and `delivery::forget` first retires every in-flight one-off send and
-/// the delivery states that would have shown a report's receipt.
+/// than purged per category (`spool::purge_all_local`).
 pub(crate) fn forget(_prior: &Consent) {
     let next = Consent::default();
     crate::telemetry::consent::install(next.clone());
-    // A held sign-in event belongs to the account whose attempt caused it, never to whoever signs
-    // in next: drop it unreplayed.
-    crate::diag::clear_deferred();
     super::playback::clear_error_trace();
-    crate::telemetry::delivery::forget();
     crate::telemetry::spool::purge_all_local();
     crate::telemetry::native::sync_change(&next);
     persist_forget_off_thread();

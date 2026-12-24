@@ -5,7 +5,7 @@
 //! [`JfPage`]s, [`JfSearch`] and `BaseItemDto` rows — and build their own screen rows from them.
 //! The detail, playback and timeline ops still answer in the catalog record types the player and
 //! the route planner read, through `catalog::Client`'s delegation. Requests go through
-//! `Client::jf_send` — the one [`crate::http`] door, origin, resolve pin and credential gate —
+//! `Client::jf_send` — the one [`crate::http`] door, origin and credential gate —
 //! with the `Authorization: MediaBrowser …` header.
 use super::listing::{carries, Keep, KeepField};
 use super::models::*;

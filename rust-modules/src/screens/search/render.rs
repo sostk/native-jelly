@@ -778,8 +778,8 @@ mod tests {
     }
     /// A managed/Guest profile's own household server: plex.tv sends it `owned: false` (the
     /// account does not own it) but it is the viewer's own family server, not a stranger's share —
-    /// `is_household` (`plex/servers.rs:272`) is true and `owner_credit` deliberately returns no
-    /// handle for it (`plex/servers.rs:253-280`'s doc table). It must take the same branch `own`
+    /// `is_household` (`plex/servers.rs:272`) is true and it carries no
+    /// handle. It must take the same branch `own`
     /// does: named when it has a name, "your server" when it does not.
     fn household(name: &str) -> ScopeSource {
         ScopeSource {
@@ -1273,19 +1273,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(subtitle(Kind::Person, &person, ""), "");
-        // a tag-shaped collection lands as a collection hit carrying the tag's count
-        let tagged = |count| Item::Collection(crate::search::CollectionHit::from_tag(&TagHit {
-            count,
-            ..Default::default()
-        }));
-        assert_eq!(subtitle(Kind::Collection, &tagged(4), ""), "4 items");
-        assert_eq!(subtitle(Kind::Collection, &tagged(1), ""), "1 item");
-        // a collection that arrived as a full row reads its childCount through the shared
+        // a collection reads its childCount through the shared
         // formatter — an empty collection is "0 items", as on its own page
         let full = |child_count| Item::Collection(crate::search::CollectionHit {
             item: crate::catalog_fetch::PmsMovie { child_count, kind: crate::catalog_fetch::KIND_COLLECTION, ..Default::default() },
             ..Default::default()
         });
+        assert_eq!(subtitle(Kind::Collection, &full(4), ""), "4 items");
         assert_eq!(subtitle(Kind::Collection, &full(12), ""), "12 items");
         assert_eq!(subtitle(Kind::Collection, &full(1), "friend"), "1 item · friend");
         assert_eq!(subtitle(Kind::Collection, &full(0), ""), "0 items");

@@ -491,8 +491,7 @@ pub(crate) fn pump_with_gate(
     collection: &mut dyn FnMut(crate::stores::collection::CollectionCmd) -> bool,
     search: &mut dyn FnMut(crate::stores::search::SearchCmd) -> bool,
     metadata: &mut dyn FnMut(crate::stores::metadata::MetadataCmd) -> bool,
-) -> crate::stores::EndpointRefreshSet {
-    let mut endpoints = crate::stores::EndpointRefreshSet::default();
+) {
     let due = self.retry_tick();
     // the landing GATE (§3.3 step 3, `nj_machine::landgate`): under a replay the server's answer is taken
     // on the frame the recording took it on. The retry tick and `kick` below stay outside it.
@@ -539,17 +538,16 @@ pub(crate) fn pump_with_gate(
         self.kick(adapter);
     }
     if self.is_busy() {
-        return endpoints; // a burst still has writes to send — one refresh at the end of it, not per write
+        return; // a burst still has writes to send — one refresh at the end of it, not per write
     }
     let refresh_hubs = std::mem::take(&mut self.want_hubs);
     if refresh_hubs {
-        endpoints.merge(hubs(crate::stores::hubs::HubsCmd::RefetchHubs).endpoints);
+        hubs(crate::stores::hubs::HubsCmd::RefetchHubs);
         // the same staleness, one screen over: a library's own shelves carry watch state and its
         // own Continue Watching row, so the burst that made Home's hubs stale made these stale too
         browse(crate::stores::browse::BrowseCmd::HubsInvalidateAll);
         nj_machine::idle::invalidate();
     }
-    endpoints
 }
 
 #[cfg(test)]
@@ -562,14 +560,9 @@ pub(crate) fn pump(
     collection: &mut dyn FnMut(crate::stores::collection::CollectionCmd) -> bool,
     search: &mut dyn FnMut(crate::stores::search::SearchCmd) -> bool,
     metadata: &mut dyn FnMut(crate::stores::metadata::MetadataCmd) -> bool,
-) -> crate::stores::EndpointRefreshSet {
+) {
     self.pump_with_gate(adapter, nj_machine::landgate::fixture_gate(), browse, hubs, person, collection,
         search, metadata)
-}
-
-#[cfg(test)]
-pub(crate) fn owe_hubs_refresh_for_test(&mut self) {
-    self.want_hubs = true;
 }
 
 #[cfg(test)]
@@ -967,22 +960,6 @@ mod tests {
         assert_eq!(person.len(), 1, "the fan-out reaches the supplied Person owner callback");
             }
 
-    #[test]
-    fn endpoint_outcomes_survive_the_viewstate_refetch_pump() {
-        let _g = nj_base::testlock::serial();
-        let _session = crate::catalog::session::TempSession::new("endpoint-viewstate");
-        crate::catalog::reset_servers_for_test();
-                let sid = crate::catalog::register_for_test("endpoint-viewstate", "127.0.0.1", 9, "synthetic", "cid");
-        let mut stores = crate::stores::Stores::default();
-        stores.viewstate.borrow_mut().owe_hubs_refresh_for_test();
-        let directory = crate::stores::browse::DirectorySnapshot::default();
-        let endpoints = crate::catalog_fetch::with_refused_fetches_for_test(||
-            stores.viewstate_pump(directory.view()));
-        assert_eq!(endpoints.iter().map(|r| r.sid).collect::<Vec<_>>(), [sid]);
-        assert_eq!(stores.viewstate_pump(directory.view()).iter().count(), 0,
-            "refetch is consumed once");
-                crate::catalog::reset_servers_for_test();
-    }
     use super::*;
 
     // Tests that touch the remaining compatibility stores hold the crate-wide serial lock. The

@@ -1,16 +1,14 @@
-//! The client-side hub-title override rule (issue #12): PMS localizes `Hub.title` server-side by
-//! `X-Plex-Language`, but its per-string translation coverage for a tag like `be` is partial
-//! (verified live 2026-09-28, `docs/pms-api.md` §3), so a Home screen mixed Belarusian titles
-//! with untranslated ones. The fix is an unconditional client-side override for every
-//! **standard** hub — one whose `hubIdentifier` is a stable, documented PMS identifier this
-//! catalog knows a message for. A hub this table does not recognize (a genre shelf,
-//! anything future) keeps `pms_title` verbatim,
+//! The client-side hub-title override rule (issue #12): a shelf's title arrives in whatever
+//! language the server has it in, so a Home screen mixed the selected language with others. The fix
+//! is an unconditional client-side override for every **standard** hub — one whose `hubIdentifier`
+//! is a stable identifier this catalog knows a message for. A hub this table does not recognize (a
+//! genre shelf, anything future) keeps the server's title verbatim,
 //! exactly as before: there is no substitute catalog for server-owned text this app cannot
 //! enumerate.
 //!
 //! Two call sites share this ONE table so neither can drift from the other's id list:
-//! `crate::catalog_fetch::project` (Home's whole-catalog merge, one row per source) and
-//! `crate::browse::section_hubs::parse_hubs` (one library's own `/hubs/sections/{id}` shelves).
+//! `crate::catalog_fetch` (Home's whole-catalog merge, one row per source) and
+//! `crate::browse::section_hubs::parse_jf_shelves` (one library's own shelves).
 //! They differ only in **scope** — see [`Scope`] — which is why this is a parameter rather than
 //! two copies of the same match.
 

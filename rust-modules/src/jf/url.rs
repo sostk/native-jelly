@@ -6,8 +6,7 @@
 //! `/emby` route prefix 404s (measured against 12.0.0, `docs/jf-spikes.md` S1). Both forms here are
 //! accepted by 10.10 and 12.x alike, so one code path serves the whole supported range.
 //!
-//! `ApiKey=` is appended LAST, the shape `plex::Client::with_token` gives `X-Plex-Token`, so the
-//! log scrubber and the poster store's re-keying find it where they look.
+//! `ApiKey=` is appended LAST, where the log scrubber looks for it.
 
 /// The query parameter name, exactly as the server spells it.
 pub const API_KEY: &str = "ApiKey";

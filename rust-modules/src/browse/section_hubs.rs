@@ -56,7 +56,7 @@
 #![allow(dead_code)] // the accessors are Landing 3's; see the Dormant note above
 
 use crate::catalog::ServerId;
-use crate::catalog_fetch::{listable, parse_item, PmsMovie, MAX_SHELF_ITEMS};
+use crate::catalog_fetch::{PmsMovie, MAX_SHELF_ITEMS};
 use std::panic::catch_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -405,11 +405,7 @@ impl super::BrowseState {
         let worker_adapter = Arc::clone(&adapter);
         let spawned = nj_base::task::spawn_small("libhubs", move || {
             let shelves = catch_unwind(|| {
-                if let Some(j) = client.jf() {
-                    return Some(parse_jf_shelves(&j.library_shelves(key, HUB_FETCH_COUNT)?, sid));
-                }
-                let mc = client.library_hubs(key, HUB_FETCH_COUNT)?;
-                Some(parse_hubs(&mc, sid))
+                Some(parse_jf_shelves(&client.jf()?.library_shelves(key, HUB_FETCH_COUNT)?, sid))
             })
             .unwrap_or(None);
             *worker_adapter.hubs.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(HubResult {
@@ -714,40 +710,7 @@ pub(super) struct HubResult {
 
 // ---- the pure half --------------------------------------------------------------------------
 
-/// One response into published shelves. **Pure**, so every rule below is host-graded against the
-/// fixture in this module's tests rather than inferred from a screenshot.
-///
-/// The filter is [`crate::catalog_fetch`]'s: allow only the types this product can list, require a title
-/// and a thumb, and read the ITEM's own `type` rather than the hub's — which can be `mixed`. An
-/// EMPTY hub is dropped entirely, which §3a measured as the common case (one movie section
-/// answered with 6 hubs of which 5 were empty), so this is required rather than tidy: a client
-/// that draws what it is given draws five headings over nothing.
-pub(crate) fn parse_hubs(mc: &crate::catalog::MediaContainer, sid: ServerId) -> Vec<Shelf> {
-    let mut out = Vec::new();
-    for hub in &mc.hub {
-        if out.len() >= MAX_SHELVES {
-            break;
-        }
-        let items: Vec<PmsMovie> = hub
-            .metadata
-            .iter()
-            .filter(|m| listable(&m.kind))
-            .map(|m| parse_item(m, sid))
-            .filter(|m| !m.title.is_empty() && !m.thumb.is_empty())
-            .take(MAX_SHELF_ITEMS)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        if hub.title.is_empty() {
-            continue; // a row with no heading has nothing to say about what is in it
-        }
-        out.push(section_shelf(&hub.hub_identifier, &hub.key, &hub.title, items));
-    }
-    out
-}
-
-/// [`parse_hubs`] for a Jellyfin library: its Continue Watching, Next Up and Recently Added
+/// A library's shelves: its Continue Watching, Next Up and Recently Added
 /// shelves, rows built straight from the `BaseItemDto`s under the same filter.
 pub(crate) fn parse_jf_shelves(shelves: &[crate::jf::JfShelf], sid: ServerId) -> Vec<Shelf> {
     let mut out = Vec::new();
@@ -805,12 +768,12 @@ impl std::fmt::Debug for Shelf {
 ///
 /// A TV section's `Recently Released Episodes` row is the case this exists for: every item is an
 /// episode, and an episode's `thumb` is deliberately substituted with its SHOW's poster
-/// (`pms::parse_item`, so a portrait card is not filled with a 16:9 still). Drawn as posters, four
+/// (`jf_row::row`, so a portrait card is not filled with a 16:9 still). Drawn as posters, four
 /// recent episodes of one show are four identical tiles — which answers "which show" and cannot
 /// answer "which episode" at all. Drawn as stills they are four different pictures.
 ///
 /// From the items because a hub's own `type` can be `mixed` and its identifier is not a promise
-/// about its contents — the same reason `parse_hubs` reads each item's own `type`. ALL of them must
+/// about its contents — the same reason the row builder reads each item's own type. ALL of them must
 /// be episodes: one film in the row would be letterboxed into a landscape slot, and a row that
 /// changes shape when a single item lands is worse than one that is consistently portrait.
 fn is_episode_shelf(items: &[PmsMovie]) -> bool {
@@ -971,41 +934,31 @@ mod tests {
         assert_eq!(second_hubs.view().shelves().len(), 1);
     }
 
-    /// **The measured shape**, trimmed from a live PMS 1.43.3 answer (`docs/pms-api.md` §3a) and
-    /// held INLINE rather than as a captured fixture file: a real body carries this household's
-    /// library into a public repo, which is the rule `plex/models.rs` states at its own fixtures.
-    ///
-    /// It carries the four things that decide code: a populated Continue Watching hub identified by
-    /// `*.inprogress.*` AND its key, an EMPTY hub (the common case — one section answered 6 hubs of
-    /// which 5 were empty), a `mixed`-typed hub whose items each carry their own type, and a
-    /// collection, which is a hub like any other.
-    const HUBS_JSON: &str = r#"{"MediaContainer":{"size":4,"librarySectionID":1,"Hub":[
-      {"hubIdentifier":"movie.inprogress.1","title":"Continue Watching","type":"movie","size":1,
-       "key":"/hubs/sections/1/continueWatching/items","Metadata":[
-         {"ratingKey":"1001","type":"movie","title":"Alpha","thumb":"/t/1001",
-          "librarySectionID":1,"duration":6124864,"viewOffset":1048421}]},
-      {"hubIdentifier":"movie.by.actor.or.director.1.3932","title":"Top Movies with Somebody",
-       "type":"movie","size":0,"key":"/library/sections/1/all?actor=3932"},
-      {"hubIdentifier":"tv.recentlyadded.1","title":"Recently Added","type":"mixed","size":2,
-       "key":"/hubs/sections/1/recentlyAdded/items","Metadata":[
-         {"ratingKey":"2001","type":"show","title":"Beta","thumb":"/t/2001"},
-         {"ratingKey":"2002","type":"episode","title":"Gamma","thumb":"/t/2002"}]},
-      {"hubIdentifier":"movie.genre.1.14","title":"Adventure","type":"movie",
-       "size":1,"key":"/library/sections/1/all?genre=14","Metadata":[
-         {"ratingKey":"3001","type":"movie","title":"Delta","thumb":"/t/3001"}]}
-    ]}}"#;
+    use crate::catalog::rendezvous_test_support::listed;
 
-    /// The one parse seam these tests need: the wire envelope, exactly as `Client::get_json`
-    /// unwraps it, so the fixtures below are graded through the real deserializer rather than a
-    /// hand-built container that could not have come off a socket.
-    fn container(json: &str) -> crate::catalog::MediaContainer {
-        serde_json::from_slice::<crate::catalog::Envelope>(json.as_bytes())
-            .expect("the fixture parses")
-            .media_container
+    fn shelf(identifier: &str, title: &str, key: &str, items: Vec<crate::jf::models::BaseItemDto>)
+        -> crate::jf::JfShelf
+    {
+        crate::jf::JfShelf {
+            identifier: identifier.into(), title: title.into(), key: key.into(),
+            section: 1, library: String::new(), items,
+        }
     }
 
+    /// The four things that decide code: a populated Continue Watching shelf identified by
+    /// `*.inprogress.*` AND its key, an EMPTY shelf, a shelf mixing a show with an episode, and
+    /// one whose id this client does not enumerate.
     fn parsed() -> Vec<Shelf> {
-        parse_hubs(&container(HUBS_JSON), ServerId::from_raw(0))
+        parse_jf_shelves(&[
+            shelf("movie.inprogress.1", "Continue Watching", "/hubs/sections/1/continueWatching/items",
+                vec![listed("Movie", 1001, "Alpha")]),
+            shelf("movie.by.actor.or.director.1.3932", "Top Movies with Somebody",
+                "/library/sections/1/all?actor=3932", Vec::new()),
+            shelf("tv.recentlyadded.1", "Recently Added", "/hubs/sections/1/recentlyAdded/items",
+                vec![listed("Series", 2001, "Beta"), listed("Episode", 2002, "Gamma")]),
+            shelf("movie.genre.1.14", "Adventure", "/library/sections/1/all?genre=14",
+                vec![listed("Movie", 3001, "Delta")]),
+        ], ServerId::from_raw(0))
     }
 
     /// The shelves come back in the SERVER OWNER's order — this endpoint quotes their
@@ -1053,7 +1006,7 @@ mod tests {
     }
 
     /// A hub's own `type` can be `mixed`, so the ITEM's type is the only one worth reading — which
-    /// `pms::parse_item` already does. This pins that the mixed hub's two items survive with their
+    /// `jf_row::row` already does. This pins that the mixed hub's two items survive with their
     /// own kinds rather than being taken for the hub's.
     #[test]
     fn a_mixed_hub_keeps_each_items_own_type() {
@@ -1078,14 +1031,11 @@ mod tests {
     #[test]
     fn a_be_ui_localizes_the_section_recently_added_hub_and_leaves_an_unknown_one_alone() {
         let _thread_locale = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Be);
-        let json = r#"{"MediaContainer":{"Hub":[
-          {"hubIdentifier":"tv.recentlyadded.1","title":"Recently Added","type":"mixed",
-           "Metadata":[{"ratingKey":"2001","type":"show","title":"Beta","thumb":"/t/2001"}]},
-          {"hubIdentifier":"movie.genre.1.14","title":"Adventure","type":"movie",
-           "key":"/library/sections/1/all?genre=14","Metadata":[
-             {"ratingKey":"3001","type":"movie","title":"Delta","thumb":"/t/3001"}]}
-        ]}}"#;
-        let sh = parse_hubs(&container(json), ServerId::from_raw(0));
+        let sh = parse_jf_shelves(&[
+            shelf("tv.recentlyadded.1", "Recently Added", "", vec![listed("Series", 2001, "Beta")]),
+            shelf("movie.genre.1.14", "Adventure", "/library/sections/1/all?genre=14",
+                vec![listed("Movie", 3001, "Delta")]),
+        ], ServerId::from_raw(0));
         assert_eq!(sh.len(), 2);
         assert_eq!(
             sh[0].title, "Нядаўна дададзенае",
@@ -1100,13 +1050,12 @@ mod tests {
 
     #[test]
     fn collection_rows_are_dropped_but_a_neighbouring_shelf_of_movies_survives() {
-        let json = r#"{"MediaContainer":{"Hub":[
-          {"hubIdentifier":"movie.recentlyadded.1","title":"Recently Added","type":"mixed",
-           "Metadata":[{"ratingKey":"50001","type":"collection","title":"A Collection","thumb":"/c"}]},
-          {"hubIdentifier":"movie.genre.1.14","title":"Adventure","type":"movie",
-           "key":"/library/sections/1/all?genre=14","Metadata":[
-             {"ratingKey":"11","type":"movie","title":"A Film","thumb":"/m"}]}]}}"#;
-        let shelves = parse_hubs(&container(json), ServerId::from_raw(0));
+        let shelves = parse_jf_shelves(&[
+            shelf("movie.recentlyadded.1", "Recently Added", "",
+                vec![listed("BoxSet", 50001, "A Collection")]),
+            shelf("movie.genre.1.14", "Adventure", "/library/sections/1/all?genre=14",
+                vec![listed("Movie", 11, "A Film")]),
+        ], ServerId::from_raw(0));
         assert_eq!(shelves.len(), 1, "a collection row must not become a movie card");
         assert_eq!(shelves[0].id, "movie.genre.1.14");
         assert_eq!(shelves[0].items.len(), 1);
@@ -1115,16 +1064,17 @@ mod tests {
     }
 
     /// An item with no thumb is not drawable in a shelf and is dropped, and a hub left with nothing
-    /// goes with it — the same filter `pms::project` applies to Home's rows, so one library's shelf
+    /// goes with it — the same filter Home's rows get, so one library's shelf
     /// cannot follow a different rule from the same server's Home shelf.
     #[test]
     fn an_item_with_no_artwork_is_dropped_and_can_empty_its_hub() {
-        let json = r#"{"MediaContainer":{"Hub":[
-          {"hubIdentifier":"movie.recentlyadded.1","title":"Recently Added","size":2,"Metadata":[
-             {"ratingKey":"1","type":"movie","title":"No Art"},
-             {"ratingKey":"2","type":"movie","title":"","thumb":"/t/2"}]}]}}"#;
+        let no_art = crate::jf::models::BaseItemDto {
+            image_tags: Default::default(), ..listed("Movie", 1, "No Art")
+        };
+        let answer = shelf("movie.recentlyadded.1", "Recently Added", "",
+            vec![no_art, listed("Movie", 2, "")]);
         assert!(
-            parse_hubs(&container(json), ServerId::from_raw(0)).is_empty(),
+            parse_jf_shelves(&[answer], ServerId::from_raw(0)).is_empty(),
             "one row has no art and the other no title: the hub has nothing to draw"
         );
     }
@@ -1134,25 +1084,15 @@ mod tests {
     /// DOCUMENT — twelve is already 6,588px above the grid.
     #[test]
     fn both_caps_hold() {
-        let mut hubs = String::new();
-        for h in 0..(MAX_SHELVES + 3) {
-            let items: Vec<String> = (0..(MAX_SHELF_ITEMS + 5))
-                .map(|i| {
-                    format!(
-                        r#"{{"ratingKey":"{h}{i}","type":"movie","title":"T{i}","thumb":"/t/{i}"}}"#
-                    )
-                })
-                .collect();
-            hubs.push_str(&format!(
-                r#"{{"hubIdentifier":"h{h}","title":"Row {h}","Metadata":[{}]}},"#,
-                items.join(",")
-            ));
-        }
-        let json = format!(
-            r#"{{"MediaContainer":{{"Hub":[{}]}}}}"#,
-            hubs.trim_end_matches(',')
-        );
-        let sh = parse_hubs(&container(&json), ServerId::from_raw(0));
+        let answer: Vec<_> = (0..(MAX_SHELVES + 3))
+            .map(|h| {
+                let items = (0..(MAX_SHELF_ITEMS + 5))
+                    .map(|i| listed("Movie", (h * 100 + i + 1) as u32, "T"))
+                    .collect();
+                shelf(&format!("h{h}"), &format!("Row {h}"), "", items)
+            })
+            .collect();
+        let sh = parse_jf_shelves(&answer, ServerId::from_raw(0));
         assert_eq!(sh.len(), MAX_SHELVES, "the document is bounded");
         assert!(
             sh.iter().all(|s| s.items.len() == MAX_SHELF_ITEMS),
@@ -1161,7 +1101,7 @@ mod tests {
     }
 
     /// **A row of episodes is a LANDSCAPE row, and it is decided from the items.** The case this
-    /// exists for is a TV section's `Recently Released Episodes`: `pms::parse_item` deliberately
+    /// exists for is a TV section's `Recently Released Episodes`: `jf_row::row` deliberately
     /// substitutes an episode's `thumb` with its SHOW's poster so portrait cards are not filled
     /// with 16:9 stills — so drawn as posters, four recent episodes of one show are four identical
     /// tiles.

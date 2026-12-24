@@ -90,7 +90,7 @@ fn live_sections_page_sort_and_filter() {
     assert!(ids::rating_key(&first.id).parse::<i64>().is_ok());
     let img = c.image_transcode_path(&super::images::primary(first), 300, 450, false);
     assert!(img.starts_with("/Items/") && img.contains("/Images/Primary"), "artwork resolves to a Jellyfin image");
-    let bytes = c.fetch_built(&img).expect("poster bytes");
+    let crate::catalog::ArtFetch::Bytes(bytes) = c.fetch_built_outcome(&img) else { panic!("poster bytes") };
     assert!(bytes.len() > 1000);
 
     let genres = c.section_directory(movies, "genre", None).expect("genres");
@@ -173,7 +173,7 @@ fn live_playback_decisions_reports_and_watched_state() {
     let url = c.direct_play_url(&part, session);
     assert!(url.path.contains("PlaySessionId=") && super::url::has_api_key(&url.path));
     // The ranged GET the player makes first.
-    let r = crate::http::request_bulk(c.origin(), &format!("{}", url.path), crate::http::Method::Get, &["Range: bytes=0-1023"], None).expect("range");
+    let r = crate::http::request_bulk(c.origin(), &format!("{}", url.path), crate::http::Method::Get, &["Range: bytes=0-1023"]).expect("range");
     assert!(r.status == 206 || r.status == 200, "direct play answered {}", r.status);
 
     for (t, state) in [(1000, TimelineState::Playing), (6000, TimelineState::Paused), (9000, TimelineState::Stopped)] {

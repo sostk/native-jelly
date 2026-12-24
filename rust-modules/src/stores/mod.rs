@@ -24,23 +24,13 @@
 
 use nj_machine::machine::StoreOrd;
 
-// The advisory endpoint-refresh request, its first-observation-ordered set, and the host trait that
-// turns one into an effect live in `plex::retry`: the plaintext grant's upgrade retry (`plex`) answers
-// with the same set the data layer's outcomes carry, and `plex` cannot name this module. Re-exported
-// so every store, adapter and screen keeps its spelling; `StoreEffectHost` is the name the stores'
-// machines are written against.
-pub(crate) use crate::catalog::retry::{EndpointRefresh, EndpointRefreshSet};
-pub(crate) use crate::catalog::retry::EndpointRefreshHost as StoreEffectHost;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[must_use]
 pub(crate) struct StoreOutcome {
     pub changed: bool,
-    pub endpoints: EndpointRefreshSet,
 }
 
 impl StoreOutcome {
-    pub(crate) fn changed(changed: bool) -> Self { Self { changed, ..Self::default() } }
+    pub(crate) fn changed(changed: bool) -> Self { Self { changed } }
 }
 
 pub(crate) mod browse;
@@ -183,7 +173,7 @@ impl Stores {
     pub(crate) fn viewstate_pump(
         &mut self,
         directory: browse::DirectoryView<'_>,
-    ) -> EndpointRefreshSet {
+    ) {
         let browse = std::rc::Rc::clone(&self.browse);
         let hubs = &mut self.hubs;
         let person = &mut self.person;
@@ -472,16 +462,6 @@ pub(crate) fn take_landings<T>(gate: &nj_machine::landgate::Gate, id: StoreId,
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn data_layers_do_not_execute_auth_endpoint_recovery() {
-        for file in ["catalog_fetch.rs", "browse/mod.rs", "viewstate.rs"] {
-            let source = std::fs::read_to_string(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file),
-            ).unwrap();
-            assert!(!source.contains("crate::auth::request_endpoint_refresh("),
-                "{file} still executes endpoint recovery instead of returning a neutral outcome");
-        }
-    }
     use super::*;
 
     // `a_command_raises_one_notice_and_a_steady_store_none` (the global `apply(StoreCmd::Metadata

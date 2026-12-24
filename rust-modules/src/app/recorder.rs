@@ -54,7 +54,7 @@
 //! Arming is at boot only (`Writer::open` refuses any other frame). The directory is the runtime
 //! root's `nativejelly-recordings/latest` (not `nativejelly-rec/`, which is the trigger FILE's own
 //! name) — private, gitignored, refused by the outbound guard; a
-//! committed fixture uses the full synthetic initializer and `tests/mock_pms.py`, then passes
+//! committed fixture uses the full synthetic initializer and `tests/mock_jf.py`, then passes
 //! `tools/nativejelly-rec`'s closed alphabet and the actual replay gate. This is not all-domain or
 //! cross-target AppInit acceptance.
 #![allow(clippy::too_many_arguments)]
@@ -2380,7 +2380,10 @@ mod tests {
         // **Removing the shelf total moves it to this value.** A Home shelf and a hub row no longer
         // carry a member count, in the hubs record or the hubs initial state. The predecessor was
         // 0xdf88_a94f_aaaa_a296.
-        assert_eq!(crate::ui::rec::state_fp(APP_SHAPES), 0x3f00_cf13_0560_dcf4);
+        //
+        // **The retired account flow moves it to the value below** (0x3f00_cf13_0560_dcf4 before):
+        // `SessionInit` lost the fields only that flow wrote.
+        assert_eq!(crate::ui::rec::state_fp(APP_SHAPES), 0x7606_2ef0_3831_94f6);
     }
 
     /// The gate at the REAL hubs landing site, through the recording the driver loads: a result
@@ -2541,10 +2544,10 @@ mod tests {
         let hash = record_session_frame(&base).frames[0].st.unwrap();
         assert_eq!(initial, other.session_subhash());
         assert_eq!(hash, record_session_frame(&other).frames[0].st.unwrap());
-        session_command(&mut other, crate::auth::SessionCmd::DismissPinError);
+        session_command(&mut other, crate::auth::SessionCmd::ActivateDevBootstrap);
         assert_eq!(initial, other.session_subhash(), "no-op Session command retains cached hash");
         assert_eq!(hash, record_session_frame(&other).frames[0].st.unwrap());
-        session_command(&mut other, crate::auth::SessionCmd::NoteDeleteLeftovers(1));
+        session_command(&mut other, crate::auth::SessionCmd::EraseLocal);
         assert_ne!(initial, other.session_subhash(), "real owner transition changes logical Session");
         assert_ne!(hash, record_session_frame(&other).frames[0].st.unwrap(),
             "same press/route/overlay/focus/tree cannot hide a changed Session");
@@ -2556,7 +2559,7 @@ mod tests {
         let base = super::super::bridge::Bridge::for_test(|| 0);
         let mut other = super::super::bridge::Bridge::for_test(|| 0);
         for changed in [false, true] {
-            if changed { session_command(&mut other, crate::auth::SessionCmd::NoteDeleteLeftovers(1)); }
+            if changed { session_command(&mut other, crate::auth::SessionCmd::EraseLocal); }
             let mut replay = Recplay::Replaying(Replay {
                 resolution:Default::default(),
                 rec: record_session_frame(&base), at: 0, graded: 0, diverged: 0,

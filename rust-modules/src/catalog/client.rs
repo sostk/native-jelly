@@ -1,13 +1,10 @@
-//! The `Client` (immutable origin/token + identity) and the four centralisation
-//! choke points every op file routes through:
-//!   * `with_token` — the ONLY place `X-Plex-Token` is appended.
-//!   * `urlenc_str` / `QueryBuilder` — the ONLY place a value is percent-encoded or a query
-//!     string is assembled.
-//!   * `get_json`/`get_ok`/`put` — the ONLY code that issues a PMS request.
-//!     They went straight at the raw socket in `nj_net::stream` until this layer learned to speak
-//!     to a server that is not on the LAN; they go through [`crate::http`] now, which dispatches
-//!     on the origin's SCHEME — `stream.rs` for plaintext, libcurl for TLS. Nothing below this
-//!     file knows there is more than one transport.
+//! The `Client` (immutable origin/token + identity) and what every op file routes through:
+//!   * [`Client::jf`] — the Jellyfin operations, `None` once the sign-in behind the client is gone;
+//!     an op file answers that as a failed request, and nothing is sent.
+//!   * [`Client::jf_send`] and its file-reading siblings — the ONLY code that issues a request,
+//!     through [`crate::http`], which dispatches on the origin's SCHEME. Nothing below this file
+//!     knows there is more than one transport.
+//!   * `urlenc_str` — the ONLY place a value is percent-encoded.
 //! Plus `StreamUrl`, the built-playback-target return type for the demux/cue sockets.
 //!
 //! Fields + helpers are `pub(super)` (visible inside the `plex` module tree only): the op
@@ -17,7 +14,6 @@
 //! A `Client` is ONE server. WHICH servers exist, which one is current, and how a `&'static
 //! Client` is handed out live next door in [`super::servers`] — this file is the type, that
 //! file is the table.
-use super::models::{Envelope, MediaContainer};
 use super::origin::Origin;
 use super::probe::Location;
 use super::servers::ServerId;
@@ -25,44 +21,6 @@ use crate::http::{self, Method};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::RwLock;
-
-/// `Accept: application/json`, from [`crate::http`] — one spelling for both transports, and
-/// without the CRLF the raw socket used to want (each transport frames its own headers now).
-use crate::http::ACCEPT_JSON;
-
-/// A deadline-bearing JSON request after the client has applied the HTTP-success and parser
-/// contract. The completed response remains attached even when it is non-2xx or malformed; the
-/// route can therefore classify it without consulting a clock after the fact.
-pub(crate) enum JsonDeadlineOutcome {
-    Response {
-        reply: http::Reply,
-        parsed: Option<MediaContainer>,
-    },
-    Deadline,
-    Transport,
-}
-
-/// A JSON read that preserves whether PMS answered and, if it did, its HTTP status.
-/// Ordinary reads intentionally keep using `Option<MediaContainer>`; collection screens need to
-/// tell an unshared library (403) from a missing collection (404) and a dead server.
-pub(super) enum JsonStatusOutcome {
-    Response {
-        status: i32,
-        parsed: Option<MediaContainer>,
-    },
-    Transport,
-}
-
-/// The headers shared by every PMS metadata operation, over either transport; artwork requests
-/// send none. `X-Plex-Language` belongs here: it selects the metadata a server returns for every browse and search read. Owned strings
-/// keep the optional locale value alive while `crate::http` borrows the slice.
-fn pms_headers(headers: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
-    if let Some(language) = super::identity::language() {
-        out.push(format!("X-Plex-Language: {language}"));
-    }
-    out
-}
 
 /// Immutable after construction (apart from the token + its generation, both interior-mutable).
 /// Cheap to share by `&ref` across threads (poster workers, the timeline reporter, the detail
@@ -96,32 +54,12 @@ pub struct Client {
     /// still answer exactly what they always did, which is why the ~30 call sites below this
     /// layer did not move.
     pub(super) origin: Origin,
-    /// **The DNS answer for `origin`, when this process may supply it** — see
-    /// [`super::origin::ResolvePin`]. `None` for a plaintext origin, a literal host, a name that
-    /// is not a dashed `plex.direct` label, or a stored address the label does not encode; every
-    /// request this client makes hands it to [`crate::http`], which is what lets the household's
-    /// own server be reached with no resolver at all. Set once at construction
-    /// ([`Client::with_resolve_pin`]) because it is a pure function of `origin` plus the address
-    /// plex.tv advertised, and a re-point publishes a fresh `Client` anyway.
-    pub(super) resolve_pin: Option<super::origin::ResolvePin>,
-    // X-Plex-Token value. Interior-mutable because the token changes at runtime after boot: it's
-    // installed once we've logged in, and swapped when the user switches Plex Home profile (same
-    // server, different per-user token). Read in exactly one place (`with_token`).
+    // The access token. Interior-mutable because it changes at runtime after boot: it's installed
+    // once we've signed in, and swapped on a new sign-in to the same server.
     pub(super) token: RwLock<String>,
-    // The device this client is to its server.
-    //
-    // This is the SAME id the plex.tv transport sends — `session::Session.client_id`, the v4 UUID
-    // minted from /dev/urandom on first boot and persisted. It used to be a hardcoded literal, and
-    // the comment here asserted the two identities were deliberately different because "PMS
-    // playback keys on this fixed one". That reasoning does not survive being published: PMS keys
-    // on whatever this client sends, and a constant compiled into the binary makes EVERY install
-    // on earth one device. Two households on one shared server would merge in /status/sessions,
-    // their PlayQueues and timelines would collide, and `GET /video/:/transcode/universal/stop`
-    // — which is keyed on exactly this value — could stop a stranger's transcode.
-    //
-    // What "fixed" was actually protecting is stability ACROSS RUNS, and the persisted UUID gives
-    // that too, per install rather than per binary.
-    pub(super) client_id: String, // X-Plex-Client-Identifier — stable device id (NEVER per-item)
+    // The device this client is to its server: `session::Session.client_id`, a v4 UUID minted on
+    // first boot and persisted, so it is stable across runs and differs between installs.
+    pub(super) client_id: String, // stable device id (NEVER per-item)
     // Token generation, PER SERVER. Bumped by `set_token`; read by caches keyed on a path that
     // bakes the token in (`app::adapters::poster::built_key`'s memo). This used to be a process-global
     // `static TOKEN_GEN`, which cannot express "server B's token changed" — with a registry that
@@ -152,9 +90,7 @@ pub struct Client {
     /// said yet" ([`LINK_UNKNOWN`]). A property of the SERVER, not of the request, which is why it
     /// lives beside its address rather than being recomputed at a call site.
     ///
-    /// It exists because one tier changes what playback may ask for: Plex's relay is a capped
-    /// tunnel, so a plan that streams the file's own bytes over it stalls. The policy that reads
-    /// this is [`super::transcoder::link_policy`] — this field is only the fact.
+    /// Auto quality reads it to choose between starting Original and measuring the link first.
     ///
     /// Interior-mutable and lock-free: written once per activation (a cold path), read once per
     /// playback resolve on a WORKER thread. `Relaxed` is enough because the value stands alone —
@@ -210,14 +146,12 @@ pub(crate) fn encode_link(l: Option<Location>) -> u8 {
         None => LINK_UNKNOWN,
         Some(Location::Local) => 1,
         Some(Location::Remote) => 2,
-        Some(Location::Relay) => 3,
     }
 }
 pub(crate) fn decode_link(c: u8) -> Option<Location> {
     match c {
         1 => Some(Location::Local),
         2 => Some(Location::Remote),
-        3 => Some(Location::Relay),
         _ => None,
     }
 }
@@ -271,7 +205,6 @@ impl Client {
             id,
             machine_id: machine_id.to_owned(),
             origin,
-            resolve_pin: None,
             token: RwLock::new(token.to_owned()),
             client_id: client_id.to_owned(),
             token_gen: AtomicU32::new(generation),
@@ -284,22 +217,8 @@ impl Client {
         }
     }
 
-    /// [`Client::new`] plus the origin's resolve pin. A builder rather than a sixth constructor
-    /// argument so the registry is the only place that decides a pin, and every test that builds
-    /// a bare client stays as it was.
-    pub(super) fn with_resolve_pin(mut self, pin: Option<super::origin::ResolvePin>) -> Client {
-        self.resolve_pin = pin;
-        self
-    }
-
-    /// The pin this client dials its origin through, if any — what the registry recorded for the
-    /// media plane and what `http` receives on every control request.
-    pub fn resolve_pin(&self) -> Option<&super::origin::ResolvePin> {
-        self.resolve_pin.as_ref()
-    }
-
-    /// Swap the `X-Plex-Token` at runtime (Plex Home profile switch — same server, new per-user
-    /// token). Cheap; the next request picks it up via [`Client::with_token`]. Bumps the token
+    /// Swap the token at runtime (same server, new sign-in). Cheap; the next request picks it up.
+    /// Bumps the token
     /// generation so token-baked caches (the poster key memo) invalidate, and — only across a
     /// revocation edge (live → blank, blank → live) — the [`Client::grant_epoch`].
     pub fn set_token(&self, token: &str) {
@@ -310,24 +229,6 @@ impl Client {
             *g = token.to_owned();
         }
         self.token_gen.store(next_gen(), Relaxed);
-    }
-    /// **Revoke a live token that `token` would replace**, when the caller cannot prove the two
-    /// speak for one identity: the live one is blanked, so the replacement lands across a
-    /// revocation edge and [`Client::grant_epoch`] moves exactly as for a profile switch. A blank
-    /// slot, or the same token again, is left alone. Returns whether it revoked.
-    pub(super) fn revoke_unless_same(&self, token: &str) -> bool {
-        let revoked = match self.token.write() {
-            Ok(mut g) if !g.is_empty() && g.as_str() != token => {
-                g.clear();
-                self.grant_epoch.store(next_gen(), Relaxed);
-                true
-            }
-            _ => false,
-        };
-        if revoked {
-            self.token_gen.store(next_gen(), Relaxed);
-        }
-        revoked
     }
     /// The identity epoch of this server's credential — see the field. Unchanged by a live-to-live
     /// retoken; moved by every revocation and by the admission that follows one.
@@ -409,9 +310,7 @@ impl Client {
             self.ip_version.store(encode_ip(Some(ip)), Relaxed);
         }
     }
-    /// How this server is reached, `None` while nothing has said. Feed it to
-    /// [`super::transcoder::link_policy`] rather than matching on it at a call site — a relay is
-    /// not the only fact a tier could ever carry, and the policy is the one place that decides.
+    /// How this server is reached, `None` while nothing has said.
     pub fn link(&self) -> Option<Location> {
         decode_link(self.link.load(Relaxed))
     }
@@ -421,284 +320,29 @@ impl Client {
 
     // ---- transport choke points: the only code that touches nj_net::stream ----
 
-    /// The ONE call every choke point below makes — origin, token, transport, in that order.
-    ///
-    /// `path_no_token` goes through [`Client::with_token`] (the token choke point) and then
-    /// through [`crate::http`], which picks the transport from this client's origin. Splitting it
-    /// out is not tidiness: it is what makes "did this request carry the token" and "which
-    /// transport did it take" two questions with one answer each, rather than eight copies of the
-    /// same three lines that a future scheme has to be threaded through one at a time.
-    ///
-    /// Returns the whole [`Reply`](crate::http::Reply) — status included — so each caller applies
-    /// the fold it actually wants. That is the difference this file cares about: the one-shot
-    /// wrapper this used to call folded every non-2xx into `None` for everybody, which is why a
-    /// probe could not tell a 401 from a dead router.
-    fn send(&self, path_no_token: &str, method: Method, headers: &[&str]) -> Option<http::Reply> {
-        if !self.may_send() { return None; }
-        let owned = pms_headers(headers);
-        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        http::request(
-            &self.origin,
-            &self.with_token(path_no_token),
-            method,
-            &headers,
-            self.resolve_pin.as_ref(),
-        )
-    }
-
-    /// [`Self::send`] under a caller-owned absolute transaction deadline. This is for small PMS
-    /// control requests which are only one phase of a reserve-funded media transaction; letting
-    /// each phase start the ordinary API timeout would make the sum unbounded even though the
-    /// controller had admitted a finite spend.
-    fn send_until(
-        &self,
-        path_no_token: &str,
-        method: Method,
-        headers: &[&str],
-        deadline: std::time::Instant,
-    ) -> http::RequestOutcome {
-        if !self.may_send() { return http::RequestOutcome::Transport(None); }
-        let owned = pms_headers(headers);
-        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        http::request_until_outcome(
-            &self.origin,
-            &self.with_token(path_no_token),
-            method,
-            &headers,
-            deadline,
-            self.resolve_pin.as_ref(),
-        )
-    }
-
-    /// A 2xx response body, or `None` — the fold the raw socket used to apply for every caller,
-    /// written once here now that the transport no longer does it. Every read below wants exactly
-    /// this: a non-2xx PMS answer is not a container, and `http_open` has already logged the
-    /// status line (`stream: GET /path status=…`) on the plaintext arm.
-    fn body_2xx(&self, path_no_token: &str, method: Method, headers: &[&str]) -> Option<Vec<u8>> {
-        let r = self.send(path_no_token, method, headers)?;
-        r.ok().then_some(r.body)
-    }
-
-    /// The status-preserving read twin of [`Client::send`] for a content-dependent PMS body. On
-    /// HTTPS it keeps the connect deadline but has no 25 s whole-transfer cutoff; on plaintext it
-    /// is the same socket policy `stream.rs` has always used.
-    fn send_bulk(&self, path_no_token: &str, headers: &[&str]) -> Option<http::Reply> {
-        if !self.may_send() { return None; }
-        let owned = pms_headers(headers);
-        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        http::request_bulk(
-            &self.origin,
-            &self.with_token(path_no_token),
-            Method::Get,
-            &headers,
-            self.resolve_pin.as_ref(),
-        )
-    }
-
-    /// The 2xx-folding twin of [`Client::send_bulk`] used by ordinary content-dependent reads.
-    fn body_2xx_bulk(&self, path_no_token: &str, headers: &[&str]) -> Option<Vec<u8>> {
-        let r = self.send_bulk(path_no_token, headers)?;
-        r.ok().then_some(r.body)
-    }
-
-    /// GET → parse the `{ "MediaContainer": … }` envelope into the flat container.
-    pub(super) fn get_json(&self, path_no_token: &str) -> Option<MediaContainer> {
-        self.get_json_with_headers(path_no_token, &[])
-    }
-
-    /// JSON request with operation-specific headers. The universal transcoder uses the documented
-    /// `X-Plex-Session-Identifier` header as its logical playback identity while its legacy
-    /// `session=` query value owns a replaceable encoder; the real PMS probe establishes that the
-    /// two fields are independent. All ordinary callers stay on [`get_json`](Self::get_json).
-    pub(super) fn get_json_with_headers(
-        &self,
-        path_no_token: &str,
-        headers: &[&str],
-    ) -> Option<MediaContainer> {
-        let mut request_headers = Vec::with_capacity(headers.len() + 1);
-        request_headers.push(ACCEPT_JSON);
-        request_headers.extend_from_slice(headers);
-        let body = self.body_2xx_bulk(path_no_token, &request_headers)?;
-        match serde_json::from_slice::<Envelope>(&body) {
-            Ok(e) => Some(e.media_container),
-            Err(e) => {
-                // A 2xx whose body will not parse is the failure that used to be indistinguishable
-                // from "the server never answered": both left by the same `None`. `stream.rs` had
-                // a short-body notice for the truncation case, which reads two of its private
-                // fields and so does not survive the move behind `crate::http`; this line answers
-                // the same question from the other side, and covers the cases that one could not
-                // (XML because an Accept header was rewritten in flight, an error page from a
-                // proxy, a body that is simply a different shape).
-                //
-                // The ENDPOINT only — never the built path, which carries `X-Plex-Token`. Nor
-                // serde's own message, which can quote the answer (`http::json_fault`).
-                nj_base::eventlog::log(&format!(
-                    "pms: GET {} answered {} bytes that will not parse — {}",
-                    path_no_token.split('?').next().unwrap_or(path_no_token),
-                    body.len(),
-                    http::json_fault(&e)
-                ));
-                None
-            }
-        }
-    }
-
-    /// Status-preserving GET for operations whose UI gives authorization and absence different
-    /// meanings. This deliberately sits beside, rather than changes, the long-standing `get_json`
-    /// collapse used by all other PMS reads.
-    pub(super) fn get_json_status(&self, path_no_token: &str) -> JsonStatusOutcome {
-        let Some(reply) = self.send_bulk(path_no_token, &[ACCEPT_JSON]) else {
-            return JsonStatusOutcome::Transport;
-        };
-        let parsed = if reply.ok() {
-            match serde_json::from_slice::<Envelope>(&reply.body) {
-                Ok(envelope) => Some(envelope.media_container),
-                Err(error) => {
-                    nj_base::eventlog::log(&format!(
-                        "pms: GET {} answered {} bytes that will not parse — {}",
-                        path_no_token.split('?').next().unwrap_or(path_no_token),
-                        reply.body.len(),
-                        http::json_fault(&error)
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        JsonStatusOutcome::Response {
-            status: reply.status,
-            parsed,
-        }
-    }
-
-    /// The deadline-bearing twin for ABR registration and optional show preferences. Parsing
-    /// and endpoint-safe diagnostics are identical to the ordinary path; only transport policy
-    /// differs.
-    pub(super) fn get_json_with_headers_until(
-        &self,
-        path_no_token: &str,
-        headers: &[&str],
-        deadline: std::time::Instant,
-    ) -> JsonDeadlineOutcome {
-        let mut request_headers = Vec::with_capacity(headers.len() + 1);
-        request_headers.push(ACCEPT_JSON);
-        request_headers.extend_from_slice(headers);
-        match self.send_until(path_no_token, Method::Get, &request_headers, deadline) {
-            http::RequestOutcome::Response(reply) => {
-                let parsed = if reply.ok() {
-                    match serde_json::from_slice::<Envelope>(&reply.body) {
-                        Ok(envelope) => Some(envelope.media_container),
-                        Err(error) => {
-                            nj_base::eventlog::log(&format!(
-                                "pms: GET {} answered {} bytes that will not parse — {}",
-                                path_no_token.split('?').next().unwrap_or(path_no_token),
-                                reply.body.len(),
-                                http::json_fault(&error)
-                            ));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                JsonDeadlineOutcome::Response { reply, parsed }
-            }
-            http::RequestOutcome::Deadline => JsonDeadlineOutcome::Deadline,
-            http::RequestOutcome::Transport(_) => JsonDeadlineOutcome::Transport,
-        }
-    }
-
-    /// A size-bounded body on either transport, with a finite stalled-transfer timeout.
-    pub(super) fn get_sidecar_bytes(&self, path_no_token: &str) -> Option<Vec<u8>> {
-        if !self.may_send() { return None; }
-        let owned = pms_headers(&[]);
-        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let r = http::request_probe(
-            &self.origin, &self.with_token(path_no_token), Method::Get, &headers,
-            super::SIDECAR_MAX_BYTES, 25, self.resolve_pin.as_ref(),
-        ).ok()?;
-        r.ok().then_some(r.body)
-    }
-
-    /// GET raw bytes for a path this server ALREADY BUILT — the one entry point that does **not**
-    /// append `X-Plex-Token`, because the path handed in already ends in one.
-    ///
-    /// Its only caller is the poster store, and the reason is structural rather than stylistic:
-    /// there, the built `/photo/:/transcode?…&X-Plex-Token=…` path *is* the LRU key, so the key
-    /// and the request must be the same bytes. Routing it through [`Client::with_token`] would
-    /// append a second token — a URL with two `X-Plex-Token` params, whose meaning is the
-    /// server's business and not ours. `pub(crate)` because `app/adapters/poster.rs` lives outside this
-    /// module tree; it exists so that file stops calling `nj_net::stream` behind this layer's
-    /// back, which is what the module doc above has always claimed nothing does.
-    ///
-    /// The token is therefore in the CALLER's string. It must not be logged — the poster store
-    /// logs no keys, and neither may anything else that holds one.
-    pub(crate) fn fetch_built(&self, path_with_token: &str) -> Option<Vec<u8>> {
-        match self.fetch_built_outcome(path_with_token) {
-            ArtFetch::Bytes(b) => Some(b),
-            ArtFetch::Status(_) | ArtFetch::NoResponse => None,
-        }
-    }
-
-    /// [`Self::fetch_built`] keeping WHY there are no bytes, which is the difference between a
+    /// GET the bytes of an artwork path this server's client ALREADY BUILT (`app/adapters/poster.rs`,
+    /// where the built path is also the cache key), keeping WHY there are none: the difference between a
     /// poster that will never exist (a 404) and one that could not be fetched right now (a refused
     /// or timed-out connect, a link this client may not send on yet — the shapes a boot's
     /// address race and an endpoint refresh take). The poster store retries the second kind and
     /// not the first.
     pub(crate) fn fetch_built_outcome(&self, path_with_token: &str) -> ArtFetch {
-        if !self.may_send() {
+        if !self.may_send() || self.jf().is_none() {
             return ArtFetch::NoResponse;
         }
-        // NOT `body_2xx`, for the same reason this method exists at all: that helper appends the
-        // token, and this path already ends in one. `request_image`, not `request_bulk`: a server
-        // may answer artwork with a redirect to its public source (AIOStreams does by default),
-        // which this fetch follows — the token stays in this path's query on the first hop, and
-        // no header is sent for that source to receive.
+        // `request_image`, not `request_bulk`: a server may answer artwork with a redirect to its
+        // public source (AIOStreams does by default), which this fetch follows. No header is sent
+        // for that source to receive.
         match http::request_image(
             &self.origin,
             &self.origin.api(path_with_token),
             Method::Get,
             &[],
-            self.resolve_pin.as_ref(),
         ) {
             Some(r) if r.ok() => ArtFetch::Bytes(r.body),
             Some(r) => ArtFetch::Status(r.status),
             None => ArtFetch::NoResponse,
         }
-    }
-
-    /// Whether a GET with nothing to read actually reached the server and came
-    /// back accepted. For the body-less **writes** whose caller is off the main thread and has no
-    /// other way to know — see [`super::library::Client::scrobble`]. `false` covers a refused or
-    /// timed-out connect as much as a rejected status, which is the distinction that matters here:
-    /// a share that is asleep answers nothing at all.
-    pub(super) fn get_ok(&self, path_no_token: &str) -> bool {
-        self.body_2xx(path_no_token, Method::Get, &[]).is_some()
-    }
-
-    /// PUT (no body) — returns the HTTP status (all `select_streams` reads), or `-1` when the
-    /// request never completed. `-1` is the value the `stream.rs` wrapper this replaced always
-    /// returned for a transport failure, and it is kept because a caller reading a status must not
-    /// mistake "the server refused" for "nothing was sent".
-    pub(super) fn put(&self, path_no_token: &str) -> i32 {
-        self.send(path_no_token, Method::Put, &[])
-            .map_or(-1, |r| r.status)
-    }
-
-    /// THE token choke point. Appends `X-Plex-Token=…` with the right separator — or, for a
-    /// Jellyfin seat, its one accepted query credential `ApiKey=…` (a URL handed to the media
-    /// pipeline cannot carry the `Authorization` header).
-    pub(super) fn with_token(&self, path: &str) -> String {
-        let tok = self.current_token();
-        if crate::jf::seat::is_jf(&self.origin) {
-            if crate::jf::url::has_api_key(path) {
-                return path.to_string();
-            }
-            return crate::jf::url::with_api_key(path, &tok);
-        }
-        let sep = if path.contains('?') { '&' } else { '?' };
-        format!("{path}{sep}X-Plex-Token={tok}")
     }
 
     pub(crate) fn current_token(&self) -> String {
@@ -710,27 +354,13 @@ impl Client {
     }
 
     /// **Where a built artwork request is kept in the artwork cache**, or `None` when it may not be
-    /// kept. A Jellyfin server's request is judged by [`crate::jf::images::artwork_cache_key`]; any
-    /// other is a Plex transcode request, filed under the server's persistent identity.
+    /// kept, as judged by [`crate::jf::images::artwork_cache_key`].
     pub(crate) fn artwork_cache_key(
         &self,
         request: &str,
     ) -> Option<nj_platform::imgcache::DiskKey> {
-        if self.jf().is_some() {
-            return crate::jf::images::artwork_cache_key(&self.origin, request);
-        }
-        nj_platform::imgcache::classify(&self.artwork_namespace(), request)
-    }
-
-    /// The server's part of an artwork-cache key for a Plex transcode:
-    /// its persistent identity, never its registration-order slot. An origin is the conservative
-    /// fallback for injected/older sessions that have not learned a machine id yet.
-    pub(crate) fn artwork_namespace(&self) -> String {
-        if self.machine_id().is_empty() {
-            format!("origin:{}", self.origin.server_url())
-        } else {
-            format!("machine:{}", self.machine_id())
-        }
+        self.jf()?;
+        crate::jf::images::artwork_cache_key(&self.origin, request)
     }
 
     /// The Jellyfin operations for this client, when its origin is a Jellyfin seat.
@@ -746,16 +376,16 @@ impl Client {
     /// A bounded binary GET with the caller's `Authorization` header.
     pub(crate) fn jf_file_get(&self, path: &str, headers: &[&str], max: usize, timeout_s: i32) -> ArtFetch {
         if !self.may_send() { return ArtFetch::NoResponse; }
-        match http::request_probe(&self.origin, &self.origin.api(path), Method::Get, headers, max, timeout_s, self.resolve_pin.as_ref()) {
+        match http::request_probe(&self.origin, &self.origin.api(path), Method::Get, headers, max, timeout_s) {
             Ok(r) if r.ok() => ArtFetch::Bytes(r.body),
             Ok(r) => ArtFetch::Status(r.status),
             Err(_) => ArtFetch::NoResponse,
         }
     }
 
-    /// One Jellyfin request: same origin, resolve pin, data-io gate and credential policy as
-    /// [`Self::send`], but the credential rides the caller's `Authorization` header rather than
-    /// the query string, and a write may carry a JSON body.
+    /// One Jellyfin request. The data-io gate and the credential policy apply, the credential rides
+    /// the caller's `Authorization` header rather than the query string, and a write may carry a
+    /// JSON body.
     ///
     /// This is the Jellyfin API's one door, and so the one place that asks for a compressed
     /// answer, for reads only: an answer that cannot be decoded is asked for again
@@ -774,14 +404,14 @@ impl Client {
         if method == Method::Get && super::session::peek().compress_library_data() {
             headers.push(nj_net::coding::ACCEPT_GZIP);
         }
-        http::request_with_body(&self.origin, &self.origin.api(path), method, &headers, body.unwrap_or(&[]), self.resolve_pin.as_ref())
+        http::request_with_body(&self.origin, &self.origin.api(path), method, &headers, body.unwrap_or(&[]))
     }
 
     /// [`Self::jf_send`] for a `GET` whose answer is a file rather than the API's JSON: the same
     /// request and timeouts, never compressed.
     pub(crate) fn jf_get_file(&self, path: &str, headers: &[&str]) -> Option<http::Reply> {
         if !self.may_send() { return None; }
-        http::request_bulk(&self.origin, &self.origin.api(path), Method::Get, headers, self.resolve_pin.as_ref())
+        http::request_bulk(&self.origin, &self.origin.api(path), Method::Get, headers)
     }
 }
 
@@ -790,10 +420,10 @@ impl Client {
 // their exact signatures there and mean "the CURRENT server", so no call site outside `plex`
 // changed.
 
-// ---- urlenc_str + QueryBuilder — the percent-encoding choke point ----
+// ---- urlenc_str — the percent-encoding choke point ----
 
 /// RFC3986-unreserved passthrough; everything else → %XX, into a `String`. THE percent-encoder:
-/// [`QueryBuilder`] and every other Rust caller that needs one value encoded (re-exported as
+/// every Rust caller that needs one value encoded (re-exported as
 /// `crate::catalog::urlenc_str`) come here, so the encoder lives in exactly one place. It began as
 /// `pms::urlenc_str` and moved down when the data layer stopped being nameable from `plex`.
 pub(crate) fn urlenc_str(src: &str) -> String {
@@ -823,66 +453,12 @@ pub(crate) fn query_box(query: &str, width: &str, height: &str) -> Option<(u32, 
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Builds `path?k=enc(v)&k2=42…`. `.str` percent-encodes the value; `.int` does not
-/// (digits are unreserved). No op file ever formats a query by hand. `.query()` returns just
-/// the joined params (no path/`?`) for the transcode endpoints that embed them after a fixed
-/// `start.mkv?`/`decision?` prefix.
-///
-/// A path that already carries a query (an IVA extra's `/services/iva/assets?…` part key)
-/// joins further params with `&`. A second `?` is a 400 from PMS, and Auto then treats that
-/// failed direct-play sample as a reason to start HLS.
-pub(super) struct QueryBuilder {
-    path: String,
-    parts: Vec<String>,
-}
-impl QueryBuilder {
-    pub(super) fn new(path: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            parts: Vec::new(),
-        }
-    }
-    pub(super) fn str(mut self, k: &str, v: &str) -> Self {
-        self.parts.push(format!("{k}={}", urlenc_str(v)));
-        self
-    }
-    pub(super) fn int(mut self, k: &str, v: i64) -> Self {
-        self.parts.push(format!("{k}={v}"));
-        self
-    }
-    pub(super) fn opt_int(self, k: &str, v: i64) -> Self {
-        if v != 0 {
-            self.int(k, v)
-        } else {
-            self
-        }
-    }
-    pub(super) fn opt_str(self, k: &str, v: &str) -> Self {
-        if !v.is_empty() {
-            self.str(k, v)
-        } else {
-            self
-        }
-    }
-    pub(super) fn build(self) -> String {
-        if self.parts.is_empty() {
-            self.path
-        } else {
-            let sep = if self.path.contains('?') { '&' } else { '?' };
-            format!("{}{sep}{}", self.path, self.parts.join("&"))
-        }
-    }
-    pub(super) fn query(self) -> String {
-        self.parts.join("&")
-    }
-}
-
 // ---- StreamUrl — the streaming return type ----
 
 /// A built playback target for the raw demux/cue sockets. NOT a fetched response — the player
 /// passes its origin and path straight to `nj_net::stream::http_open`. Range headers for seeks
 /// are added by the player as `http_open`'s `extra`, never by this layer. `path` includes the
-/// `?query&X-Plex-Token`.
+/// `?query&ApiKey`.
 pub struct StreamUrl {
     /// Where the bytes come from ([`Origin`]) — copied from the [`Client`] that built this, so a
     /// stream target can never disagree with the control plane about which scheme, host and port
@@ -955,9 +531,70 @@ mod tests {
     /// encode/decode pair for both fields — `Client`'s own atomics and `player::report`'s packed
     /// attempt snapshot both go through these instead of each keeping a private copy. Every
     /// `Location`/`IpVersion` value, plus `None`, must round-trip through its pair.
+    /// Every read and write a screen or a worker makes of a server, and an item's artwork.
+    #[cfg(feature = "devtriggers")]
+    fn use_every_operation(client: &Client) {
+        let _ = client.sections();
+        let _ = client.friendly_name();
+        let _ = client.find_by_guid("imdb://tt0000001");
+        let _ = client.section_directory(1, "genre", None);
+        let _ = client.metadata("1001");
+        let _ = client.extras("1001");
+        let _ = client.metadata_many(&["1001"]);
+        let _ = client.children("1001");
+        let _ = client.all_leaves("1001");
+        let _ = client.scrobble("1001");
+        let _ = client.unscrobble("1001");
+        let _ = client.sidecar_subtitle("/library/streams/1", "srt");
+        let _ = client.section_collections(1, 0, 10);
+        let _ = client.collection("1001");
+        let _ = client.search("ab", 5, 0);
+        let _ = client.remove_from_continue_watching("1001");
+        let _ = client.machine_identity();
+        let art = client.image_transcode_path("/library/metadata/1001/thumb", 100, 150, false);
+        let _ = client.fetch_built_outcome(&art);
+    }
+
+    /// Signing out forgets the seat while background work may still hold the client. It asks the
+    /// server for nothing from then on: there is no other protocol to fall back to.
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn a_client_whose_sign_in_is_gone_sends_nothing() {
+        let _serial = nj_base::testlock::serial();
+        crate::catalog::reset_servers_for_test();
+        assert!(nj_net::net::global_init());
+        let server = crate::catalog::rendezvous_test_support::Rendezvous::start(&[], |_| "{}".into());
+        let client = crate::catalog::client_for(server.sid).unwrap();
+        crate::catalog::rendezvous_test_support::guid(1001);
+        crate::jf::seat::forget(client.origin());
+        use_every_operation(client);
+        let seen = server.seen();
+        crate::catalog::reset_servers_for_test();
+        assert_eq!(seen, Vec::<String>::new());
+    }
+
+    /// Nothing a Jellyfin server is sent carries a Plex header, the artwork requests included.
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn a_jellyfin_server_is_sent_no_plex_header() {
+        let _serial = nj_base::testlock::serial();
+        crate::catalog::reset_servers_for_test();
+        assert!(nj_net::net::global_init());
+        let _ru = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Ru);
+        let server = crate::catalog::rendezvous_test_support::Rendezvous::start(&[], |_| "{}".into());
+        let client = crate::catalog::client_for(server.sid).unwrap();
+        crate::catalog::rendezvous_test_support::guid(1001);
+        use_every_operation(client);
+        let (seen, headers) = (server.seen(), server.headers());
+        crate::catalog::reset_servers_for_test();
+        assert!(seen.iter().any(|path| path.starts_with("/Items/") && path.contains("/Images/Primary")), "{seen:?}");
+        let plex: Vec<&String> = headers.iter().filter(|h| h.to_ascii_lowercase().starts_with("x-plex")).collect();
+        assert_eq!(plex, Vec::<&String>::new());
+    }
+
     #[test]
     fn link_and_ip_codes_round_trip_every_value() {
-        for l in [None, Some(Location::Local), Some(Location::Remote), Some(Location::Relay)] {
+        for l in [None, Some(Location::Local), Some(Location::Remote)] {
             assert_eq!(decode_link(encode_link(l)), l, "link {l:?} did not round-trip");
         }
         for ip in [None, Some(IpVersion::V4), Some(IpVersion::V6)] {
@@ -971,52 +608,6 @@ mod tests {
         assert_eq!(decode_ip(0), None);
         assert_eq!(decode_link(200), None);
         assert_eq!(decode_ip(200), None);
-    }
-
-    // Dev-only: this fixture drives a plaintext loopback PMS with a real client that carries a
-    // token, which a store build's `CredentialPolicy::HttpsOnly` refuses before the request ever
-    // reaches the wire (see `http::credential_transport_allowed`) — the connection this test
-    // waits on then never arrives. The store-build case is covered instead by `auth.rs`'s
-    // `e2e_real_curl_*` HTTPS harness.
-    #[cfg(feature = "devtriggers")]
-    #[test]
-    fn malformed_2xx_remains_a_response_after_its_deadline_passes() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request).expect("request");
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json",
-                )
-                .expect("response");
-        });
-        let client = Client::new(
-            ServerId::UNSET,
-            "fixture",
-            Origin::http("127.0.0.1", port as i32),
-            "tok",
-            "cid",
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-
-        let outcome = client.get_json_with_headers_until("/decision", &[], deadline);
-        server.join().unwrap();
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if !left.is_zero() {
-            std::thread::sleep(left + std::time::Duration::from_millis(10));
-        }
-
-        assert!(matches!(
-            outcome,
-            JsonDeadlineOutcome::Response {
-                reply: http::Reply { status: 200, ref body, .. },
-                parsed: None,
-            } if body == b"not-json"
-        ));
     }
 
     /// A `Client` is one server's identity plus its token, and every piece of it now arrives
@@ -1034,21 +625,8 @@ mod tests {
         );
         assert_eq!(c.machine_id(), "mach-A");
         assert_eq!(c.id(), ServerId::from_raw(3));
-        // the token choke point picks the right separator either way
-        assert_eq!(
-            c.with_token("/library/sections"),
-            "/library/sections?X-Plex-Token=tok-a"
-        );
-        assert_eq!(c.with_token("/x?a=1"), "/x?a=1&X-Plex-Token=tok-a");
+        assert_eq!(c.current_token(), "tok-a");
         assert_eq!(c.client_id(), "cid-42", "the device id that was passed in");
-        let headers = pms_headers(&[ACCEPT_JSON]);
-        let sent = headers
-            .iter()
-            .find_map(|h| h.strip_prefix("X-Plex-Language: "));
-        match super::super::identity::language() {
-            Some(language) => assert_eq!(sent, Some(language)),
-            None => assert_eq!(sent, None),
-        }
         // a client built outside the registry says so rather than claiming slot 0
         assert!(!Client::new(
             ServerId::UNSET,
@@ -1061,35 +639,8 @@ mod tests {
         .is_set());
     }
 
-    /// **Issue #12 (Belarusian Home mixed-localization report): the client sends the LITERAL
-    /// selected UI language on every PMS metadata operation, whatever it is** — this is the half of
-    /// the question this repo can answer without a live server. Hub `title` strings arrive already
-    /// localized IN the `/hubs` response body (`docs/pms-api.md` §"Verified hub
-    /// list", `plex::hubs`, `Hub::title` in `models.rs`); the app has no hub-title catalog and
-    /// performs no client-side translation or substitution on it (`screens/home/mod.rs`'s
-    /// `card_row::draw_heading(.., hub.title, ..)` at the render site). So a mix of Belarusian and
-    /// Russian/English hub titles on one Home screen is PMS's own answer to the `X-Plex-Language:
-    /// be` this client already sends — PMS's translation coverage for a given tag, not this
-    /// repo's language selection — and the deliberate, documented choice (`plex/CLAUDE.md`,
-    /// `docs/pms-api.md`) is to forward the selected tag as-is and accept whatever PMS returns,
-    /// rather than inventing a client-side substitute catalog for server-owned strings.
-    #[test]
-    fn pms_headers_carry_the_literal_selected_ui_language_be_included() {
-        use nj_platform::i18n::language_on_this_thread_for_test;
-        for pref in nj_platform::i18n::SHIPPED {
-            let tag = pref.tag();
-            let _guard = language_on_this_thread_for_test(pref);
-            let headers = pms_headers(&[ACCEPT_JSON]);
-            let sent = headers.iter().find_map(|h| h.strip_prefix("X-Plex-Language: "));
-            assert_eq!(sent, Some(tag), "PMS must see the exact tag the UI is set to, not a substitute");
-        }
-    }
-
     /// A fresh client knows nothing about how it is reached, and says so rather than guessing a
-    /// tier. That default is load-bearing: `transcoder::link_policy` reads `None` as "no
-    /// restriction", so every client built before an activation path exists plays exactly as it
-    /// did — and a client that IS told it is on a relay carries that fact to the resolve worker
-    /// without the worker having to ask a global which server is current.
+    /// tier.
     #[test]
     fn a_client_starts_with_no_known_link_and_remembers_the_one_it_is_told() {
         let c = a_client("mach-A", "tok-a");
@@ -1100,7 +651,7 @@ mod tests {
             "nor has anything named an address family"
         );
 
-        for l in [Location::Local, Location::Remote, Location::Relay] {
+        for l in [Location::Local, Location::Remote] {
             c.set_link(l);
             assert_eq!(
                 c.link(),
@@ -1110,7 +661,7 @@ mod tests {
         }
         c.set_connection(Location::Remote, Some(IpVersion::V4));
         assert_eq!(c.ip_version(), Some(IpVersion::V4));
-        c.set_connection(Location::Relay, Some(IpVersion::V6));
+        c.set_connection(Location::Local, Some(IpVersion::V6));
         assert_eq!(c.ip_version(), Some(IpVersion::V6));
         assert_eq!(IpVersion::of_host("192.0.2.1"), Some(IpVersion::V4));
         assert_eq!(IpVersion::of_host("2001:db8::1"), Some(IpVersion::V6));
@@ -1131,7 +682,7 @@ mod tests {
         assert_ne!(instance, b.instance_gen());
 
         a.set_token("tok-a2");
-        assert_eq!(a.with_token("/x"), "/x?X-Plex-Token=tok-a2");
+        assert_eq!(a.current_token(), "tok-a2");
         assert_ne!(a.token_gen(), ga, "the swapped client's generation moved");
         assert_eq!(a.instance_gen(), instance, "a token swap does not replace the client");
         assert_eq!(b.token_gen(), gb, "the other client's did not");
@@ -1173,11 +724,11 @@ mod tests {
     fn a_stream_url_round_trips_through_the_string_route_stores() {
         let su = StreamUrl {
             origin: Origin::http("10.0.0.1", 32400),
-            path: "/library/parts/9?X-Plex-Token=t".into(),
+            path: "/Videos/a/stream.mkv?ApiKey=t".into(),
         };
         assert_eq!(
             su.to_url(),
-            "http://10.0.0.1:32400/library/parts/9?X-Plex-Token=t"
+            "http://10.0.0.1:32400/Videos/a/stream.mkv?ApiKey=t"
         );
 
         let back = StreamUrl::parse(&su.to_url());
@@ -1259,7 +810,7 @@ mod tests {
             String::from_utf8(request).expect("ascii request")
         });
         let c = a_jf_client(&format!("http://127.0.0.1:{port}"));
-        assert_eq!(c.fetch_built(JF_POSTER), Some(b"art".to_vec()));
+        assert_eq!(c.fetch_built_outcome(JF_POSTER), ArtFetch::Bytes(b"art".to_vec()));
         let request = server.join().expect("the server thread");
         assert!(request.starts_with(&format!("GET {JF_POSTER} ")), "{request}");
         assert!(!request.to_ascii_lowercase().contains("x-plex"), "{request}");
@@ -1334,26 +885,6 @@ mod tests {
         assert!(c.artwork_cache_key(avatar).is_none());
         assert!(c.artwork_cache_key("/Items/abc/PlaybackInfo?tag=x").is_none());
         assert!(c.artwork_cache_key(JF_ITEM).is_none());
-    }
-
-    /// A Plex server's transcode requests keep the artwork cache they always had.
-    #[test]
-    fn a_plex_servers_transcode_requests_are_still_kept() {
-        let c = a_client("mach-A", "tok-a");
-        let transcode = concat!(
-            "/photo/:/transcode?width=250&height=375&minSize=1",
-            "&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1&X-Plex-Token=t"
-        );
-        assert!(c.artwork_cache_key(transcode).is_some());
-        assert_eq!(
-            c.artwork_cache_key(transcode),
-            c.artwork_cache_key(&transcode.replace("X-Plex-Token=t", "X-Plex-Token=other")),
-            "the token never names a picture"
-        );
-        assert!(
-            c.artwork_cache_key(JF_POSTER).is_none(),
-            "a Plex server is not asked for Jellyfin paths"
-        );
     }
 }
 

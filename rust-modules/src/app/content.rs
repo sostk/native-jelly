@@ -1086,9 +1086,11 @@ mod search_action_tests {
         assert!(search_target(&hit, &req(a, "50008", 7)).is_none(), "a stale selection");
         assert!(search_target(&hit, &SearchReq::Detail { sid: a, rk: "50007".into() }).is_none(),
             "a collection never opens as an item detail");
-        // the tag-shaped fallback: no ratingKey, resolved on the page by section + tag id
-        let tag = Item::Collection(crate::search::CollectionHit::from_tag(
-            &TagHit { sid: a, id: "7".into(), sec: 1, name: "Shorts".into(), ..Default::default() }));
+        // a hit with no ratingKey is resolved on the page by section + tag id
+        let tag = Item::Collection(crate::search::CollectionHit {
+            item: crate::catalog_fetch::PmsMovie { sid: a, sec: 1, title: "Shorts".into(),
+                kind: crate::catalog_fetch::KIND_COLLECTION, ..Default::default() },
+            tag: 7 });
         assert!(search_target(&tag, &req(a, "", 7)) == Some(AppArg::Content(ContentArg::Collection(
             crate::catalog::collections::CollectionRef::by_tag(a, 1, 7, "Shorts")))));
         assert!(search_target(&tag, &req(a, "", 8)).is_none());

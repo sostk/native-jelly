@@ -102,7 +102,7 @@ pub(crate) struct ModeInputs {
     pub(crate) remaining_ms: i64,
     pub(crate) history: TransitionHistory,
     /// Feasibility, decided elsewhere and passed in as a fact: codec support, subtitle burn-in,
-    /// relay, and whether PMS offered a playable source URL at all.
+    /// and whether PMS offered a playable source URL at all.
     pub(crate) original_feasible: bool,
     /// The source carries Dolby Vision — a visible panel-mode change a transcode destroys.
     /// **Split from one `original_features` boolean** (N16), which was
@@ -487,7 +487,7 @@ pub(crate) struct ModeComparison {
 pub(crate) enum ModeReason {
     /// Original wins on utility and its delivery evidence supports it.
     OriginalWorthIt,
-    /// Original is technically impossible here (codec, burn-in, relay, no source URL).
+    /// Original is technically impossible here (codec, burn-in, no source URL).
     OriginalInfeasible,
     /// Feasible, but the sums say no — usually a visible switch costing more than the remaining
     /// playback can earn back.

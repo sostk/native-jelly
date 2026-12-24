@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# tests/focusfp.sh — the FOCUS FINGERPRINT flows, on the simulator, against the synthetic PMS.
+# tests/focusfp.sh — the FOCUS FINGERPRINT flows, on the simulator, against the synthetic server.
 #
 # Each flow boots `nativejelly-sim` into an instance root with `nativejelly-focus` armed, drives it
 # through the remote FIFO with the same tokens a television session uses, and keeps every
 # `focus …` fingerprint line (`crate::focusprobe`, logged only on CHANGE) plus every `route=`
 # heartbeat transition the run produced. The result is one `.fp` file per flow under $OUT: the
 # (screen x key) characterisation of the app's focus behaviour, taken against data that is pinned
-# (`tests/mock_pms.py --seed`) and free of household bytes, so it can be diffed across commits and
+# (`tests/mock_jf.py --seed`) and free of household bytes, so it can be diffed across commits and
 # committed as a fixture.
 #
 # Phase 0 of the UI restructure runs this as a LIVE-SIM SMOKE: a flow passes when the app stayed
@@ -17,7 +17,7 @@
 # Flow 10 (root BACK at Home / picker / QR) is a television flow — on the simulator a root BACK is
 # a log line and nothing else — and is listed here as SKIP so the numbering matches the spec.
 #
-#   tests/focusfp.sh                    # all flows, own mock PMS on 127.0.0.1:32498
+#   tests/focusfp.sh                    # all flows, own mock on 127.0.0.1:32498
 #   tests/focusfp.sh --only 2,8         # a subset
 #   tests/focusfp.sh --rec --only 1     # RECORD each flow (nativejelly-rec): the recording lands in
 #                                       #   $OUT/root-<n>/nativejelly-recordings/latest, ready for
@@ -25,12 +25,8 @@
 #   tests/focusfp.sh --replay --only 1  # REPLAY tests/fixtures/replay/<n>-<name> instead of
 #                                       #   sending tokens; a flow passes when the app's own
 #                                       #   `replay: done … verdict=SAME` line is produced
-#   tests/focusfp.sh --server jf        # the same flows against the synthetic Jellyfin server
-#                                       #   (`tests/mock_jf.py --seed`); live runs only, the
-#                                       #   recordings have not moved to it yet, so it refuses
-#                                       #   --rec, --replay, --targets and --resolve
-#   tests/focusfp.sh --pms 10.0.0.5:32400   # against a real server (fingerprints then carry
-#                                            #   real ratingKeys: NOT committable)
+#   tests/focusfp.sh --pms 10.0.0.5:8096   # against a real server (fingerprints then carry real
+#                                       #   ratingKeys: NOT committable)
 #
 # Needs `make sim` (the binary) and nothing else. Every flow gets a fresh instance root.
 set -euo pipefail
@@ -40,7 +36,6 @@ SIM_BIN="${SIM_BIN:-$ROOT/rust-modules/target-sim/debug/nativejelly-sim}"
 OUT="${OUT:-/tmp/nativejelly-focusfp}"
 PORT="${MOCK_PORT:-32498}"
 SEED="${MOCK_SEED:-1}"
-SERVER=pms
 PMS=""
 ONLY=""
 REC=""
@@ -54,7 +49,6 @@ SETTLE=3         # seconds after the last token before the run is read
 while [ $# -gt 0 ]; do
   case "$1" in
     --pms) PMS="$2"; shift 2 ;;
-    --server) SERVER="$2"; shift 2 ;;
     --only) ONLY="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
@@ -68,11 +62,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$SERVER" in pms|jf) ;; *) echo "focusfp: --server takes jf or pms" >&2; exit 2 ;; esac
-if [ "$SERVER" = jf ] && [ -n "$MODE" ]; then
-  echo "focusfp: $MODE is not available with --server jf — the recordings are still made against mock_pms.py" >&2
-  exit 2
-fi
 [ -x "$SIM_BIN" ] || { echo "focusfp: no simulator at $SIM_BIN — run \`make sim\` first" >&2; exit 2; }
 mkdir -p "$OUT"
 
@@ -80,8 +69,8 @@ MOCK_PID=""
 if [ -n "$REPLAY" ]; then
   PMS="127.0.0.1:$PORT"
 elif [ -z "$PMS" ]; then
-  MOCK_LOG="$OUT/mock_$SERVER.log"
-  python3 "$ROOT/tests/mock_$SERVER.py" --port "$PORT" --seed "$SEED" > "$MOCK_LOG" 2>&1 &
+  MOCK_LOG="$OUT/mock_jf.log"
+  python3 "$ROOT/tests/mock_jf.py" --port "$PORT" --seed "$SEED" > "$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
   for _ in $(seq 1 30); do
     grep -q 'serving' "$MOCK_LOG" 2>/dev/null && break
@@ -100,10 +89,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The synthetic library's ratingKeys are dense and seeded (tests/mock_pms.py): the first movie is
-# 1001 and the first show is 2001 — under any seed. A real server needs `--rk`; not offered yet.
+# The synthetic library's ratingKeys are dense and seeded (tests/mock_jf.py): the
+# first movie is 1001 and the first show is 2001 — under any seed. A real server needs `--rk`; not offered yet.
 RK_MOVIE=1001
 RK_SHOW=2001
+# The film flow 9 plays: the Jellyfin mock refuses it (`REFUSED_KEY`).
+RK_REFUSED=1130
 
 # run_flow <n> <name> "<triggers: name[=value] …>" "<tokens …>" <boot-marker-regex>
 run_flow() {
@@ -125,8 +116,6 @@ run_flow() {
     printf 'synthetic-token' > "$d/nativejelly-token"
   fi
   touch "$d/nativejelly-focus" "$d/nativejelly-noidle"
-  # The injected token is a Jellyfin one, at the address on the command line.
-  [ "$SERVER" = jf ] && touch "$d/nativejelly-jf"
   [ -n "$REC" ] && touch "$d/nativejelly-rec"
   if [ -n "$REPLAY" ]; then
     local fixture="${REPLAY_FIXTURE:-$ROOT/tests/fixtures/replay/$n-$name}"
@@ -272,7 +261,7 @@ record_flow 3 home-library-detail-back "" "up right right ok sleep:3 down down d
 #   the seed is the only way a headless run reaches a result shelf — docs/search.md)
 record_flow 4 search-shelf-detail-back "search=s0" "sleep:2 down down ok sleep:2 back" 'route=search'
 # 5 Detail -> Person -> Detail -> BACK -> Person -> BACK -> Detail
-record_flow 5 detail-person-detail "detail=$RK_MOVIE detailsec=1 detailok" "sleep:2 down ok sleep:2 back sleep:1 back sleep:1 down ok sleep:2 back" 'route=person'
+record_flow 5 detail-person-detail "detail=$RK_MOVIE detailsec=1 detailok" "sleep:2 down down ok sleep:2 back sleep:1 back sleep:1 down ok sleep:2 back" 'route=person'
 # 6 chip -> Account -> Settings -> Privacy -> Legal -> document -> BACK x4
 # The synthetic token boot has no signed-in account: Favourites is absent, so the root is Playback,
 # Language, the root BACK row, Hold acceleration, Privacy, Legal and About. Step down four times to
@@ -280,14 +269,12 @@ record_flow 5 detail-person-detail "detail=$RK_MOVIE detailsec=1 detailok" "slee
 # The remote FIFO has no token that focuses a row by its key, so the flow counts DOWN presses: a
 # row added above Privacy on the root needs one more, or OK lands on that row instead.
 record_flow 6 settings-family "settings=root" "sleep:1 down down down down ok sleep:1 ok sleep:1 back sleep:1 down ok sleep:1 ok sleep:1 back back back" 'overlay=settings'
-# 7 first-run consent -> onboard -> Home
-record_flow 7 firstrun-consent-onboard "firstrun" "sleep:1 ok sleep:1 ok sleep:1 down ok sleep:2" 'route='
 # 8 Detail -> hold on Related -> ItemMenu -> BACK. detailsec is a DOWN count, not a section id:
 # the synthetic movie's order is hero -> Cast -> Related -> About.
 record_flow 8 detail-hold-itemmenu "detail=$RK_MOVIE detailsec=2" "sleep:2 okdown sleep:0.7 okup sleep:1 back" 'route=detail'
-# 9 player (the mock's part bytes are not a film: the run lands on the failure read-out, which is
+# 9 player (the mock will not play this film: the run lands on the failure read-out, which is
 #   the one screen the simulator reaches for playback — spec §15.4 requires a player line)
-record_flow 9 player-readout "play=$RK_MOVIE clocksink" "sleep:3 down sleep:1 ok sleep:1 back" 'route=player'
+record_flow 9 player-readout "play=$RK_REFUSED clocksink" "sleep:3 down sleep:1 ok sleep:1 back" 'route=player'
 if want 10; then
   selected=$((selected+1)); skipped=$((skipped+1))
   echo "  [SKIP] 10 root-back: a television flow (tv-session skill) — the simulator's root BACK is a log line"
@@ -302,7 +289,7 @@ record_flow 11 pointer-stops "" "ck:960,92 sleep:1 ck:133,92 sleep:1 back sleep:
 record_flow 12 person-detail-return "detail=$RK_MOVIE detailsec=1 detailok nowan" "sleep:2 down down ok sleep:2 back sleep:2 back" 'route=person'
 
 # What the Jellyfin mock could not answer. Listed, not graded.
-if [ "$SERVER" = jf ] && [ -n "$MOCK_PID" ]; then
+if [ -n "$MOCK_PID" ]; then
   unknown=$(sed -n 's/^mock_jf: UNKNOWN /  /p' "$MOCK_LOG" | sort -u)
   [ -z "$unknown" ] || printf 'focusfp: requests mock_jf.py did not know:\n%s\n' "$unknown"
 fi

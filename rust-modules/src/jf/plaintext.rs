@@ -67,7 +67,7 @@ pub fn on_internet(origin: &Origin) -> bool {
 /// Ask `origin` who it is — anonymously, no credential — and check it is `server_id`.
 pub fn verify(origin: &Origin, server_id: &str) -> Result<(), AuthError> {
     let reply = crate::http::request_probe(origin, &origin.api("/System/Info/Public"), crate::http::Method::Get,
-        &[crate::http::ACCEPT_JSON], 64 * 1024, PROBE_TIMEOUT_S, None)
+        &[crate::http::ACCEPT_JSON], 64 * 1024, PROBE_TIMEOUT_S)
         .map_err(|_| AuthError::Unreachable)?;
     if !reply.ok() {
         return Err(AuthError::NotJellyfin);
@@ -313,7 +313,7 @@ mod tests {
         admit(&server, &id).expect("the server answers as itself");
         let who = sign_in().expect("the sign-in goes through");
         super::super::seat::register_with(&server, who.seat());
-        let slot = crate::catalog::register_captured_origin_with_connection("", &server, &who.token, None, "cid",
+        let slot = crate::catalog::register_captured_origin_with_connection("", &server, &who.token, "cid",
             crate::catalog::ConnectionFacts::default());
         let client = crate::catalog::client_for(slot).expect("the server is registered with its token");
         let jf = client.jf().expect("a Jellyfin server");

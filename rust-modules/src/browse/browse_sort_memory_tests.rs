@@ -1,7 +1,7 @@
 //! A library's sort survives a restart (GitHub #278): *"sort order should persist between
 //! restarts. I have to change it from the default (title) every time I fire it up."*
 //!
-//! Graded end to end against a loopback PMS: the choice goes through the Library's own commit
+//! Graded end to end against a loopback Jellyfin: the choice goes through the Library's own commit
 //! (`QueryEdit::Sort`), reaches the session file, and a FRESH store — a cold session cache read
 //! back from disk, a new `BrowseState`, a section whose menu nobody has seen yet this run — must
 //! open that library in the remembered order.
@@ -9,15 +9,17 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
+#[cfg(feature = "devtriggers")]
+use crate::catalog::rendezvous_test_support::guid;
 
-/// What one scripted PMS exchange saw: the request line it answered.
+/// What one scripted exchange saw: the request line it answered.
 #[cfg(feature = "devtriggers")]
 struct Pms {
     requests: std::sync::mpsc::Receiver<String>,
     sid: ServerId,
 }
 
-/// A loopback PMS answering `bodies` in order, one connection each. The listener gives up after
+/// A loopback Jellyfin answering `bodies` in order, one connection each. The listener gives up after
 /// a few seconds so a red run fails its assertions instead of hanging the suite on `accept`.
 #[cfg(feature = "devtriggers")]
 fn loopback_pms(machine: &str, bodies: Vec<&'static str>) -> Pms {
@@ -46,7 +48,9 @@ fn loopback_pms(machine: &str, bodies: Vec<&'static str>) -> Pms {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     });
-    let sid = crate::catalog::register_for_test(machine, "127.0.0.1", port, "", "fixture");
+    let sid = crate::catalog::register_for_test(machine, "127.0.0.1", port, "jf", "fixture");
+    crate::jf::seat::register_with(crate::catalog::client_for(sid).unwrap().origin(),
+        crate::jf::seat::Seat { user_id: "user-sorter".into(), ..Default::default() });
     Pms { requests, sid }
 }
 
@@ -63,6 +67,7 @@ fn movies_on(pms: &Pms, machine: &str) -> TestBrowse {
     source.token_gen = client.token_gen();
     let mut browse = TestBrowse::default();
     browse.seed_sources(vec![source]);
+    guid(1); // the library's key names a library the server has
     browse.append_sections(0, vec![(1, "Movies".into(), SecKind::Movie)]);
     browse
 }
@@ -79,12 +84,28 @@ fn pump_until_landed(browse: &mut TestBrowse) {
     }
 }
 
-/// The menu a movie section advertises: Title first, and no Plays (PMS never advertises it —
-/// the client adds it, `with_plays_sort`).
+/// The user's libraries, asked before each listing to learn what the library holds.
 #[cfg(feature = "devtriggers")]
-const MENU_PAGE: &str = r#"{"MediaContainer":{"totalSize":2,"Metadata":[{"ratingKey":"a-title"},{"ratingKey":"b-title"}],"Meta":{"Type":[{"active":true,"Sort":[{"key":"titleSort","title":"Title"},{"key":"addedAt","descKey":"addedAt:desc","title":"Date Added","defaultDirection":"desc"}]}]}}}"#;
+const VIEWS: &str = r#"{"Items":[{"Id":"0000000000001aaaaaaaaaaaaaaaaaaa","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}]}"#;
+/// The listing in title order, and in the order of plays.
 #[cfg(feature = "devtriggers")]
-const PLAYS_PAGE: &str = r#"{"MediaContainer":{"totalSize":2,"Metadata":[{"ratingKey":"most-played"},{"ratingKey":"least-played"}]}}"#;
+const MENU_PAGE: &str = r#"{"TotalRecordCount":2,"Items":[{"Id":"000000000000aaaaaaaaaaaaaaaaaaaa","Name":"a-title","Type":"Movie"},{"Id":"000000000000baaaaaaaaaaaaaaaaaaa","Name":"b-title","Type":"Movie"}]}"#;
+#[cfg(feature = "devtriggers")]
+const PLAYS_PAGE: &str = r#"{"TotalRecordCount":2,"Items":[{"Id":"000000000000caaaaaaaaaaaaaaaaaaa","Name":"most-played","Type":"Movie"},{"Id":"000000000000daaaaaaaaaaaaaaaaaaa","Name":"least-played","Type":"Movie"}]}"#;
+
+/// The next listing request, past the library reads before it.
+#[cfg(feature = "devtriggers")]
+fn listing(pms: &Pms) -> String {
+    std::iter::repeat_with(|| pms.requests.recv().unwrap())
+        .find(|request| request.starts_with("GET /Items?"))
+        .unwrap()
+}
+
+/// A listing asked for in order of plays, most first.
+#[cfg(feature = "devtriggers")]
+fn by_plays(request: &str) -> bool {
+    request.contains("SortBy=PlayCount%2CSortName&") && request.contains("SortOrder=Descending")
+}
 
 /// THE bug (#278): sort by Plays, restart, and the library is back in title order.
 #[cfg(feature = "devtriggers")]
@@ -97,7 +118,7 @@ fn a_chosen_sort_survives_a_restart() {
     let _cleanup = RegisteredCleanup;
 
     // ---- the first run: the viewer sorts Movies by Plays, most-played first -----------------
-    let pms = loopback_pms("sort-machine", vec![MENU_PAGE, PLAYS_PAGE]);
+    let pms = loopback_pms("sort-machine", vec![VIEWS, MENU_PAGE, VIEWS, PLAYS_PAGE]);
     let mut browse = movies_on(&pms, "sort-machine");
     pump_until_landed(&mut browse);
     assert_eq!(browse.state.cur_state().unwrap().sorts[0].key, "titleSort");
@@ -110,8 +131,8 @@ fn a_chosen_sort_survives_a_restart() {
             query: Some(crate::stores::browse::QueryEdit::Sort { key: "viewCount".into(), desc: true }),
         }));
     pump_until_landed(&mut browse);
-    let first_run: Vec<String> = (0..2).map(|_| pms.requests.recv().unwrap()).collect();
-    assert!(first_run[1].contains("sort=viewCount%3Adesc"), "{}", first_run[1]);
+    let first_run: Vec<String> = (0..2).map(|_| listing(&pms)).collect();
+    assert!(by_plays(&first_run[1]), "{}", first_run[1]);
     nj_base::storage_worker::drain_for_test();
     drop(browse);
 
@@ -121,7 +142,7 @@ fn a_chosen_sort_survives_a_restart() {
     let _ = crate::catalog::session::peek();
     nj_base::storage_worker::drain_for_test();
     session.watching("u-sorter");
-    let pms = loopback_pms("sort-machine", vec![MENU_PAGE, PLAYS_PAGE]);
+    let pms = loopback_pms("sort-machine", vec![VIEWS, MENU_PAGE, VIEWS, PLAYS_PAGE]);
     let mut browse = movies_on(&pms, "sort-machine");
     pump_until_landed(&mut browse);
 
@@ -130,12 +151,12 @@ fn a_chosen_sort_survives_a_restart() {
     assert_eq!(view.sorts()[view.sort_index()].key, "viewCount",
         "the library must reopen in the order the viewer chose, not the default title order");
     assert!(view.sort_desc(), "…and in the direction they chose");
-    assert_eq!(view.item(0).map(|item| item.rk.as_str()), Some("most-played"),
+    assert_eq!(view.item(0).map(|item| item.title.as_str()), Some("most-played"),
         "the grid itself is in that order — the unsorted discovery page is never published");
-    let requests: Vec<String> = (0..2).map(|_| pms.requests.recv().unwrap()).collect();
-    assert!(requests[0].contains("includeMeta=1") && !requests[0].contains("sort="),
+    let requests: Vec<String> = (0..2).map(|_| listing(&pms)).collect();
+    assert!(requests[0].contains("SortBy=SortName&"),
         "the remembered key is never sent before the menu proves it: {}", requests[0]);
-    assert!(requests[1].contains("sort=viewCount%3Adesc"), "{}", requests[1]);
+    assert!(by_plays(&requests[1]), "{}", requests[1]);
 }
 
 /// A remembered key the server no longer offers falls back SILENTLY to the default order — one
@@ -150,19 +171,19 @@ fn a_remembered_sort_the_menu_no_longer_offers_falls_back_to_the_default() {
     let _cleanup = RegisteredCleanup;
     crate::catalog::session::update(|current| {
         let mut next = current.clone();
-        next.set_sort_for("u-sorter", "sort-machine", 1, Some(("lastViewedAt", true)));
+        next.set_sort_for("u-sorter", "sort-machine", 1, Some(("rating", true)));
         Some(next)
     });
-    let pms = loopback_pms("sort-machine", vec![MENU_PAGE, PLAYS_PAGE]);
+    let pms = loopback_pms("sort-machine", vec![VIEWS, MENU_PAGE, VIEWS, PLAYS_PAGE]);
     let mut browse = movies_on(&pms, "sort-machine");
     pump_until_landed(&mut browse);
 
     let snapshot = browse.state.listing_snapshot();
     let view = snapshot.view();
     assert_eq!((view.sort_index(), view.sort_desc()), (0, false));
-    assert_eq!(view.item(0).map(|item| item.rk.as_str()), Some("a-title"));
-    let first = pms.requests.recv().unwrap();
-    assert!(!first.contains("lastViewedAt"), "{first}");
+    assert_eq!(view.item(0).map(|item| item.title.as_str()), Some("a-title"));
+    let first = listing(&pms);
+    assert!(!first.contains("CriticRating"), "{first}");
     assert!(pms.requests.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
         "no second request for a key the menu did not offer");
 }

@@ -52,13 +52,11 @@ fn a_typed_open_reports_the_header_deadline_that_stopped_it() {
     let path = std::ffi::CString::new("/stall").unwrap();
     let mut hs = http_stream_boxed();
     let started = Instant::now();
-    let result = http_open_until_result(
+    let result = open_until(
         &mut *hs,
         host.as_ptr(),
         port as c_int,
         path.as_ptr(),
-        std::ptr::null(),
-        "GET",
         started + std::time::Duration::from_millis(80),
         &mut NoCheckpoint,
     );
@@ -236,13 +234,11 @@ fn an_open_stalled_in_the_header_read_is_interruptible() {
     let t0 = Instant::now();
     let (rv, waited) = std::thread::scope(|sc| {
         let opener = sc.spawn(move || {
-            let rv = http_open_until_result(
+            let rv = open_until(
                 addr as *mut HttpStream,
                 ip.as_ptr(),
                 port as c_int,
                 path.as_ptr(),
-                std::ptr::null(),
-                "GET",
                 t0 + std::time::Duration::from_secs(10),
                 &mut NoCheckpoint,
             );

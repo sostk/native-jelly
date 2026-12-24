@@ -1,17 +1,16 @@
 //! A Jellyfin `BaseItemDto` → the [`PmsMovie`] row every shelf, grid and strip draws.
 //!
-//! The Jellyfin twin of [`super::parse_item`], reading the item's own fields: `Name`,
+//! The row is built from the item's own fields: `Name`,
 //! `ProductionYear`, `OfficialRating`, `RunTimeTicks`, `Overview`, `PremiereDate`, `UserData`,
 //! `SeriesId`/`SeriesName`, `IndexNumber`/`ParentIndexNumber`, `ChildCount`/`RecursiveItemCount`,
-//! the image tags and `MediaSources[0]`. The row it builds is the one `parse_item` builds from the
-//! same item, field for field (graded below), so nothing a screen draws or a cache keys on moves.
+//! the image tags and `MediaSources[0]`.
 use super::{clean, PmsMovie, KIND_CHANNEL, KIND_COLLECTION};
 use crate::catalog::ServerId;
 use crate::jf::models::BaseItemDto;
 use crate::jf::{convert, ids, images, ticks};
 use std::os::raw::c_int;
 
-/// The item types a shelf or grid lists — `listable`'s Jellyfin spelling.
+/// The item types a shelf or grid lists.
 pub(crate) fn listable(it: &BaseItemDto) -> bool {
     matches!(it.kind.as_str(), "Movie" | "Series" | "Season" | "Episode" | "TvChannel")
 }
@@ -37,8 +36,10 @@ fn initial(sort_name: &str) -> char {
     sort_name.chars().next().filter(char::is_ascii_alphabetic).map_or('#', |c| c.to_ascii_uppercase())
 }
 
-/// One item → one row. `sid` is the server the answer came from (captured by the spawning thread,
-/// as for `parse_item`); `sec` the library it was listed under, 0 when the listing named none.
+/// One item → one row. `sid` is the server the answer came from, **passed in and never looked up**:
+/// callers run this on a worker thread, which reads no statics, and the current server can change
+/// while a fetch is in flight. `sec` is the library it was listed under, 0 when the listing named
+/// none.
 pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
     images::note_logo(it);
     let kind = row_kind(&it.kind);
@@ -61,7 +62,8 @@ pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
         }
         _ => {}
     }
-    // A collection has no watch or resume state of its own (see `parse_item`). A show or season
+    // A collection has no watch or resume state of its own, whatever counters the server sends
+    // with it: every reader (the poster mark, the resume bar, the item menu) trusts the row. A show or season
     // counts its episodes: `RecursiveItemCount` of them, `UnplayedItemCount` still to watch.
     let leaves = it.recursive_item_count.or(it.child_count).unwrap_or(0);
     let viewed_leaves = match ud.unplayed_item_count {
@@ -119,13 +121,15 @@ mod tests {
         serde_json::from_str(json).expect("fixture parses")
     }
 
-    /// The row built from Jellyfin directly is the row the old two-step path built from the same
-    /// item — every field, compared through the row's own serialization.
-    fn same_as_converted(it: &BaseItemDto, sec: i64) {
+    /// The row `it` builds is a default row on server 2 in library `sec` with `set`'s fields —
+    /// every field, compared through the row's own serialization.
+    fn builds(it: &BaseItemDto, sec: i64, set: &str) {
         let sid = ServerId::from_raw(2);
-        let direct = serde_json::to_value(row(it, sid, sec)).unwrap();
-        let via_plex = serde_json::to_value(super::super::parse_item(&convert::item(it, sec), sid)).unwrap();
-        assert_eq!(direct, via_plex, "{} ({})", it.name, it.kind);
+        let mut want = serde_json::to_value(PmsMovie { sid, sec, ..Default::default() }).unwrap();
+        for (field, value) in serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(set).expect("expected fields") {
+            want[field] = value;
+        }
+        assert_eq!(serde_json::to_value(row(it, sid, sec)).unwrap(), want, "{} ({})", it.name, it.kind);
     }
 
     #[test]
@@ -136,9 +140,9 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_of_row_matches_the_converted_one() {
+    fn every_kind_of_row_is_built_from_the_item() {
         let fixtures = [
-            r#"{"Id":"36edf81507b5c8eda566778b2a316c29","Name":"Synthetic\nFilm","Type":"Movie",
+            (r#"{"Id":"36edf81507b5c8eda566778b2a316c29","Name":"Synthetic\nFilm","Type":"Movie",
                 "ProductionYear":2014,"OfficialRating":"PG-13","Overview":"line one\r\nline two",
                 "RunTimeTicks":81772160000,"PremiereDate":"2014-04-10T00:00:00.0000000Z",
                 "ImageTags":{"Primary":"aaaa","Logo":"llll"},"BackdropImageTags":["bbbb"],
@@ -149,36 +153,47 @@ mod tests {
                     {"Type":"Video","Index":0,"Codec":"hevc"},
                     {"Type":"Audio","Index":1,"Codec":"aac"},
                     {"Type":"Audio","Index":2,"Codec":"dts"}]}]}"#,
-            r#"{"Id":"46edf81507b5c8eda566778b2a316c29","Name":"Watched","Type":"Movie",
+             r#"{"acodec":"dca","aired":"2014-04-10","art":"/library/metadata/966331156429660/art/36edf81507b5c8eda566778b2a316c29-bbbb","blur":[[1058013266,1059353193,1060027392],[1058033959,1059404990,1060122973],[1057994984,1058070853,1058035012],[1057838402,1058048229,1058005944]],"dur_ns":8177216000000,"has_blur":true,"part":"/Videos/36edf81507b5c8eda566778b2a316c29/stream.mkv?static=true&MediaSourceId=36edf81507b5c8eda566778b2a316c29","rating":"PG-13","resume_ms":43578,"rk":"966331156429660","summary":"line one  line two","thumb":"/library/metadata/966331156429660/thumb/36edf81507b5c8eda566778b2a316c29-aaaa","title":"Synthetic Film","unwatched":true,"vcodec":"hevc","year":2014}"#),
+            (r#"{"Id":"46edf81507b5c8eda566778b2a316c29","Name":"Watched","Type":"Movie",
                 "ImageTags":{"Primary":"p"},"UserData":{"PlayCount":3,"Played":true}}"#,
-            r#"{"Id":"aaaaaaaaaaaaa000000000000000000b","Type":"Episode","Name":"E",
-                "SeriesId":"bbbbbbbbbbbbb000000000000000000c","SeriesName":"S","SeasonId":"ccccccccccccc000000000000000000d",
+             r#"{"rk":"1247806133140316","thumb":"/library/metadata/1247806133140316/thumb/46edf81507b5c8eda566778b2a316c29-p","title":"Watched","watched":true}"#),
+            (r#"{"Id":"6d0ea91c4b7a5000000000000000000b","Type":"Episode","Name":"E",
+                "SeriesId":"6d0eb91c4b7a5000000000000000000c","SeriesName":"S","SeasonId":"6d0ec91c4b7a5000000000000000000d",
                 "SeasonName":"Season 1","IndexNumber":3,"ParentIndexNumber":1,"SeriesPrimaryImageTag":"sp",
-                "ParentBackdropItemId":"bbbbbbbbbbbbb000000000000000000c","ParentBackdropImageTags":["sb"],
-                "ParentLogoItemId":"bbbbbbbbbbbbb000000000000000000c","ImageTags":{"Primary":"still"},
+                "ParentBackdropItemId":"6d0eb91c4b7a5000000000000000000c","ParentBackdropImageTags":["sb"],
+                "ParentLogoItemId":"6d0eb91c4b7a5000000000000000000c","ImageTags":{"Primary":"still"},
                 "UserData":{"PlaybackPositionTicks":600000000,"Played":false}}"#,
-            r#"{"Id":"aaaaaaaaaaaaa000000000000000001b","Type":"Episode","Name":"No show poster",
-                "SeriesId":"bbbbbbbbbbbbb000000000000000000c","SeriesName":"S","IndexNumber":4,
+             r#"{"art":"/library/metadata/1918560041744293/art/6d0eb91c4b7a5000000000000000000c-sb","ep_index":3,"kind":3,"resume_ms":60000,"rk":"1918555746776997","season_index":1,"show_rk":"1918560041744293","show_title":"S","still":"/library/metadata/1918555746776997/thumb/6d0ea91c4b7a5000000000000000000b-still","thumb":"/library/metadata/1918560041744293/thumb/6d0eb91c4b7a5000000000000000000c-sp","title":"E","unwatched":true}"#),
+            (r#"{"Id":"6d1ea91c4b7a5000000000000000001b","Type":"Episode","Name":"No show poster",
+                "SeriesId":"6d0eb91c4b7a5000000000000000000c","SeriesName":"S","IndexNumber":4,
                 "ParentIndexNumber":1,"ImageTags":{"Primary":"still"}}"#,
-            r#"{"Id":"ccccccccccccc000000000000000000d","Type":"Season","Name":"Season 1","IndexNumber":1,
-                "SeriesId":"bbbbbbbbbbbbb000000000000000000c","SeriesName":"S","SeriesPrimaryImageTag":"sp",
+             r#"{"ep_index":4,"kind":3,"rk":"1919655258404773","season_index":1,"show_rk":"1918560041744293","show_title":"S","still":"/library/metadata/1919655258404773/thumb/6d1ea91c4b7a5000000000000000001b-still","thumb":"/library/metadata/1919655258404773/thumb/6d1ea91c4b7a5000000000000000001b-still","title":"No show poster","unwatched":true}"#),
+            (r#"{"Id":"6d0ec91c4b7a5000000000000000000d","Type":"Season","Name":"Season 1","IndexNumber":1,
+                "SeriesId":"6d0eb91c4b7a5000000000000000000c","SeriesName":"S","SeriesPrimaryImageTag":"sp",
                 "ChildCount":8,"UserData":{"UnplayedItemCount":8,"Played":false}}"#,
-            r#"{"Id":"ccccccccccccc000000000000000001d","Type":"Season","Name":"Season 2","IndexNumber":2,
-                "SeriesId":"bbbbbbbbbbbbb000000000000000000c","SeriesName":"S","ImageTags":{"Primary":"own"},
+             r#"{"kind":2,"rk":"1918564336711589","season_index":1,"show_rk":"1918560041744293","show_title":"S","thumb":"/library/metadata/1918560041744293/thumb/6d0eb91c4b7a5000000000000000000c-sp","title":"Season 1","unwatched":true}"#),
+            (r#"{"Id":"6d1ec91c4b7a5000000000000000001d","Type":"Season","Name":"Season 2","IndexNumber":2,
+                "SeriesId":"6d0eb91c4b7a5000000000000000000c","SeriesName":"S","ImageTags":{"Primary":"own"},
                 "RecursiveItemCount":6,"UserData":{"UnplayedItemCount":0,"Played":true}}"#,
-            r#"{"Id":"ddddddddddddd000000000000000000e","Type":"Series","Name":"Midway","ChildCount":2,
+             r#"{"kind":2,"rk":"1919663848339365","season_index":2,"show_rk":"1918560041744293","show_title":"S","thumb":"/library/metadata/1919663848339365/thumb/6d1ec91c4b7a5000000000000000001d-own","title":"Season 2","watched":true}"#),
+            (r#"{"Id":"6d0ed91c4b7a5000000000000000000e","Type":"Series","Name":"Midway","ChildCount":2,
                 "RecursiveItemCount":20,"ImageTags":{"Primary":"sp"},"UserData":{"UnplayedItemCount":5,"Played":false}}"#,
-            r#"{"Id":"ddddddddddddd000000000000000001e","Type":"Series","Name":"No counts","ImageTags":{"Primary":"sp"},
+             r#"{"kind":1,"rk":"1918568631678885","thumb":"/library/metadata/1918568631678885/thumb/6d0ed91c4b7a5000000000000000000e-sp","title":"Midway"}"#),
+            (r#"{"Id":"6d1ed91c4b7a5000000000000000001e","Type":"Series","Name":"No counts","ImageTags":{"Primary":"sp"},
                 "UserData":{"Played":true}}"#,
-            r#"{"Id":"eeeeeeeeeeeee000000000000000000f","Type":"BoxSet","Name":"Trilogy","ChildCount":3,
+             r#"{"kind":1,"rk":"1919668143306661","thumb":"/library/metadata/1919668143306661/thumb/6d1ed91c4b7a5000000000000000001e-sp","title":"No counts"}"#),
+            (r#"{"Id":"6d0ee91c4b7a5000000000000000000f","Type":"BoxSet","Name":"Trilogy","ChildCount":3,
                 "RunTimeTicks":12000000000,"ImageTags":{"Primary":"bx"},
                 "UserData":{"PlaybackPositionTicks":600000000,"PlayCount":2,"Played":true}}"#,
-            r#"{"Id":"eeeeeeeeeeeee000000000000000001f","Type":"BoxSet","Name":"Odd","ChildCount":-1}"#,
-            r#"{"Id":"fffffffffffff000000000000000000a","Type":"Trailer","Name":"Clip"}"#,
+             r#"{"child_count":3,"dur_ns":1200000000000,"kind":4,"rk":"1918572926646181","thumb":"/library/metadata/1918572926646181/thumb/6d0ee91c4b7a5000000000000000000f-bx","title":"Trilogy"}"#),
+            (r#"{"Id":"6d1ee91c4b7a5000000000000000001f","Type":"BoxSet","Name":"Odd","ChildCount":-1}"#,
+             r#"{"kind":4,"rk":"1919672438273957","title":"Odd"}"#),
+            (r#"{"Id":"6d0ef91c4b7a5000000000000000000a","Type":"Trailer","Name":"Clip"}"#,
+             r#"{"rk":"1918577221613477","title":"Clip","unwatched":true}"#),
         ];
-        for json in fixtures {
+        for (json, set) in fixtures {
             for sec in [0, 77] {
-                same_as_converted(&dto(json), sec);
+                builds(&dto(json), sec, set);
             }
         }
     }

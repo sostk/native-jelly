@@ -48,13 +48,12 @@ fn resolve_jf_locked(ps: &PlaybackSession, info: String, configure: impl FnOnce(
 
 #[test]
 #[cfg(feature = "devtriggers")]
-fn force_registers_original_despite_saved_quality_relay_and_device_raster() {
+fn force_registers_original_despite_saved_quality_and_device_raster() {
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
     restore_quality(Quality::P480);
     restore_direct_play_mode(DirectPlayMode::Forced);
     let (plan, requests) = resolve_jf_locked(&ps, playback_info(true, "mkv", HEVC_EAC3, None), |env| {
-        crate::catalog::client_for(env.sid).unwrap().set_link(crate::catalog::probe::Location::Relay);
         if let Some(item) = env.cached_item.as_mut() {
             item.width = 7680;
             item.height = 4320;
@@ -124,7 +123,7 @@ fn force_retains_feed_limits_and_session_snapshot_across_retry_and_track_edits()
     assert!(fallback_auto_to_hls(&mut ps, 1000, 0).is_none());
     assert!(transcode_seek(&mut ps, 0).is_none());
     assert!(recover_auto_to_original(&mut ps, 0).is_none());
-    commit_audio_selection(&mut ps, CarriedAudio { sid: 9, ordinal: 0, codec: "truehd".into(), channels: 8, can_normalize_loudness: false, immersive: false });
+    commit_audio_selection(&mut ps, CarriedAudio { sid: 9, ordinal: 0, codec: "truehd".into(), channels: 8, immersive: false });
     assert!(play_verdict(&ps).unwrap().contains("Force Direct Play is on"));
     assert_eq!(cur_audio_sid(&ps), 0, "refusing an unsupported track leaves the current selection intact");
     restore_direct_play_mode(DirectPlayMode::Auto);
@@ -238,16 +237,6 @@ fn an_explicit_quality_rung_still_refuses_on_a_server_that_converts_nothing() {
     assert!(refused_no_delivery(&plan), "{} {:?}", plan.url, plan.verdict);
 }
 
-/// A relay forbids shipping the file's own bytes, whatever the server can or cannot convert.
-#[test]
-#[cfg(feature = "devtriggers")]
-fn a_relay_still_refuses_on_a_server_that_converts_nothing() {
-    let plan = resolve_no_conversion("hevc", "", |env| {
-        crate::catalog::client_for(env.sid).unwrap().set_link(crate::catalog::probe::Location::Relay);
-    });
-    assert!(refused_no_delivery(&plan), "{} {:?}", plan.url, plan.verdict);
-}
-
 #[test]
 fn only_a_blank_codec_makes_a_decline_unproven() {
     let blank = crate::metadata::Stream { codec: String::new(), ..Default::default() };
@@ -258,7 +247,7 @@ fn only_a_blank_codec_makes_a_decline_unproven() {
         audio_dp: false, tracks: &blank_tracks,
     };
     assert!(direct_play_unproven(&base), "blank audio, everything else passes");
-    assert!(!direct_play_unproven(&Unproven { allowed: false, ..base }), "Disabled / relay / rung");
+    assert!(!direct_play_unproven(&Unproven { allowed: false, ..base }), "Disabled / rung");
     assert!(!direct_play_unproven(&Unproven { streamable: false, ..base }), "container");
     assert!(!direct_play_unproven(&Unproven { video_dp: false, vcodec: "vc1", ..base }), "known video codec");
     assert!(direct_play_unproven(&Unproven { video_dp: false, vcodec: "", audio_dp: true, ..base }), "blank video");

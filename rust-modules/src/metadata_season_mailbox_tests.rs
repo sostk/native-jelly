@@ -232,29 +232,39 @@ fn menu_play_season_load_inside_a_frame_still_installs_the_episode_list() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port() as i32;
     let server = std::thread::spawn(move || {
-        // Bounded wait: the red state (no exception) never dials, and must fail rather than hang.
+        // The season item, then its show's episodes. Bounded wait: the red state (no exception)
+        // never dials, and must fail rather than hang.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut conn = loop {
-            match listener.accept() {
-                Ok((conn, _)) => break conn,
-                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
-                Err(_) => return,
-            }
-        };
-        conn.set_nonblocking(false).unwrap();
-        let mut buf = [0u8; 2048];
-        let _ = conn.read(&mut buf);
-        let body = r#"{"MediaContainer":{"size":1,"Metadata":[{"ratingKey":"ep-menu","type":"episode","title":"E"}]}}"#;
-        let _ = write!(
-            conn,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len(),
-        );
+        for body in [
+            r#"{"Id":"0000000000004aaaaaaaaaaaaaaaaaaa","Type":"Season","SeriesId":"0000000000003aaaaaaaaaaaaaaaaaaa"}"#,
+            r#"{"TotalRecordCount":1,"Items":[{"Id":"0000000000009aaaaaaaaaaaaaaaaaaa","Type":"Episode","Name":"E"}]}"#,
+        ] {
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(_) => return,
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = conn.read(&mut buf);
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+        }
     });
     crate::catalog::reset_servers_for_test();
     let sid = crate::catalog::register_for_test("season-live", "127.0.0.1", port, "token", "season-client");
     crate::catalog::client_for(sid).unwrap().set_link(crate::catalog::probe::Location::Local);
+    crate::jf::seat::register_with(crate::catalog::client_for(sid).unwrap().origin(),
+        crate::jf::seat::Seat { user_id: "user-season".into(), ..Default::default() });
     install_show_on(sid, "show-1", 1, &["stale"]);
+    // A season is asked for by its own key, which the server's answers minted.
+    crate::catalog::rendezvous_test_support::guid(4);
+    test_state().current.as_mut().unwrap().seasons[0].rk = "4".into();
 
     let frame = nj_base::task::FrameScope::enter();
     load_season_now(test_state(), test_adapter(), 0);
@@ -262,6 +272,6 @@ fn menu_play_season_load_inside_a_frame_still_installs_the_episode_list() {
 
     server.join().unwrap();
     crate::catalog::reset_servers_for_test();
-    assert_eq!(listed_eps(), ["ep-menu"], "the blocking season fetch must run under its allow_blocking exception");
+    assert_eq!(listed_eps(), ["9"], "the blocking season fetch must run under its allow_blocking exception");
     assert_eq!(selected_tab(), 0);
 }

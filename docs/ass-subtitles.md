@@ -125,7 +125,7 @@ CARGO_INCREMENTAL=0 cargo +nightly check --manifest-path rust-modules/Cargo.toml
   --lib --no-default-features
 make
 python3 tests/fixtures/make_ass_fixture.py /tmp/ass-render-test
-python3 tests/mock_pms.py --host 0.0.0.0 --port "$MOCK_PMS_PORT" \
+python3 tests/mock_jf.py --host 0.0.0.0 --port "$MOCK_PMS_PORT" \
   --extra-media /tmp/ass-render-test/styled-ass.mkv
 ```
 

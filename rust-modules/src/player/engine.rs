@@ -1455,12 +1455,11 @@ pub(crate) fn start_bufferfeed_tracked(ps: &mut crate::route::PlaybackSession, p
 
 /// Builds the "stream: <origin> path=<path>" diagnostic line for the freshly opened
 /// transcode/direct-stream URL. `nj_base::eventlog::log()` runs every line through
-/// `eventlog::scrub::scrub_local()`, which already redacts `X-Plex-Token=` (and other
-/// credential query params) by value only, stopping at the next `&` — so the token,
-/// which `Client::with_token` always appends last, never reaches the log. Truncating
+/// `eventlog::scrub::scrub_local()`, which redacts credential query params by value only,
+/// stopping at the next `&` — so the token never reaches the log. Truncating
 /// `path` here on top of that is redundant, and for a burn transcode URL it cuts the
-/// line off before `subtitleStreamID=`/`subtitles=burn`, which is exactly the evidence
-/// `tests/run.py`'s `op_audio_enhancement_burn` grader looks for.
+/// line off before `subtitleStreamID=`/`subtitles=burn`, which is the only
+/// on-device evidence of what the server was asked for.
 fn stream_open_log_line(origin_log_form: &str, path: &str) -> String {
     format!("stream: {origin_log_form} path={path}")
 }
@@ -4325,22 +4324,17 @@ mod payload_tests {
     }
 }
 
-/// A cropped diagnostic line cannot report what it never wrote down. `op_audio_enhancement_burn`
-/// in `tests/run.py` proves a Burn actually happened by grepping the app's own
-/// `stream: <origin> path=...` line for `subtitleStreamID=` and `subtitles=burn` — the only
-/// on-device evidence of the query PMS actually received. Device runs of
-/// `audio_enhancement_burns_embedded_subtitle` (rk 1804, 2026-09) show the grader failing even
-/// though [`crate::route::decision`]'s own tests prove the Burn route is chosen correctly: the
-/// line was cut to 80 characters, which lands inside `mediaIndex=`/`partIndex=`/`protocol=...`
-/// for a realistic transcode URL, well before either marker.
+/// A cropped diagnostic line cannot report what it never wrote down. The app's own
+/// `stream: <origin> path=...` line, with `subtitleStreamID=` and `subtitles=burn` in it, is the
+/// only on-device evidence that a Burn was asked for. The line was once cut to 80 characters, which
+/// lands inside `mediaIndex=`/`partIndex=`/`protocol=...` for a realistic transcode URL, well before
+/// either marker.
 #[cfg(test)]
 mod stream_open_log_line_tests {
     use super::stream_open_log_line;
 
-    /// A transcode URL shaped like the one PMS returns for this project's Burn route: video
-    /// re-encode params, then `audioStreamID`, then `boostDialog`/`normalizeLoudness`, then
-    /// `subtitleStreamID`/`subtitles=burn` last — matching `transcoder::transcode_query`'s actual
-    /// build order — followed by the `X-Plex-Token` `Client::with_token` always appends last.
+    /// A burn-route transcode URL: video re-encode params, then the audio stream, then the
+    /// subtitle stream and `subtitles=burn` last, followed by a credential.
     fn burn_path() -> String {
         "/video/:/transcode/universal/start.mkv?path=%2Flibrary%2Fmetadata%2F1804&mediaIndex=0&\
          partIndex=0&protocol=http&directPlay=0&directStream=0&videoResolution=3840x2160&\
@@ -4366,8 +4360,7 @@ mod stream_open_log_line_tests {
 
     /// The un-truncated path still passes through `nj_base::eventlog::log`'s `scrub_local` pass, which is
     /// the ONLY place a token may be redacted — so leaving the full path in is safe precisely
-    /// because `Client::with_token` always appends `X-Plex-Token=` last and `scrub_local` already
-    /// redacts it by value. This is the end-to-end check that removing the truncation did not
+    /// because `scrub_local` already redacts the credential by value. This is the end-to-end check that removing the truncation did not
     /// also remove the credential backstop.
     #[test]
     fn full_path_still_has_its_token_redacted_by_the_existing_scrub_pass() {

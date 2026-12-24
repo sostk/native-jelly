@@ -120,20 +120,6 @@ pub(crate) enum Screen {
         /// `tests/focusfp.sh`'s committed fixtures encode the old grammar and need re-recording.
         elem: i32,
     },
-    /// The first-run *Favorite libraries* route (`screens::onboard`), an OWNED screen since
-    /// phase 5b — so unlike every other variant here its fields are handed IN rather than read
-    /// out of a module global: the cursor lives in the focus engine, and `app/run.rs` reads it
-    /// off `Dispatcher::focus_record` on the frame it samples.
-    Onboard {
-        /// The engine's key is a table ROW (below `registry::BAND`) rather than a band control.
-        list: bool,
-        /// That row, or `-1` when focus is on the action band. **This is where the grammar's
-        /// VALUES changed**: `TableView::sel` retained the last row while focus sat on the pill,
-        /// and the engine's cursor simply is not on a row then. The field set is identical, so
-        /// anything parsing this line is unaffected; a committed fixture recorded before 5b is
-        /// not, and has to be re-recorded.
-        row: i32,
-    },
     /// the home hero + grid
     Home,
     Library,
@@ -254,16 +240,6 @@ fn push_fields(ps: &crate::route::PlaybackSession, s: &mut String, screen: Scree
             // `elem=<int>`) and why: the picker's cursor is the engine's now, not a legacy static.
             let _ = write!(s, " elem={elem}");
         }
-        Screen::Onboard { list, row } => {
-            // Two focus stops and a row cursor — the whole of what a press can move here. The list
-            // flag and the selection are read together because `TableView::list_focused` gates the
-            // pill AND the ink: a fingerprint carrying only `row` could not tell a focused row
-            // from the same row with focus parked on the action beside it. Both are the ENGINE's
-            // answer now (`Screen::Onboard`'s doc), which is also why they arrive as fields: this
-            // module reads module globals for every legacy screen and must not reach into the
-            // dispatcher to get one screen's cursor.
-            let _ = write!(s, " list={} row={row}", b(list));
-        }
         Screen::Home => s.push_str(content),
         Screen::Library => s.push_str(content),
         Screen::Detail | Screen::Person | Screen::Collection => s.push_str(content),
@@ -356,7 +332,7 @@ fn push_sid(s: &mut String, sid: crate::catalog::ServerId) {
 
 /// Append a rating key, keeping ASCII alphanumerics and dropping everything else.
 ///
-/// The filter is the redaction rule made structural rather than assumed. `pms::parse_item` fills
+/// The filter is the redaction rule made structural rather than assumed. `jf_row::row` fills
 /// `rk` from the wire's `ratingKey`, which PMS sends as a bare number — but this line goes to a log
 /// that gets pasted into public issues, and a field that simply trusted the server's string would
 /// be one upstream change away from carrying a path or a title into it. Bounded too, for the same
@@ -419,9 +395,6 @@ mod tests {
             // values through one grammar — same reason `Screen::Onboard`'s two entries exist
             ("profiles", Screen::Profiles { elem: 2 }),
             ("profiles", Screen::Profiles { elem: -1 }),
-            // both focus zones, because the two print different values through one grammar
-            ("onboard", Screen::Onboard { list: true, row: 0 }),
-            ("onboard", Screen::Onboard { list: false, row: -1 }),
             ("home", Screen::Home),
             // (three `account` rows, one per bar-wearing HOST, stood here. The profile menu is a
             // `ModalStack` surface since phase 10: its host is the top PAGE, which this line

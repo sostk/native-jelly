@@ -12,7 +12,7 @@ pub(super) fn merge_favs(sources: &[Source]) -> Vec<Shelf> {
     merge(sources, NO_FAVS)
 }
 
-pub(super) use crate::catalog::{Hub, MediaContainer, Metadata, Tag};
+pub(super) use crate::catalog::{Hub, Metadata};
 
 /// A standalone owned Search fixture for the split test modules below — the whole point being
 /// that a second one built beside it shares nothing: no query, no shelves, no landing, no

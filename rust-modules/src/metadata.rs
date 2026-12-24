@@ -1,6 +1,6 @@
 //! Item detail data layer for the detail page: full metadata (genres, cast, crew,
-//! audio/subtitle streams), the TV season/episode hierarchy, and the related hubs (a member
-//! movie's collection hub split out into its own shelf) — fetched on demand into a single
+//! audio/subtitle streams), the TV season/episode hierarchy, the related titles and the collection
+//! a movie belongs to — fetched on demand into a single
 //! CURRENT item. Idiomatic Rust (String/Vec), like the browse catalog (pms.rs) — the fixed C
 //! buffers from the C port are gone.
 use std::os::raw::c_int;
@@ -817,19 +817,8 @@ pub(crate) struct Stream {
     /// it names a DIFFERENT stream, and never as a reason to transcode. Read its doc before using
     /// this flag anywhere else.
     pub(crate) selected: bool,
-    /// Audio track only: PMS 1.43.4+ with Plex Pass says the server can honor
-    /// `boostDialog=1`/`normalizeLoudness=1` for this track on the transcoder (issue #266). Same
-    /// round-trip concern as `language_tag`: a `Detail` recorded before this field existed carries
-    /// no key for it, so `skip_serializing_if` keeps a false value off the wire and `default`
-    /// reads the recording back as false — never a confident "capable" for a fixture that never
-    /// said so.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) can_normalize_loudness: bool,
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 
 impl Stream {
     /// Can the CLIENT draw this sidecar on direct play? Only a TEXT format: `player::sidecar`
@@ -1067,19 +1056,16 @@ impl Season {
 /// gap — while the same hold on Home, the Library grid, Search and a person's filmography opened a
 /// menu.
 ///
-/// **The data was never missing.** `/related`'s rows are the SAME wire DTO every other listing
-/// parses, carrying `viewCount`, `viewOffset`, `duration`, `type` and `Media[0].Part[0]`;
-/// `fetch_related` simply copied three fields out and dropped the rest. So the fix is not to widen
-/// this struct field by field but to stop having one: [`crate::catalog_fetch::parse_item`] is the ONE
-/// `plex::Metadata` → row mapping that the hub catalog, the Library grid and the person page
-/// already share, and it owns rules a re-derivation gets wrong. The sharpest is that a related
+/// A related row is the same row every shelf draws ([`crate::catalog_fetch::jf_row::row`]): the ONE
+/// item → row mapping the hub catalog, the Library grid and the person page share, which owns rules
+/// a re-derivation gets wrong. The sharpest is that a related
 /// **SHOW** is watched on `viewedLeafCount >= leafCount` and never on `viewCount > 0`, so a series
 /// you are three episodes into is neither watched nor unwatched — which is exactly the state whose
 /// menu must offer BOTH write verbs (`ui::widgets::row_watch_state`).
 ///
 /// Carrying `sid` is the second thing this buys, and it is a correctness property rather than a
 /// convenience: a related item is a key on the server THIS PAGE is mounted on, and both servers
-/// number their ratingKeys from 1 (`docs/shared-servers.md` §2). `fetch_related` stamps each row
+/// number their ratingKeys from 1 (`docs/shared-servers.md` §1). `fetch_related` stamps each row
 /// with the sid it fetched from, so every downstream use — the art request, the context menu's
 /// `SID`, the scrobble — addresses the right machine BY CONSTRUCTION rather than by a comment
 /// asking the next caller to remember `plex::current_server()` is the wrong answer here.
@@ -1091,12 +1077,8 @@ pub(crate) const COLLECTION_MAX: usize = RELATED_MAX;
 /// The collection the page's item belongs to. Detail draws it as its own shelf above Related,
 /// headed by a link to the collection page, so the members are never also Related tiles.
 ///
-/// A Jellyfin server names the collection by its own key ([`fetch_collection_jf`]). PMS answers a
-/// member with a `collection.related.*` hub that lists the WHOLE collection in the collection's own
-/// order, the item itself included (a live probe, `docs/pms-api.md`), and names it by its TAG id —
-/// the hub's key filters the section by `tagId` — so there the page opens with
-/// `(section, tag, title)` and the collection store resolves the rating key from the section's
-/// collection listing.
+/// The server names the collection by its own key ([`fetch_collection_jf`]). A shelf without one is
+/// opened by `(section, tag, title)`, for the collection store to resolve; no server answers so now.
 #[derive(Clone, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CollectionShelf {
@@ -1233,10 +1215,10 @@ fn mark_skipped(state: &mut MetadataState, m: Marker) {
 }
 
 /// The last stretch of an episode counts as its credits when the server never said where the
-/// credits are. Credits DETECTION is a Plex Pass feature: on a server without one, no item ever
+/// credits are. On a server that does not detect them, no item ever
 /// carries a credits marker, so the Up Next tile — armed exclusively off that marker — could
 /// never appear, and binge-watching ended every episode by dropping the user back to the detail
-/// page (found by the Plex Pass dependency audit after issue #22). Synthesizing the segment
+/// page (found after issue #22). Synthesizing the segment
 /// reuses the entire existing chain — tile, countdown, cancel latch, HUD hold — instead of
 /// growing a parallel EOS path. It exists only to feed that tile, so `player_hud::slot` asks for
 /// it only under the Up Next countdown preference; the segment counts as `final`.
@@ -1450,7 +1432,7 @@ fn convert_ratings(it: &crate::catalog::Metadata) -> Vec<Rating> {
 pub(crate) struct Detail {
     /// WHICH SERVER this item was fetched from — the other half of its identity. `rk` on its own
     /// names an item on no machine in particular the moment a shared server is registered (both
-    /// number from 1; docs/shared-servers.md §2), and every equality test that reads this struct
+    /// number from 1; docs/shared-servers.md §1), and every equality test that reads this struct
     /// therefore compares the pair through [`crate::catalog::same_item`]: `cached_playing`'s cache
     /// hit, `pump_season`'s ownership test, `detail::reselect`, and the BACK trail's node.
     #[serde(with = "record::server_id")]
@@ -1530,15 +1512,9 @@ pub(crate) struct Detail {
     /// place its profile, bit depth, chroma and per-stream bitrate live. `None` for a show
     /// container that never got an episode backfill, and for an audio-only part.
     pub(crate) video: Option<Stream>,
-    /// the video stream is HDR (PQ/HLG transfer or Dolby Vision) — with [`Self::hdr`] true AND
-    /// the item facing a real RE-ENCODE (`route::Preview::Converts`, **not** merely "not
-    /// direct-playable": a container-only remux copies the picture and keeps HDR10 intact) AND the
-    /// server known Pass-less, the facts row warns that the transcode will be HDR→SDR without
-    /// tone-mapping (a Plex Pass server feature; see docs/plex-pass-audit.md). Any weaker
-    /// combination shows nothing.
+    /// the video stream is HDR (PQ/HLG transfer or Dolby Vision).
     pub(crate) hdr: bool,
-    /// The video stream's Dolby Vision layering. [`Self::hdr`] answers "should the facts row warn
-    /// about tone mapping"; this answers the harder one the PLAY path needs — whether the base
+    /// The video stream's Dolby Vision layering. This answers the harder one the PLAY path needs — whether the base
     /// layer alone is a correct picture, i.e. whether direct play is honest for this file. Read by
     /// [`crate::route::playback_preview_of`] so the page's "how this plays" answer agrees with
     /// what Play will actually do.
@@ -2080,7 +2056,7 @@ pub(crate) fn trailer_now_playing(
 // ---- fetches (all via the typed crate::catalog client; serde DTOs, no Value scraping) ----
 //
 // Every one of them takes the `ServerId` rather than reaching for `plex::client()`: they run on the
-// detail/season workers, and the house rule is that a worker reads no statics (`pms::parse_item`
+// detail/season workers, and the house rule is that a worker reads no statics (`jf_row::row`
 // carries the same note). It is also what stamps the row — an item fetched from slot 1 must be
 // recorded as slot 1's whatever `client()` answers with by the time the fetch returns.
 fn fetch_detail(sid: crate::catalog::ServerId, rk: &str) -> Option<(Detail, String)> {
@@ -2286,7 +2262,6 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
             key: s.key.clone(),
             // the server's current pick for this part (a track chosen on another client)
             selected: s.selected != 0,
-            can_normalize_loudness: s.can_normalize_loudness,
         };
         match s.stream_type {
             1 => {
@@ -2347,39 +2322,6 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
     }
 }
 
-#[cfg(test)]
-mod convert_streams_tests {
-    use super::*;
-
-    /// `canNormalizeLoudness` (issue #266) must survive the wire-DTO → app-model copy, both ways:
-    /// a capable audio track stays capable, and an incapable one (or the video track, which never
-    /// carries the flag) stays false rather than inheriting some other stream's value.
-    #[test]
-    fn convert_streams_carries_loudness_capability() {
-        let wire = [
-            crate::catalog::Stream {
-                stream_type: 2,
-                can_normalize_loudness: true,
-                ..Default::default()
-            },
-            crate::catalog::Stream {
-                stream_type: 2,
-                can_normalize_loudness: false,
-                ..Default::default()
-            },
-            crate::catalog::Stream {
-                stream_type: 1,
-                can_normalize_loudness: false,
-                ..Default::default()
-            },
-        ];
-        let s = convert_streams(&wire);
-        assert_eq!(s.audio.len(), 2);
-        assert!(s.audio[0].can_normalize_loudness);
-        assert!(!s.audio[1].can_normalize_loudness);
-        assert!(!s.video.expect("video track").can_normalize_loudness);
-    }
-}
 
 /// parse an item's Media[0].Part[0].Stream[] into d.audio / d.subs (the About footer), plus that
 /// same version's technical fields (resolution/size/bitrate — the hero's media badge). Both ride
@@ -2633,11 +2575,7 @@ pub(crate) fn audio_ordinal(audio: &[Stream], i: usize) -> i32 {
 
 /// The external subtitle the SERVER already has selected for this part and that this client can
 /// draw itself — the one `player::sidecar::restore_server_selection` switches on at a direct-play
-/// landing. ONE definition, because two readers must agree on it: the restore that turns it on,
-/// and `route::subtitle_effect_of`, which the Plex Pass audio enhancement (issue #266 I6) reads to
-/// tell an unaffected sidecar apart from an embedded subtitle a remux would drop (M4/M7). A route
-/// that treated this sidecar as embedded would force a burn (or drop it outright) for a subtitle
-/// the client already draws for itself, unaffected by any remux.
+/// landing.
 pub(crate) fn server_selected_sidecar(item: &PlayingItem) -> Option<&Stream> {
     item.subs.iter().find(|s| s.selected && s.sidecar_renderable())
 }
@@ -3147,25 +3085,22 @@ fn project_extras(
 }
 
 fn fetch_related(sid: crate::catalog::ServerId, rk: &str) -> RelatedRows {
-    // Same shape as `fetch_seasons` above: the degrade is deliberate, the silence is not —
-    // an item with no related hub and a refused GET both reach `fetch_full`'s `related=0`.
     let refused = || nj_base::eventlog::log(&format!(
-        "detail: rk={rk} /related did not answer — the related= below is that refusal"
+        "detail: rk={rk} similar items did not answer — the related= below is that refusal"
     ));
-    let client = crate::catalog::client_for(sid);
-    if let Some(j) = client.and_then(|c| c.jf()) {
-        // Asked together, the page waits for the slower of the two, which is normally the similar
-        // titles: the server computes those, and looks a collection up. Both land with the page,
-        // so no shelf moves what is already on screen. Neither depends on the other's success.
-        return std::thread::scope(|s| {
-            let collection = nj_base::task::beside(s, "detail-collection", || fetch_collection_jf(sid, rk));
-            let similar = j.similar_items(rk).unwrap_or_else(|| { refused(); Vec::new() });
-            related_rows_jf(&similar, collection.finish(), sid, rk)
-        });
-    }
-    client.and_then(|c| c.related(rk)).map(|mc| related_rows(&mc, sid, rk)).unwrap_or_else(|| {
+    // Same shape as `fetch_seasons` above: the degrade is deliberate, the silence is not —
+    // an item with nothing similar and a refused GET both reach `fetch_full`'s `related=0`.
+    let Some(j) = crate::catalog::client_for(sid).and_then(|c| c.jf()) else {
         refused();
-        RelatedRows::default()
+        return RelatedRows::default();
+    };
+    // Asked together, the page waits for the slower of the two, which is normally the similar
+    // titles: the server computes those, and looks a collection up. Both land with the page,
+    // so no shelf moves what is already on screen. Neither depends on the other's success.
+    std::thread::scope(|s| {
+        let collection = nj_base::task::beside(s, "detail-collection", || fetch_collection_jf(sid, rk));
+        let similar = j.similar_items(rk).unwrap_or_else(|| { refused(); Vec::new() });
+        related_rows_jf(&similar, collection.finish(), sid, rk)
     })
 }
 
@@ -3257,89 +3192,8 @@ fn related_rows_jf(
     RelatedRows { collection, related }
 }
 
-/// Related tiles this shelf holds at most. PMS answers `/related` with several titled hubs and we
-/// concatenate them, so without a cap a well-connected film can carry a hundred rows into a strip
-/// that shows six.
+/// Related tiles this shelf holds at most; the strip shows six at a time.
 const RELATED_MAX: usize = 20;
-
-/// `/related`'s response for item `rk` → the page's collection shelf and Related row. **PURE**,
-/// split out of [`fetch_related`] so the things that can be wrong here are host-testable: which
-/// fields survive the copy, the collection split, the de-duplication across hubs, and the caps.
-///
-/// The FIRST `collection.related.*` hub becomes the collection shelf ([`collection_shelf`]) and
-/// takes no part in the Related row; its members — the item itself included — seed the
-/// de-duplication, so no member is also a Related tile. A second collection hub, which a film in
-/// two collections would carry, stays in the flattened row as before.
-///
-/// De-duplication is across the WHOLE response and not per hub, which is the point of it: PMS's
-/// related hubs overlap heavily ("Similar Movies" and "More with <actor>" routinely name the same
-/// film), and a flattened strip that listed it twice would put two tiles of one title side by side.
-fn related_rows(mc: &crate::catalog::MediaContainer, sid: crate::catalog::ServerId, rk: &str) -> RelatedRows {
-    let own = mc.hub.iter().position(|h| {
-        crate::catalog::collections::related_collection_hub(&h.hub_identifier, &h.key).is_some()
-    });
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(rk.to_string());
-    if let Some(h) = own.map(|i| &mc.hub[i]) {
-        seen.extend(h.metadata.iter().map(|x| x.rating_key.clone()));
-    }
-    let collection = own.and_then(|i| collection_shelf(&mc.hub[i], sid, rk));
-    let mut out = Vec::new();
-    for (i, h) in mc.hub.iter().enumerate() {
-        if Some(i) == own {
-            continue;
-        }
-        for x in &h.metadata {
-            if !crate::catalog_fetch::listable(&x.kind) || x.rating_key.is_empty()
-                || !seen.insert(x.rating_key.clone()) {
-                continue;
-            }
-            // THE shared row mapping, not a three-field copy — see [`Related`]. `sid` is the
-            // server this response came from, passed in and never looked up: `fetch_related` runs
-            // on the detail worker, and the house rule (`pms::parse_item`'s own doc) is that a
-            // worker reads no statics, because "the current server" can change while a fetch is in
-            // flight and the rows in hand belong to the machine that was asked.
-            out.push(crate::catalog_fetch::parse_item(x, sid));
-            if out.len() >= RELATED_MAX {
-                return RelatedRows { collection, related: out };
-            }
-        }
-    }
-    RelatedRows { collection, related: out }
-}
-
-/// One `collection.related.*` hub → the collection shelf, or `None` when the item is the
-/// collection's only listed member: a shelf of the page's own poster is no way to a collection.
-/// Members keep server order, the item's own tile included, capped at [`COLLECTION_MAX`].
-fn collection_shelf(
-    h: &crate::catalog::Hub,
-    sid: crate::catalog::ServerId,
-    rk: &str,
-) -> Option<CollectionShelf> {
-    let (section, tag) = crate::catalog::collections::related_collection_hub(&h.hub_identifier, &h.key)?;
-    let mut seen = std::collections::HashSet::new();
-    let listed: Vec<&crate::catalog::Metadata> = h
-        .metadata
-        .iter()
-        .filter(|x| {
-            crate::catalog_fetch::listable(&x.kind) && !x.rating_key.is_empty()
-                && seen.insert(x.rating_key.as_str())
-        })
-        .collect();
-    // The heading's count is the collection's, not the shelf's: the hub's total when the server
-    // sent one, else every member it listed — both before the shelf's cap.
-    let count = h.total().max(listed.len());
-    let members: Vec<Related> = listed.into_iter()
-        .take(COLLECTION_MAX)
-        .map(|x| crate::catalog_fetch::parse_item(x, sid))
-        .collect();
-    if members.iter().all(|m| m.rk == rk) {
-        return None;
-    }
-    // A key that named no section falls back to the members' own library.
-    let section = if section > 0 { section } else { members.iter().map(|m| m.sec).find(|s| *s > 0).unwrap_or(0) };
-    Some(CollectionShelf { title: h.title.clone(), rk: String::new(), section, tag, members, count })
-}
 
 /// The full detail fetch for `rk` (movie or show): item metadata + cast + streams, plus — for
 /// shows — seasons, the first season's episodes and its stream backfill, plus the related hub.
@@ -3368,7 +3222,7 @@ fn fetch_full(sid: crate::catalog::ServerId, rk: &str) -> Option<Detail> {
     // `client_for(sid)?.metadata(rk)?`, so this arm is also taken when the server id resolves to no
     // client at all and no request was ever issued. One line for both is right — the page is equally
     // empty either way — but it must not assert a round trip that may not have happened.
-    // `/related` needs only the key, so it goes beside the item; the scope joins it on every exit.
+    // The related titles need only the key, so they go beside the item; the scope joins them on every exit.
     let (d, extras_src) = std::thread::scope(|s| {
         let related = nj_base::task::beside(s, "detail-related", || fetch_related(sid, rk));
         let Some((mut d, primary_extra_key)) = fetch_detail(sid, rk) else {
@@ -3823,7 +3677,7 @@ pub(crate) struct AltCopy {
     /// Libraries are what a person browses; the machine name (`nas-home`) belongs to the Sources
     /// list and to a failure read-out, and appears nowhere else in the product.
     pub(crate) library: String,
-    /// **The CREDIT for that server** — `plex::servers::owner_credit`'s answer, the same one the
+    /// **The CREDIT for that server** — `plex::ServerFacts::handle`, the same one the
     /// shelf headings and the Sources list draw, and NOT the raw `sourceTitle` it used to be.
     /// `Some(handle)` for a person outside this household; `None` when there is nobody to credit,
     /// which is our own server, the household's own server whichever Plex Home profile is watching,
@@ -3831,9 +3685,8 @@ pub(crate) struct AltCopy {
     ///
     /// `None` is the ABSENCE of an owner, not an empty one: it is what the row spells
     /// "This account", and it is the ordering's own-before-a-friend's tiebreak. That read-out is
-    /// exactly right for the first two cases and a slight over-claim for the third — see
-    /// `docs/shared-servers.md` §13, which records why an unnamed external share is not
-    /// distinguishable here today.
+    /// exactly right for the first two cases and a slight over-claim for the third: an unnamed
+    /// external share is not distinguishable here today.
     ///
     /// Stamped when the resolve lands and RE-stamped by [`alt_restamp_owners`] whenever the
     /// registry re-describes a source, because this is a copy of a fact that can be corrected under
@@ -4638,7 +4491,7 @@ mod marker_tests {
         assert!(marker_at(&[], 1234).is_none());
     }
 
-    /// The Plex-Pass-free tail: a server without credits detection ships no markers, so the last
+    /// The tail: a server without credits detection ships no markers, so the last
     /// [`TAIL_WINDOW_MS`] of an episode stands in as the credits segment (final, ending at the
     /// duration) — the geometry Up Next arms from. Short items never grow one: a 60s clip
     /// offering "next" for half its runtime is worse than no offer.

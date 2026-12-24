@@ -18,7 +18,7 @@
 //! host for the same reason the screens are: the views it needs arrive through the `*Like`
 //! accessors below, so it names no application type. The Settings family instantiates the same
 //! screens a second time for the surface's own inner stack (`screens::settings::InnerHost`), which
-//! is how one `OnboardScreen` mounts twice (§6.2).
+//! is how a family screen can serve the application's own stack too (§6.2).
 //!
 //! `LoopReq` is a DEBT with a phase number on each variant: a request the loop performs because
 //! the machine that should own it (Session, Player, Navigation over the app's real stack) is not
@@ -123,7 +123,6 @@ mod favourite_mark_tests {
 
 /// The application's effects (spec §3.1). `Store` since phase 4; `Consent` and `Loop` since 5b.
 pub(crate) enum AppFx {
-    Session(crate::auth::SessionCmd),
     SessionEffect(crate::auth::owner::SessionFx),
     /// Account and install preference IO, admitted by the application before work starts.
     Preferences(PreferenceCmd),
@@ -1280,11 +1279,6 @@ impl<H: LibraryLike> DirectoryLike for H {
     }
 }
 
-/// Session's immutable frame publication; playback retains its separate `session` view.
-pub(crate) trait AuthLike: AppLike + Sized {
-    fn auth<'a>(cx: &Cx<'a, Self>) -> crate::auth::SessionRead<'a>;
-}
-
 /// An item's server reconciliation obligation. Detail owns this independently of its cancellable
 /// focus/episode restore intent; visibility retries a superseded Requested obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1298,9 +1292,6 @@ pub(crate) enum DetailRefreshPhase {
 pub(crate) enum AppMsg {
     Session(crate::auth::owner::SessionEvent),
     Consent(ConsentCmd),
-    RestartReply { #[allow(dead_code)] correlation: u32, #[allow(dead_code)] accepted: bool },
-    SelectionReply { #[allow(dead_code)] correlation: u32, #[allow(dead_code)] accepted: bool, #[allow(dead_code)] flow_epoch: u64 },
-    BackReply { #[allow(dead_code)] correlation: u32, #[allow(dead_code)] resumed: bool },
     Store(StoreCmd),
     StoreWork(StoreWork),
     HubsResult(crate::stores::hubs::HubsResult),
@@ -1349,14 +1340,9 @@ pub(crate) enum LoopReq {
     /// The ordered Session erase and local-file sweep completed; leave the old account's UI and
     /// start the app again.
     LocalDataErased,
-    /// The first-run Favourites screen (`Route::Onboard`) finished: enter Home. Retires with the
-    /// route enum (phase 12, after 6 puts Login/Profiles/Onboard on one stack).
-    OnboardDone,
-    /// The first-run Favourites screen's BACK: the profile picker. Same retirement.
-    OnboardBack,
-    /// **Phase 10, the profile menu's five rows.** `screens::account_menu` is a surface on the
-    /// shared `ModalStack` and owns its own rows, cursor and dismissal — but not one of the five
-    /// things a row DOES. Three call `crate::auth` and then flip `app.route` (a screen may not
+    /// **Phase 10, the profile menu's rows.** `screens::account_menu` is a surface on the
+    /// shared `ModalStack` and owns its own rows, cursor and dismissal — but none of the
+    /// things a row DOES. Two flip `app.route` (a screen may not
     /// name `Route` at all, §2.1); one presents another surface, whose `Style` is the
     /// application's to choose and not a screen's (`Navigation::next_style`); and one reaches
     /// `crate::lab`. Each is therefore a request the loop performs, exactly as `LibraryReq` and
@@ -1366,7 +1352,6 @@ pub(crate) enum LoopReq {
     /// Every one of them ALSO gets a `Fx::Nav(NavOp::Dismiss)` from the screen in the same drain,
     /// which is the legacy `on_ok`'s own "close, then return the action" in the order a container
     /// can express it.
-    AccountChangeProfile,
     AccountSignIn,
     AccountSignOut,
     /// PRESENTS the Settings surface over the same page, so the host route does not move.
@@ -1629,13 +1614,6 @@ pub(crate) enum AppArg {
     Login,
     /// The "who's watching" Plex Home picker.
     Profiles,
-    /// **"Which libraries do you want?"** — the *Favorite libraries* screen, the third and last
-    /// onboarding page and the only one that is not about credentials: which of the granted
-    /// libraries this profile wants, asked once PER PROFILE and only when the roster holds more
-    /// than one. Favourites fill Home's shelves, decide which type pills the top strip draws at
-    /// all, and scope the Library's own Sources picker; the grant is untouched, and Search still
-    /// reaches every granted library.
-    Onboard,
     /// The Home shelves — the app's ROOT page, and the one page that is always there.
     Home,
     /// The Library browse grid. Its sort/filter/source panels are [`Self::LibraryMenu`] entries;
@@ -1659,7 +1637,7 @@ pub(crate) enum AppArg {
     FirstRunConsent(u8),
 }
 
-pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
+pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      Playlists{sid:u32,item:Option<str>},LiveTv{sid:u32},Favourites{sid:u32},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
@@ -1695,13 +1673,12 @@ impl LogicalState for AppArg {
             Self::Favourites { sid } => { c.u32(38).u32(u32::from(sid.raw())); }
             Self::AccountMenu => { c.u32(8); }
             Self::ItemMenu(arg) => { c.u32(9); arg.write(c); }
-            // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
+            // The six PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
             // then the route's own — so a recording taken before the fold and one taken after are
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
             // fixtures are re-recorded for.
             Self::Login => { c.u32(0).u32(0); }
             Self::Profiles => { c.u32(0).u32(1); }
-            Self::Onboard => { c.u32(0).u32(2); }
             Self::Home => { c.u32(0).u32(3); }
             Self::Library => { c.u32(0).u32(6); }
             Self::Search => { c.u32(0).u32(9); }
@@ -1726,7 +1703,6 @@ impl crate::ui::screen::ScreenArg for AppArg {
             | AppArg::LiveTv { .. } | AppArg::Favourites { .. } => Chrome::TabBar,
             AppArg::Login
             | AppArg::Profiles
-            | AppArg::Onboard
             | AppArg::Player
             | AppArg::Content(_)
             | AppArg::Settings(_)
@@ -1773,13 +1749,12 @@ impl crate::ui::screen::ScreenArg for AppArg {
             // three row sets of ONE screen, and `same_instance` must never let the container think
             // it is holding two of them.
             AppArg::ItemMenu(_) => 20,
-            // The seven page ids are the ones `Legacy(Route)` computed, unchanged: an id is a
+            // The six page ids are the ones `Legacy(Route)` computed, unchanged: an id is a
             // screen's identity in a recorded state and in `same_instance`, so they are allocated
-            // forward and a fold may not renumber them. 5 and 6 are vacant (the two popover routes
-            // phase 10 deleted); 8 and 9 belong to Detail and Person, which mount from `Content`.
+            // forward and a fold may not renumber them. 3 (the first-run Favourites page) and 5 and 6
+            // (the two popover routes phase 10 deleted) are vacant; 8 and 9 belong to Detail and Person, which mount from `Content`.
             AppArg::Login => 1,
             AppArg::Profiles => 2,
-            AppArg::Onboard => 3,
             AppArg::Home => 4,
             AppArg::Library => 7,
             AppArg::Search => 10,
@@ -1876,7 +1851,7 @@ pub(crate) struct AppMounter {
 /// it for its own host exactly as the dispatcher instantiates everything else.
 impl<H> Mounter<H> for AppMounter
 where
-    H: nj_machine::machine::Host<Arg = AppArg> + HomeLike + LibraryLike + SearchLike + PlayerLike + AuthLike + PersonLike + CollectionLike + MetadataLike,
+    H: nj_machine::machine::Host<Arg = AppArg> + HomeLike + LibraryLike + SearchLike + PlayerLike + PersonLike + CollectionLike + MetadataLike,
 {
     fn mount(
         &mut self,
@@ -1949,17 +1924,12 @@ where
                 if let PageMemory::Collection(memory) = &ret.memory { page.restore(memory); }
                 Box::new(page)
             }
-            // the first-run Favourites screen is OWNED (§14: "retirement 5b Onboard"); the route
-            // word stays the loop's while the loop still names the page
-            AppArg::Onboard => Box::new(crate::screens::onboard::OnboardScreen::first_run(
-                entry, H::directory(cx), H::hubs(cx))),
             // Phase 6: the QR sign-in and the who's-watching picker are OWNED screens too, mounted
             // exactly the same way — the route word is still the loop's (`route_word`), and
             // naming the route is the whole of (re)mounting either: a fresh instance is built
             // every time `bridge::frame` follows a `Replace` onto one of them, which is what lets
             // every remaining `app::input`/`app::run` call site drop its own `enter()`-equivalent
-            // reset (see `input::enter_profiles_from_onboard`'s doc for the same argument made
-            // about `screens::onboard` in 5b).
+            // reset.
             // A plex.tv flow already under way (a dev QR sign-in, its picker, a dev server's
             // failure) or an unanswered persistence warning keeps the Session owner's screen. A
             // saved Jellyfin server that failed at boot, and every other sign-in, is Jellyfin's.
@@ -2121,7 +2091,6 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::Favourites { .. }
             | AppArg::Login
             | AppArg::Profiles
-            | AppArg::Onboard
             | AppArg::Home
             | AppArg::Library
             | AppArg::Search
@@ -2349,7 +2318,8 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0xdedfd8e1404ef63b.
 // Search no longer records a source annotation beside a shelf heading.
 // Previous pin: 0x3973d05f2696b226.
-const SCREEN_SHAPES_PIN: u64 = 0x4634c5009fe21e42;
+// The first-run Favourites page is gone from `ARG_SHAPE`. Previous pin: 0x4634c5009fe21e42.
+const SCREEN_SHAPES_PIN: u64 = 0xbc94e9fbdd75e40d;
 
 #[cfg(test)]
 mod arg_tests {
@@ -2433,7 +2403,6 @@ mod arg_tests {
             )),
             AppArg::Login,
             AppArg::Profiles,
-            AppArg::Onboard,
             AppArg::Player,
         ] {
             assert!(

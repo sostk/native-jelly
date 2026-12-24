@@ -533,36 +533,6 @@ fn two_profiles_keep_their_own_home_selections_across_a_switch() {
         "one file, two answers"
     );
 }
-/// The route's own gate, end to end: two sources and an unanswered profile, then never again
-/// for that profile — while the person beside them is still owed the question.
-#[test]
-fn the_first_run_question_is_asked_once_per_profile() {
-    let _g = nj_base::testlock::serial();
-    let t = TempPins::new("gate");
-    t.watching("u-dad");
-    let mut browse = TestBrowse::default();
-    seed_two_servers(&mut browse);
-    assert!(
-        browse.first_run_asks(),
-        "two sources, and nobody has asked this profile"
-    );
-
-    // What `Start watching` — and BACK, which commits the same thing — does with nothing touched:
-    // it records that the question was PUT, and no answers, because the viewer gave none.
-    browse.state.record_pins(true, &[]);
-    nj_base::storage_worker::drain_for_test();
-    assert!(!browse.first_run_asks(), "asked once, never again");
-    t.watching("u-kid");
-    assert!(
-        browse.first_run_asks(),
-        "…and the answer belongs to the person who gave it"
-    );
-
-    // A single-server install is not a question at all, whoever is watching.
-    browse.seed_sources(vec![a_source("mac-mini", "", true)]);
-    browse.append_sections(0, vec![(1, "Movies".into(), SecKind::Movie)]);
-    assert!(!browse.first_run_asks());
-}
 /// **The switch governs the strip, and a strip POSITION is not a name.**
 ///
 /// Both halves in one run, because they are the same fact seen twice. Switching off the last

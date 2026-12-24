@@ -146,12 +146,11 @@ Console/Activity*). A ratingKey exists the moment the file is scanned, but the *
 list* the harness's assertions read comes from the deep analysis, and querying too early
 gives you an item with a media part and no streams on it.
 
-**Share both new libraries with the managed test user.** `tests/run.py` plays as the
-`test_user` in your overlay, not as the owner — that is what keeps test playback off your
-real watch history. A library the owner can see perfectly in Plex Web is invisible to that
-user until you add it in *Settings → Users & Sharing → ‹user› → Libraries*. Miss this and
-**all 21 cases fail at once**, against media you are looking at on screen. It is the
-worst-shaped failure in this whole walkthrough.
+**Give the test user both new libraries.** `tests/run.py` plays as the user the token in
+`src/config.local.h` belongs to, which should be a user kept for testing. A library an
+administrator can see perfectly in the web client is invisible to that user until you grant it in
+*Dashboard → Users → ‹user› → Access*. Miss this and **every server case fails at once**, against
+media you are looking at on screen. It is the worst-shaped failure in this whole walkthrough.
 
 **If you regenerate at a different length, Refresh Metadata on the item afterwards.** A
 `--quick` set and a full set share the same paths by design, and PMS keeps the duration it

@@ -1,5 +1,5 @@
 {
-  "comment": "The documentation screenshots and the website's close-up stills (outputs with `dest: site`, written to site/media/) as named target STATES. A scene may render supersampled (`render_scale` 1..4, the simulator's NJ_RENDER_SCALE) and an output may `crop` ([x, y, w, h] in CANVAS pixels, whatever the scale), resample to `size` (never changing the crop's shape) and set a JPEG `quality`. tools/screenshots.py boots the simulator once per scene against tests/mock_pms.py --catalog, arms the scene's triggers (each one a file in a fresh instance root), waits for the settled capture (NJ_SHOT_SETTLE) and then checks that every `expect` line is in the event log before it writes a single output. Triggers are the app's own dev triggers (docs/agent-reference.md lists them); nothing here sends a key. `token` and `plextv` are armed on every scene by the driver, so no run ever reaches a real server or plex.tv. --check-determinism captures each scene twice: every channel of every pixel may differ by at most `max_delta` (default 1: the GPU's run-to-run rounding in the blur and glass passes; scenes without them come back byte-identical), except inside a scene's `free_regions` ([x, y, w, h] in canvas pixels), which must say why in `tolerance_reason`.",
+  "comment": "The documentation screenshots and the website's close-up stills (outputs with `dest: site`, written to site/media/) as named target STATES. A scene may render supersampled (`render_scale` 1..4, the simulator's NJ_RENDER_SCALE) and an output may `crop` ([x, y, w, h] in CANVAS pixels, whatever the scale), resample to `size` (never changing the crop's shape) and set a JPEG `quality`. tools/screenshots.py boots the simulator once per scene against tests/mock_jf.py's demo library, arms the scene's triggers (each one a file in a fresh instance root), waits for the settled capture (NJ_SHOT_SETTLE) and then checks that every `expect` line is in the event log before it writes a single output. Triggers are the app's own dev triggers (docs/agent-reference.md lists them); nothing here sends a key. `token` and `jf` are armed by the driver on every scene that signs in, so no run ever reaches a real server. --check-determinism captures each scene twice: every channel of every pixel may differ by at most `max_delta` (default 1: the GPU's run-to-run rounding in the blur and glass passes; scenes without them come back byte-identical), except inside a scene's `free_regions` ([x, y, w, h] in canvas pixels), which must say why in `tolerance_reason`.",
   "canvas": "1920x1080",
   "defaults": {
     "settle_ms": 1500,
@@ -46,7 +46,7 @@
       "name": "library",
       "state": "The Movies library at the top of its page, as it opens: the Continue Watching shelf with focus on its first card (the catalog's hero, captioned with its time left), Recently Added Movies below.",
       "triggers": {"library": "0"},
-      "expect": ["coldopen screen=library", "libhubs: section 0 landed 4 shelves"],
+      "expect": ["coldopen screen=library", "libhubs: section 0 landed 2 shelves"],
       "outputs": [{"file": "library.jpg", "size": "1600x900"}]
     },
     {
@@ -65,7 +65,7 @@
     },
     {
       "name": "search",
-      "state": "Search for \"an\" (the app's two-character minimum): the query, the scope line, and the two result shelves the mock gives — Movies, the films of the Animation genre the query matches (related results, as the spec documents: Spring, Sintel, Sprite Fright, Charge, …), then Episodes whose titles have a word beginning \"an\" (Hubblecast: 26th anniversary; Hubble, exoplanets and the hunt for life; Light: Mars and Saturn; …).",
+      "state": "Search for \"an\" (the app's two-character minimum): the query, the scope line, and the result shelves the mock gives: Movies (Elephants Dream, Plan 9 from Outer Space), TV Shows (Caminandes), Episodes (Gran Dillama, …), then the matching people and the Blender Studio Anniversary Collection.",
       "triggers": {"search": "an"},
       "expect": ["state=ready"],
       "outputs": [
@@ -82,10 +82,10 @@
     },
     {
       "name": "signin",
-      "state": "The QR sign-in screen with the mock's pin: code DEMO and a QR that the mock generated (it encodes https://plex.tv/link). No token is armed on this scene.",
+      "state": "The sign-in screen a fresh install opens on. No token is armed on this scene.",
       "triggers": {"login": ""},
       "no_token": true,
-      "expect": ["auth: qr png", "coldopen screen=login"],
+      "expect": ["coldopen screen=login"],
       "outputs": [{"file": "ux-signin.jpg", "size": "1920x1080"}]
     },
     {
@@ -104,10 +104,10 @@
     },
     {
       "name": "site-glass",
-      "state": "The website's glass close-up, supersampled 3x. The Movies library lists its collections after Recently Added, as a real server does; focus is seated on the third card of the last one (Silent Classics), so the Blender Open Movies shelf above it has scrolled up under the tab bar and fills it edge to edge in the collection's pinned custom order (catalog.json `collection_order`): Wing It! behind Home and Movies, Spring behind TV Shows, Sprite Fright past the search button. Measured as the area under the bar, mean HSV saturation 0.49 and mean chroma 0.16, against 0.16 and 0.04 for Continue Watching under it. Crop in canvas pixels: centred on the bar, which the app centres on the canvas (canvas x 688 to 1233, centre 960): 880 wide, so 168 px of shelf shows either side, at the page's 5.5:1 desktop shape. The phone crop (site-glass-narrow) stays cut from the bar's left end.",
-      "triggers": {"library": "0", "libshelf": "3,2"},
+      "state": "The website's glass close-up, supersampled 3x. The Movies library with focus on the third card of Recently Added Movies, so the Continue Watching shelf above it has scrolled up under the tab bar. Crop in canvas pixels: centred on the bar, which the app centres on the canvas (canvas x 688 to 1233, centre 960): 880 wide, so 168 px of shelf shows either side, at the page's 5.5:1 desktop shape. The phone crop (site-glass-narrow) stays cut from the bar's left end.",
+      "triggers": {"library": "0", "libshelf": "1,2"},
       "render_scale": 3,
-      "expect": ["libshelf: focus seated on shelf 3 col 2", "libhubs: section 0 landed 4 shelves"],
+      "expect": ["libshelf: focus seated on shelf 1 col 2", "libhubs: section 0 landed 2 shelves"],
       "outputs": [{"file": "closeup-glass.jpg", "dest": "site", "crop": [520, 0, 880, 160]}]
     },
     {
@@ -115,15 +115,15 @@
       "state": "The website's tiles close-up, supersampled 3x. The Movies library with focus on the third card of Recently Added Movies (Sprite Fright, captioned with its year, between Charge and Spring). Crop in canvas pixels: the three shelf cards with the caption under the focused one (matched on the hand cut's card edges to 0-1 px). Resampled to 0.75x: the page shows it at most 698 CSS px wide through the phone crop, which needs 1866 px at DPR 2, not 2540.",
       "triggers": {"library": "0", "libshelf": "1,2"},
       "render_scale": 3,
-      "expect": ["libshelf: focus seated on shelf 1 col 2", "libhubs: section 0 landed 4 shelves"],
+      "expect": ["libshelf: focus seated on shelf 1 col 2", "libhubs: section 0 landed 2 shelves"],
       "outputs": [{"file": "closeup-tiles.jpg", "dest": "site", "crop": [353.333, 220, 846.667, 513.333], "size": "1905x1155"}]
     },
     {
       "name": "site-glass-narrow",
       "state": "The website's phone crop of the glass close-up: the same state as site-glass, supersampled 4x, cut from 13 canvas px left of the bar's left end (where the hand cut began). 4x because the phone layout shows it up to 698 CSS px wide, 1396 px at DPR 2, which the 3x cut (1120 px) could not fill.",
-      "triggers": {"library": "0", "libshelf": "3,2"},
+      "triggers": {"library": "0", "libshelf": "1,2"},
       "render_scale": 4,
-      "expect": ["libshelf: focus seated on shelf 3 col 2", "libhubs: section 0 landed 4 shelves"],
+      "expect": ["libshelf: focus seated on shelf 1 col 2", "libhubs: section 0 landed 2 shelves"],
       "outputs": [{"file": "closeup-glass-narrow.jpg", "dest": "site", "crop": [675, 0, 373.333, 176.667]}]
     },
     {

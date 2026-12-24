@@ -122,58 +122,14 @@ because the refused plan never installed a route); and the source file's video c
 (`unknown` / `h264` / `hevc` / `av1` / `vp9` / `mpeg2` / `other`) and audio codec (`unknown` /
 `aac` / `ac3` / `eac3` / `truehd` / `dts` / `flac` / `mp3` / `opus` / `other`).
 
-The same choice also covers a **sign-in problem report** when signing in fails. It contains the
-`kind` of sign-in step that failed — or, when the failure was inside the app rather than on the
-network (the app's own sign-in work refused, stopped or left unfinished), which of those fixed
-internal kinds it was — the connection's `link` class, an `http_status` or network error number
-(`curl_rc`) when there is one, how long the connection went `unanswered` and how long sign-in had
-been `failing_for` (both bucketed), how many codes were shown (`code_generation`, capped), and, when
-a sign-in could not be saved, a `persistence` failure class, the `keymanager_stage` a key-service
-step stopped at and the key service's own numeric `service_error_code`. A storage-helper failure
-also carries fixed startup, connection, activation or backend stages and wire/DB8 error codes
-(`helper`), and up to eight failed storage-candidate errno numbers (`candidate_errnos`). It carries
-no candidate paths, file owners or helper generation identifiers.
-The fields in the rest of this paragraph that describe plex.tv discovery are produced only by the
-Plex sign-in inherited from PlxNative, which a Jellyfin sign-in never uses.
-When a server was found but answered only over an unencrypted connection, it also carries a fixed
-outcome class (`absent`, `timeout`, `dns`, `tls`, `refused` and the like) for each secure route to
-that server — `https_lan`, `https_public`, `https_custom` and `https_relay` — and, about the
-unencrypted answer, only fixed facts: whether plex.tv marked that connection local
-(`plaintext_local`), whether plex.tv saw this television behind the server's own network address
-(`public_address_matches`), whether the server is `owned` by the signed-in account, whether it
-requires secure connections (`https_required`), the kind of address it was (`plaintext_scope`:
-private, link-local, unique-local, loopback, public or a name) and its family
-(`plaintext_family`: v4, v6 or unknown), whether the app could offer to connect without encryption
-on your home network or the fixed reason it could not (`plaintext_eligibility`: eligible,
-https_required, not_local, not_same_network, not_private_address, identity_unverified,
-https_unsettled or https_answered) and, when it asked, what became of the question
-(`plaintext_consent`: offered, accepted, declined or revoked) — never the address itself, the
-server or whose it is. When the account has no
-server, it carries how many other devices plex.tv listed (`resources`, bucketed) and whether that
-happened right after signing in or on a retry (`discovery_trigger`). For unreachable discovery it
-also says whether the failed target was plex.tv or the listed servers (`discovery_target`).
-It also carries whether the report was `consent`ed to as a standing choice or as a one-off, the app version and when it
-happened. It never includes your account name, tokens, PIN, sign-in code or network addresses. With
-crash reports on, it is sent automatically, carries the Crash report ID, and the sign-in screen
-shows the random **Report ID** of that one report. With them off, or not yet decided, the sign-in
-screen can offer **Send report** instead: that sends one report, only when you press it, with no
-Crash report ID and with a random **Report ID** shown on screen that identifies only that one
-report — not you or this television. A stalled wait is only ever reported that way, never
-automatically.
-
 ## Optional product analytics
 
 Product analytics is a separate choice and is off until you choose to share it. If enabled,
-Native Jelly sends typed screen and feature events and broad sign-in and playback outcome classes to
+Native Jelly sends typed screen and feature events and broad playback outcome classes to
 PostHog in Germany. Reports carry a random Analytics ID created when you turn product analytics on
 and may include the app version, webOS version, television model and SoC, and whether the selected
-server is local, remote or relayed. Turning product analytics off, or Delete all local data,
+server is local or remote. Turning product analytics off, or Delete all local data,
 deletes the local identifier; enabling it later creates a new one.
-
-Signing in happens before this choice is asked. The sign-in events from before your answer
-(started, completed, failed or cancelled, for each attempt; at most the eight most recent) are held
-in memory only, never written to the television. Choosing to share sends them, dated when they
-happened; declining discards them, and so does closing the app before you answer.
 
 The Settings screen shows field-by-field example payloads produced through the same serializers
 used for real reports.
@@ -189,7 +145,7 @@ Every product analytics event also carries this bounded compatibility and connec
 | `device_model` | the LG model/platform class reported by nyx |
 | `soc` | the SoC/board class reported by nyx |
 | `hardware_revision` | the hardware revision class reported by nyx |
-| `server_connection` | `local` / `remote` / `relay` / `unknown` — omitted entirely on an event with no one server, such as `app.launch`, `route.entered` or a `signin.*` event |
+| `server_connection` | `local` / `remote` / `unknown` — omitted entirely on an event with no one server, such as `app.launch` or `route.entered` |
 | `ip_version` | `v4` / `v6` / `unknown` — omitted entirely on an event with no one server, same as `server_connection` |
 | `rtkmem` | `ok` / `missing` / `n/a` — the k5lp/k3lp `/dev/rtkmem` jail pre-flight |
 | `install` | `devmode` / `homebrew` / `unknown` — never the install path |
@@ -198,12 +154,7 @@ Every product analytics event also carries this bounded compatibility and connec
 |---|---|
 | `app.launch` | *(none)* |
 | `route.entered` | `screen` — one of a fixed list of screen names |
-| `signin.completed` | *(none)* |
-| `signin.started` | *(none)* |
-| `signin.failed` | `kind` — `pin_create` / `authorization` / `discovery` / `other` |
-| `signin.cancelled` | *(none)* |
 | `feature.used` | `feature` — one of a fixed list of feature names |
-| `enhancement.refused` | `boost_dialog` — `true` / `false`; `normalize_loudness` — `true` / `false` |
 | `playback.requested` | `playback_id` — a random number minted per attempt, never stored and never reused |
 | `playback.started` | `playback_id` — a random number minted per attempt, never stored and never reused; `mode` — `direct` / `transcode` / `unknown` — `unknown` when no route was installed, as for a plan the server or a playback setting refused; `raster` — `sd` / `hd` / `fhd` / `uhd` / `unknown` — never the raster; `fps` — a fixed rung: `24`/`25`/`30`/`50`/`60`/`100`/`other`/`unknown` — never the measured rate; `video` — a codec name from a fixed table; anything else is `other`; `audio` — a codec name from a fixed table; anything else is `other`; `startup` — `<1s` / `1-3s` / `3-10s` / `10s+` — never the interval |
 | `playback.failed` | `playback_id` — a random number minted per attempt, never stored and never reused; `mode` — `direct` / `transcode` / `unknown` — `unknown` when no route was installed, as for a plan the server or a playback setting refused; `kind` — `decision_refused` / `playback_policy` / `no_video_transcode_target` / `no_video_track` / `media_source` / `playback_interrupted` / `tv_pipeline` / `original_rollback` / `jail_missing_rtkmem` / `load_timeout` / `release_timeout` / `playback_info_failed` / `unspecified` |
@@ -229,8 +180,7 @@ be sent; no further report is picked up after it.
 To ask what a category holds for your installation, or to have it deleted, ask through the contact
 below and quote the identifier Settings shows for that category — the Crash report ID for crash
 and error reports, the Analytics ID for product analytics. Each identifier is the only handle its
-reports carry, so a request without it cannot be matched to anything. A one-off sign-in problem
-report is sent only when you press Send report; quote the Report ID it showed to ask about it.
+reports carry, so a request without it cannot be matched to anything.
 
 ## Contact and non-affiliation
 

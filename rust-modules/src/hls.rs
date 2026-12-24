@@ -28,10 +28,10 @@ pub(crate) struct InheritedAuth {
     token_pair: String,
 }
 
-/// Plex names the credential `X-Plex-Token`, Jellyfin `ApiKey`; a URL carries one or the other.
+/// Jellyfin names a URL's credential `ApiKey`.
 fn is_token_pair(pair: &str) -> bool {
     pair.split_once('=').is_some_and(|(name, _)| {
-        name.eq_ignore_ascii_case("X-Plex-Token") || name.eq_ignore_ascii_case("ApiKey")
+        name.eq_ignore_ascii_case("ApiKey")
     })
 }
 
@@ -159,7 +159,7 @@ impl SegmentClock {
 
 impl fmt::Debug for Resource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The initial master URL normally carries X-Plex-Token in its query. Parsed values are
+        // The initial master URL normally carries a credential in its query. Parsed values are
         // useful in assertions and diagnostics, but Debug must not become a second credential
         // logging surface.
         let path = match self.path.split_once('?') {
@@ -1092,7 +1092,7 @@ mod tests {
 
     #[test]
     fn observed_one_variant_master_resolves_quoted_attributes_and_relative_child() {
-        let start = source("/video/:/transcode/universal/start.m3u8?X-Plex-Token=secret");
+        let start = source("/video/:/transcode/universal/start.m3u8?ApiKey=secret");
         let parsed = parse_master(
             &start,
             "#EXTM3U\r\n#EXT-X-VERSION:4\r\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=3538000,RESOLUTION=1280x720,FRAME-RATE=60.000000,CODECS=\"avc1.640028,mp4a.40.2\"\r\nsession/example/base/index.m3u8\r\n",
@@ -1417,7 +1417,7 @@ mod tests {
 
     #[test]
     fn resource_debug_never_prints_a_playlist_query() {
-        let resource = source("/session/index.m3u8?X-Plex-Token=not-for-a-log&part=2");
+        let resource = source("/session/index.m3u8?ApiKey=not-for-a-log&part=2");
         let debug = format!("{resource:?}");
         assert!(debug.contains("/session/index.m3u8?<query>"));
         assert!(!debug.contains("not-for-a-log"));
@@ -1426,7 +1426,7 @@ mod tests {
 
     #[test]
     fn observed_sanitized_plex_corpus_accepts_legacy_allow_cache() {
-        let master = source("/video/:/transcode/universal/start.m3u8?X-Plex-Token=secret");
+        let master = source("/video/:/transcode/universal/start.m3u8?ApiKey=secret");
         let master = parse_master(
             &master,
             "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=575000,RESOLUTION=480x200,FRAME-RATE=24.000\nsession/sanitized/base/index.m3u8\n",
@@ -1504,21 +1504,21 @@ mod tests {
 
     #[test]
     fn transport_inherits_auth_without_exposing_or_replacing_it() {
-        let master = source("/start.m3u8?session=s&X-Plex-Token=top-secret");
+        let master = source("/start.m3u8?session=s&ApiKey=top-secret");
         let auth = InheritedAuth::capture(&master).unwrap();
         let child = master.resolve("session/index.m3u8?part=2").unwrap();
         assert_eq!(
             auth.request_path(&child).unwrap(),
-            "/session/index.m3u8?part=2&X-Plex-Token=top-secret"
+            "/session/index.m3u8?part=2&ApiKey=top-secret"
         );
         assert_eq!(format!("{auth:?}"), "InheritedAuth(<redacted>)");
         assert_eq!(
-            auth.request_path(&source("/segment.ts?X-Plex-Token=other")),
+            auth.request_path(&source("/segment.ts?ApiKey=other")),
             Err(Error::CredentialChanged)
         );
         assert_eq!(
             auth.request_path(&source(
-                "/segment.ts?X-Plex-Token=top-secret&x-plex-token=top-secret"
+                "/segment.ts?ApiKey=top-secret&apikey=top-secret"
             )),
             Err(Error::MultipleCredentials)
         );

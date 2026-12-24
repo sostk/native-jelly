@@ -1,6 +1,6 @@
 //! **Also available** — the same film held by more than one source, as a list you can walk into.
 //!
-//! Deliverable E of the Shared Sources design (`docs/shared-servers.md` §6): when a second pinned
+//! (`docs/shared-servers.md` §3): when a second pinned
 //! source also holds the item on screen, the detail page's actions row grows an *Also available*
 //! pill with a trailing chevron, and it opens this panel — a `TableView` on the panel ground
 //! (`widgets::panel_ground`), the same object the Library's Sort and Filter chips open one page over.

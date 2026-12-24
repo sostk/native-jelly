@@ -1,6 +1,5 @@
 //! `/tmp/nativejelly-phcount`: a once-a-second `phcount:` event-log line counting the card draws
-//! that showed a placeholder. Measurement only; `tools/image-cache-stress.py report` sums these intervals
-//! alongside its cache and pacing evidence.
+//! that showed a placeholder. Measurement only.
 //!
 //! The counts come from `crate::ui::card_motion_metrics`, which counts at the card primitive
 //! (`widgets::resolve_card_art`) whether the card resolved a texture, so a draw with none is a

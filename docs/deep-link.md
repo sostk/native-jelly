@@ -27,7 +27,7 @@ keys (`tmdbId`, `mediaType`, `title`) are ignored.
 - **Any app on the television can switch to a kept user this way, with no prompt**, just as any
   app can call `launch`. A household with a kids profile (or any user another app should not be
   able to open) should know that every user kept on the television can be reached this way.
-- The link waits for Home (behind sign-in, the who's-watching screen or a first-run question)
+- The link waits for Home (behind sign-in or the who's-watching screen)
   and is dropped after 45 seconds.
 - Anything that is not a GUID is refused before it reaches the catalog or the log.
 - A launch while the app is running arrives as SAM's `relaunch` event. LG's SDL would drop its

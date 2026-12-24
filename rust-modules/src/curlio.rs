@@ -74,29 +74,6 @@
 //!    `getaddrinfo`, where no byte in our pipe can reach it. The dev set reports `AsynchDNS = YES`
 //!    (c-ares), so the window is much smaller than feared there, but that is ONE firmware.
 //!
-//! ## `CURLOPT_RESOLVE` — built on 2026-09-05, for a different reason than this doc once gave
-//!
-//! This section used to describe our own `getaddrinfo` plus `CURLOPT_RESOLVE` as the "designed
-//! fallback for DNS cancellation, deliberately NOT built": with `CURLOPT_NOSIGNAL=1` and a
-//! synchronous resolver libcurl cannot honour a timeout during name resolution, and pre-resolving
-//! would have sidestepped that. Nothing measured that as needed, and it still has not been.
-//!
-//! What DID need it is offline play. plex.tv advertises the household's own server as an
-//! `https://…plex.direct` name that only public DNS resolves, so a LAN with its uplink down could
-//! not reach a server one hop away. `CurlSource::open*` now asks `net::resolve` for a pin by the
-//! URL's host and port — recorded by the registry from the address plex.tv advertised beside the
-//! name, validated in `plex::origin::ResolvePin` — and applies it as ONE `CURLOPT_RESOLVE` entry
-//! on every easy handle it attaches. The hostname stays in the URL, so SNI and certificate
-//! identity are untouched; libcurl simply never resolves it. There is no `getaddrinfo` here: the
-//! address comes from plex.tv, never from a resolver of ours, so the second-resolution-path
-//! objection above does not arise. The list is owned by the easy handle it was set on (see
-//! `stop`), and a libcurl that answers `CURLE_UNKNOWN_OPTION` keeps resolving names itself.
-//!
-//! **TLS is strict, with one bounded exception (issue #378).** An open, reopen or seek whose strict
-//! handshake failed with a date verify result (a television with no battery clock) is
-//! repeated once on a fresh easy handle, recognising the server by the key `net::keypin` remembers
-//! for that exact host and port, name check still on; see `start_range_until`.
-//!
 //! # Why the abort handle lives in a module-global REGISTRY
 //!
 //! [`abort_active`] is what `player::engine`'s teardown calls, and a reader's first instinct is
@@ -177,7 +154,6 @@ const CURLMSG_DONE: c_int = 1;
 const CURLM_OK: c_int = 0;
 const CURL_WAIT_POLLIN: i16 = 0x0001;
 const CURLE_OPERATION_TIMEDOUT: c_int = 28;
-use nj_net::net::keypin::TLS_VERIFY_FAILED;
 
 // curl.h option ids. STRINGPOINT/OBJECTPOINT/CBPOINT/SLISTPOINT = 10000, FUNCTIONPOINT = 20000,
 // LONG = 0 — read off `curl/curl.h` rather than remembered.
@@ -205,9 +181,6 @@ const CURLOPT_TIMEOUT_MS: c_int = 155;
 /// The numeric protocol options are the compatibility surface for this project's curl floor.
 /// Their `_STR` replacements are newer than webOS 4.5's libcurl 7.53.1.
 const CURLOPT_PROTOCOLS: c_int = 181;
-/// `host:port:address` DNS pre-population — the media plane's half of the offline fix. The option
-/// id and its non-fatal polarity are documented on `net::CURLOPT_RESOLVE` / `net::resolve`.
-const CURLOPT_RESOLVE: c_int = 10203;
 const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
 const CURLPROTO_HTTP: c_long = 1 << 0;
 const CURLPROTO_HTTPS: c_long = 1 << 1;
@@ -566,21 +539,6 @@ pub(crate) struct CurlSource {
     url: CString,
     ua: CString,
     range: Option<CString>,
-    /// The key pin (`net::keypin`) the CURRENT attempt's easy handle was given, held for the life
-    /// of that attempt like `range`: `keypin::apply`'s contract is that the string outlives the
-    /// transfer. Replaced by the next attempt, and not cleared by `stop`, so it can never be freed
-    /// under a handle libcurl may still reference.
-    key_pin: Option<CString>,
-    /// The `CURLOPT_RESOLVE` entry for this URL's host, when `net::resolve` holds a pin for it —
-    /// computed once at open, applied to every easy handle this source attaches (a seek is a fresh
-    /// handle). The pinned name is a pure function of the host, so it cannot go stale mid-stream.
-    resolve_entry: Option<CString>,
-    /// The `curl_slist` built from `resolve_entry` for the CURRENT easy handle. **Owned by that
-    /// handle**: libcurl keeps the pointer for the transfer's life, so it is freed only after the
-    /// handle has been removed and cleaned, and it is abandoned together with the handles on
-    /// `stop`'s catastrophic path (freeing it under a handle libcurl may still reference would be
-    /// a use-after-free, which is the one thing that path exists to avoid).
-    resolve: *mut nj_net::net::curl_slist,
     xfer: Box<Xfer>,
     abort: Arc<Abort>,
     /// Byte offset of the next byte [`CurlSource::read`] will deliver.
@@ -629,10 +587,9 @@ const BUSY_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Did removing a transfer leave a backlog on a connection libcurl will reuse? Only an
 /// unfinished HTTP/2 one: HTTP/1.1 closes a connection whose transfer was removed unfinished (the
-/// next request dials anyway), a finished transfer queued nothing, and a key-mode handle forbade
-/// reuse ([`nj_net::net::keypin`]).
-fn left_backlog(version: c_long, finished_cleanly: bool, reuse_forbidden: bool) -> bool {
-    !finished_cleanly && !reuse_forbidden && version == CURL_HTTP_VERSION_2_0
+/// next request dials anyway), and a finished transfer queued nothing.
+fn left_backlog(version: c_long, finished_cleanly: bool) -> bool {
+    !finished_cleanly && version == CURL_HTTP_VERSION_2_0
 }
 
 /// A transfer that failed with one of these never had a connection to leave a backlog on.
@@ -765,20 +722,11 @@ impl CurlSource {
         if !media_url_allowed(url) {
             return Err(OpenErr::Local);
         }
-        // The resolve pin, by this URL's host and port — see `net::resolve` for why the media
-        // plane consults a table rather than carrying the pin. Looked up ONCE here; a seek reuses it.
+        // The offline reproduction (`/tmp/nativejelly-nowan`): no name opens.
         let (origin, _) = crate::catalog::origin::split(url);
-        let resolve_entry = nj_net::net::resolve::entry_for(origin.host(), origin.port());
-        // The offline reproduction (`/tmp/nativejelly-nowan`): a name opens only with a pin.
-        if resolve_entry.is_none()
-            && nj_net::net::refuse_name(origin.host(), nj_net::net::API.connect_s)
-        {
+        if nj_net::net::refuse_name(origin.host(), nj_net::net::API.connect_s) {
             return Err(OpenErr::Local);
         }
-        let resolve_entry = resolve_entry
-            .map(CString::new)
-            .transpose()
-            .map_err(|_| OpenErr::Local)?;
         let url_c = CString::new(url).map_err(|_| OpenErr::Local)?;
         let ua = CString::new(crate::catalog::identity::user_agent()).map_err(|_| OpenErr::Local)?;
         let multi = unsafe { curl_multi_init() };
@@ -792,9 +740,6 @@ impl CurlSource {
             url: url_c,
             ua,
             range: None,
-            key_pin: None,
-            resolve_entry,
-            resolve: std::ptr::null_mut(),
             xfer: Box::new(Xfer::new()),
             abort: Arc::clone(&abort),
             off: 0,
@@ -829,16 +774,9 @@ impl CurlSource {
             return Err(OpenErr::Local);
         }
         let (origin, _) = crate::catalog::origin::split(url);
-        let resolve_entry = nj_net::net::resolve::entry_for(origin.host(), origin.port());
-        if resolve_entry.is_none()
-            && nj_net::net::refuse_name(origin.host(), nj_net::net::API.connect_s)
-        {
+        if nj_net::net::refuse_name(origin.host(), nj_net::net::API.connect_s) {
             return Err(OpenErr::Local);
         }
-        self.resolve_entry = resolve_entry
-            .map(CString::new)
-            .transpose()
-            .map_err(|_| OpenErr::Local)?;
         self.url = CString::new(url).map_err(|_| OpenErr::Local)?;
         self.off = 0;
         self.size = -1;
@@ -866,14 +804,6 @@ impl CurlSource {
     /// `checkpoint` is consulted between `curl_multi_wait` slices while the headers are awaited;
     /// its `next_check` only shortens a wait and never reaches `CURLOPT_TIMEOUT_MS`, which stays the
     /// caller's deadline alone.
-    ///
-    /// **Every open, reopen and seek enters here, which is why key mode (issue #378) lives here.**
-    /// An attempt is one fresh easy handle ([`start_attempt`](Self::start_attempt)); a strict
-    /// attempt that failed with a date verify result, for a host `net::keypin` holds a key
-    /// for, is followed by one more attempt recognising the server by that key. A failed handshake
-    /// delivered nothing, and the next attempt begins by detaching the first's handle and
-    /// resetting the transfer state, so nothing carries over. The shared decision and the option
-    /// setting are `net::keypin`'s, the same ones the control plane uses.
     fn start_range_until(
         &mut self,
         at: i64,
@@ -881,12 +811,6 @@ impl CurlSource {
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<(), OpenErr> {
-        use nj_net::net::keypin;
-        // Key mode is for a verified-https request only; a plaintext URL has no key.
-        let key = keypin::key_of_url(self.url.to_str().unwrap_or_default());
-        let mut mode = key.as_deref().map_or(keypin::Mode::Strict, keypin::begin);
-        // The strict failure's log phrase, kept in case libcurl cannot be put in key mode after it.
-        let mut held: Option<String> = None;
         // Cloudflare answers the FIRST Range request of every URL it has not seen with a 200 and
         // the whole body, then honours Range from the second on. Jellyfin mints a new URL per play
         // (PlaySessionId, token), so a server behind it fails every first open/seek without this.
@@ -894,55 +818,25 @@ impl CurlSource {
         // 206 naming the wrong (or no) offset is not that and is refused at once.
         let mut range_retried = false;
         loop {
-            let attempt = match self.start_attempt(at, range_end, deadline, checkpoint, &mode, key.as_deref()) {
+            match self.start_attempt(at, range_end, deadline, checkpoint) {
                 Err(OpenErr::RangeIgnored) if !range_retried && self.xfer.status == 200 => {
                     range_retried = true;
                     crate::player::log("curlio: retrying the Range request once");
-                    continue;
                 }
-                other => other?,
-            };
-            match attempt {
-                Attempt::Done => return Ok(()),
-                Attempt::Retry(next, why) => {
-                    held = Some(why);
-                    mode = next;
-                }
-                Attempt::KeyRefused => {
-                    // Nothing was relaxed. Key mode was either the latched start (drop the latch
-                    // and go strict) or the retry (the request fails as it would have).
-                    match held.take() {
-                        Some(why) => {
-                            crate::player::log(&format!(
-                                "curlio: transport failed rc={TLS_VERIFY_FAILED} — {why}"
-                            ));
-                            return Err(OpenErr::Transport(TLS_VERIFY_FAILED));
-                        }
-                        None => {
-                            if let Some(key) = &key {
-                                keypin::unlatch(key);
-                            }
-                            mode = keypin::Mode::Strict;
-                        }
-                    }
-                }
+                other => return other,
             }
         }
     }
 
-    /// One attempt of [`start_range_until`](Self::start_range_until) in `mode`: a fresh easy handle,
-    /// pumped until the response headers are in. `key` is the URL's `host:port` in `net::keypin`'s
-    /// tables, or `None` when the URL can never use them.
+    /// One attempt of [`start_range_until`](Self::start_range_until): a fresh easy handle,
+    /// pumped until the response headers are in.
     fn start_attempt(
         &mut self,
         at: i64,
         range_end: Option<i64>,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
-        mode: &nj_net::net::keypin::Mode,
-        key: Option<&str>,
-    ) -> Result<Attempt, OpenErr> {
-        use nj_net::net::keypin;
+    ) -> Result<(), OpenErr> {
         self.stop();
         if self.multi_failed {
             // A CURLM error describes this multi handle, not the remote byte range. Rebuild the
@@ -991,7 +885,6 @@ impl CurlSource {
                         ));
                         nj_net::net::curl_easy_cleanup(easy);
                         self.easy = std::ptr::null_mut();
-                        self.free_resolve_list();
                         return Err(OpenErr::Local);
                     }
                 }};
@@ -1018,31 +911,10 @@ impl CurlSource {
             if let Some(r) = &self.range {
                 nj_net::net::curl_easy_setopt_ptr(easy, CURLOPT_RANGE, r.as_ptr() as *const c_void);
             }
-            // The resolve pin, one list entry, owned by THIS easy handle (`stop` frees it after the
-            // handle, or abandons both). Not `require_setopt!`: a libcurl without the option keeps
-            // resolving the name itself, and that is a logged fact rather than a cancelled stream.
-            if let Some(r) = &self.resolve_entry {
-                let l = nj_net::net::curl_slist_append(std::ptr::null_mut(), r.as_ptr());
-                if l.is_null() {
-                    nj_net::net::curl_easy_cleanup(easy);
-                    self.easy = std::ptr::null_mut();
-                    return Err(OpenErr::Local);
-                }
-                self.resolve = l;
-                let rc = nj_net::net::curl_easy_setopt_ptr(easy, CURLOPT_RESOLVE, l as *const c_void);
-                if nj_net::net::resolve::note_setopt(rc).is_err() {
-                    nj_net::net::curl_easy_cleanup(easy);
-                    self.easy = std::ptr::null_mut();
-                    self.free_resolve_list();
-                    return Err(OpenErr::Local);
-                }
-            }
             // TLS verification ON, both halves, by default — the certificate is issued for the
             // `plex.direct` NAME, which is the entire reason an Origin is parsed from a URL and
             // never rebuilt from an address (`net/origin.rs`). Turning either of these off would
-            // make an https URL "work" against the wrong server. Only the key-mode block below
-            // may lower `VERIFYPEER`, and only behind a key pin libcurl accepted
-            // (`keypin::apply`); `VERIFYHOST` is never lowered.
+            // make an https URL "work" against the wrong server.
             require_setopt!(
                 nj_net::net::curl_easy_setopt_long(easy, CURLOPT_SSL_VERIFYPEER, 1),
                 "CURLOPT_SSL_VERIFYPEER"
@@ -1060,29 +932,10 @@ impl CurlSource {
                     nj_net::net::curl_easy_setopt_ptr(easy, nj_net::net::CURLOPT_CAINFO, c.as_ptr() as *const c_void);
                 }
             }
-            // **Key mode** (`net::keypin`, issue #378): the remembered key in place of the
-            // certificate's dates. `apply` sets the pin FIRST and relaxes `VERIFYPEER` only once
-            // libcurl accepted it; a refusal leaves this handle exactly as strict as it was.
-            // The pin string is held in `self` for the life of the attempt, as `range` is.
-            self.key_pin = match mode {
-                keypin::Mode::Key { pin, .. } => Some(CString::new(pin.as_str()).map_err(|_| OpenErr::Local)?),
-                keypin::Mode::Strict => None,
-            };
-            if let Some(pin) = &self.key_pin {
-                if let Err(rc) = keypin::apply(easy, pin) {
-                    crate::player::log(&format!(
-                        "curlio: this libcurl refuses the key-mode options (rc={rc}) — the stream stays strict"
-                    ));
-                    nj_net::net::curl_easy_cleanup(easy);
-                    self.easy = std::ptr::null_mut();
-                    self.free_resolve_list();
-                    return Ok(Attempt::KeyRefused);
-                }
-            }
             // A transfer this source cancelled over HTTP/2 left its bytes queued on the connection
             // libcurl would reuse; a request behind them waits for all of them (upstream #1289).
-            // Key mode already dials fresh. A refused option leaves the request reusing, as before.
-            if self.key_pin.is_none() && dial_fresh(self.h2_busy_since, std::time::Instant::now()) {
+            // A refused option leaves the request reusing, as before.
+            if dial_fresh(self.h2_busy_since, std::time::Instant::now()) {
                 let rc = nj_net::net::curl_easy_setopt_long(easy, CURLOPT_FRESH_CONNECT, 1);
                 if rc != 0 {
                     crate::player::log(&format!(
@@ -1201,48 +1054,6 @@ impl CurlSource {
                 _ => {}
             }
         }
-        // Key mode's verdict on this handshake, BEFORE `validate` grades the response: a strict
-        // attempt that failed with a date verify result retries in key mode, and what the attempt that
-        // decides the open says about the host's mode is recorded. A handshake is established once
-        // a response line arrived, whatever the HTTP status is.
-        if let Some(key) = key {
-            let mut established = self.xfer.headers_done || self.xfer.status != 0;
-            if let keypin::Mode::Key { pin, .. } = mode {
-                // libcurl was asked to enforce the pin; look at the key the peer really presented
-                // too, so a backend that accepted the option and never enforced it fails closed.
-                if established && !keypin::confirm(self.easy, pin) {
-                    self.failed = true;
-                    self.done = true;
-                    self.rc = keypin::PIN_MISMATCH;
-                    self.xfer.status = 0;
-                    self.xfer.headers_done = false;
-                    established = false;
-                }
-            }
-            match mode {
-                keypin::Mode::Strict if self.done && self.failed && self.rc == TLS_VERIFY_FAILED => {
-                    let verify = nj_net::net::verify_result(self.easy);
-                    if let Some(next) = keypin::after_strict_failure(key, self.rc, verify) {
-                        let why = nj_net::net::tls_failure_reason(self.easy, self.rc).unwrap_or_default();
-                        self.stop();
-                        return Ok(Attempt::Retry(next, why));
-                    }
-                    // No key mode to retry in: publish a date failure that no key could answer.
-                    keypin::strict_failure(key, self.rc, verify);
-                }
-                keypin::Mode::Strict if established => keypin::strict_established(key),
-                // Any other strict failure is the host's latest outcome too: a refused connection or
-                // a timeout ends a "the clock is why" fact a date failure published earlier.
-                keypin::Mode::Strict if self.done && self.failed => keypin::strict_failure(key, self.rc, None),
-                // A different key: stop serving the host in key mode and publish it. `validate` logs
-                // the one line for it (`curl_why(90)`), so this does not log a second.
-                keypin::Mode::Key { .. } if self.done && self.failed && self.rc == keypin::PIN_MISMATCH => {
-                    keypin::key_changed(key);
-                }
-                keypin::Mode::Key { pin, verify } if established => keypin::key_established(key, pin, *verify),
-                _ => {}
-            }
-        }
         self.validate(at, setup_timeout_at).map_err(|e| {
             self.stop();
             e
@@ -1258,7 +1069,7 @@ impl CurlSource {
                 nj_net::net::curl_easy_setopt_long(self.easy, CURLOPT_TIMEOUT_MS, 0);
             }
         }
-        Ok(Attempt::Done)
+        Ok(())
     }
 
     /// Grade the response we just got headers for. Order matters: a transport failure explains a
@@ -1371,15 +1182,6 @@ impl CurlSource {
         self.done = true;
     }
 
-    /// Free the resolve list of a handle that is already gone (cleaned up, or never attached).
-    /// Only ever AFTER the easy handle: libcurl holds the pointer for the handle's life.
-    fn free_resolve_list(&mut self) {
-        if !self.resolve.is_null() {
-            unsafe { nj_net::net::curl_slist_free_all(self.resolve) };
-            self.resolve = std::ptr::null_mut();
-        }
-    }
-
     /// Detach and free the current easy handle. Idempotent.
     ///
     /// If libcurl refuses the detach, ownership is no longer provable. Its documented cleanup
@@ -1394,7 +1196,7 @@ impl CurlSource {
             }
             let version = if own != 0 { own } else { self.last_http_version };
             let connected = !(self.failed && never_connected(self.rc));
-            if connected && left_backlog(version, self.done && !self.failed, self.key_pin.is_some()) {
+            if connected && left_backlog(version, self.done && !self.failed) {
                 self.h2_busy_since = Some(std::time::Instant::now());
                 self.h2_busy_logged = false;
             }
@@ -1407,18 +1209,14 @@ impl CurlSource {
                     self.multi_failed = true;
                     // Neither cleanup is contractually safe while attachment is uncertain.
                     // Forget both values; `start` sees `multi_failed` and builds a fresh owner.
-                    // The resolve list goes with them: libcurl may still hold its pointer.
                     self.multi = std::ptr::null_mut();
                     self.easy = std::ptr::null_mut();
-                    self.resolve = std::ptr::null_mut();
                     self.range = None;
                     return;
                 }
                 nj_net::net::curl_easy_cleanup(self.easy);
             }
             self.easy = std::ptr::null_mut();
-            // After the handle, never before: the list must outlive the transfer.
-            self.free_resolve_list();
         }
         self.range = None;
     }
@@ -2096,27 +1894,9 @@ fn curl_why(rc: c_int) -> &'static str {
         28 => "timed out (or stalled below the low-speed floor)",
         35 => "TLS handshake failed (protocol too new for this firmware?)",
         77 => "CA bundle could not be read",
-        90 => "the server presented a different public key than the remembered one",
         _ => "transport error",
     }
 }
-
-/// How one [`CurlSource::start_attempt`] ended, when it did not fail outright.
-enum Attempt {
-    /// Headers are in and validated; the source is readable.
-    Done,
-    /// A strict attempt failed with a date verify result and `net::keypin` holds a key for
-    /// the host: try again in the given mode. Carries the strict failure's log phrase, to report
-    /// with `OpenErr::Transport(TLS_VERIFY_FAILED)` should libcurl turn out not to support key mode.
-    Retry(nj_net::net::keypin::Mode, String),
-    /// libcurl refused the key-mode options; the handle was discarded unrelaxed.
-    KeyRefused,
-}
-
-/// Issue #378's media-plane half: key mode through a real `CurlSource` handshake.
-#[cfg(test)]
-#[path = "curlio_keymode_tests.rs"]
-mod keymode_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2151,15 +1931,15 @@ mod tests {
     #[test]
     fn lower_media_layer_refuses_plaintext_credentials_in_store_policy() {
         assert!(!media_url_allowed_by_policy(
-            "http://192.0.2.1:32400/video.mkv?X-Plex-Token=secret",
+            "http://192.0.2.1:32400/video.mkv?ApiKey=secret",
             crate::catalog::CredentialPolicy::HttpsOnly,
         ));
         assert!(media_url_allowed_by_policy(
-            "https://example.invalid/video.mkv?X-Plex-Token=secret",
+            "https://example.invalid/video.mkv?ApiKey=secret",
             crate::catalog::CredentialPolicy::HttpsOnly,
         ));
         assert!(media_url_allowed_by_policy(
-            "http://192.0.2.1:32400/video.mkv?X-Plex-Token=secret",
+            "http://192.0.2.1:32400/video.mkv?ApiKey=secret",
             crate::catalog::CredentialPolicy::AllowPlaintext,
         ));
     }
@@ -2230,45 +2010,6 @@ mod tests {
 
     const BODY: &[u8] = b"ABCDEFGH";
 
-    /// **The offline fix's media half.** A `.invalid` host is opened through the resolve TABLE —
-    /// the pin was recorded the way the registry records one, and the source found it by the
-    /// URL's host and port with no parameter threaded through `ff::demux`. The bytes arrive, the
-    /// listener saw exactly one connection, and the same URL without an entry opens nothing.
-    #[test]
-    fn a_pinned_host_streams_through_the_resolve_table_without_dns() {
-        let Some(_g) = curl_gate() else { return };
-        nj_net::net::resolve::clear();
-        with_server(RangeMode::Honour, |port, accepts, _requests| {
-            let url = format!("http://no-such-host.invalid:{port}/f.mkv");
-            assert!(
-                CurlSource::open_gated(&url, 0, true).is_err(),
-                "unpinned, the name resolves to nothing"
-            );
-            assert_eq!(accepts.load(Ordering::Acquire), 0);
-            let pin = crate::catalog::ResolvePin::for_test(
-                "no-such-host.invalid",
-                port as i32,
-                "127.0.0.1".parse().unwrap(),
-            );
-            assert!(nj_net::net::resolve::add(&pin));
-            let mut src = CurlSource::open_gated(&url, 0, true).expect("opens through the pin");
-            let mut buf = [0u8; 16];
-            let n = src.read(&mut buf);
-            assert!(n > 0, "read returned {n}");
-            assert_eq!(&buf[..n as usize], &BODY[..n as usize]);
-            assert_eq!(accepts.load(Ordering::Acquire), 1);
-            // a seek is a fresh easy handle: the entry is applied again and, the connection
-            // being reused, the listener still counts one accept
-            assert!(src.seek(2), "the seek re-applies the pin");
-            let n = src.read(&mut buf);
-            assert!(n > 0, "read after seek returned {n}");
-            assert_eq!(&buf[..n as usize], &BODY[2..2 + n as usize]);
-            assert_eq!(accepts.load(Ordering::Acquire), 1);
-            drop(src);
-        });
-        nj_net::net::resolve::clear();
-    }
-
     /// Upstream #1289. Over HTTP/2 libcurl keeps the connection a seek cancelled its transfer on
     /// and hands it to the seek's request, whose bytes then queue behind everything the server
     /// had already sent for the cancelled stream (2.6-3.6 MB measured behind Traefik and nginx;
@@ -2315,11 +2056,10 @@ mod tests {
 
     #[test]
     fn only_an_unfinished_reusable_http2_transfer_leaves_a_backlog() {
-        assert!(left_backlog(CURL_HTTP_VERSION_2_0, false, false));
-        assert!(!left_backlog(CURL_HTTP_VERSION_2_0, true, false), "a finished transfer queued nothing");
-        assert!(!left_backlog(CURL_HTTP_VERSION_2_0, false, true), "key mode forbade reuse");
-        assert!(!left_backlog(2, false, false), "HTTP/1.1 closes the connection itself");
-        assert!(!left_backlog(0, false, false), "an unknown version never dials fresh");
+        assert!(left_backlog(CURL_HTTP_VERSION_2_0, false));
+        assert!(!left_backlog(CURL_HTTP_VERSION_2_0, true), "a finished transfer queued nothing");
+        assert!(!left_backlog(2, false), "HTTP/1.1 closes the connection itself");
+        assert!(!left_backlog(0, false), "an unknown version never dials fresh");
         assert!(never_connected(7) && never_connected(60) && !never_connected(18) && !never_connected(28));
         let t0 = std::time::Instant::now();
         assert!(!dial_fresh(None, t0));

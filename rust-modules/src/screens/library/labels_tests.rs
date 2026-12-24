@@ -393,39 +393,28 @@ fn a_landscape_tile_prefers_the_episodes_own_still() {
 }
 
 /// **A PARSED episode draws its OWN still even when its show has no poster.** The parse half of
-/// this (`pms`'s `an_episode_keeps_its_own_still_without_a_show_poster`) grades what lands in
+/// this (`pms_catalog_commit_tests`'s `an_episode_keeps_its_own_still_without_a_show_poster`) grades what lands in
 /// `PmsMovie::still`; this is the half that grades what the tile then DRAWS from it. `still`
-/// used to be populated only when `grandparentThumb` was present, so with the show poster absent
-/// the episode's own 16:9 frame survived only in `thumb`, and `still_key` — which prefers `art`
-/// over `thumb` when there is no `still` — drew the show's shared backdrop: exactly the "every
+/// left empty keeps the episode's own 16:9 frame only in `thumb`, and `still_key` — which prefers `art`
+/// over `thumb` when there is no `still` — draws the show's shared backdrop: exactly the "every
 /// episode is the same picture" symptom the landscape row was built to end.
 #[test]
 fn a_parsed_episode_draws_its_own_still_with_or_without_a_show_poster() {
     use crate::screens::registry::tile_facts;
     use crate::ui::widgets::still_key;
-    let ep = |gp: &str| {
-        let it = crate::catalog::Metadata {
-            kind: "episode".into(),
-            rating_key: "9".into(),
-            title: "The Meeting".into(),
-            thumb: "/ep/still".into(),
-            art: "/show/art".into(),
-            grandparent_thumb: gp.into(),
-            grandparent_title: "The Office".into(),
-            ..Default::default()
-        };
-        crate::catalog_fetch::parse_item(&it, crate::catalog::ServerId::from_raw(0))
+    let ep = |series_poster: &str| {
+        let it: crate::jf::models::BaseItemDto = serde_json::from_str(&format!(
+            r#"{{"Id":"000000000002b000000000000000000a","Type":"Episode","Name":"The Meeting",
+                "SeriesId":"000000000002c000000000000000000a","SeriesName":"The Office",{series_poster}
+                "ImageTags":{{"Primary":"still"}},"BackdropImageTags":["backdrop"]}}"#)).expect("fixture parses");
+        crate::catalog_fetch::jf_row::row(&it, crate::catalog::ServerId::from_raw(0), 0)
     };
 
     // the show HAS a poster: the poster substitution stands, and the still is kept beside it
-    let with = ep("/show/poster");
-    assert_eq!(still_key(&tile_facts::of(&with)), "/ep/still");
+    let with = ep(r#""SeriesPrimaryImageTag":"poster","#);
+    assert!(still_key(&tile_facts::of(&with)).ends_with("-still"), "{}", still_key(&tile_facts::of(&with)));
 
     // …and with no show poster the still is STILL the episode's own frame, not the backdrop
     let without = ep("");
-    assert_eq!(
-        still_key(&tile_facts::of(&without)),
-        "/ep/still",
-        "…and never the show's shared art, which is the same picture on every episode"
-    );
+    assert!(still_key(&tile_facts::of(&without)).ends_with("-still"), "{}", still_key(&tile_facts::of(&without)));
 }

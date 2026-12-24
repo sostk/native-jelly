@@ -74,12 +74,11 @@ fn a_plan_that_never_resolved_makes_no_claim_about_the_source() {
 }
 
 /// Issue #266: `apply_plan` is the ONE place a resolve's audio facts enter the session. The
-/// contract's `audio` (what the URL asked for), the outcome (what the decision did with it) and
-/// the carried track (what the pipeline feeds) are installed exactly as the plan built them —
+/// contract (what the URL asked for) and the carried track (what the pipeline feeds) are installed exactly as the plan built them —
 /// no fabricated `CarriedAudio` from the flat codec fields, and a plan without a track installs
 /// `None` rather than a confident default.
 #[test]
-fn apply_plan_installs_contract_outcome_audio() {
+fn apply_plan_installs_contract_and_audio() {
     let mut ps = crate::route::PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
     let carried = CarriedAudio {
@@ -87,25 +86,21 @@ fn apply_plan_installs_contract_outcome_audio() {
         ordinal: 2,
         codec: "truehd".into(),
         channels: 8,
-        can_normalize_loudness: true,
         immersive: false,
     };
-    let audio = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false };
     apply_plan(
         &mut ps,
         Plan {
             url: "https://example.invalid/start.mkv".into(),
             acodec: "ac3".into(),
             src_acodec: "truehd".into(),
-            contract: crate::catalog::EncodeContract { audio, ..Default::default() },
-            enhancement: EnhancementOutcome::Applied,
+            contract: crate::catalog::EncodeContract::original(true),
             audio: Some(carried.clone()),
             ..Default::default()
         },
         "rk-enh",
     );
-    assert_eq!(ps.cur_contract.audio, audio, "the contract carries what the URL asked for");
-    assert_eq!(ps.cur_enhancement, EnhancementOutcome::Applied);
+    assert!(ps.cur_contract.remux, "the contract carries what the URL asked for");
     assert_eq!(ps.cur_audio, Some(carried), "the plan's own track, not one rebuilt from acodec");
 
     // A plan that carried no track (server default, list not fetched) installs no track.
@@ -119,8 +114,7 @@ fn apply_plan_installs_contract_outcome_audio() {
         },
         "rk-plain",
     );
-    assert_eq!(ps.cur_contract.audio, crate::catalog::AudioEnhancements::NONE);
-    assert_eq!(ps.cur_enhancement, EnhancementOutcome::Off);
+    assert!(!ps.cur_contract.remux);
     assert_eq!(ps.cur_audio, None, "no fabricated track from the flat codec fields");
 }
 

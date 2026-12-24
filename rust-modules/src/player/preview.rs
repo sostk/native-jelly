@@ -486,8 +486,7 @@ impl Machine {
     }
 }
 
-/// Direct-play only. A transcode, remux, or adaptive decision is a refusal, which is how a relay
-/// link (policy denies direct play) is refused without a second check.
+/// Direct-play only. A transcode, remux, or adaptive decision is a refusal.
 pub(crate) fn accepts_direct_play(direct_play: bool, part_nonempty: bool, adaptive: bool) -> bool {
     direct_play && part_nonempty && !adaptive
 }
@@ -1209,9 +1208,8 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_link_is_not_a_direct_play() {
-        let policy = crate::catalog::link_policy(Some(crate::catalog::probe::Location::Relay));
-        assert!(!accepts_direct_play(policy.direct_play, true, false));
+    fn only_a_plain_direct_play_is_accepted() {
+        assert!(!accepts_direct_play(false, true, false));
         assert!(accepts_direct_play(true, true, false));
         assert!(!accepts_direct_play(true, true, true));
         assert!(!accepts_direct_play(true, false, false));

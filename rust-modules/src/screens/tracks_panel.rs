@@ -791,8 +791,7 @@ impl Flow<'_> {
 ///
 /// **The design sets `--track-caps` tracking on this head and we do not draw it — and the reason
 /// recorded here was that the renderer HAS no letter-spacing, which is no longer true.**
-/// `widgets::tracked_run` is a shared component (the PLEX PASS capsule's per-character technique,
-/// promoted), and the person bio's own eyebrow spends it. So the three panels' kickers do not
+/// `widgets::tracked_run` is a shared component (per-character), and the person bio's own eyebrow spends it. So the three panels' kickers do not
 /// match each other: §1C is tracked, §1A and this one are not. Left as it is deliberately rather
 /// than guessed at — the spec copy in this tree carries no `ds/` token files, so `--track-caps`'s
 /// actual value is unverifiable here and §1C's `.08em` is itself a guess. Settle the number with

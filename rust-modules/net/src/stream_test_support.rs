@@ -296,3 +296,18 @@ pub(super) fn with_keepalive_listener(
         stop.store(true, Ordering::Release);
     });
 }
+
+/// A media open under an absolute deadline, as [`redirect::open_following`] makes one.
+pub(super) fn open_until(
+    hs: *mut HttpStream,
+    host: *const c_char,
+    port: c_int,
+    path: *const c_char,
+    deadline: std::time::Instant,
+    checkpoint: &mut dyn nj_base::checkpoint::Checkpoint,
+) -> Result<(), HttpOpenError> {
+    http_open_with_timeouts(
+        hs, host, port, path, std::ptr::null(), "GET", CONNECT_TIMEOUT_MS, MEDIA_RECV_TIMEOUT_MS,
+        MEDIA_SEND_TIMEOUT_MS, Some(deadline), true, checkpoint,
+    )
+}

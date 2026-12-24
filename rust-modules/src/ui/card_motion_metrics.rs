@@ -79,7 +79,7 @@ pub(crate) fn rearmed() { note(|s| s.rearmed += 1); }
 /// One `phcount:` event-log line for the interval between two snapshots: how many presented
 /// frames drew cards (`frames`), how many of those showed at least one card with no texture
 /// (`ph_frames`), and the card draws (`draws`) and the ones with no texture (`ph`, the
-/// placeholder tile-frames). `tools/image-cache-stress.py` parses these field names.
+/// placeholder tile-frames).
 pub fn interval_line(prev: Stats, cur: Stats) -> String {
     format!(
         "phcount: frames={} ph_frames={} draws={} ph={}",

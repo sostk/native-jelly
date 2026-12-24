@@ -116,8 +116,7 @@ pub enum Icon {
     Trailer,
     Info,
     /// Warning triangle — `info.svg`'s sibling (same 24 viewBox, 2.2 stroke, round caps/joins,
-    /// dot-and-bar inverted). From `Plex Pass Awareness.dc.html`: the facts row's HDR chip at
-    /// ~24px and the playback-failed read-out at 96px. Outline, not filled — a solid triangle
+    /// dot-and-bar inverted). The playback-failed read-out at 96px. Outline, not filled — a solid triangle
     /// reads as an error state where this marks a warning or a verdict already worded in text.
     Alert,
     User,
@@ -195,41 +194,38 @@ pub enum Icon {
     // ---- read-out glyphs (the 112px mark `StatusOverlay::page` draws above a page-filling
     // `Failed` verdict — spec "1A") ----
     //
-    // Twelve marks, one family: a BASE says what is involved (a server, plex.tv, an account, a
-    // sign-in's stored key, a profile roster, a wait's clock), a BADGE knocked out of it says what
-    // went wrong (a plus/minus/x/question/alert), and `telemetry::incident::IncidentContext::
-    // readout_glyph` is the ONE place that reads an `IncidentKind` and picks which. `WifiSlash`
-    // stands alone — there is no server to blame when the TV itself has no link. Drawn by
-    // `tools/readout-glyphs.py` (`shapely` polygon booleans, not hand-authored paths) because the
-    // badge's knockout is `fill-rule="evenodd"` — see [`Icon::CheckCircleFill`]'s doc for why that
-    // is the one place this module's "every subpath winds the same way" rule does not hold — and a
-    // hand-drawn badge-on-base composite would recreate exactly the seam that doc warns about.
-    /// A clock, alert badge — a wait that ran out (`IncidentKind::PinExpired`/`LinkStalled`).
+    // Twelve marks, one family: a BASE says what is involved (a server, the network, an account, a
+    // stored key, a profile roster, a wait's clock), a BADGE knocked out of it says what went wrong
+    // (a plus/minus/x/question/alert). `WifiSlash` stands alone — there is no server to blame when
+    // the TV itself has no link. Drawn by `tools/readout-glyphs.py` (`shapely` polygon booleans,
+    // not hand-authored paths) because the badge's knockout is `fill-rule="evenodd"` — see
+    // [`Icon::CheckCircleFill`]'s doc for why that is the one place this module's "every subpath
+    // winds the same way" rule does not hold — and a hand-drawn badge-on-base composite would
+    // recreate exactly the seam that doc warns about.
+    /// A clock, alert badge — a wait that ran out.
     ClockBadgeAlert,
-    /// A cloud, alert badge — plex.tv answered but with an error, or the app's own machinery
-    /// failed (an `Internal` cause, the closest honest read among these twelve).
+    /// A cloud, alert badge — a server answered with an error, or the app's own machinery failed.
     CloudBadgeAlert,
-    /// A globe, minus badge — plex.tv did not answer and the failure is not DNS or TLS.
+    /// A globe, minus badge — nothing answered and the failure is not DNS or TLS.
     GlobeBadgeMinus,
-    /// A globe, question badge — plex.tv could not be found (DNS).
+    /// A globe, question badge — a name could not be resolved.
     GlobeBadgeQuestion,
-    /// A key, alert badge — the sign-in could not be saved or read back
-    /// (`IncidentKind::SaveFailed`/`StoredLocked`).
+    /// A key, alert badge — the sign-in could not be saved or read back.
     KeyBadgeAlert,
-    /// A lock, alert badge — plex.tv could not be reached securely (TLS).
+    /// A lock, alert badge — a connection could not be made securely.
     LockBadgeAlert,
-    /// Two people, alert badge — a profile switch failed (`IncidentKind::ProfileSwitch`).
+    /// Two people, alert badge — something about the people on this set failed.
     PeopleBadgeAlert,
-    /// One person, X badge — plex.tv refused the account token (`IncidentKind::Authorization`).
+    /// One person, X badge — the account was refused.
     PersonBadgeXmark,
     /// A server, minus badge — a known server did not answer (Home's and the Library's own
-    /// "can't reach" verdict, and `Discovery(Silent)` targeting `Servers`).
+    /// "can't reach" verdict).
     ServerBadgeMinus,
-    /// A server, plus badge — the account has no server at all (`DiscoveryClass::NoServers`).
+    /// A server, plus badge — there is no server at all.
     ServerBadgePlus,
-    /// A server, X badge — a server answered and refused (`DiscoveryClass::Refused`).
+    /// A server, X badge — a server answered and refused.
     ServerBadgeXmark,
-    /// A crossed-out wifi arc — no internet to even reach plex.tv (`IncidentKind::PinCreate`).
+    /// A crossed-out wifi arc — no network to reach anything with.
     WifiSlash,
     /// A server, no badge — the server a sign-in is talking to (`screens::jf_login`'s server card
     /// and its Recent row).

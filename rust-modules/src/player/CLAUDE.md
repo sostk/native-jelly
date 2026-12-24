@@ -12,7 +12,7 @@ one-paragraph playback summary.
 In-process is the point: ACB can only bind an app-owned sink, which the earlier URI/out-of-process
 path (`com.webos.media/load`, `start_playback()`) could not provide — that path is kept only as
 dead-ish reference, and `docs/buffer-feed-plan.md` records the pivot (treat it as history, not
-spec). The stream side: `PMS HTTP GET` → demux → per-lane access-unit
+spec). The stream side: `HTTP GET` → demux → per-lane access-unit
 queues with byte-cap backpressure (`aq.rs`) → the pump `Feed()`s each AU to the Starfish pipeline.
 The demuxer is **`ff.rs` — the libavformat the app BUNDLES (not the TV's), over a custom AVIO on
 one of TWO transports** (design record: `docs/ffmpeg-demuxer-plan.md`; the hand-rolled `mkv.rs`
@@ -176,7 +176,7 @@ something.
   the firmware's native initialization. ACB dispatch is additionally constrained by stage/bind
   ordering; the C Starfish gate does not wrap ACB calls.
 - **A claimed retranscode HOLDS presentation for its worker's flight (`claim_hold.rs`).** The PMS
-  half of a track pick / enhancement toggle / quality change runs on a worker for 1-15 s and the
+  half of a track pick / quality change runs on a worker for 1-15 s and the
   landing reloads at the offset captured at claim time, so a stream left playing showed the
   flight's seconds twice. `pump` calls `claim_hold::engage` when the claim dispatches `Pending`
   (the viewer's own `player::pause`, then `player::state()` answers `Buffering` so the HUD's

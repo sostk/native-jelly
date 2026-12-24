@@ -4,11 +4,11 @@
 Every figure is a named target STATE in `tests/screenshots/scenes.json`. For each scene this
 driver:
 
-  1. starts `tests/mock_pms.py` in catalog mode (the demo library, `tests/demo_library/`) on a
+  1. starts `tests/mock_jf.py` in catalog mode (the demo library, `tests/demo_library/`) on a
      free loopback port, in this process;
-  2. makes a fresh instance root and arms the scene's triggers in it, plus three the driver owns:
-     `token` (a placeholder the mock accepts), `plextv` (plex.tv replaced by the mock, so nothing
-     leaves the machine) and `stillclock` (free-running animation held still);
+  2. makes a fresh instance root and arms the scene's triggers in it, plus two the driver owns:
+     `token` (a placeholder the mock accepts, with `jf`, which says it is a Jellyfin one) and
+     `stillclock` (free-running animation held still);
   3. runs the simulator with `NJ_SHOT_SETTLE`: the app itself writes one PNG once its
      screen has been at rest for the scene's settle time, and exits. The driver waits on that
      process — an artifact, never a sleep — under a ceiling timeout;
@@ -44,7 +44,7 @@ which must carry a `tolerance_reason`.
 `hero_alternatives` as `home-hero-<film>.jpg`, for choosing the hero; `--hero` swaps the film the
 home scenes pin for this run. Both write to the output directory like every other image.
 
-Nothing here reads a gitignored file, and nothing touches a Plex account or a television.
+Nothing here reads a gitignored file, and nothing touches a real account or a television.
 """
 import argparse
 import importlib.util
@@ -55,11 +55,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-import mock_pms  # noqa: E402
+import mock_jf  # noqa: E402
 
 # tools/demo_library.py shares its name with the tests/demo_library package, so it is loaded by
 # path under another name rather than through sys.path.
@@ -173,13 +174,15 @@ def clean_env(rt, shot, scene, defaults):
 
 def capture(binary, scene, defaults, hero, keep):
     """Boot one scene and return (png bytes, log text). Raises RuntimeError on any failure."""
-    srv, pms = mock_pms.serve(0, catalog=CATALOG, hero=hero)
+    srv = mock_jf.make_server("127.0.0.1", 0, catalog=CATALOG, hero=hero)
+    srv.RequestHandlerClass.log_message = lambda *a: None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_address[1]
     rt = pathlib.Path(tempfile.mkdtemp(prefix=f"nativejelly-shot-{scene['name']}-"))
     try:
-        triggers = {"plextv": f"http://127.0.0.1:{port}", "stillclock": str(defaults["stillclock_ms"])}
+        triggers = {"stillclock": str(defaults["stillclock_ms"])}
         if not scene.get("no_token"):
-            triggers["token"] = PLACEHOLDER_TOKEN
+            triggers.update(token=PLACEHOLDER_TOKEN)
         triggers.update(scene.get("triggers", {}))
         for name, value in triggers.items():
             (rt / f"nativejelly-{name}").write_text(value)
@@ -211,8 +214,8 @@ def capture(binary, scene, defaults, hero, keep):
             hits = [l for l in log.splitlines() if bad in l]
             if hits:
                 problems.append(f"{bad}: {hits[0]}")
-        if pms.unknown:
-            problems.append(f"the mock could not answer: {sorted(set(pms.unknown))[:5]}")
+        if srv.unknown:
+            problems.append(f"the mock could not answer: {sorted(set(srv.unknown))[:5]}")
         if problems:
             tail = "\n    ".join(log.splitlines()[-15:])
             raise RuntimeError("; ".join(problems) + f"\n  instance root: {rt}\n  log tail:\n    {tail}")
@@ -333,7 +336,7 @@ def main():
     defaults = dict(manifest["defaults"], canvas=manifest["canvas"])
     catalog = json.loads(CATALOG.read_text())
     try:
-        mock_pms.CatalogLibrary(CATALOG)
+        mock_jf.CatalogLibrary(CATALOG)
     except ValueError as e:
         die(f"{e} — run `make demo-library`")
     canvas = size_of(manifest["canvas"])

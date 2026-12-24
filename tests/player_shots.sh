@@ -25,7 +25,7 @@ SIM_BIN="${SIM_BIN:-$ROOT/rust-modules/target-sim/debug/nativejelly-sim}"
 OUT="${1:-/tmp/nativejelly-player-shots}"
 CLIP="${CLIP:-/tmp/plxfix/clip.mp4}"
 MEDIA_PORT="${MEDIA_PORT:-8021}"
-PMS_PORT="${PMS_PORT:-32497}"
+JF_PORT="${JF_PORT:-32497}"
 STEP="${STEP:-0.9}"
 
 [ -f "$CLIP" ] || { echo "no clip at $CLIP (see the header)"; exit 2; }
@@ -36,14 +36,14 @@ D="$OUT/root"; mkdir -p "$D"
 python3 "$ROOT/tests/serve_fixtures.py" --root "$(dirname "$CLIP")" --port "$MEDIA_PORT" \
   > "$OUT/media.log" 2>&1 &
 MEDIA_PID=$!
-# …and a synthetic PMS, only so the boot lands on HOME. The autoplay arm that reads `playurl` is
+# …and a synthetic Jellyfin server, only so the boot lands on HOME. The autoplay arm that reads `playurl` is
 # skipped on `Route::Login`, so a boot with no session never reaches the player at all.
-python3 "$ROOT/tests/mock_pms.py" --port "$PMS_PORT" --seed 1 > "$OUT/pms.log" 2>&1 &
-PMS_PID=$!
+python3 "$ROOT/tests/mock_jf.py" --port "$JF_PORT" --seed 1 > "$OUT/jf.log" 2>&1 &
+JF_PID=$!
 cleanup() {
   [ -n "${SIM_PID:-}" ] && kill "$SIM_PID" 2>/dev/null || true
   kill "$MEDIA_PID" 2>/dev/null || true
-  kill "$PMS_PID" 2>/dev/null || true
+  kill "$JF_PID" 2>/dev/null || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -55,7 +55,7 @@ printf '{"url":"http://127.0.0.1:%s/%s","vcodec":"h264","acodec":"aac","fps":24.
   "$MEDIA_PORT" "$(basename "$CLIP")" > "$D/nativejelly-playurl"
 
 NJ_RUNTIME_DIR="$D" NJ_APP_DIR="$ROOT/pkg" NJ_WIN=1920x1080 \
-  "$SIM_BIN" 127.0.0.1 "$PMS_PORT" > "$D/sim.out" 2>&1 &
+  "$SIM_BIN" 127.0.0.1 "$JF_PORT" > "$D/sim.out" 2>&1 &
 SIM_PID=$!
 
 LOG="$D/nativejelly-events.log"

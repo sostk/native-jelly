@@ -184,7 +184,7 @@ if [ "${NJ_STAGE_TOKEN:-}" = 1 ]; then
     fi
     umask 077
     printf '%s' "$token" > "$runtime/nativejelly-token"
-    echo "Plex token staged in the private simulator runtime directory."
+    echo "Token staged in the private simulator runtime directory."
 elif [ -s "$runtime/nativejelly-token" ]; then
     echo "Using the token already staged in the simulator runtime directory."
 fi

@@ -1614,10 +1614,9 @@ fn only_a_parked_page_op_counts_as_a_pending_navigation() {
 
 // =================================================================================================
 // `NavOp::Root` / `NavOp::SelectTab` split (TV 2026-09-17: a per-frame `Root(Profiles)` follower
-// remounted the picker and the first-run consent surface forever — see
-// `app::session_picker_regression_tests::first_run_consent_over_the_picker_does_not_flip_mounts_every_frame`
-// for the host-level repro). `Root` now truly replaces the stack, root included; `SelectTab` keeps
-// the old shared arm's cover-and-mint pill semantics; and `NavStack::request` drops an
+// remounted the picker and the first-run consent surface forever). `Root` now truly replaces the
+// stack, root included; `SelectTab` keeps the old shared arm's cover-and-mint pill semantics; and
+// `NavStack::request` drops an
 // exactly-redundant `Root`/`SelectTab`/`PopTo` before it ever touches `pending` or the transition.
 // =================================================================================================
 

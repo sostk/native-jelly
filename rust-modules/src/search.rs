@@ -18,17 +18,13 @@
 //! - **Hub ORDER moves per query** — `sta` ranks people first, `star` ranks films first. So the
 //!   shelf order here is FIXED ([`KINDS`]) and ranking is honoured only *inside* a shelf.
 //!   Reordering shelves per keystroke would move the row under the user's focus while they type.
-//! - **Items arrive in two different containers** — see [`crate::catalog::Hub::directory`]. That is
-//!   why [`Item`] is an enum instead of one struct. Collections are asked for with
-//!   `includeCollections=1`, which makes them full `Metadata[]` rows ([`Item::Collection`]) rather
-//!   than tag rows; a server that ignores the flag still sends tags, which [`project`] turns into
-//!   the same [`Item::Collection`] once folded.
+//! - **A collection hit is its own [`Item`]** ([`Item::Collection`]), which is why [`Item`] is an
+//!   enum: a person is a tag row, a title a card.
 //!
 //! ## Multi-source
 //!
-//! Search is single-server: `/hubs/search` answers for the machine you asked, and
-//! `docs/shared-servers.md` states that nothing aggregates server-side — the merge is the client's
-//! job. So this fans out one query per [`crate::catalog::server_ids`] and merges into the shelves
+//! A server's search answers for itself alone: nothing aggregates server-side
+//! (`docs/shared-servers.md` §3). So this fans out one query per [`crate::catalog::server_ids`] and merges into the shelves
 //! below, which is why every [`Item`] carries its own `ServerId`.
 //!
 //! The merge is **round robin** ([`merge`]), not source-by-source the way Home groups its shelves.
@@ -88,7 +84,7 @@
 #![allow(dead_code)]
 
 use crate::catalog::ServerId;
-use crate::catalog_fetch::{parse_item, PmsMovie};
+use crate::catalog_fetch::PmsMovie;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
@@ -192,11 +188,6 @@ pub(crate) struct TagHit {
     /// store on failures), so the tile draws the skeleton face the design specifies for art the
     /// server has not given us.
     ///
-    /// The search request now asks with `includeCollections=1`, which makes the server send the
-    /// collection hub as full rows — [`Item::Collection`], with a `thumb` and a `ratingKey` — so a
-    /// tag-shaped collection hit only reaches this struct from a server that ignored the flag, and
-    /// only until [`project`] has folded it: it then becomes an [`Item::Collection`] too
-    /// ([`CollectionHit::from_tag`]), whose page resolves the tag id to a ratingKey and artwork.
     pub(crate) thumb: String,
     /// The listing this tag opens — `/library/sections/1/all?collection=6068`.
     pub(crate) key: String,
@@ -236,24 +227,6 @@ pub(crate) struct CollectionHit {
 }
 
 impl CollectionHit {
-    /// WORKER THREAD: one `type=collection` search row.
-    pub(crate) fn from_row(m: &crate::catalog::Metadata, sid: ServerId) -> Self {
-        Self { item: parse_item(m, sid), tag: m.index }
-    }
-
-    /// WORKER THREAD: one FOLDED tag-shaped collection hit — the answer of a server that ignored
-    /// `includeCollections=1`. It becomes the same kind-4 row a full hit carries, with no
-    /// ratingKey: the tag's name, section, artwork (none, in practice) and count, so the card, the
-    /// caption and the route treat both shapes alike. A tag id that is not a positive number
-    /// leaves `tag` 0, and with no ratingKey either the hit has no [`CollectionHit::route`].
-    pub(crate) fn from_tag(t: &TagHit) -> Self {
-        Self {
-            item: PmsMovie { sid: t.sid, sec: t.sec, title: t.name.clone(), thumb: t.thumb.clone(),
-                kind: crate::catalog_fetch::KIND_COLLECTION, child_count: t.count.max(0), ..Default::default() },
-            tag: t.id.parse::<i64>().ok().filter(|tag| *tag > 0).unwrap_or(0),
-        }
-    }
-
     /// The collection page this hit opens: ratingKey first (the page loads it directly), with the
     /// section + tag id carried as the second identity the page resolves by when no ratingKey is
     /// available (`plex::collections::resolve_tag`). `None` when neither identity is whole: a
@@ -1125,10 +1098,8 @@ fn merge_refs(sources: &[&Source], favs: &[(ServerId, i64, bool)]) -> Vec<Shelf>
         for d in 0..deepest {
             for v in &live {
                 let Some(it) = v.get(d) else { continue };
-                // **The same person on two servers is one person.** `project` folds per RESPONSE,
-                // so it cannot see across sources — and this is the only place both are in hand.
-                // `same_tag`'s doc already claimed the round-robin merge brought them together;
-                // nothing here acted on it, so a shared actor drew twice with a split count.
+                // **The same person on two servers is one person**, and this is the only place both
+                // are in hand.
                 //
                 // `tagKey` is what makes it safe across machines: `same_tag` compares the local id
                 // only within one server, so two servers' id 921 stay two people.
@@ -1138,7 +1109,7 @@ fn merge_refs(sources: &[&Source], favs: &[(ServerId, i64, bool)]) -> Vec<Shelf>
                         _ => None,
                     }) {
                         prev.count += t.count;
-                        // the SECOND fold, and the bit is OR'd here exactly as in `project`
+                        // the favourite bit is OR'd, never overwritten
                         prev.fav |= t.fav;
                         if prev.thumb.is_empty() {
                             prev.thumb = t.thumb.clone();
@@ -1239,15 +1210,9 @@ fn maybe_spawn(state: &mut SearchState, adapter: &Arc<SearchAdapter>, i: usize) 
         // the mailbox is filled OUTSIDE the guard so a panicking fetch still lands — as a FAILURE
         // (None), not as an answer of "this server has nothing"
         let what = catch_unwind(|| {
-            // sectionId 0 = every section, which `opt_int` sends by omitting it. The Search screen
-            // is deliberately account-wide: `sectionId` only RANKS (measured — every other
-            // section's rows still come back), so it could not scope this even if we wanted it to.
-            let client = crate::catalog::client_for(sid)?;
-            if let Some(j) = client.jf() {
-                return Some(project_jf(&j.search_results(&q, LIMIT)?, sid, &favs));
-            }
-            let mc = client.search(&q, LIMIT, 0)?;
-            Some(project(&mc, sid, &favs))
+            // The Search screen is deliberately account-wide: no library scopes the query.
+            let j = crate::catalog::client_for(sid)?.jf()?;
+            Some(project_jf(&j.search_results(&q, LIMIT)?, sid, &favs))
         })
         .unwrap_or(None);
         land(&worker_adapter, i, gen, what);
@@ -1260,76 +1225,7 @@ fn maybe_spawn(state: &mut SearchState, adapter: &Arc<SearchAdapter>, i: usize) 
     }
 }
 
-/// WORKER THREAD: one server's `/hubs/search` response, projected into [`KINDS`] order.
-///
-/// A search response carries EVERY hub type the server knows about — 17 of them on this set, most
-/// empty — so anything that is not one of ours is dropped. `actor` and `director` both land on the
-/// Person shelf, in hub order, which is the ONE place the "one shelf, two hubs" rule of
-/// [`Kind::hubs`] is actually applied.
-fn project(
-    mc: &crate::catalog::MediaContainer,
-    sid: ServerId,
-    favs: &[(ServerId, i64, bool)],
-) -> Projection {
-    let mut out: Projection = Default::default();
-    for hub in &mc.hub {
-        let Some(k) = kind_index(hub) else { continue };
-        // Both containers, because a hub answers in one or the other and which one is per hub TYPE,
-        // not per response (`Hub::directory`). Walking both is how this stops being a thing to
-        // remember.
-        for m in &hub.metadata {
-            // `includeCollections=1` puts the collection hub's rows HERE, as full rows
-            // ([`CollectionHit`]); every other type is the ordinary card.
-            out[k].push(if m.kind == "collection" {
-                Item::Collection(CollectionHit::from_row(m, sid))
-            } else {
-                Item::Media(parse_item(m, sid))
-            });
-        }
-        for t in &hub.directory {
-            let hit = tag_hit(t, sid, favs);
-            // **A tag arrives once per LIBRARY SECTION**, measured: a person in both the Movies and
-            // the TV Shows library comes back as two rows with the same `id` and `tagKey`, each
-            // carrying that section's own `count`. Drawn raw that is the same face twice; keeping
-            // only the first reports 5 credits for someone with 8.
-            //
-            // So fold on identity and SUM the counts. `tagKey` first because it is global — the
-            // same person on two SERVERS is also one person, and the round-robin merge will bring
-            // both here — with the local `id` as the fallback for a row that carries no guid, which
-            // a collection never does.
-            match out[k].iter_mut().find_map(|i| match i {
-                Item::Tag(e) if same_tag(e, &hit) => Some(e),
-                _ => None,
-            }) {
-                Some(e) => {
-                    e.count += hit.count;
-                    // the FIRST of the two folds this bit has to survive — OR, never overwrite, so
-                    // a person in one favourite section and one non-favourite is favourite-ranked
-                    e.fav |= hit.fav;
-                    // whichever row happened to carry artwork wins; a section that has none
-                    // must not blank a face the other section supplied
-                    if e.thumb.is_empty() {
-                        e.thumb = hit.thumb;
-                    }
-                }
-                None => out[k].push(Item::Tag(hit)),
-            }
-        }
-    }
-    // Once folded, a tag-shaped collection hit is a collection like any full row, so nothing past
-    // this point has a second representation of one to handle.
-    if let Some(k) = KINDS.iter().position(|kind| *kind == Kind::Collection) {
-        for item in &mut out[k] {
-            if let Item::Tag(tag) = item { *item = Item::Collection(CollectionHit::from_tag(tag)); }
-        }
-    }
-    out
-}
-
-/// Are these two rows the same tag? `tagKey` is plex.tv's and global; `id` is server-local and
-/// dense from 1, so it may only be compared **within one server** — two servers' id 921 are two
-/// different people, and folding on it across sources would merge strangers.
-/// WORKER THREAD: [`project`] for a Jellyfin answer — its title groups into their shelves, a
+/// WORKER THREAD: one server's answer in [`KINDS`] order — its title groups into their shelves, a
 /// BoxSet as a collection hit, each matching person as a Cast & Crew row; every row built straight
 /// from the `BaseItemDto`.
 fn project_jf(found: &crate::jf::JfSearch, sid: ServerId, favs: &[(ServerId, i64, bool)]) -> Projection {
@@ -1364,6 +1260,9 @@ fn project_jf(found: &crate::jf::JfSearch, sid: ServerId, favs: &[(ServerId, i64
     out
 }
 
+/// Are these two rows the same tag? `tagKey` is the person's own and global; `id` is server-local and
+/// dense from 1, so it may only be compared **within one server** — two servers' id 921 are two
+/// different people, and folding on it across sources would merge strangers.
 fn same_tag(a: &TagHit, b: &TagHit) -> bool {
     if !a.tag_key.is_empty() && !b.tag_key.is_empty() {
         return a.tag_key == b.tag_key;
@@ -1374,43 +1273,6 @@ fn same_tag(a: &TagHit, b: &TagHit) -> bool {
     // one row — one of them losing their name and both their counts summed — which is worse than
     // the duplicate it was there to prevent.
     a.sid == b.sid && !a.id.is_empty() && a.id == b.id && a.name == b.name
-}
-
-/// Which shelf a hub feeds, or `None` for one this screen does not draw (`album`, `artist`,
-/// `track`, `playlist`, `tag`, …).
-///
-/// Matched on `hubIdentifier` — the stable, locale-independent name — with `type` as a fallback:
-/// on `/hubs/search` this server sets both to the same slug (as does `plex-openapi.json`'s own
-/// worked example), so the fallback costs nothing and covers a server that prefixes one of them.
-fn kind_index(hub: &crate::catalog::Hub) -> Option<usize> {
-    KINDS.iter().position(|k| {
-        k.hubs()
-            .iter()
-            .any(|h| *h == hub.hub_identifier || *h == hub.kind)
-    })
-}
-
-/// WORKER THREAD: one `Directory[]` entry as a search hit.
-///
-/// The numeric id is carried as a STRING and left empty when the server sent none, because 0 is
-/// "absent" on the wire (`Tag::id`) and a literal `"0"` downstream would address a person that does
-/// not exist — the same trap `Tag::is_person` documents from the other side.
-fn tag_hit(t: &crate::catalog::Tag, sid: ServerId, favs: &[(ServerId, i64, bool)]) -> TagHit {
-    TagHit {
-        sid,
-        fav: section_is_fav(favs, sid, t.library_section_id),
-        name: t.tag.clone(),
-        tag_key: t.tag_key.clone(),
-        id: if t.id != 0 {
-            t.id.to_string()
-        } else {
-            String::new()
-        },
-        thumb: t.thumb.clone(),
-        key: t.key.clone(),
-        sec: t.library_section_id,
-        count: t.count,
-    }
 }
 
 /// Drop everything — the account changed, so both the query and the results belong to someone

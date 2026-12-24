@@ -42,10 +42,10 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
 - `make setup-env` — download + extract + `relocate-sdk.sh` the webOS NDK into `$(WEBOS_SDK)`
   (default `~/webos-ndk/…`); on x86_64 Linux it builds the same release from source
   (`ci/build-webos-ndk.sh`, ~35 min). One-time; re-run `relocate-sdk.sh` if you move the SDK.
-- `tools/sim.ps1 setup|build|run|shot|send` — Windows 11 UI/Plex simulator through the existing
+- `tools/sim.ps1 setup|build|run|shot|send` — Windows 11 UI simulator through the existing
   Ubuntu 22.04 WSLg runtime. It uses GPU-accelerated desktop OpenGL, keeps build/runtime state on
   WSL's Linux filesystem, and stages fonts, their notice and the bundled ASS renderer into an isolated app directory. Its `make sim-wsl`
-  build is optimized and deliberately skips host FFmpeg, so it covers UI, sign-in, Plex browsing,
+  build is optimized and deliberately skips host FFmpeg, so it covers UI, sign-in, browsing,
   screenshots and remote commands but not demux/clock-sink playback. WSLg's non-blocking GLX swap
   is capped at 60 Hz in the Linux host build. The launcher also refuses WSLg's `use_gfxredir=0`
   copy fallback, where GL swaps can remain at 60 while the Windows surface updates at only a few
@@ -303,7 +303,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   application**, for sending to somebody who has none of this installed. Same `hostsim` core the
   simulator runs, built `--release --no-default-features` (so no dev counter, no `/tmp` trigger
   surface, no FIFO, no capture listener), with every non-system dylib copied in and rewritten to
-  `@rpath`, ad-hoc codesigned. It signs in with the real QR flow and browses a real server; **it
+  `@rpath`, ad-hoc codesigned. It signs in on the real sign-in page and browses a real server; **it
   cannot play video** — the Starfish/ACB seam does not exist off-device, so Play lands on the app's
   failure read-out, exactly as in the simulator. Apple Silicon only, LAN only. `ci/mkmacapp.py` is
   the recipe (its module doc names the three ways a Mac bundle silently ships broken);
@@ -370,7 +370,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   `Cargo.toml` plus a present `RELEASE_LINE` reports `0.6.1-dev` rather than `0.7.0-dev`. The file's
   absence is unconditionally the trunk behaviour above — nothing about a `main` checkout changes.
   It also makes the semver ordering mean something — `0.7.0-dev` precedes `0.7.0`. That is the string every
-  surface reports (X-Plex-Version, the Sentry release, PostHog's `app_version`, the lab snapshot, the
+  surface reports (the Sentry release, PostHog's `app_version`, the lab snapshot, the
   photographed diagnostics panel); before it, a release commit left the whole tree claiming to BE the
   release it had just cut, and nothing downstream could separate a working tree from the shipped
   artifact. The suffix never reaches `pkg/appinfo.json` or the control file — LG takes three integers
@@ -470,7 +470,7 @@ kills the process at `exec()` — before `main`, before the event log exists. So
   wrapper; moving it *before* the ellipsis is a different CALLING CONVENTION, because **Apple's
   ARM64 ABI passes variadic arguments on the stack** while named ones go in registers. ARM32 and
   x86-64 pass both ways identically, so this compiles, passes `make check`, runs on the television
-  — and SIGSEGVs inside libcurl's `strlen` on a Mac, at the first plex.tv call. It was the shape
+  — and SIGSEGVs inside libcurl's `strlen` on a Mac, at the first HTTPS call. It was the shape
   the macro emitted until 2026-08-16; `docs/macos-app.md` §2 is the account.
 
 **FFmpeg is a third unlinked family, and it is no longer a version question at all: the app BUNDLES
@@ -591,7 +591,7 @@ threading model, the Starfish/ACB ABI + bind-order gotchas, seek/PTS rebase. Rea
 touching playback):** LG's in-process **StarfishMediaAPIs** (`libplayerAPIs.so`) in
 `BUFFERSTREAM` **buffer-feed** mode, the decoded sink bound to the hardware video plane via
 **`libAcbAPI` (ACB)** — in-process is what lets ACB bind the app-owned sink. The media pipeline
-is all Rust: `PMS HTTP GET` → demux (**`ff.rs`, over a custom AVIO on the
+is all Rust: `HTTP GET` → demux (**`ff.rs`, over a custom AVIO on the
 FFmpeg the app BUNDLES** — not the television's; see the linking section, and note ours is built
 `--disable-network`, so the AVIO is the *only* way bytes reach it) → AU queues with backpressure
 (`aq.rs`) → the pump `Feed()`s the Starfish
@@ -600,15 +600,13 @@ ACB/Starfish control calls except `Load` (media worker) and a real stop's `Unloa
 worker on an `UnloadTicket`; see `rust-modules/src/player/CLAUDE.md`). **That GET has TWO transports and the part URL's SCHEME picks one**,
 once, in `ff::demux`: `http` reads through `stream.rs`'s raw socket, `https` through
 **`curlio.rs`** — libcurl's *multi* interface behind a `read`/`seek`/`size`/`status`/`abort` pull
-source, so `ff.rs` never learns curl-multi mechanics. It exists because LG's reviewers have no PMS
-on their LAN and stream from the public internet, which `stream.rs` cannot reach: it speaks
-cleartext. So **libcurl is used by two modules for two jobs** — `net.rs` for plex.tv plus HTTPS PMS
-control calls, `curlio.rs` for the media bytes — and each binds its own `dynlib!` table,
+source, so `ff.rs` never learns curl-multi mechanics. It exists because LG's reviewers have no server on their LAN and stream from the public internet, which `stream.rs` cannot reach: it speaks
+cleartext. So **libcurl is used by two modules for two jobs** — `net.rs` for HTTPS API calls, `curlio.rs` for the media bytes — and each binds its own `dynlib!` table,
 which the linking section explains is load-bearing rather than tidy.
 
 ### Module-cycle ratchet (`ci/check-module-cycle.py`)
 
-The intended layering is gfx/text/i18n < ui < screens < app and plex < route/player < app
+The intended layering is gfx/text/i18n < ui < screens < app and catalog < route/player < app
 (`ci/module-layers.ini` is the full target, gated per reference by `ci/check-module-layers.py`). A
 few thin upward references once closed one strongly connected component of top-level modules
 holding 44 of them; the module-layer migration (`docs/module-layers.md`) cut it to 13 by step L14
@@ -655,7 +653,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   `rust-modules/src/catalog/CLAUDE.md`**, which the rest of this file never pointed at: read it before
   adding a catalog query, and before assuming there is one server. There is a REGISTRY behind
   `client()` now — the app can hold a friend's shared server beside your own, each with its own
-  token, `ratingKey` space and watch state. Live reads go through `jf/`; DTO field names stay. `docs/shared-servers.md` is the historical design note).
+  token, `ratingKey` space and watch state. Live reads go through `jf/`; DTO field names stay. `docs/shared-servers.md` says what the app does with more than one).
 - `rust-modules/src/ui/` — **the UI, as a shared design system**: `theme.rs` tokens, the retui core
   (`mod.rs` `Painter`/`View`), reusable components (`widgets.rs`/`table.rs`/`label.rs`/`icons.rs`),
   and, since phase 9 (Player was the last), no legacy screens at all — every route mounts an owned
@@ -793,14 +791,14 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   selftest` proves upload, ordered redelivery/ack and refusal paths on loopback with no television,
   and runs inside `make check`.
 - `tools/netcond.py` — **network-conditioning TCP proxy** (host-side), for the failures a healthy LAN
-  cannot produce. Sits between the TV and the PMS (`--listen 32499 --target 127.0.0.1:32400
-  --allow-client <TV_IP>`; the PMS runs on the dev Mac) and makes the server misbehave on demand
+  cannot produce. Sits between the TV and the server (`--listen 32499 --target 127.0.0.1:8096
+  --allow-client <TV_IP>`; the server runs on the dev Mac) and makes the server misbehave on demand
   via `/tmp/netcond.mode`. A non-loopback listener refuses to start without an allowlisted client:
-  PMS request URLs carry credentials, so a LAN-wide forwarding proxy may never be open by default.
+  media URLs carry credentials, so a LAN-wide forwarding proxy may never be open by default.
   Modes:
   `pass` / `stall` (accept, hold open, answer nothing — the case that turns a join into a parked
   frame loop) / `blackhole` / `reject` / `delay:<ms>` / **`rate:<kbps>`**. Any mode scopes to
-  matching requests — `stall@/:/timeline` freezes the progress reporter while video keeps
+  matching requests — `stall@/Sessions/Playing` freezes the progress reporter while video keeps
   streaming, which is what makes a clean experiment possible. **That sentence was FALSE for as
   long as it existed and became true on 2026-08-23**: `serve_conn` consulted the scope-aware
   `applies()` to decide reject/blackhole, then handed `relay` a bare `Mode.split`, which throws
@@ -813,8 +811,8 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   17.5 Mbps — are one scripted run instead of four launches, and #14's degrading link is
   measurable rather than anecdotal. `tools/netcond.py --selftest`
   proves the shaper against a loopback transfer with no television in the room. Point the app at it by editing `PMS_PORT` in the gitignored `src/config.local.h` and
-  `make deploy` (host/port are compiled into `main.c`). **Pick a port Plex is not already on** — it
-  binds `127.0.0.1:32401` itself, and the more specific bind wins, so the proxy is silently bypassed.
+  `make deploy` (host/port are compiled into `main.c`). **Pick a free port** — a server already
+  listening on `127.0.0.1` there wins over the proxy, which is then silently bypassed.
   **And the macOS application firewall silently drops the TV's connections to the ad-hoc python
   listener** (verified 2026-08-11: netcond up, mode armed, zero requests logged, the TV's probe gets
   an empty read) — the "allow incoming connections?" GUI prompt must be clicked once per python
@@ -825,7 +823,8 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   graded over a link the harness controls rather than over whatever the LAN was doing. It is
   fail-closed and has to be: the app's primary server is `nj_run(PMS_HOST, PMS_PORT)` plus the
   injected `nativejelly-token` (`nativejelly-servers` is strictly ADDITIVE and cannot move the
-  primary), so the link is conditioned only if the DEPLOYED BINARY was built with `PMS_PORT`
+  primary, and an extra must be at the primary's origin: one elsewhere gets no Jellyfin seat in
+  `app/boot.rs` and sends nothing), so the link is conditioned only if the DEPLOYED BINARY was built with `PMS_PORT`
   pointing at the proxy — which the harness can read out of `src/config.local.h` but never
   arrange. When it cannot bind, or when the binary talks to the server directly, every case
   naming a `link_profile` SKIPS with that reason in the summary, because a shaped assertion on an
@@ -859,38 +858,16 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   answer). `off` proves both halves from the set's own tables or fails. `off` writes the restore script
   ON the set and starts a watchdog there, so a dead harness or a sleeping Mac cannot leave the
   household offline past the TTL; `on` restores at once. `tests/run.py` drives it from a case's
-  `"wan": "off"`, restores in the case's `finally` and again in `teardown()`. Two more case
-  attributes came with it: `"session": "stored"` boots from the install's OWN sign-in instead of
-  the injected token (the injected path installs a plaintext origin and never touches the
-  `plex.direct` name a real sign-in persists, so an offline case through it is a false pass by
-  construction; the case refuses when the install holds no sign-in), and `"primary_ipv6": true`
-  re-points the primary onto its IPv6 `plex.direct` origin read off plex.tv, with its `pin`.
-  `offline_play` and `offline_play_v6` are the cases, and `expect.resolve_pin` /
-  `expect.offline` are their assertions (the latter keyed on the slot the play was dispatched
-  on, requiring that slot's `hubs: source N ok`, with the negative control being any plex.tv
-  refusal the app logged OR — when a managed profile is active and the boot makes no plex.tv
-  call at all — the tool's own `resolve plex.tv -> FAIL` probe from the set; the former, for `v6`, also requires the v6
-  re-point line to PRECEDE the play start, since the scrubber turns every host into `<host>`
-  and the pin line itself names only the family — a dashed `plex.direct` label is a LAN
-  address spelled sideways and is never logged). Both PASSED on the dev build, real cut,
-  2026-09-05 (`docs/measurements/offline-wan-cut-tv-2026-09-05.log`). **The release build
+  `"wan": "off"`, restores in the case's `finally` and again in `teardown()`. An offline case
+  would have to boot from the install's OWN sign-in (the injected token installs a plaintext
+  origin and never touches the origin a real sign-in persists), and `run.py` skips a case that
+  declares `"session": "stored"`: it cannot check whose sign-in that is, and the case would write
+  that person's watch state. **The release build
   cannot be a harness case** — `run.py` refuses a release binary and its key injection needs
   the dev-only FIFO — so the store configuration is proven by hand: `make RELEASE=1
-  FLAVOR=debug deploy`, `tools/tv-session.sh wan off 900`, launch, pick the profile with the
-  physical remote, browse, play, then read `tv-session.sh log 'resolves|hubs: source|curl rc'`
-  and `wan on`. **Done 2026-09-06 by the owner, with the router's uplink really down — and it
-  FAILED at the picker**: the origin was pinned and the roster restored, but every profile pick
-  went to plex.tv's `/switch` and timed out (`docs/measurements/offline-picker-red-tv-2026-09-06.log`;
-  the active profile is the PIN-protected admin, which the one no-network shortcut excluded).
-  The fix caches each profile's credentials at its ONLINE seating (`Session::profiles`, a PIN as
-  and seats from that when the catalog server does not answer — `catalog/CLAUDE.md` has the
-  mechanism, `offline_pick_cached` is the harness case (its `prime_online` step seats the tile
-  once with the link up, so the cache is the case's own doing), and the PIN half is proven on
-  the simulator (`offline-picker-sim-green-2026-09-06.log`) because the harness cannot type a
-  PIN it does not know. The by-hand release-build proof is owed AGAIN for the fixed build: it
-  was deployed to the debug install the same day and awaits the owner's next real cut. The
-  router-side alternative (Keenetic's per-client "No Internet access" policy) is manual and was
-  not needed.
+  FLAVOR=debug deploy`, `tools/tv-session.sh wan off 900`, launch, browse, play, then read
+  `tv-session.sh log 'resolves|hubs: source|curl rc'` and `wan on`. The router-side alternative
+  (Keenetic's per-client "No Internet access" policy) is manual and was not needed.
 - `tools/sockprobe.c` — standalone ARM diagnostic (`make sockprobe`, scp, run, delete) for socket
   semantics **the host suite cannot answer**: `cargo test` runs on Darwin, the app on Linux, and
   they disagree. Measured 2026-07-28: on this kernel `shutdown(2)` **does** abort a `connect(2)`
@@ -965,7 +942,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
 
 - **This repository is PUBLIC, and some of the data in this working copy is not the maintainer's
   to publish.** Several paths are gitignored for that reason — `.tv-host`, `.tv-mac`,
-  `src/config.local.h` (a live Plex token), `tests/manifest.local.json` and `pkg/auth.json` among
+  `src/config.local.h` (a live server token), `tests/manifest.local.json` and `pkg/auth.json` among
   them; the LIST is `PRIVATE_FILES` in `.claude/hooks/outbound-guard.py`, not this sentence, which
   is why no count is given here. The rule for anything leaving the machine is **placeholders,
   always** — a PR body, an issue comment, a release note, a commit message — and
@@ -1370,7 +1347,7 @@ you get without waking a television. What it covers today, by module:
   **Since 2026-09-10 the lock also records WHICH THREAD holds it, and the stores ASSERT it.** A
   mutex nobody is obliged to take is a convention, and a convention broken by one test in two
   thousand does not fail — it hands some other module's test a wiped store, at a rate that reads
-  as flakiness. Browse's owned reset path (`BrowseCmd::Reset`), `plex::servers::reset_for_test`
+  as flakiness. Browse's owned reset path (`BrowseCmd::Reset`), `catalog::servers::reset_for_test`
   and the whole app frame
   (`app::bridge::frame_with_results`, which drains the aggregate notices and pumps every store)
   call `testlock::assert_held`, so an unguarded write is now a deterministic panic in
@@ -1386,13 +1363,13 @@ on the host.** This tier
 did not exist before 2026-08-14, and the line below used to read "there is no host *runtime*" flatly
 — that is now wrong for the UI half and right for everything else. `nativejelly-sim` is the same app
 core built with `--features hostsim` and linked against desktop SDL2 + desktop GL 4.1 core: it
-renders the real interface against a real PMS, boots to a screen with the same `nativejelly-*`
+renders the real interface against a real Jellyfin server, boots to a screen with the same `nativejelly-*`
 triggers, is driven by the same remote-FIFO tokens, and screenshots itself. **The
 `ui-sim` skill is the loop.** It exists because the TV is a mutex — one set, one app instance, two
 harness jobs kill each other — while N simulators run side by side, each pointed at its own
 instance root (`NJ_RUNTIME_DIR`, which is where the triggers, FIFO and event log now come
 from; unset it and everything resolves to `/tmp` exactly as before). It answers layout, focus,
-navigation, every screen, and the whole Plex data layer.
+navigation, every screen, and the whole data layer.
 **On macOS, since 2026-08-28 it STREAMS — real HTTP, real demux, real HLS, the real adaptive
 controller.** `make sim-macos` builds a HOST copy of the same bundled FFmpeg 9.0 from the same
 `ci/build-ffmpeg.sh` component list (`HOST=1`, into `vendor/ffmpeg-prefix-host`, staged into
@@ -1453,11 +1430,11 @@ the bring-up/observe/drive loop; **`profile-tv`** handles a live but slow or stu
 three-layer graphics profile; **`crash-triage`** handles a death; **`bind-tv-lib-abi`** covers new
 FFI into the TV's own libraries. **`./tests/run.py` needs a gitignored `tests/manifest.local.json`**
 — `manifest.json` holds only the installation-INDEPENDENT case definitions, and each case names the
-SHAPE of item it needs (`item: "movie_h264_ac3_1080p"`); the overlay maps that to a ratingKey on
-this server and supplies the PMS host, TV address and test user. Copy
+SHAPE of item it needs (`item: "movie_h264_ac3_1080p"`); the overlay maps that to an item id on
+this server and supplies the server and TV addresses and the test user's name. Copy
 `tests/manifest.local.json.example` and fill it in; the runner refuses to start without the FILE, and
-without `pms.host` / `tv` / `test_user.id`. **An `item` key it cannot resolve is a SKIP, not a
-death** (since 2026-08-22) — absent or left as the example's `<ratingKey>`, it skips the cases and
+without `pms.host` / `tv`. **An `item` key it cannot resolve is a SKIP, not a
+death** (since 2026-08-22) — absent or left as the example's `<item id>`, it skips the cases and
 fps scenes naming it, prints the reason in the summary and in `--list`, and runs the rest. The
 matrix is a SUPERSET of what any one library holds (it names 4K DoVi P8, TrueHD, PGS, AV1-with-no-
 DP-audio), so before that change the suite ran for exactly one library in the world; one ordinary
@@ -1472,7 +1449,7 @@ resolves every key and so never enters the path. The full on-device suite is `./
 (count it with `--list --server`, never from here; `--fps` for the perf gates), and `make test` = `deploy` + `run`.
 
 **Tier 2 is TWO SUITES on one television, and since 2026-08-22 the DEFAULT IS THE SYNTHETIC ONE.**
-A bare **`./tests/run.py`** now runs the SYNTHETIC tier (generated clips, no Plex — take the count
+A bare **`./tests/run.py`** now runs the SYNTHETIC tier (generated clips, no server — take the count
 yourself with `./tests/run.py --list`, which is the only census that cannot rot; the number written
 here went stale inside the branch that wrote it, in one commit); the
 library-backed cases everything above describes are **`./tests/run.py --server`**, and `--fps` /
@@ -1480,12 +1457,13 @@ library-backed cases everything above describes are **`./tests/run.py --server`*
 still parses (it names the default); pairing it with `--server`/`--fps` is refused rather than
 silently resolved. The inversion is about what the obvious command should mean: the default has to
 be the thing that runs for everybody, needs no credentials, touches nobody's watch history, and
-answers "is the PLAYER broken" — charging a PMS, a token and a filled-in overlay for typing
+answers "is the PLAYER broken" — charging a server, a token and a filled-in overlay for typing
 `./tests/run.py` meant most people could not type it at all. **Never ship on the default alone**
 (what it cannot see is three paragraphs down). The server tier is still the right shape for what it
-grades — SELECTION: `/decision`, direct-play vs transcode, track menus from PMS metadata, markers,
-resume, the `/:/timeline` reporter — which is also why it needs somebody's library.
-**The synthetic tier is the PLAYER PIPELINE, with no Plex anywhere.** A generated clip (`make fixtures-pipeline`, ~0.9 GB flat in
+grades — SELECTION: `PlaybackInfo`,
+direct-play vs transcode, track menus from the server's metadata, markers, resume, the progress
+reporter — which is also why it needs somebody's library.
+**The synthetic tier is the PLAYER PIPELINE, with no server anywhere.** A generated clip (`make fixtures-pipeline`, ~0.9 GB flat in
 `$FIXTURES_OUT/pipeline`) is served off the dev Mac by `tests/serve_fixtures.py` and played through
 **`/tmp/nativejelly-playurl`**, one JSON object carrying the URL *and the Load payload declaration*.
 It needs a TV address and nothing else — no token, no ratingKey, no `manifest.local.json`, no
@@ -1508,7 +1486,7 @@ raster alone, each grading `expect.video_size` EXACTLY out of the `ff:` line rat
 floor — which is what stopped the item being answerable only as "pieces are covered", and which
 closed the `4k-h264` library gap on this tier (`8-bit-hevc` was already closed by
 `pipe_hevc_aac_mp4` and the gap list had not caught up; a generated clip closes neither gap's real
-half, which is a PMS DECISION on such an item). The same day added the one clip in
+half, which is a server DECISION on such an item). The same day added the one clip in
 either pack that is MEANT to run out (`pipe_finish_eos` and `pipe_replay_after_eos`, 20 s), which
 is #46 END TO END — the second of those restarts the finished stream through
 `/tmp/nativejelly-replay[=N]`, a bounded counter re-arming `app.rs`'s one-shot autoplay latch, and
@@ -1519,7 +1497,7 @@ uncovered: HLG, HDR10+, DV P5/P7, Atmos, the
 server-tier by construction), and the transcode INPUT space
 (three server cases on one AV1 item stand in for 17 codecs). One of those is an app gap, not a test
 gap — `devcaps` reads the table's `maxFrameRate` only into the per-codec rows the Starfish Load
-envelope clamps against (since 2026-09-03), so the profile sent to PMS still bounds no frame rate
+envelope clamps against (since 2026-09-03), so the profile sent to the server still bounds no frame rate
 at all. Three things about it
 are worth knowing before reading a result. **(1)** The declaration is the interesting half and the
 main false-PASS risk: `engine`'s `_ =>` arm maps an unrecognised AUDIO codec to `"AC3"`, but the video side no longer
@@ -1569,7 +1547,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   every assertion reads as a total regression). `make run` keeps the old sleep-then-`cat` shape
   because the FPS scenes need a fixed sampling window; both share `BOOT_SH`.
 - **A case's start position is server state, so the harness resets it every time.** The resume
-  point (`viewOffset`) lives on the PMS, outlives the run, and the app's timeline reporter posts
+  point (`viewOffset`) lives on the server, outlives the run, and the app's timeline reporter posts
   progress every 10s while playing — so before this was fixed, a case inherited wherever the
   previous case *or the previous run* stopped (`rk=4` is shared by five cases, `rk=1804` by three),
   and `resume_ns` resumes anything past 10s. "Play from the start" was silently a resume test. Now
@@ -1680,8 +1658,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   is skipped, said so in the evidence; `expect.presented_rate: false` opts out. Replayed over the
   saved logs it fails the 60-declared run at a median of 14 and passes the 24-declared one.
 - **`tests/run.py` always cleans the TV on exit** — pass, fail, Ctrl-C, `kill`, or crash: it closes
-  the app, clears every `nativejelly-*` trigger in that install's runtime root **including the
-  injected PMS token**, and reaps stray ssh clients. Runtime `*.log` files
+  the app, clears every `nativejelly-*` trigger in that install's runtime root **including the injected token**, and reaps stray ssh clients. Runtime `*.log` files
   survive, including the storage diagnostics snapshot. Nothing did this before
   2026-07-28 except the normal path, so an interrupted run left the app playing (scrobbling a
   resume point the next run then inherited) and a live per-server token in world-readable `/tmp`.
@@ -1808,7 +1785,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   suppresses the who's-watching picker, silently changing which screen you boot to. The
   **`tv-session` skill** drives all of this (clear → arm → launch → assert) and owns the
   screen-to-trigger recipes. **`/tmp/nativejelly-storepolicy`** gives a developer build the STORE's
-  credential policy (`CredentialPolicy::HttpsOnly`, `plex/origin.rs`) for the whole launch: every
+  credential policy (`CredentialPolicy::HttpsOnly`, `catalog/origin.rs`) for the whole launch: every
   `devtriggers` build otherwise lets a token ride plaintext, so the "Connect without
   encryption?" step of the Jellyfin sign-in — reachable only when plaintext needs a consented
   grant — cannot be reached in the sim or on the TV without it. It only tightens, and a store build
@@ -1835,8 +1812,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   runtime root — a DIFFERENT name from the trigger file, which is why the directory is not
   `nativejelly-rec/` — private, gitignored and refused by the outbound guard; `tests/focusfp.sh
   --rec` records a flow and `tools/nativejelly-rec import` turns a recording taken against
-  `tests/mock_pms.py` into a committed fixture; live runs can use the Jellyfin mock instead, see
-  the script's header), **`/tmp/nativejelly-recplay=<dir>`** (REPLAY that
+  `tests/mock_jf.py` into a committed fixture), **`/tmp/nativejelly-recplay=<dir>`** (REPLAY that
   recording: the loop runs on the recorded ticks through `app::clock`, re-injects each frame's
   inputs through the remote FIFO's own synthesis, grades the state hash frame by frame — every
   mismatch is its own `replay: diverge` line and the run continues — and ends with one `replay:
@@ -1861,7 +1837,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   it; `make softfloat-probe` fetches it), `/tmp/nativejelly-url` (override the streamed part
   URL) and **`/tmp/nativejelly-playurl`** (the same, plus the LOAD DECLARATION — one JSON object,
   `{"url":…,"vcodec":…,"acodec":…,"fps":…,"dovi":{…},"atmos":…}`, which is what the pipeline test
-  tier drives and the only way to declare HEVC / `"AC3 PLUS"` / Dolby for a stream no PMS chose;
+  tier drives and the only way to declare HEVC / `"AC3 PLUS"` / Dolby for a stream no server chose;
   it also ENTERS the player on its own from a boot with no session, since there is no home grid to
   press OK on), **`/tmp/nativejelly-replay[=N]`** (once a `playurl` stream reaches EOS,
   start it AGAIN, N times — LG checklist #46's replay half; a COUNTER rather than a lifted latch
@@ -1884,22 +1860,17 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   `final` credits marker, the whole finish → Up Next → auto-advance chain, without playing 50
   minutes of episode first),
   **`/tmp/nativejelly-nowan[=slow]`** (the OFFLINE reproduction: every name that would have gone
-  to a resolver — plex.tv, discover, an UNPINNED `plex.direct` origin — fails as it does on a LAN
-  whose uplink is down, while a literal or a pinned name is untouched; `slow` first spends the
-  connect budget a dead resolver would have cost. It is how `plex::ResolvePin`, the fix that dials
-  the household's own `plex.direct` name at the address plex.tv advertised beside it, is shown red
-  and green on the simulator with a stored session; pair a `/tmp/nativejelly-servers` entry's
-  `"scheme":"https"` with its new `"pin":"<address>"` field to put a pinned TLS origin through the
-  registry headlessly),
+  to a resolver fails as it does on a LAN
+  whose uplink is down, while a literal is untouched; `slow` first spends the
+  connect budget a dead resolver would have cost),
   `/tmp/nativejelly-failtest[=verdict|audio|novideo|stream|connection|tv|jail|none]` (force one
   variant of the full-screen **failure read-out** — the one screen that cannot be reached on
   purpose, since it needs a server that refuses, and the one most meant to be LOOKED at: it is
   shaped to survive a phone photograph in an issue thread. Live-read, so arming it mid-playback
   swaps the frame at once; `stream`, `connection`, and `tv` exercise the runtime media-source,
   interrupted-transfer, and native-pipeline reasons; `jail` forces the missing-`/dev/rtkmem`
-  read-out regardless of the real device probe, since most dev machines are not an affected SoC;
-  pair `audio` with
-  `/tmp/nativejelly-nopass` for the PLEX PASS capsule line. Every arm but `jail` feeds the real
+  read-out regardless of the real device probe, since most dev machines are not an affected SoC.
+  Every arm but `jail` feeds the real
   `player::error_shape` (`jail` is the one `ErrorShape` `error_shape` never produces, so it calls
   the sibling `jail_error_shape` directly instead), and forces the STATE only at
   `appkit::player_hud::busy` — never at `player::state()`, which the pump acts on),
@@ -2014,25 +1985,23 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   not move the boot screen out from under the very session it was armed to watch.
   `/tmp/nativejelly-token` beats the stored session entirely — so headless runs always land on a
   deterministic Home.
-  `/tmp/nativejelly-pickuser=<index>` forces the picker anyway and auto-picks that roster tile.
 - **`/tmp/nativejelly-consent` is the same escape hatch for the CONSENT question**, and it exists
   because that screen is suppressed BY the presence of any trigger — so without an override it is
   the one screen in the app that cannot be reached headlessly at all: arming anything to reach it
   is what hides it. It forces the question regardless of a stored decision, so it is also how the
   screen is re-examined after answering once.
-- **The binary carries no credential that grants access to anything of YOURS** — no compiled PMS
-  token, no demo URL, and never the Sentry auth token, which can read and delete the project and
+- **The binary carries no credential that grants access to anything of YOURS** — no compiled server token, no demo URL, and never the Sentry auth token, which can read and delete the project and
   lives only as a GitHub secret. A RELEASE build does carry two **write-only ingest credentials**
   (`NJ_SENTRY_DSN`, `NJ_POSTHOG_KEY`, compiled in via `option_env!`): they permit sending to a
   project and reading nothing from it, `strings` finds them, `ci/gen-release-audit.py` prints them
   into the audit on purpose, and `release.yml` REFUSES to publish without them. The distinction is
   the point, and this line read "NO credentials" flatly — which stops a reader before they reach
   it. A build with no credential compiled in cannot report at all, which is the guarantee that
-  replaced the cargo feature that used to claim it. PMS access comes
-  from the signed-in session (QR login) or, for automated runs only, `/tmp/nativejelly-token` — which
+  replaced the cargo feature that used to claim it. Server access comes
+  from the signed-in session (the Jellyfin sign-in) or, for automated runs only, `/tmp/nativejelly-token` — which
   `tests/run.py` always injects (it reads the owner token from the gitignored
   `src/config.local.h` on the HOST; that macro is never compiled in). An interactive boot with
-  no session lands on the QR sign-in screen.
+  no session lands on the sign-in screen.
 - Normal interactive flow: who's-watching picker (multi-user, unless Automatically Sign In is on) → Home; D-pad/pointer to focus a
   card → **OK** opens the detail page → Play starts playback; OK toggles play/pause, LEFT/RIGHT
   scrub-seek, **BACK/Stop** returns. The strip's **last pill is Search** (a mark, not a word) — a
@@ -2041,7 +2010,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   (`app::input::back_at_root` → `tv::home::go_home`), with the app still running, unless the viewer
   chose *Exit the app* or *Open another app* under Settings → *Back on Home* (issue #29) — which is what the
   platform itself does at an app's entry page on this firmware, and what LG's submission rules
-  require. **The same rule covers three roots** — Home, the who's-watching picker and the QR
+  require. **The same rule covers three roots** — Home, the who's-watching picker and the
   sign-in — which is what issues #16–#18 were: the latter two used to DROP a root BACK, because
   both handed it to `auth::cancel` and ignored its `false`. **The first-run consent question was a
   fourth root and was NOT covered until phase 5b (2026-09-07), and the fix confirms what this
@@ -2052,7 +2021,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   a request instead of a bool: BACK at the first stage asks the loop for `LoopReq::BackAtRoot`
   (`app::input::back_at_root` → `tv::home::go_home`, the same call the other three roots use) rather
   than stepping or dismissing, and doing so does NOT answer or dismiss the question — selecting the
-  app's tile again lands straight back on it, exactly as Home, the picker and QR sign-in do at
+  app's tile again lands straight back on it, exactly as Home, the picker and sign-in do at
   theirs (`app/bridge.rs`'s `back_at_the_first_consent_stage_is_the_root_press_and_leaves_the_question_up`
   pins both halves). A default BACK is no longer a quit anywhere — the remote's EXIT key
   still is, and `closeByAppId` is still how `make kill`, `tests/run.py` and `tools/tv-session.sh`
@@ -2061,5 +2030,5 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   entry is the **television's own keyboard**, raised by plain `SDL_StartTextInput` — the backend is
   in LG's Wayland driver, not the webOS extension API, which is why `SDL_webOS.h` looks like it has
   no keyboard. The field, shelves, test seams and every trap in that path are documented in
-  **`docs/search.md`**. Search is **server-only** by decision — Plex
-  Discover / Watchlist catalog results are out of scope.
+  **`docs/search.md`**. Search is **server-only** by decision — results from outside the
+  signed-in servers are out of scope.

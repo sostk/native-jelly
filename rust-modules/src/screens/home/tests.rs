@@ -2705,7 +2705,7 @@ fn continue_watching_uses_jellyfin_episode_numbers_and_resume_metadata() {
             "IndexNumber":index, "ParentIndexNumber":season, "RunTimeTicks":27_000_000_000_i64,
             "UserData":{"PlaybackPositionTicks":offset}
         })).unwrap();
-        crate::catalog_fetch::parse_item(&crate::jf::convert::item(&dto, 0), crate::catalog::ServerId::default())
+        crate::catalog_fetch::jf_row::row(&dto, crate::catalog::ServerId::default(), 0)
     };
     let caption = |m: &PmsMovie| card_row::focused_caption(&tile_facts::of(m), true).unwrap().to_str().unwrap().to_string();
     let m = episode(12_000_000_000_i64, Some(5), Some(2));

@@ -111,7 +111,7 @@ fn a_logged_endpoint_drops_the_query_and_with_it_the_token() {
         "the token reached the log line"
     );
     assert!(!log_endpoint(p).contains("aBcD1234xyzQ"));
-    // A poster path arrives with the token already in it (`Client::fetch_built`).
+    // A path may arrive with a credential already in its query.
     let poster = "/photo/:/transcode?width=300&url=%2Flibrary%2F1&X-Plex-Token=aBcD1234xyzQ";
     assert_eq!(log_endpoint(poster), "/photo/:/transcode");
     assert_eq!(
@@ -309,13 +309,11 @@ fn a_500_response_remains_a_status_after_its_deadline_passes() {
     let mut hs = http_stream_boxed();
     let deadline = Instant::now() + std::time::Duration::from_millis(250);
 
-    let result = http_open_until_result(
+    let result = open_until(
         &mut *hs,
         host.as_ptr(),
         port as c_int,
         path.as_ptr(),
-        std::ptr::null(),
-        "GET",
         deadline,
         &mut NoCheckpoint,
     );

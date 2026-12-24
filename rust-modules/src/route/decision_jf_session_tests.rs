@@ -379,7 +379,7 @@ fn a_server_that_converts_nothing_plays_a_source_declined_only_for_want_of_facts
     assert_eq!(seen.iter().filter(|r| r.line.contains("/PlaybackInfo")).count(), 1, "{seen:?}");
 }
 
-/// A REAL decline — the user's Disabled setting, a relay, a codec the panel cannot decode — is
+/// A REAL decline — the user's Disabled setting, a codec the panel cannot decode — is
 /// not overridden because the server converts nothing. The same answer a Jellyfin account with
 /// transcoding disabled sends; it ends in the server's honest refusal, as before.
 #[test]

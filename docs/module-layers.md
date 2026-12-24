@@ -94,7 +94,7 @@ base
 
 | layer | members | prod lines | an edit there recompiles |
 |---|---|---:|---:|
-| base | `eventlog paths task cbuf sha256 b64 spki dynlib checkpoint storage_worker fontcov surface tile devtrig diag::{zlib,spans,heartbeat} testlock testnet` | 9k | everything |
+| base | `eventlog paths task cbuf sha256 b64 dynlib checkpoint storage_worker fontcov surface tile devtrig diag::{zlib,spans,heartbeat} testlock testnet` | 9k | everything |
 | machine | `ui::{machine,present,idle,landgate,landing,motion}` | 4k | 97% |
 | platform | `webos storage keymanager devcaps imgcache i18n labcfg tv` | 11k | 96% |
 | gfx | `gfx egl text img svg gpu_timer hwcnt overdraw` | 15k | 68% |
@@ -723,14 +723,13 @@ the recipe and Splits 1 to 3:
   repeats 12 times"). Check for this whenever a layer owns a `dynlib!` table the layers above call.
 - **`--report`'s 10 items were again not the whole surface.** It does not see a `pub use` of a
   `cfg(test)` module's items (`net::{mint_cert, spawn_dual_protocol, spawn_observed, TestCert,
-  TestCaGuard, curl_ready, ...}`, which `curlio`'s tests, `auth_discovery_tests` and the
-  `tls-selftest` dev trigger's tests use), an associated function called through a type
-  (`ResolvePin::for_test`, from `http`'s and `curlio`'s tests), or behaviour: `request_result`
+  TestCaGuard, curl_ready, ...}`, which `curlio`'s tests
+  use), an associated function called through a type
+  (from `http`'s and `curlio`'s tests), or behaviour: `request_result`
   honours `test_ca_bundle` only `cfg(test)`, which is what lets a loopback HTTPS server be
   trusted, so the bypass is `cfg(any(test, feature = "test-support"))` along with the module. The
   compiler found the first two (`cargo check --lib --tests`); only reading the code finds the
-  third. The seams that only this crate's tests use (`keypin::reset_facts_for_test`, the `*_tests`
-  modules) stay `cfg(test)`.
+  third. The seams that only this crate's tests use (the `*_tests` modules) stay `cfg(test)`.
 - **A fixture can live inside a test module.** `with_test_response` and `with_h2_reset_failure`
   were thin wrappers over functions inside `request_tests`, a `cfg(test)` module that also holds
   `#[test]`s, and `test-support` does not build tests. The two helpers moved to a module of their

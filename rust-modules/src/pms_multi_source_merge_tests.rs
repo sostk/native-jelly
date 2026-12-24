@@ -5,6 +5,17 @@ use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
 use super::test_support::land;
+use crate::catalog::rendezvous_test_support::listed;
+
+/// One Home shelf as a Jellyfin source answers it.
+fn answered_shelf(identifier: &str, title: &str, key: &str, section: i64, library: &str,
+    items: Vec<crate::jf::models::BaseItemDto>) -> crate::jf::JfShelf
+{
+    crate::jf::JfShelf {
+        identifier: identifier.into(), title: title.into(), key: key.into(),
+        section, library: library.into(), items,
+    }
+}
 
 #[test]
 fn home_group_identity_uses_provider_and_server_not_title_or_position() {
@@ -26,23 +37,13 @@ fn home_group_identity_uses_provider_and_server_not_title_or_position() {
 
 #[test]
 fn home_keeps_recently_added_rows_for_two_same_type_libraries() {
-    // `librarySectionTitle` is present on every real PMS item (`docs/pms-api.md` §2) — set here
-    // so `localized_hub_title`'s "Recently Added in {library}" override reproduces PMS's own
-    // per-library disambiguation exactly, rather than only being exercised on the fallback path.
-    let body = r#"{"MediaContainer":{"Hub":[
-        {"type":"show","hubIdentifier":"home.television.recent",
-         "title":"Recently Added in TV","key":"/hubs/home/recentlyAdded?type=2&sectionID=1",
-         "Metadata":[{"ratingKey":"101","librarySectionID":"1","librarySectionTitle":"TV",
-                      "type":"show","title":"TV Show","thumb":"/tv.jpg","art":"/tv-art.jpg"}]},
-        {"type":"show","hubIdentifier":"home.television.recent",
-         "title":"Recently Added in TV HDR","key":"/hubs/home/recentlyAdded?type=2&sectionID=2",
-         "Metadata":[{"ratingKey":"202","librarySectionID":"2","librarySectionTitle":"TV HDR",
-                      "type":"show","title":"HDR Show","thumb":"/hdr.jpg","art":"/hdr-art.jpg"}]}
-    ]}}"#;
-    let mc = serde_json::from_str::<crate::catalog::Envelope>(body)
-        .expect("the two-library PMS response parses")
-        .media_container;
-    let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let shelves = [
+        answered_shelf("home.television.recent", "Recently Added in TV",
+            "/hubs/home/recentlyAdded?type=2&sectionID=1", 1, "TV", vec![listed("Series", 101, "TV Show")]),
+        answered_shelf("home.television.recent", "Recently Added in TV HDR",
+            "/hubs/home/recentlyAdded?type=2&sectionID=2", 2, "TV HDR", vec![listed("Series", 202, "HDR Show")]),
+    ];
+    let build = project_jf(&shelves, &[], sid(0));
     let (items, hubs, _) = merge(&[src(0, "", HubState::Ready, Some(build))]);
 
     assert_eq!(hubs.len(), 2, "both same-type library shelves reach Home");
@@ -71,20 +72,13 @@ fn home_keeps_recently_added_rows_for_two_same_type_libraries() {
 /// ONLY hub under its own identifier, so both take the per-type wording.
 #[test]
 fn one_movie_and_one_tv_library_get_the_natural_per_type_recently_added_titles() {
-    let body = r#"{"MediaContainer":{"Hub":[
-        {"type":"movie","hubIdentifier":"home.movies.recent",
-         "title":"Recently Added Movies","key":"/hubs/home/recentlyAdded?type=1",
-         "Metadata":[{"ratingKey":"1","librarySectionID":"1","librarySectionTitle":"Movies",
-                      "type":"movie","title":"A Film","thumb":"/m.jpg","art":"/m-art.jpg"}]},
-        {"type":"show","hubIdentifier":"home.television.recent",
-         "title":"Recently Added TV","key":"/hubs/home/recentlyAdded?type=2",
-         "Metadata":[{"ratingKey":"101","librarySectionID":"2","librarySectionTitle":"TV",
-                      "type":"show","title":"TV Show","thumb":"/tv.jpg","art":"/tv-art.jpg"}]}
-    ]}}"#;
-    let mc = serde_json::from_str::<crate::catalog::Envelope>(body)
-        .expect("the one-movie-one-tv PMS response parses")
-        .media_container;
-    let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let shelves = [
+        answered_shelf("home.movies.recent", "Recently Added Movies", "/hubs/home/recentlyAdded?type=1",
+            1, "Movies", vec![listed("Movie", 1, "A Film")]),
+        answered_shelf("home.television.recent", "Recently Added TV", "/hubs/home/recentlyAdded?type=2",
+            2, "TV", vec![listed("Series", 101, "TV Show")]),
+    ];
+    let build = project_jf(&shelves, &[], sid(0));
 
     assert_eq!(build.shelves.len(), 2);
     assert_eq!(
@@ -103,16 +97,9 @@ fn one_movie_and_one_tv_library_get_the_natural_per_type_recently_added_titles()
 #[test]
 fn a_recently_added_library_hub_renders_the_be_catalog_string_under_a_be_ui() {
     let _thread_locale = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Be);
-    let body = r#"{"MediaContainer":{"Hub":[
-        {"type":"movie","hubIdentifier":"movie.recentlyadded.1",
-         "title":"Recently Added in Movies","key":"/library/sections/1/all?sort=addedAt:desc",
-         "Metadata":[{"ratingKey":"1","librarySectionID":"1","librarySectionTitle":"Movies",
-                      "type":"movie","title":"A Film","thumb":"/t.jpg","art":"/a.jpg"}]}
-    ]}}"#;
-    let mc = serde_json::from_str::<crate::catalog::Envelope>(body)
-        .expect("a PMS body with a per-library Recently Added hub parses")
-        .media_container;
-    let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let shelf = answered_shelf("movie.recentlyadded.1", "Recently Added in Movies",
+        "/library/sections/1/all?sort=addedAt:desc", 1, "Movies", vec![listed("Movie", 1, "A Film")]);
+    let build = project_jf(&[shelf], &[], sid(0));
 
     assert_eq!(build.shelves.len(), 1);
     assert_eq!(
@@ -128,16 +115,9 @@ fn a_recently_added_library_hub_renders_the_be_catalog_string_under_a_be_ui() {
 #[test]
 fn a_lone_movie_library_renders_the_be_per_type_catalog_string_under_a_be_ui() {
     let _thread_locale = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Be);
-    let body = r#"{"MediaContainer":{"Hub":[
-        {"type":"movie","hubIdentifier":"home.movies.recent",
-         "title":"Recently Added Movies","key":"/hubs/home/recentlyAdded?type=1",
-         "Metadata":[{"ratingKey":"1","librarySectionID":"1","librarySectionTitle":"Movies",
-                      "type":"movie","title":"A Film","thumb":"/m.jpg","art":"/m-art.jpg"}]}
-    ]}}"#;
-    let mc = serde_json::from_str::<crate::catalog::Envelope>(body)
-        .expect("a PMS body with a lone whole-server Recently Added hub parses")
-        .media_container;
-    let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let shelf = answered_shelf("home.movies.recent", "Recently Added Movies",
+        "/hubs/home/recentlyAdded?type=1", 1, "Movies", vec![listed("Movie", 1, "A Film")]);
+    let build = project_jf(&[shelf], &[], sid(0));
 
     assert_eq!(build.shelves.len(), 1);
     assert_eq!(
@@ -152,16 +132,9 @@ fn a_lone_movie_library_renders_the_be_per_type_catalog_string_under_a_be_ui() {
 #[test]
 fn an_unrecognized_hub_identifier_keeps_the_pms_title_verbatim() {
     let _thread_locale = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Be);
-    let body = r#"{"MediaContainer":{"Hub":[
-        {"type":"movie","hubIdentifier":"movie.genre.987",
-         "title":"Прайдзiсветы i Незнаёмцы","key":"/library/sections/1/all?genre=987",
-         "Metadata":[{"ratingKey":"5","librarySectionID":"1","librarySectionTitle":"Movies",
-                      "type":"movie","title":"A Film","thumb":"/t.jpg","art":"/a.jpg"}]}
-    ]}}"#;
-    let mc = serde_json::from_str::<crate::catalog::Envelope>(body)
-        .expect("a PMS body with an unrecognized hub parses")
-        .media_container;
-    let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let shelf = answered_shelf("movie.genre.987", "Прайдзiсветы i Незнаёмцы",
+        "/library/sections/1/all?genre=987", 1, "Movies", vec![listed("Movie", 5, "A Film")]);
+    let build = project_jf(&[shelf], &[], sid(0));
 
     assert_eq!(build.shelves.len(), 1);
     assert_eq!(
@@ -172,23 +145,11 @@ fn an_unrecognized_hub_identifier_keeps_the_pms_title_verbatim() {
 
 #[test]
 fn a_mixed_section_hub_keeps_its_identity_when_the_leading_library_changes() {
-    let body = |first_section: i64, first_key: &str, second_section: i64, second_key: &str| {
-        format!(r#"{{"MediaContainer":{{"Hub":[{{
-            "type":"show","hubIdentifier":"home.television.recent",
-            "title":"Recently Added TV","key":"/hubs/home/recentlyAdded?type=2",
-            "Metadata":[
-                {{"ratingKey":"{first_key}","librarySectionID":"{first_section}",
-                  "type":"show","title":"First","thumb":"/first.jpg","art":"/first-art.jpg"}},
-                {{"ratingKey":"{second_key}","librarySectionID":"{second_section}",
-                  "type":"show","title":"Second","thumb":"/second.jpg","art":"/second-art.jpg"}}
-            ]
-        }}]}}}}"#)
-    };
-    let projection = |wire: String| {
-        let mc = serde_json::from_str::<crate::catalog::Envelope>(&wire)
-            .expect("the mixed-library PMS response parses")
-            .media_container;
-        let build = project(&mc, &crate::catalog::MediaContainer::default(), sid(0));
+    let projection = |library: i64, first: u32, second: u32| {
+        let shelf = answered_shelf("home.television.recent", "Recently Added TV",
+            "/hubs/home/recentlyAdded?type=2", library, "",
+            vec![listed("Series", first, "First"), listed("Series", second, "Second")]);
+        let build = project_jf(&[shelf], &[], sid(0));
         let (items, hubs, _) = merge(&[src(0, "", HubState::Ready, Some(build))]);
         let identity = match stable_hub_identity(&hubs[0], &items) {
             Some(HubIdentity::Identifier { sid, id, key }) => {
@@ -199,8 +160,8 @@ fn a_mixed_section_hub_keeps_its_identity_when_the_leading_library_changes() {
         (items[hubs[0].start].sec, identity)
     };
 
-    let first = projection(body(1, "101", 2, "202"));
-    let second = projection(body(2, "202", 1, "101"));
+    let first = projection(1, 101, 202);
+    let second = projection(2, 202, 101);
     assert_eq!((first.0, second.0), (1, 2), "the fixture changes the leading library");
 
     assert_eq!(
@@ -220,27 +181,21 @@ fn merged_home_deck_identity_survives_a_different_leading_server() {
     assert_eq!(stable_hub_identity(&hub, &items), Some(HubIdentity::ContinueWatching));
 }
 
-/// The STAMPING contract, and the linchpin under every `(sid, rk)` test in the crate: if
-/// `project` did not stamp the server it was asked of onto every row, two servers' item `1`
+/// The STAMPING contract, and the linchpin under every `(sid, rk)` test in the crate: if the
+/// projection did not stamp the server it was asked of onto every row, two servers' item `1`
 /// would be one item to the whole app.
 #[test]
 fn every_row_a_source_projects_is_stamped_with_the_server_it_was_asked_of() {
-    let body = |rk: &str, title: &str| {
-        format!(
-            r#"{{"MediaContainer":{{"Hub":[{{"type":"movie","hubIdentifier":"home.movies.recent",
-               "title":"Recently Added","Metadata":[{{"ratingKey":"{rk}","type":"movie","title":"{title}",
-               "thumb":"/t.jpg","art":"/a.jpg"}}]}}]}}}}"#
-        )
+    // a backdrop too: the hero pool takes only rows that have one
+    let answer = |title: &str| {
+        let film = crate::jf::models::BaseItemDto {
+            backdrop_image_tags: vec!["a".into()], ..listed("Movie", 1, title)
+        };
+        [answered_shelf("home.movies.recent", "Recently Added", "", 0, "", vec![film])]
     };
-    let parse = |s: String| {
-        serde_json::from_str::<crate::catalog::Envelope>(&s)
-            .expect("a PMS body parses")
-            .media_container
-    };
-    let empty = crate::catalog::MediaContainer::default();
     let ours = sid(3);
 
-    let b = project(&parse(body("1", "Ours")), &empty, ours);
+    let b = project_jf(&answer("Ours"), &[], ours);
     assert_eq!(
         b.shelves.len(),
         1,
@@ -253,11 +208,11 @@ fn every_row_a_source_projects_is_stamped_with_the_server_it_was_asked_of() {
         "the row names the server it came from"
     );
 
-    // the same wire body parsed for ANOTHER server must not produce rows that compare equal to
+    // the same answer projected for ANOTHER server must not produce rows that compare equal to
     // the first server's — this is the whole reason the field exists, and with a MERGED Home
     // the two now sit in one catalog rather than in two runs of the app
     let theirs = sid(4);
-    let b2 = project(&parse(body("1", "Theirs")), &empty, theirs);
+    let b2 = project_jf(&answer("Theirs"), &[], theirs);
     let (m1, m2) = (&b.shelves[0].items[0], &b2.shelves[0].items[0]);
     assert!(
         !crate::catalog::same_item((m1.sid, &m1.rk), (m2.sid, &m2.rk)),
@@ -886,8 +841,7 @@ fn the_budget_is_shared_so_neither_source_starves_the_other() {
 
 /// **A corrected credit re-stamps the shelves Home has ALREADY built**, with no fetch landing.
 ///
-/// This is the last hop of the "Shared by …" fix (`plex::servers::owner_credit`,
-/// `docs/shared-servers.md` §13) and it needed two things that were both missing. The rows and
+/// This is the last hop of the "Shared by …" fix (`plex::ServerFacts::handle`) and it needed two things that were both missing. The rows and
 /// the hero pool carry `Src::handle` as a COPY taken at merge time, and `sync_roster` re-merged
 /// only when a source had been dropped — so a re-graded credit sat in `Src::handle` and changed
 /// nothing on screen until the next successful hub fetch, which for an offline source never

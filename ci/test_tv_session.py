@@ -301,21 +301,23 @@ class GuestIdentity(unittest.TestCase):
 
     `resolve_identity` is the single place that decision is made now, and it is host-only and
     pure enough to unit-test directly: it never calls ssh/tv, and its one subprocess
-    (`tests/run.py --print-test-token`, tv-session.sh's re-use of run.py's own managed-user
-    resolution) is replaced here with a fake `python3` on PATH so these cases never touch
-    plex.tv, src/config.local.h or a television.
+    (`tools/mock-guest.py`) is replaced here with a fake `python3` on PATH so these cases never
+    open a socket, or touch src/config.local.h or a television.
     """
 
-    def _run(self, script_body, *, guest_ok):
+    def _run(self, script_body, *, guest_ok, owner_ok="1", header=None, checked="checked-token"):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "tools").mkdir()
-            (root / "tests").mkdir()
-            # content is irrelevant -- the fake python3 below never reads it -- but
-            # resolve_guest_token's `cd "$REPO/tests"` must have somewhere real to land.
-            (root / "tests" / "run.py").write_text("# stub for GuestIdentity tests\n", encoding="utf-8")
+            (root / "tests").mkdir()  # check_test_user runs run.py from here
+            if header is not None:
+                (root / "src").mkdir()
+                (root / "src" / "config.local.h").write_text(header, encoding="utf-8")
             script_link = root / "tools" / "tv-session.sh"
             script_link.symlink_to(SCRIPT)
+            # the script reads which triggers only observe a boot off the app's own list
+            (root / "rust-modules" / "src").mkdir(parents=True)
+            (root / "rust-modules" / "src" / "dev.rs").symlink_to(SCRIPT.parents[1] / "rust-modules" / "src" / "dev.rs")
 
             bin_dir = root / "bin"
             bin_dir.mkdir()
@@ -331,14 +333,21 @@ class GuestIdentity(unittest.TestCase):
                 textwrap.dedent(
                     f"""\
                     #!/bin/sh
-                    if [ "$1" = "run.py" ] && [ "$2" = "--print-test-token" ]; then
+                    if [ "$1" = run.py ] && [ "$2" = --test-user-token ]; then
+                      if [ "{owner_ok}" != 1 ]; then
+                        echo "refusing to run: the token is not the test_user's" >&2
+                        exit 1
+                      fi
+                      printf '%s' '{checked}'
+                    fi
+                    case "$1" in */tools/mock-guest.py)
                       if [ "{guest_ok}" = "1" ]; then
                         printf '%s' fake-guest-token-xyz
                         exit 0
                       fi
-                      echo 'no test_user in manifest.local.json -- nothing to resolve as a guest identity' >&2
-                      exit 1
-                    fi
+                      echo 'mock guest refused: configured server must answer as tests/mock_jf.py' >&2
+                      exit 1 ;;
+                    esac
                     exit 0
                     """
                 ),
@@ -364,7 +373,7 @@ class GuestIdentity(unittest.TestCase):
             )
             return result.returncode, result.stdout
 
-    def test_guest_resolves_the_managed_user_token(self):
+    def test_guest_resolves_the_mock_token(self):
         rc, out = self._run(
             textwrap.dedent(
                 """\
@@ -421,6 +430,22 @@ class GuestIdentity(unittest.TestCase):
         self.assertIn("PUSH_OWNER:1", out)
         self.assertIn("DESC:owner", out)
 
+    def test_a_token_that_is_not_the_test_users_is_never_pushed(self):
+        rc, out = self._run(
+            textwrap.dedent(
+                """\
+                guest=0; owner=0; no_token=0; server_set=0; server_slot=""
+                resolve_identity; echo "RC:$?"
+                echo "PUSH_OWNER:$push_owner"
+                """
+            ),
+            guest_ok="0", owner_ok="0",
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("RC:1", out)
+        self.assertIn("PUSH_OWNER:0", out)
+        self.assertIn("not the test_user's", out)
+
     def test_bare_up_identity_defaults_to_owner(self):
         # Neither --guest nor --owner: this is what a plain `tv-session.sh up` resolves to, and
         # it must say so (identity_desc) BEFORE cmd_up goes anywhere near the television.
@@ -462,12 +487,100 @@ class GuestIdentity(unittest.TestCase):
         # this must REFUSE rather than silently drop --guest and boot the stored session/owner.
         # Exits before any TV contact, so no `tv`/`tvq`/lock mocking is needed here.
         rc, out = self._run(
-            'cmd_up --screen profiles --guest\necho "AFTER:$?"\n',
+            'cmd_up --screen profiles --guest --mock\necho "AFTER:$?"\n',
             guest_ok="1",
         )
         self.assertEqual(rc, 1, out)
         self.assertNotIn("AFTER:", out)  # cmd_up's `exit 1` must end the process, not just return
         self.assertIn("cannot be combined", out)
+
+
+    # everything `up` does to a television, stubbed: what is left is its own decisions
+    NO_TV = textwrap.dedent(
+        """\
+        stop_viewers() { :; }; require_lock() { :; }; ensure_awake() { :; }
+        ensure_installed() { :; }; ensure_rundir() { :; }; ensure_binary() { :; }
+        clear_triggers() { :; }; app_pids() { :; }; assert_running() { :; }
+        assert_install() { :; }; assert_route() { :; }
+        relaunch() { echo LAUNCHED; }
+        """
+    )
+
+    def test_up_does_not_launch_when_the_token_cannot_be_pushed(self):
+        rc, out = self._run(
+            self.NO_TV + 'tv() { cat >/dev/null; return 1; }\ncmd_up --owner\necho "AFTER:$?"\n',
+            guest_ok="0", header='#define PMS_TOKEN "checked-token"\n',
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("LAUNCHED", out)
+        self.assertNotIn("checked-token", out)
+
+    def test_the_token_pushed_is_the_one_that_was_checked(self):
+        rc, out = self._run(
+            self.NO_TV + 'tv() { echo "COMMAND:$*"; echo "STDIN:$(cat | tr a-z A-Z)"; }\n'
+            "cmd_up --owner\n",
+            guest_ok="0",
+            header='// #define PMS_TOKEN "commented-out-token"\n'
+                   '#define PMS_TOKEN\t"checked-token"\n',
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("STDIN:CHECKED-TOKEN", out)  # upper-cased by the stub: only stdin says it
+        self.assertNotIn("checked-token", out)
+
+    def test_owner_is_refused_with_a_boot_on_the_stored_sign_in(self):
+        for options in ("--no-token", "--screen profiles", "--server 1 --screen detail=5"):
+            with self.subTest(options):
+                rc, out = self._run(
+                    f'cmd_up --owner {options} --dry-run\necho "AFTER:$?"\n', guest_ok="0")
+                self.assertEqual(rc, 1, out)
+                self.assertNotIn("AFTER:", out)
+                self.assertIn("cannot be combined", out)
+
+    def test_a_boot_on_the_stored_sign_in_starts_no_playback(self):
+        refused = (
+            "--screen player=5", "--screen person=5", "--server 1 --screen player=5",
+            "--arm play=5", "--arm autoplay", "--arm playurl=x", "--arm press", "--arm detailplay",
+            "--screen detail=5 --arm detailok", "--arm recplay=/tmp/x", "--arm a-trigger-added-later",
+            "--server 1 --screen detail=5 --arm play=5",
+        )
+        for options in refused:
+            with self.subTest(options):
+                no_token = "" if "--server" in options else "--no-token "
+                rc, out = self._run(
+                    f'cmd_up {no_token}{options} --dry-run\necho "AFTER:$?"\n', guest_ok="0")
+                self.assertEqual(rc, 1, out)
+                self.assertNotIn("AFTER:", out)
+                self.assertIn("starts no playback", out)
+
+    def test_a_boot_on_the_stored_sign_in_keeps_no_earlier_triggers(self):
+        for options in ("--no-token --keep", "--screen profiles --keep"):
+            with self.subTest(options):
+                rc, out = self._run(f'cmd_up {options} --dry-run\n', guest_ok="0")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("starts no playback", out)
+
+    def test_the_stored_sign_in_boot_is_refused_before_the_television_is_touched(self):
+        rc, out = self._run(
+            self.NO_TV + 'require_lock() { echo LOCKED; }\nensure_awake() { echo WOKEN; }\n'
+            'tv() { echo "COMMAND:$*"; }\ncmd_up --no-token --arm autoplay\n',
+            guest_ok="0",
+        )
+        self.assertEqual(rc, 1, out)
+        for touched in ("LOCKED", "WOKEN", "COMMAND:", "LAUNCHED"):
+            self.assertNotIn(touched, out)
+
+    def test_a_stored_sign_in_boot_that_only_observes_is_allowed(self):
+        rc, out = self._run(
+            'cmd_up --no-token --screen detail=5 --arm framedrop=25 --arm imgtrace --dry-run\n'
+            'echo "AFTER:$?"\n', guest_ok="0")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("AFTER:0", out)
+
+    def test_guest_without_mock_is_refused(self):
+        rc, out = self._run('cmd_up --guest --dry-run\necho "AFTER:$?"\n', guest_ok="1")
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn("AFTER:", out)
+        self.assertIn("add --mock", out)
 
 
 class HeartbeatWords(unittest.TestCase):

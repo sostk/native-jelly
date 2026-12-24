@@ -1,8 +1,5 @@
 use super::*;
 
-const AVATAR: &str = "/photo/:/transcode?width=300&height=300&minSize=1&url=https%3A%2F%2Fplex.tv%2Fusers%2F0123abcd%2Favatar%3Fc%3D1700000000&X-Plex-Token=tok";
-const POSTER: &str = "/photo/:/transcode?width=250&height=375&minSize=1&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1&X-Plex-Token=t";
-
 // Holds the global test lock for the whole test (the first dir a test makes takes it, later ones
 // ride on it): `storage::diagnostics`'s umask test makes every file created during its window
 // unreadable, and this fixture writes (and then reads back) real files.
@@ -29,95 +26,70 @@ impl Drop for TestDir {
     }
 }
 
+fn art(server: &str, path: &str, query: &str) -> Option<DiskKey> {
+    classify_request(server, path, query, &["api_key"])
+}
+
 fn poster(id: usize) -> DiskKey {
-    classify(
-        "server-a",
-        &POSTER.replace("%2F42%2F", &format!("%2F{id}%2F")),
-    )
-    .unwrap()
+    art("https://jf.test/jellyfin", &format!("/Items/{id}/Images/Primary"), "maxWidth=250&maxHeight=375&tag=t").unwrap()
 }
 
 #[test]
-fn library_art_has_a_durable_disk_key() {
-    assert!(classify("server-a", POSTER).is_some());
-}
-
-#[test]
-fn keys_include_namespace_source_version_and_every_transform() {
-    let name = classify("server-a", POSTER).unwrap().name;
-    assert_ne!(name, classify("server-b", POSTER).unwrap().name);
-    for key in [
-        POSTER.replace("width=250", "width=251"),
-        POSTER.replace("height=375", "height=376"),
-        POSTER.replace("minSize=1", "minSize=0"),
-        POSTER.replace("thumb%2F1", "thumb%2F2"),
-        POSTER.replace("thumb%2F1", "thumb%2F1%3Fv%3D2"),
-        format!("{POSTER}&format=png"),
-        format!("{POSTER}&upscale=0"),
-        format!("{POSTER}&quality=90"),
+fn keys_include_namespace_path_and_every_query_field() {
+    const PATH: &str = "/Items/1/Images/Primary";
+    const QUERY: &str = "maxWidth=250&maxHeight=375&quality=90&tag=t1&api_key=one";
+    let name = art("server-a", PATH, QUERY).unwrap().name;
+    assert_ne!(name, art("server-b", PATH, QUERY).unwrap().name);
+    assert_ne!(name, art("server-a", "/Items/2/Images/Primary", QUERY).unwrap().name);
+    for query in [
+        QUERY.replace("maxWidth=250", "maxWidth=251"),
+        QUERY.replace("maxHeight=375", "maxHeight=376"),
+        QUERY.replace("tag=t1", "tag=t2"),
+        format!("{QUERY}&format=Png"),
     ] {
-        assert_ne!(name, classify("server-a", &key).unwrap().name, "{key}");
+        assert_ne!(name, art("server-a", PATH, &query).unwrap().name, "{query}");
     }
-    assert_eq!(
-        name,
-        classify(
-            "server-a",
-            &POSTER.replace("X-Plex-Token=t", "X-Plex-Token=another")
-        )
-        .unwrap()
-        .name
-    );
-    let shuffled = "/photo/:/transcode?X-Plex-Token=rotated&minSize=1&height=375&url=%2flibrary%2fmetadata%2f42%2fthumb%2f1&width=250";
-    assert_eq!(name, classify("server-a", shuffled).unwrap().name);
+    // the ignored credential, the order and the percent spelling do not name a picture
+    let same = "api_key=two&tag=%74%31&quality=90&maxHeight=375&maxWidth=250";
+    assert_eq!(name, art("server-a", PATH, same).unwrap().name);
     assert!(name.starts_with("image-") && name.ends_with(".img"));
     assert!(cache_name(&name));
-    for bad in [
-        "no-query",
-        "/other?url=image",
-        "/photo/:/transcode?width=1",
-        "/photo/:/transcode?url=",
-        "/photo/:/transcode?url=a&url=b",
-    ] {
-        assert!(classify("server-a", bad).is_none());
-    }
-    assert!(classify("", POSTER).is_none());
-}
-
-#[test]
-fn avatar_only_ignores_roster_stamp_and_preserves_other_queries() {
-    let key = classify("server-a", AVATAR).unwrap();
-    assert_eq!(
-        key,
-        classify("server-a", &AVATAR.replace("1700000000", "1700000001")).unwrap()
-    );
-    assert_eq!(
-        key,
-        classify("server-a", &AVATAR.replace("%3Fc%3D1700000000", "")).unwrap()
-    );
-    assert_ne!(
-        key.name,
-        classify(
-            "server-a",
-            &AVATAR.replace("%3Fc%3D1700000000", "%3Fc%3D1700000000%26version%3D2")
-        )
-        .unwrap()
-        .name
-    );
-    let other = AVATAR.replace("plex.tv", "metadata-static.plex.tv");
-    assert_ne!(
-        classify("server-a", &other).unwrap().name,
-        classify("server-a", &other.replace("1700000000", "1700000001"))
-            .unwrap()
-            .name
-    );
-    assert!(classify("server-a", &format!("{AVATAR}&format=png"))
-        .unwrap()
-        .legacy
-        .is_none());
+    assert!(art("", PATH, QUERY).is_none());
+    assert!(art("server-a", "", QUERY).is_none());
     assert_eq!(
         percent_decode("plus+stays%2Bbad%zz%2"),
         "plus+stays+bad%zz%2"
     );
+}
+
+/// An older version kept avatars as bare bytes under `avatar-*.img` and images under keys no
+/// request builds now. Nothing reads them, and they must not stay outside the cache's limits.
+#[test]
+fn files_an_older_version_left_are_counted_evicted_and_cleared() {
+    let old_name = |prefix: &str, digit: char| format!("{prefix}-{}.img", String::from(digit).repeat(64));
+    let dir = TestDir::new();
+    let mut image = MAGIC.to_vec();
+    image.extend_from_slice(&100u64.to_le_bytes());
+    image.extend_from_slice(&3u64.to_le_bytes());
+    image.extend_from_slice(b"old");
+    let files = [(old_name("avatar", 'a'), b"legacy avatar".to_vec(), 100), (old_name("image", 'b'), image.clone(), 200)];
+    for (name, bytes, age) in &files {
+        fs::write(dir.0.join(name), bytes).unwrap();
+        File::options().write(true).open(dir.0.join(name)).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(*age)).unwrap();
+    }
+    let cache = dir.cache(2, MAX_BYTES);
+    assert!(cache.read_at(0, &poster(0)).is_none());
+    assert_eq!(cache.stats().entries, 2);
+    assert_eq!(cache.stats().bytes, (b"legacy avatar".len() + image.len()) as u64);
+    // the oldest goes first
+    assert!(cache.write_at(0, &poster(1), b"new"));
+    assert!(!dir.0.join(&files[0].0).exists());
+    assert!(dir.0.join(&files[1].0).exists());
+    assert_eq!(cache.stats().eviction, 1);
+    fs::write(dir.0.join(old_name("avatar", 'c')), b"another").unwrap();
+    cache.clear();
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
 #[test]
@@ -132,8 +104,7 @@ fn more_than_a_thousand_images_survive_reopen_without_network() {
     let reopened = dir.cache(MAX_ENTRIES, MAX_BYTES);
     for id in 0..1200 {
         let hit = reopened.read_at(0, &poster(id)).unwrap();
-        assert_eq!(hit.bytes, id.to_le_bytes());
-        assert!(!hit.stale);
+        assert_eq!(hit, id.to_le_bytes());
     }
     let stats = reopened.stats();
     assert_eq!(stats.hit, 1200);
@@ -176,7 +147,7 @@ fn byte_limit_and_replacement_account_for_header_and_old_size() {
     assert_eq!(cache.stats().bytes, (HEADER_LEN + 2) as u64);
     assert!(!cache.write_at(0, &poster(3), &[0; 100]));
     assert_eq!(cache.stats().entries, 1);
-    assert_eq!(cache.read_at(0, &poster(2)).unwrap().bytes, [4; 2]);
+    assert_eq!(cache.read_at(0, &poster(2)).unwrap(), [4; 2]);
 }
 
 #[test]
@@ -211,16 +182,16 @@ fn startup_enforces_new_limits_and_recovers_orphan_temporary_files() {
 }
 
 #[test]
-fn reads_do_not_refresh_fetch_time_and_recency_survives_reopen() {
+fn recency_is_written_at_most_hourly_and_survives_reopen() {
     let dir = TestDir::new();
     let cache = dir.cache(2, MAX_BYTES);
-    let old = unix_seconds(SystemTime::now()) - REFRESH_AFTER.as_secs() - 1;
+    let old = SystemTime::now() - TOUCH_AFTER - Duration::from_secs(10);
     {
         let mut index = cache.index.lock().unwrap();
         cache.initialize(&mut index);
         for id in 0..2 {
-            assert!(cache.write_locked(&mut index, &poster(id), b"data", old));
-            let stamp = UNIX_EPOCH + Duration::from_secs(old + id as u64);
+            assert!(cache.write_locked(&mut index, &poster(id), b"data"));
+            let stamp = old + Duration::from_secs(id as u64);
             File::options()
                 .write(true)
                 .open(dir.0.join(&poster(id).name))
@@ -230,69 +201,17 @@ fn reads_do_not_refresh_fetch_time_and_recency_survives_reopen() {
             index.entries.get_mut(&poster(id).name).unwrap().touched = stamp;
         }
     }
-    assert!(cache.read_at(0, &poster(0)).unwrap().stale);
-    assert_eq!(
-        read_file(&dir.0.join(&poster(0).name), false).unwrap().1,
-        old
-    );
-    let touched = fs::metadata(dir.0.join(&poster(0).name))
-        .unwrap()
-        .modified()
-        .unwrap();
-    assert!(touched > UNIX_EPOCH + Duration::from_secs(old));
-    assert!(cache.read_at(0, &poster(0)).unwrap().stale);
-    assert_eq!(
-        fs::metadata(dir.0.join(&poster(0).name))
-            .unwrap()
-            .modified()
-            .unwrap(),
-        touched,
-        "do not write metadata on every hit"
-    );
+    let modified = || fs::metadata(dir.0.join(&poster(0).name)).unwrap().modified().unwrap();
+    assert!(cache.read_at(0, &poster(0)).is_some());
+    let touched = modified();
+    assert!(touched > old + Duration::from_secs(1));
+    assert!(cache.read_at(0, &poster(0)).is_some());
+    assert_eq!(modified(), touched, "do not write metadata on every hit");
     drop(cache);
     let reopened = dir.cache(2, MAX_BYTES);
     assert!(reopened.write_at(0, &poster(2), b"new"));
     assert!(reopened.read_at(0, &poster(1)).is_none());
-    assert!(reopened.read_at(0, &poster(0)).unwrap().stale);
-}
-
-/// A request its client says is versioned by what it carries is never re-checked, however old:
-/// a changed picture arrives under a new key, so an old entry is still the right one.
-#[test]
-fn a_never_rechecked_entry_is_not_stale_however_old() {
-    let dir = TestDir::new();
-    let cache = dir.cache(4, MAX_BYTES);
-    let key = classify_request(
-        "https://jf.test/jellyfin",
-        "/Items/abc/Images/Primary",
-        "maxWidth=300&tag=t1",
-        &[],
-        Freshness::Never,
-    )
-    .unwrap();
-    let old = unix_seconds(SystemTime::now()) - REFRESH_AFTER.as_secs() - 1;
-    {
-        let mut index = cache.index.lock().unwrap();
-        cache.initialize(&mut index);
-        assert!(cache.write_locked(&mut index, &key, b"data", old));
-    }
-    assert!(!cache.read_at(0, &key).unwrap().stale);
-    let revalidated = classify_request(
-        "https://jf.test/jellyfin",
-        "/Items/abc/Images/Primary",
-        "maxWidth=300&tag=t2",
-        &[],
-        Freshness::Periodic,
-    )
-    .unwrap();
-    {
-        let mut index = cache.index.lock().unwrap();
-        assert!(cache.write_locked(&mut index, &revalidated, b"data", old));
-    }
-    assert!(
-        cache.read_at(0, &revalidated).unwrap().stale,
-        "the 24-hour rule still holds where asked for"
-    );
+    assert!(reopened.read_at(0, &poster(0)).is_some());
 }
 
 #[test]
@@ -339,28 +258,6 @@ fn corrupt_empty_oversized_and_truncated_files_are_misses() {
 }
 
 #[test]
-fn legacy_avatar_migrates_without_resetting_refresh_clock() {
-    let dir = TestDir::new();
-    let key = classify("server-a", AVATAR).unwrap();
-    let legacy = dir.0.join(key.legacy.as_ref().unwrap());
-    fs::write(&legacy, b"legacy image").unwrap();
-    File::options()
-        .write(true)
-        .open(&legacy)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(100))
-        .unwrap();
-    let cache = dir.cache(100, MAX_BYTES);
-    let hit = cache.read_at(0, &key).unwrap();
-    assert_eq!(hit.bytes, b"legacy image");
-    assert!(hit.stale);
-    assert!(!legacy.exists());
-    assert!(dir.0.join(&key.name).exists());
-    assert_eq!(read_file(&dir.0.join(&key.name), false).unwrap().1, 100);
-    assert_eq!(cache.stats().entries, 1);
-}
-
-#[test]
 fn clear_scrubs_all_candidates_and_rejects_old_reads_writes_and_removes() {
     let primary = TestDir::new();
     let fallback = TestDir::new();
@@ -384,7 +281,7 @@ fn clear_scrubs_all_candidates_and_rejects_old_reads_writes_and_removes() {
     assert!(cache.write_at(1, &poster(0), b"new account"));
     assert!(cache.read_at(0, &poster(0)).is_none());
     cache.remove_at(0, &poster(0));
-    assert_eq!(cache.read_at(1, &poster(0)).unwrap().bytes, b"new account");
+    assert_eq!(cache.read_at(1, &poster(0)).unwrap(), b"new account");
 }
 
 #[test]
@@ -419,7 +316,7 @@ fn failed_atomic_write_keeps_previous_entry_and_accurate_accounting() {
     assert_eq!(cache.stats().bytes, before.bytes);
     assert_eq!(cache.stats().entries, before.entries);
     assert_eq!(cache.stats().write, before.write);
-    assert_eq!(cache.read_at(0, &poster(0)).unwrap().bytes, b"original");
+    assert_eq!(cache.read_at(0, &poster(0)).unwrap(), b"original");
 }
 
 #[test]

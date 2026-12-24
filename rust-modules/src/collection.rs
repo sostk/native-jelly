@@ -5,7 +5,7 @@
 
 use crate::catalog::collections::{resolve_tag, CollectionOutcome, CollectionRef};
 use crate::catalog::ServerId;
-use crate::catalog_fetch::{parse_item, PmsMovie};
+use crate::catalog_fetch::PmsMovie;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 
@@ -62,8 +62,8 @@ pub(crate) struct Collection {
     pub(crate) total: usize,
     pub(crate) status: CollectionStatus,
     pub(crate) more: bool,
-    /// Server rows consumed so far — the next page's `X-Plex-Container-Start`. NOT
-    /// `items.len()`: `run_job` drops rows that are not `pms::listable` (a clip, an artist), so
+    /// Server rows consumed so far — the next page's start. NOT
+    /// `items.len()`: `run_job` drops rows that are not `jf_row::listable` (a clip, an artist), so
     /// the grid can hold fewer members than the server has handed over, and paging from
     /// `items.len()` would re-request rows already seen and append them twice.
     offset: usize,
@@ -318,21 +318,8 @@ enum Landing {
     Transport,
 }
 
-/// One collection member as a PORTRAIT grid cell. `parse_item` gives an episode its show's poster;
-/// a collection that holds episodes of several seasons reads better on the SEASON's poster, so an
-/// episode takes `parentThumb` first and falls back to the show's. Its own 16:9 still is never
-/// the portrait art — with both posters absent the cell draws the neutral placeholder rather
-/// than a cropped landscape frame.
-pub(crate) fn member(row: &crate::catalog::Metadata, sid: ServerId) -> PmsMovie {
-    let mut item = parse_item(row, sid);
-    if item.kind == 3 {
-        item.thumb = if !row.parent_thumb.is_empty() { row.parent_thumb.clone() }
-            else { row.grandparent_thumb.clone() };
-    }
-    item
-}
-
-/// [`member`] for a Jellyfin BoxSet member: an episode wears its series' poster, never its still.
+/// One collection member as a PORTRAIT grid cell: an episode wears its series' poster, never its
+/// own 16:9 still.
 fn jf_member(it: &crate::jf::models::BaseItemDto, sid: ServerId) -> PmsMovie {
     let mut item = crate::catalog_fetch::jf_row::row(it, sid, 0);
     if item.kind == 3 {
@@ -369,24 +356,15 @@ fn run_job(client: &'static crate::catalog::Client, sid: ServerId, job: Job) -> 
             }
             Job::Header { rk } => answered(client.collection(&rk))?.metadata.first()
                 .map_or(Landing::Missing, |row| Landing::Header { rk: None, head: Header::of(row) }),
-            Job::Children { rk, start } => match client.jf() {
-                Some(j) => {
-                    let page = answered(j.collection_members(&rk, start as i64, PAGE_SIZE as i64))?;
-                    let got = page.items.len();
-                    let total = page.total_record_count.max(got as i64).max(0) as usize;
-                    let items = page.items.iter().filter(|it| crate::catalog_fetch::jf_row::listable(it))
-                        .map(|it| jf_member(it, sid)).collect();
-                    Landing::Page { start, got, items, total }
-                }
-                None => {
-                    let page = answered(client.collection_children(&rk, start as i64, PAGE_SIZE as i64))?;
-                    let total = page.total_size.max(page.size).max(0) as usize;
-                    let got = page.metadata.len();
-                    let items = page.metadata.iter().filter(|row| crate::catalog_fetch::listable(&row.kind))
-                        .map(|row| member(row, sid)).collect();
-                    Landing::Page { start, got, items, total }
-                }
-            },
+            Job::Children { rk, start } => {
+                let j = client.jf().ok_or(Landing::Transport)?;
+                let page = answered(j.collection_members(&rk, start as i64, PAGE_SIZE as i64))?;
+                let got = page.items.len();
+                let total = page.total_record_count.max(got as i64).max(0) as usize;
+                let items = page.items.iter().filter(|it| crate::catalog_fetch::jf_row::listable(it))
+                    .map(|it| jf_member(it, sid)).collect();
+                Landing::Page { start, got, items, total }
+            }
         })
     };
     run().unwrap_or_else(|failed| failed)
@@ -450,12 +428,6 @@ mod tests {
             name: name.into() }, want: PAGE_SIZE }
     }
 
-    fn row(kind: &str, thumb: &str, parent: &str, grandparent: &str) -> crate::catalog::Metadata {
-        crate::catalog::Metadata { rating_key: "9".into(), kind: kind.into(), title: "Pilot".into(),
-            thumb: thumb.into(), parent_thumb: parent.into(), grandparent_thumb: grandparent.into(),
-            parent_index: 3, index: 4, grandparent_title: "Show".into(), ..Default::default() }
-    }
-
     /// The page names the member order the collection's owner chose, from the header's
     /// `collectionSort` (string-encoded, like every PMS number); an unstated or unknown order is
     /// not guessed.
@@ -473,15 +445,17 @@ mod tests {
     }
 
     #[test]
-    fn an_episode_member_wears_its_season_poster_then_its_show_poster_never_its_still() {
-        let sid = ServerId::UNSET;
-        let m = member(&row("episode", "/still", "/season", "/show"), sid);
-        assert_eq!((m.kind, m.thumb.as_str()), (3, "/season"));
-        assert_eq!((m.season_index, m.ep_index, m.show_title.as_str()), (3, 4, "Show"));
-        assert_eq!(member(&row("episode", "/still", "", "/show"), sid).thumb, "/show");
-        assert_eq!(member(&row("episode", "/still", "", ""), sid).thumb, "",
-            "a landscape still is never cropped into a portrait cell");
-        assert_eq!(member(&row("movie", "/poster", "", ""), sid).thumb, "/poster");
+    fn an_episode_member_wears_its_series_poster_never_its_still() {
+        let it = crate::jf::models::BaseItemDto {
+            id: "0000000000009a00000000000000000a".into(), kind: "Episode".into(), name: "Pilot".into(),
+            series_id: Some("0000000000009b00000000000000000a".into()),
+            series_primary_image_tag: Some("0a1b2c3d".into()),
+            image_tags: [("Primary".to_string(), "4e5f6a7b".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let m = jf_member(&it, ServerId::UNSET);
+        assert_eq!(m.kind, 3);
+        assert!(m.thumb.ends_with("-0a1b2c3d"), "the series' poster: {}", m.thumb);
     }
 
     #[test]

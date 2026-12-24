@@ -126,13 +126,15 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
 - There is one physical television. Before any command that deploys, runs, drives, captures, or
   tests it, use the `tv-lock` skill and acquire the repository TV lock. Prefer `ui-sim` when the
   device is unnecessary or busy. Read-only status/log collection is the documented exception.
-- **Never write to a real person's Plex account.** Boot with `--guest` and verify the identity
-  line in the log before sending any key; never press `ok` on a card whose `ratingKey` you have not
-  read from the log; reopen a screen by relaunching with `--screen` rather than walking Home. A
-  Continue Watching tile RESUMES PLAYBACK on OK, which is how two separate sessions started real
-  playback on the owner's account. Seeding, scrobbling, unscrobbling, marking watched and "Remove
-  from Deck" are all writes to a household's actual viewing record — the managed and Guest profiles
-  are real users too. When screenshot or demo work needs particular content, mock the server.
+- **Tests never write to a real person's account.** Boot with `--guest --mock` or as the
+  `test_user` (a bare `up`, which checks that it is), never on the television's stored sign-in
+  when anything may play, and verify the identity line before sending any key; never press `ok` on
+  a card whose `ratingKey` you have not read from the log; reopen a screen by relaunching with
+  `--screen` rather than walking Home. A Continue Watching tile RESUMES PLAYBACK on OK, which is
+  how two separate sessions started real playback on the owner's account. Seeding a position,
+  marking watched and removing from Continue Watching are all writes to a household's actual
+  viewing record, and every profile of a household is a real person. When screenshot or demo work
+  needs particular content, mock the server.
 - Hold the TV lock around the device commands themselves and release as soon as the device work
   pauses. Do not hold a lease while building, reading screenshots or writing Markdown; other lanes
   queue behind it.

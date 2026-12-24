@@ -5,48 +5,89 @@ use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
 
+/// A film's JSON as a catalog row on server `sid(0)`.
+fn jf_built(json: &str) -> PmsMovie {
+    let item: crate::jf::models::BaseItemDto = serde_json::from_str(json).expect("fixture parses");
+    crate::catalog_fetch::jf_row::row(&item, sid(0), 0)
+}
+
 #[test]
 fn collection_rows_have_their_own_kind_and_unknown_types_are_not_listable() {
-    let row = |kind: &str| crate::catalog::Metadata {
-        kind: kind.into(), rating_key: "42".into(), title: "Not a movie".into(),
-        thumb: "/poster".into(), ..Default::default()
-    };
-    assert_eq!(parse_item(&row("collection"), sid(0)).kind, 4, "a collection is not a movie");
-    for kind in ["movie", "show", "season", "episode"] {
-        assert!(listable(kind), "{kind} remains listable");
+    let item = |kind: &str| crate::jf::models::BaseItemDto { kind: kind.into(), ..Default::default() };
+    assert_eq!(jf_built(r#"{"Id":"000000000002a000000000000000000a","Type":"BoxSet","Name":"Not a movie"}"#).kind, 4,
+        "a collection is not a movie");
+    for kind in ["Movie", "Series", "Season", "Episode"] {
+        assert!(crate::catalog_fetch::jf_row::listable(&item(kind)), "{kind} remains listable");
     }
-    for kind in ["collection", "playlist", "clip", "something-new"] {
-        assert!(!listable(kind), "{kind} must not surface as a playable catalog row");
+    for kind in ["BoxSet", "Playlist", "Trailer", "SomethingNew"] {
+        assert!(!crate::catalog_fetch::jf_row::listable(&item(kind)), "{kind} must not surface as a playable catalog row");
     }
 }
 
 /// A collection row keeps its member count (the Library caption's "N items"); no other kind reads
-/// `childCount` into it, so a show's season count never masquerades as one.
+/// `ChildCount` into it, so a show's season count never masquerades as one.
 #[test]
 fn a_collection_row_carries_its_member_count() {
-    let row = |kind: &str, child_count: i64| crate::catalog::Metadata {
-        kind: kind.into(), rating_key: "50001".into(), title: "Trilogy".into(), child_count,
-        ..Default::default()
-    };
-    assert_eq!(parse_item(&row("collection", 3), sid(0)).child_count, 3);
-    assert_eq!(parse_item(&row("collection", -1), sid(0)).child_count, 0, "a nonsense count reads as none");
-    assert_eq!(parse_item(&row("show", 5), sid(0)).child_count, 0);
+    let row = |kind: &str, count: i64| jf_built(&format!(
+        r#"{{"Id":"000000000002a000000000000000000a","Type":"{kind}","Name":"Trilogy","ChildCount":{count}}}"#));
+    assert_eq!(row("BoxSet", 3).child_count, 3);
+    assert_eq!(row("BoxSet", -1).child_count, 0, "a nonsense count reads as none");
+    assert_eq!(row("Series", 5).child_count, 0);
 }
 
 /// A collection has no watch or resume state of its own, whatever counters the server sends with
-/// it: `parse_item` is the one place that says so, and every reader (the poster mark, the progress
-/// bar, the item menu) trusts the row.
+/// it: the row builder says so, and every reader (the poster mark, the progress bar, the item
+/// menu) trusts the row.
 #[test]
 fn a_collection_row_has_no_watch_or_resume_state() {
-    let row = crate::catalog::Metadata {
-        kind: "collection".into(), rating_key: "50001".into(), title: "Trilogy".into(),
-        view_count: 2, view_offset: 60_000, duration: 120_000, leaf_count: 3, viewed_leaf_count: 3,
-        ..Default::default()
-    };
-    let m = parse_item(&row, sid(0));
+    let m = jf_built(r#"{"Id":"000000000002a000000000000000000a","Type":"BoxSet","Name":"Trilogy",
+        "RunTimeTicks":1200000000,"RecursiveItemCount":3,
+        "UserData":{"Played":true,"PlayCount":2,"PlaybackPositionTicks":600000000,"UnplayedItemCount":0}}"#);
     assert!(!m.watched && !m.unwatched, "no watched disc and no unwatched triangle");
     assert_eq!(m.resume_ms, 0, "no resume point");
     assert_eq!(m.resume_frac(), None, "no progress bar");
+}
+
+/// **An episode keeps its OWN still even when its show has no poster.** `widgets::still_key`
+/// prefers `art` over `thumb`, so with `still` empty a landscape tile draws the show's shared
+/// backdrop for every episode.
+#[test]
+fn an_episode_keeps_its_own_still_without_a_show_poster() {
+    let ep = |series_poster: &str| jf_built(&format!(
+        r#"{{"Id":"000000000002b000000000000000000a","Type":"Episode","Name":"The Meeting",
+            "SeriesId":"000000000002c000000000000000000a","SeriesName":"The Office",{series_poster}
+            "ImageTags":{{"Primary":"still"}}}}"#));
+
+    // the show HAS a poster: the poster substitution stands, and the still is kept beside it
+    let with = ep(r#""SeriesPrimaryImageTag":"poster","#);
+    assert!(with.thumb.ends_with("-poster"), "a portrait card wants the poster: {}", with.thumb);
+    assert!(with.still.ends_with("-still"), "{}", with.still);
+
+    // …and with no show poster the still is STILL the episode's own frame, not the backdrop
+    let without = ep("");
+    assert_eq!(without.thumb, without.still, "nothing to substitute");
+    assert!(without.still.ends_with("-still"), "the episode's own frame, which the landscape tile is for");
+    // (what the tile then DRAWS from `still` — `ui::widgets::still_key` — is graded in
+    // `screens/library/labels_tests.rs`, which may name the UI)
+
+    // a MOVIE carries no still: its `thumb` already IS its own artwork
+    let film = jf_built(r#"{"Id":"000000000002d000000000000000000a","Type":"Movie","Name":"Snatch",
+        "ImageTags":{"Primary":"poster"}}"#);
+    assert!(film.still.is_empty());
+}
+
+#[test]
+fn a_flat_season_listing_keeps_its_show_title_and_own_poster() {
+    let item = jf_built(r#"{"Id":"000000000002e000000000000000000a","Type":"Season","Name":"Season 2",
+        "IndexNumber":2,"SeriesId":"000000000002f000000000000000000a","SeriesName":"Example Show",
+        "ImageTags":{"Primary":"season"}}"#);
+    assert_eq!(item.show_title, "Example Show",
+        "seasons from different shows need their show name in a flat listing");
+    assert_eq!(item.title, "Season 2");
+    assert_eq!(item.show_rk, crate::jf::ids::intern("000000000002f000000000000000000a").to_string());
+    assert_eq!(item.season_index, 2);
+    assert!(item.thumb.ends_with("-season"), "{}", item.thumb);
+    assert!(item.still.is_empty());
 }
 
 #[test]
@@ -115,74 +156,6 @@ fn home_group_falls_back_to_provider_key_not_label_or_position() {
     hub.hub_id.clear();
     hub.key.clear();
     assert_eq!(stable_hub_identity(&hub, &items), None);
-}
-
-/// **An episode keeps its OWN still even when its show has no poster.** `still` used to be
-/// populated only when `grandparentThumb` was present — a proxy for "this is an episode" that
-/// fails in the one direction that matters. With the show poster absent, the episode's own 16:9
-/// frame survived only in `thumb`, and `widgets::still_key` prefers `art` over `thumb`, so a
-/// landscape tile drew the show's shared backdrop while the episode's own still sat unused:
-/// exactly the "every episode is the same picture" symptom the landscape row was built to end,
-/// reappearing through a different door.
-#[test]
-fn an_episode_keeps_its_own_still_without_a_show_poster() {
-    let ep = |gp: &str| {
-        let it = crate::catalog::Metadata {
-            kind: "episode".into(),
-            rating_key: "9".into(),
-            title: "The Meeting".into(),
-            thumb: "/ep/still".into(),
-            art: "/show/art".into(),
-            grandparent_thumb: gp.into(),
-            grandparent_title: "The Office".into(),
-            ..Default::default()
-        };
-        parse_item(&it, sid(0))
-    };
-
-    // the show HAS a poster: the poster substitution stands, and the still is kept beside it
-    let with = ep("/show/poster");
-    assert_eq!(with.thumb, "/show/poster", "a portrait card wants the poster");
-    assert_eq!(with.still, "/ep/still");
-
-    // …and with no show poster the still is STILL the episode's own frame, not the backdrop
-    let without = ep("");
-    assert_eq!(without.thumb, "/ep/still", "nothing to substitute");
-    assert_eq!(
-        without.still, "/ep/still",
-        "the episode's own frame, which the landscape tile is for"
-    );
-    // (what the tile then DRAWS from `still` — `ui::widgets::still_key` — is graded in
-    // `screens/library/labels_tests.rs`, which may name the UI)
-
-    // a MOVIE carries no still: its `thumb` already IS its own artwork
-    let film = parse_item(
-        &crate::catalog::Metadata {
-            kind: "movie".into(),
-            rating_key: "4".into(),
-            title: "Snatch".into(),
-            thumb: "/film/poster".into(),
-            ..Default::default()
-        },
-        sid(0),
-    );
-    assert!(film.still.is_empty());
-}
-
-#[test]
-fn a_flat_season_listing_keeps_its_show_title_and_own_poster() {
-    let season: crate::catalog::Metadata = serde_json::from_str(r#"{
-        "type":"season", "ratingKey":"17", "title":"Season 2", "index":2,
-        "parentRatingKey":"9", "parentTitle":"Example Show", "thumb":"/season/poster"
-    }"#).unwrap();
-    let item = parse_item(&season, sid(0));
-    assert_eq!(item.show_title, "Example Show",
-        "seasons from different shows need their show name in a flat listing");
-    assert_eq!(item.title, "Season 2");
-    assert_eq!(item.show_rk, "9");
-    assert_eq!(item.season_index, 2);
-    assert_eq!(item.thumb, "/season/poster");
-    assert!(item.still.is_empty());
 }
 
 /// **A ratingKey alone does not name an item once a second server exists.** Both servers

@@ -275,7 +275,7 @@ fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::E
     // The row set comes from the shared `widgets::row_watch_state`, over the catalog row this menu
     // captured when it was presented — so it is exact for a leaf (`viewCount`/`viewOffset` off the
     // same container the shelf was built from) AND for a container, whose three states are already
-    // on the row as the `unwatched`/`watched` PAIR (`pms::parse_item`: a show is "neither" exactly
+    // on the row as the `unwatched`/`watched` PAIR (`jf_row::row`: a show is "neither" exactly
     // while some of its leaves are viewed and some are not).
     let mut sec = state_rows(
         sec,
@@ -777,7 +777,7 @@ impl LogicalState for ItemMenuScreen {
 mod tests {
     use super::*;
 
-    /// A catalog row of `kind` in a given watch state, with the flags a real `pms::parse_item`
+    /// A catalog row of `kind` in a given watch state, with the flags a real `jf_row::row`
     /// would set — which is the part that matters here, since the menu's row set is derived from
     /// `unwatched`/`watched`/`resume_ms` together rather than from one of them.
     ///
@@ -1127,42 +1127,41 @@ mod tests {
     }
 
     /// **A RELATED tile gets the same three-state row set as every other card**, built from a row
-    /// that came off the wire rather than from this module's hand-made fixture.
+    /// built from the server's item rather than from this module's hand-made fixture.
     ///
     /// The Related shelf was the last card surface with no context menu, excluded on the stated
     /// grounds that its tiles carried no `(ratingKey, watched)` pair — true of the old struct, never
-    /// of the response. So this half runs `/related`'s real JSON through the same `pms::parse_item`
-    /// the shelf now uses, into `build`, and out as labels, rather than through this module's
-    /// hand-made [`item`] fixture: the fixture sets the three flags directly, so it can only prove
-    /// that `build` reads them, never that the WIRE fills them in.
+    /// of the response. So this half runs a similar item through the same `jf_row::row` the shelf
+    /// uses, into `build`, and out as labels, rather than through this module's hand-made [`item`]
+    /// fixture: the fixture sets the three flags directly, so it can only prove that `build` reads
+    /// them, never that the SERVER's answer fills them in.
     ///
     /// It is deliberately only that half. The other coupling — that `fetch_related` still hands the
     /// shelf a fully parsed row instead of going back to copying three fields — cannot be seen from
-    /// here, because this test calls `parse_item` itself. That one is
+    /// here, because this test calls `jf_row::row` itself. That one is
     /// `metadata::tests::related_rows_carry_the_watch_state_the_wire_already_had`; the two are a
     /// pair and neither is sufficient alone.
     #[test]
     fn a_related_tile_off_the_wire_gets_the_row_set_its_state_earns() {
-        let row = |json: &str| {
-            let body = format!(r#"{{"MediaContainer":{{"Hub":[{{"Metadata":[{json}]}}]}}}}"#);
-            let mc = serde_json::from_str::<crate::catalog::Envelope>(&body)
-                .expect("parses")
-                .media_container;
-            crate::catalog_fetch::parse_item(&mc.hub[0].metadata[0], crate::catalog::ServerId::UNSET)
+        use crate::jf::models::{BaseItemDto, UserItemData};
+        let row = |it: BaseItemDto| {
+            crate::catalog_fetch::jf_row::row(&it, crate::catalog::ServerId::UNSET, 0)
         };
-        let set = |json: &str| labels(&build(&row(json), false));
+        let set = |it: BaseItemDto| labels(&build(&row(it), false));
 
         // a MOVIE, in each of the three states — one navigation row, then the state group
-        let movie = |extra: &str| {
-            format!(r#"{{"ratingKey":"11","type":"movie","duration":"7020000"{extra}}}"#)
+        let movie = |data: UserItemData| BaseItemDto {
+            run_time_ticks: Some(70_200_000_000),
+            user_data: Some(data),
+            ..crate::catalog::rendezvous_test_support::listed("Movie", 11, "A Film")
         };
         assert_eq!(
-            set(&movie("")),
+            set(movie(Default::default())),
             ["Go to Movie", "—", "Mark as Watched", "Play from Start"],
             "never started: only the way forward"
         );
         assert_eq!(
-            set(&movie(r#","viewOffset":"3510000""#)),
+            set(movie(UserItemData { playback_position_ticks: 35_100_000_000, ..Default::default() })),
             [
                 "Go to Movie",
                 "—",
@@ -1173,32 +1172,35 @@ mod tests {
             "part-watched: both ends are reachable and both are true"
         );
         assert_eq!(
-            set(&movie(r#","viewCount":2"#)),
+            set(movie(UserItemData { played: true, play_count: 2, ..Default::default() })),
             ["Go to Movie", "—", "Mark as Unwatched", "Play from Start"],
             "finished: only the way back"
         );
 
         // a SHOW — a container, so no Play from Start, and its middle state is the leaf-count one
-        let show =
-            |extra: &str| format!(r#"{{"ratingKey":"14","type":"show","leafCount":10{extra}}}"#);
+        let show = |viewed: i64| BaseItemDto {
+            recursive_item_count: Some(10),
+            user_data: Some(UserItemData { unplayed_item_count: Some(10 - viewed), ..Default::default() }),
+            ..crate::catalog::rendezvous_test_support::listed("Series", 14, "A Show")
+        };
         assert_eq!(
-            set(&show("")),
+            set(show(0)),
             ["Go to Show", "—", "Mark as Watched"],
             "no leaf viewed"
         );
         assert_eq!(
-            set(&show(r#","viewedLeafCount":3"#)),
+            set(show(3)),
             ["Go to Show", "—", "Mark as Watched", "Mark as Unwatched"],
             "3 of 10: neither watched nor unwatched, so BOTH verbs — the case `viewCount > 0` misses"
         );
         assert_eq!(
-            set(&show(r#","viewedLeafCount":10"#)),
+            set(show(10)),
             ["Go to Show", "—", "Mark as Unwatched"],
             "all 10"
         );
 
         // and no Related row offers the deck action: that shelf is not the Continue Watching deck
-        let menu = build(&row(&movie("")), false);
+        let menu = build(&row(movie(Default::default())), false);
         assert!(!labels(&menu).iter().any(|l| l == "Remove from Deck"));
         assert!(!menu.offers(ItemRow::RemoveFromDeck));
     }

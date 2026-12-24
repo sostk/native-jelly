@@ -23,15 +23,9 @@ impl Client {
         self.jf().is_some_and(|j| j.timeline(r))
     }
 
-    /// GET /identity → the server's stable machineIdentifier (None on failure/empty).
+    /// The server's stable machine identifier (None on failure/empty).
     pub fn machine_identity(&self) -> Option<String> {
-        if let Some(j) = self.jf() { return j.machine_identity(); }
-        let mid = self.get_json("/identity")?.machine_identifier;
-        if mid.is_empty() {
-            None
-        } else {
-            Some(mid)
-        }
+        self.jf()?.machine_identity()
     }
 
     /// The queue a play starts. Best-effort: None on failure — the reports still work, just
@@ -209,21 +203,6 @@ mod tests {
         items.iter().map(|r| r.rk.as_str()).collect()
     }
 
-    #[test]
-    fn trailer_play_queues_omit_continuous() {
-        use super::super::client::QueryBuilder;
-        let with = QueryBuilder::new("/playQueues")
-            .opt_int("continuous", 1)
-            .build();
-        let without = QueryBuilder::new("/playQueues")
-            .opt_int("continuous", 0)
-            .build();
-        assert!(with.contains("continuous=1"));
-        assert!(
-            !without.contains("continuous"),
-            "trailer sessions must not send continuous=1"
-        );
-    }
     /// A response body through the SHIPPED mapping — the same call `create_play_queue` makes once
     /// its POST returns, so these tests cannot pass on a projection the app does not use.
     fn result(body: &str, rating_key: &str) -> PlayQueueResult {

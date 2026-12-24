@@ -40,7 +40,7 @@ fn live_hls_rung_from_an_offset() {
 
     let get = |r: &Resource, auth: &InheritedAuth| {
         let path = auth.request_path(r).expect("same credential");
-        let reply = crate::http::request_bulk(c.origin(), &path, crate::http::Method::Get, &[], None).expect("reply");
+        let reply = crate::http::request_bulk(c.origin(), &path, crate::http::Method::Get, &[]).expect("reply");
         assert_eq!(reply.status, 200, "{}", r.path.split('?').next().unwrap_or_default());
         String::from_utf8(reply.body).expect("text")
     };

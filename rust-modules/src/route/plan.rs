@@ -135,20 +135,17 @@ pub(super) fn next_encoder_generation() -> u64 {
 /// The audio track a route has decided to carry, frozen at the moment of decision (issue #266's
 /// vocabulary). Used as `Option<CarriedAudio>` everywhere: `None` means "server default, facts
 /// unknown", and every reader fails CLOSED on it — an unknown track is never treated as
-/// loudness-capable or immersive just because nobody has said otherwise.
+/// immersive just because nobody has said otherwise.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct CarriedAudio {
     /// PMS `Stream.id` — the id this track is selected/burned by (`audioStreamID`,
-    /// `PUT /library/parts`).
+    /// the server's stream index).
     pub(crate) sid: i64,
     /// The demuxer-facing ordinal (`metadata::Stream.index` order) — what `set_audio_track` feeds
     /// on a direct play. `-1` mirrors the pre-refactor "unknown" sentinel.
     pub(crate) ordinal: i32,
     pub(crate) codec: String,
     pub(crate) channels: i64,
-    /// PMS 1.43.4+ Plex Pass: can the server honor `boostDialog`/`normalizeLoudness` for this
-    /// track (issue #266; wire field is `plex::Stream::can_normalize_loudness`).
-    pub(crate) can_normalize_loudness: bool,
     /// Dolby Atmos (`metadata::Stream::has_atmos`) — the Load payload's `contents.immersive`.
     pub(crate) immersive: bool,
 }
@@ -166,7 +163,6 @@ impl CarriedAudio {
             // payload disagree with the direct play it restores.
             codec: s.codec.to_lowercase(),
             channels: s.channels,
-            can_normalize_loudness: s.can_normalize_loudness,
             immersive: s.has_atmos(),
         }
     }
@@ -182,7 +178,6 @@ impl CarriedAudio {
             ordinal,
             codec: String::new(),
             channels: 0,
-            can_normalize_loudness: false,
             immersive: false,
         }
     }
@@ -234,8 +229,7 @@ pub(super) struct AutoOriginalCandidate {
     pub(super) fps: f64,
     pub(super) dovi: crate::metadata::Dovi,
     pub(super) dv_decision: crate::metadata::DvDecision,
-    /// The audio track this candidate carries. `None` = server default, facts unknown (issue
-    /// #266 fails closed on it: no enhancement is ever offered without a known, capable track).
+    /// The audio track this candidate carries. `None` = server default, facts unknown.
     pub(super) audio: Option<CarriedAudio>,
     pub(super) subtitle_ordinal: Option<i32>,
 }
@@ -244,10 +238,8 @@ impl AutoOriginalCandidate {
     /// Follow a mid-play audio pick on a Direct or Remux route (issue #266). These two methods are
     /// the ONLY writers of the candidate's audio and subtitle halves once it is installed.
     ///
-    /// Why retarget instead of dropping, as the HLS family does: on Direct/Remux the candidate is
-    /// also the way BACK from an enhanced remux (`EnhancementReleased`), so it must describe the
-    /// track the viewer is hearing now — a release that restored the capture-time track would
-    /// undo their pick. On HLS the candidate is only a recovery target and the old drop stays.
+    /// Why retarget instead of dropping, as the HLS family does: a recovery to it that restored the
+    /// capture-time track would undo the viewer's pick. On HLS the candidate is only a recovery target and the old drop stays.
     ///
     /// The track is taken as a unit (sid, ordinal, codec, channels, capability, immersive), so the
     /// release's Load payload can never pair one track's ordinal with another's codec. `immersive`
@@ -328,9 +320,8 @@ pub(crate) enum PrimeRefusal {
 /// (back when it was four separate fields — `remux`, `no_video_copy`, `ceiling`, `delivery`):
 /// [`build_stream`] runs on the resolve worker and must take it from [`ResolveEnv`], while
 /// [`retranscode`] runs on the main thread and reads the live selection. A read inside here would
-/// be a `static` touched from a worker. Folding the four (now five, with issue #266's
-/// [`AudioEnhancements`](crate::catalog::AudioEnhancements)) into one [`EncodeContract`] argument is
-/// what keeps every caller stating the whole shape at once rather than four/five positional bools
+/// be a `static` touched from a worker. Folding the four into one [`EncodeContract`] argument is
+/// what keeps every caller stating the whole shape at once rather than four positional bools
 /// and options a reader has to keep straight by position.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transcode_spec<'a>(
@@ -401,22 +392,19 @@ pub(super) fn supported_quality(q: Quality) -> Quality {
 }
 
 
-/// **What the user's chosen ceiling allows a plan to ask for** — the same two flags
-/// [`crate::catalog::link_policy`] returns, deliberately, so [`build_stream`] can compose the two by
-/// AND and the stricter always wins. A relay link cannot be loosened by picking a high rung, and a
-/// low rung is not rescued by a fast link.
+/// **What the user's chosen ceiling allows a plan to ask for.** A low rung is not rescued by a fast
+/// link.
 ///
 /// PURE, and the whole routing half of this feature is here:
 ///
 /// * **Original restricts nothing** — the migration regression gate.
 /// * **Auto includes Original as its top state.** `auto_original` is true immediately on a
-///   verified LAN and only after a bounded file-throughput measurement on a direct Remote. A
-///   relay, an unknown link, or an inconclusive/slow Remote measurement selects encoded HLS.
+///   verified LAN and only after a bounded file-throughput measurement on a direct Remote. An
+///   unknown link, or an inconclusive/slow Remote measurement selects encoded HLS.
 /// * A source MEASURED under the rung keeps both fast paths. Picking "1080p · 8 Mbps" must not
 ///   send a 3 Mbit/s 720p episode to an encoder; there is nothing there to fix.
-/// * Anything else loses BOTH — direct play *and* the remux, for the one reason `link_policy`
-///   already states twice: they ship the same bytes at the same rate, one container apart, and
-///   neither carries a cap the server could come in under. What survives is the re-encode, which
+/// * Anything else loses BOTH — direct play *and* the remux: they ship the same bytes at the same
+///   rate, one container apart, and neither carries a cap the server could come in under. What survives is the re-encode, which
 ///   is the only flavor that can honour the ask at all.
 ///
 /// **Unmeasured fails CLOSED** ([`crate::catalog::Ceiling::admits`] holds the full argument): `0` is
@@ -457,213 +445,13 @@ pub(super) fn auto_uses_hls(q: Quality, auto_original: bool) -> bool {
 }
 
 
-/// **Two ceilings mean the stricter one**, per flavor, and this is the only place the two are put
-/// together. A ceiling can only ever REMOVE a flavor: a fast link cannot restore what a low rung
-/// denied, and a high rung cannot restore what a relay denied.
-///
-/// A named function rather than two `&&`s inline at the decision site, so the composition the
-/// tests grade is literally the composition [`build_stream`] runs — a re-implementation in a test
-/// would agree with itself forever while the shipped path drifted.
-pub(super) fn flavors_allowed(
-    link: crate::catalog::LinkPolicy,
-    quality: crate::catalog::LinkPolicy,
-) -> crate::catalog::LinkPolicy {
-    crate::catalog::LinkPolicy {
-        direct_play: link.direct_play && quality.direct_play,
-        remux: link.remux && quality.remux,
-    }
-}
-
-/// The family of route a caller is BUILDING (or, mid-play, is on) — the only shape question the
-/// Plex Pass audio enhancement (issue #266) asks. `Direct` = the raw Part; `Remux` = the
-/// codec-preserving progressive-MKV copy; `Other` = every encoder rung, fixed quality, HLS and
-/// relay. The enhancement decorates the Original route and nothing else (I5): M3 measured that on
-/// a re-encode shape the params change nothing observable, because the audio is transcoded there
-/// at baseline anyway.
+/// The family of route playing NOW. `Direct` = the raw Part; `Remux` = the codec-preserving
+/// progressive-MKV copy; `Other` = every encoder rung, fixed quality and HLS.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RouteFamily {
     Direct,
     Remux,
     Other,
-}
-
-/// How a subtitle on screen interacts with the Plex Pass audio enhancement (issue #266 I6,
-/// reworked per M7 and the owner's "do it the Plex way" decision: PMS burns a subtitle in rather
-/// than dropping it, exactly as official Plex's playback lib does).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SubtitleEffect {
-    /// No subtitle on screen.
-    None,
-    /// An external file the CLIENT draws itself (`metadata::Stream::sidecar_renderable`) — fetched
-    /// and rendered by `player::sidecar` entirely outside the transcoded stream, so an enhanced
-    /// remux never touches it.
-    Sidecar,
-    /// An embedded (in-container) subtitle direct play renders from the demuxed stream — an
-    /// enhanced remux DROPS it (M4); only a forced re-encode with `subtitles=burn` keeps it (M7).
-    Embedded,
-}
-
-/// Everything [`enhancement_availability`] reads, gathered by the caller from whichever side of
-/// the playback it stands on (the resolve worker's locals, or the live session). Borrowed so the
-/// predicate can never be handed a copy that has drifted from the thing it describes.
-#[derive(Clone, Copy)]
-pub(super) struct EnhancementFacts<'a> {
-    /// The server's Plex Pass state (`serverinfo::subscription_of`), captured at the request.
-    pub(super) pass: crate::catalog::serverinfo::Subscription,
-    /// The frozen non-enhanced Original route. `None` = Original was never feasible here (forced
-    /// direct play, a fixed rung, relay, a non-Original MDE…), which is I5's whole exclusion list.
-    pub(super) base: Option<&'a AutoOriginalCandidate>,
-    /// The audio track the route carries. `None` = server default, facts unknown: treated the same
-    /// as "not analyzed yet" — a plain reason, never a silent absence (Plex Pass is already Yes).
-    pub(super) carried: Option<&'a CarriedAudio>,
-    /// What a subtitle on screen, if any, does to the offer (I6).
-    pub(super) subtitle_effect: SubtitleEffect,
-    /// This playback's server already refused or ignored the params once.
-    pub(super) refused: bool,
-}
-
-/// What the enhancement, once offered, actually asks the server for — the one fork the menu, the
-/// resolve and the recovery path must never disagree about.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EnhancementRoute {
-    /// The ordinary uncapped progressive-MKV remux: no subtitle on screen, or an external one the
-    /// client draws itself. A declared Dolby Vision source whose base layer IS self-displayable
-    /// (P7/P8, `!dovi.base_layer_unusable()`) takes this route too: a server that copies the video
-    /// keeps the `DolbyHdrInfo` the direct play would have declared ([`copied_video_dv`]); one
-    /// that re-encodes the lane drops it.
-    Remux,
-    /// A forced re-encode carrying `subtitleStreamID=<id>&subtitles=burn` (M7): the only shape that
-    /// keeps an EMBEDDED subtitle in view once the audio enhancement is on.
-    Burn,
-}
-
-/// Why the toggle is disabled (drawn, dim, with a reason) rather than hidden or enabled. Distinct
-/// from [`EnhancementAvailability::Hidden`], which — per the owner's decision — is reserved for the
-/// ONE reason that stays a silent absence: no Plex Pass.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DisabledReason {
-    /// The carried track has no `canNormalizeLoudness` yet (or the track itself is unknown) — the
-    /// server has not analyzed this audio.
-    NotAnalyzed,
-    /// A Dolby Vision base layer that is not self-displayable (P5, `dovi.base_layer_unusable()`):
-    /// no copy of it is ever made, so there is nothing the enhancement's remux could decorate.
-    DolbyVisionUnusable,
-    /// A declared Dolby Vision source with an embedded subtitle on screen: M7 measured PMS copying
-    /// the DV video regardless of a burn request and silently dropping the subtitle — neither half
-    /// of the ask is honoured, so it is never sent.
-    DolbyVisionSubtitle,
-    /// The live route is not Direct or Remux (a fixed quality rung, HLS, a relay…), or no Original
-    /// candidate was ever computed for it (I5's exclusion list) — the enhanced route is always an
-    /// uncapped Original.
-    NotOriginalQuality,
-    /// This playback's server already refused or ignored the params once.
-    ServerRefused,
-}
-
-/// **What state is the Plex Pass audio enhancement in for a route of family `target`?** One
-/// predicate for every caller — the resolve, recovery, and the menu — so "what the toggle looks
-/// like" and "what the resolve does" can never disagree. Per the owner's decision, [`Hidden`] is
-/// reserved for the ONE absence that stays silent (no Plex Pass); every other gate that used to
-/// hide the rows now reports a [`DisabledReason`] instead.
-///
-/// [`Hidden`]: EnhancementAvailability::Hidden
-pub(super) fn enhancement_availability(f: &EnhancementFacts, target: RouteFamily) -> EnhancementAvailability {
-    use crate::catalog::serverinfo::Subscription;
-    use EnhancementAvailability::{Disabled, Hidden, Offered};
-    // I1/I2: `Unknown` fails closed exactly like `No` — an unknown server is not assumed to hold a
-    // subscription it may not have, and with it hidden the app's URLs are byte-identical to a
-    // build without the feature. The ONE state that stays a silent absence.
-    if f.pass != Subscription::Yes {
-        return Hidden;
-    }
-    if f.refused {
-        return Disabled(DisabledReason::ServerRefused);
-    }
-    // I5: Direct or Remux only, and only when an Original candidate was actually computed for it
-    // (forced direct play, a fixed rung, relay, a non-Original MDE… all read the same to a viewer:
-    // "only at Original quality").
-    if !matches!(target, RouteFamily::Direct | RouteFamily::Remux) {
-        return Disabled(DisabledReason::NotOriginalQuality);
-    }
-    let Some(base) = f.base else {
-        return Disabled(DisabledReason::NotOriginalQuality);
-    };
-    // I7: an unusable Dolby Vision base layer is never copied at all — nothing to decorate.
-    if base.dovi.base_layer_unusable() {
-        return Disabled(DisabledReason::DolbyVisionUnusable);
-    }
-    let dv_declared = base.dv_decision.presentation.declared().is_some();
-    // M7: a declared DV source burning an embedded subtitle is refused by the server itself
-    // (video copied regardless, subtitle silently dropped) — never attempted.
-    if dv_declared && f.subtitle_effect == SubtitleEffect::Embedded {
-        return Disabled(DisabledReason::DolbyVisionSubtitle);
-    }
-    // A known, capable carried track. `canNormalizeLoudness` is PMS 1.43.4's own per-stream
-    // statement that it has the loudness analysis the DSP needs; unknown or absent reads the same
-    // to a viewer as "not analyzed yet".
-    let analyzed = f.carried.is_some_and(|a| a.can_normalize_loudness);
-    if !analyzed {
-        return Disabled(DisabledReason::NotAnalyzed);
-    }
-    Offered(match f.subtitle_effect {
-        SubtitleEffect::Embedded => EnhancementRoute::Burn,
-        SubtitleEffect::None | SubtitleEffect::Sidecar => EnhancementRoute::Remux,
-    })
-}
-
-/// **What the menu draws for the toggle**, and (via [`EnhancementAvailability::Offered`]'s payload)
-/// what turning it on would actually ask the server for. See [`enhancement_availability`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EnhancementAvailability {
-    /// No Plex Pass — absent from the menu; no hint, no upsell (I1/I2).
-    Hidden,
-    /// Visible, toggle enabled.
-    Offered(EnhancementRoute),
-    /// Visible, toggle inert (dim), with a plain-language reason.
-    Disabled(DisabledReason),
-}
-
-/// **Is the Plex Pass audio enhancement OFFERED (toggle enabled) for a route of family `target`?**
-/// A thin projection of [`enhancement_availability`] for callers that only need the yes/no — the
-/// resolve's contract building reads [`enhancement_route`] instead, since it also needs to know
-/// WHICH route.
-pub(super) fn enhancements_offered(f: &EnhancementFacts, target: RouteFamily) -> bool {
-    enhancement_route(f, target).is_some()
-}
-
-/// The concrete route the enhancement would take here, or `None` when it is not offered — Hidden
-/// and every `Disabled` reason collapse to `None` for this projection, since the resolve only ever
-/// needs to know "should this be asked for", never why not.
-pub(super) fn enhancement_route(f: &EnhancementFacts, target: RouteFamily) -> Option<EnhancementRoute> {
-    match enhancement_availability(f, target) {
-        EnhancementAvailability::Offered(route) => Some(route),
-        EnhancementAvailability::Hidden | EnhancementAvailability::Disabled(_) => None,
-    }
-}
-
-/// The ONLY source of `EncodeContract::audio`: the viewer's preference where the enhancement is
-/// offered, `NONE` everywhere else. Every contract that reaches the wire passes through here, so
-/// a preference can never leak onto a route the predicate refused.
-pub(super) fn desired_audio(
-    pref: crate::catalog::AudioEnhancements,
-    offered: bool,
-) -> crate::catalog::AudioEnhancements {
-    if offered {
-        pref
-    } else {
-        crate::catalog::AudioEnhancements::NONE
-    }
-}
-
-/// Log + diag the server's refusal of an enhanced ask, from whichever call site first learns of
-/// it. `context` is the site-specific tail after the shared "enhancement: refused/ignored by
-/// server" opening, so every site keeps the exact log sentence it always had.
-pub(super) fn note_enhancement_refused(context: &str, audio: crate::catalog::AudioEnhancements) {
-    crate::player::log(&format!("enhancement: refused/ignored by server{context}"));
-    crate::diag::event(crate::diag::schema::DiagEvent::EnhancementRefused {
-        boost_dialog: audio.boost_dialog,
-        normalize_loudness: audio.normalize_loudness,
-    });
 }
 
 /// **Why a plan leaves without a URL on purpose**, as a typed verdict rather than a sentence.
@@ -845,11 +633,6 @@ pub(crate) struct ResolveEnv {
     /// Where the viewer resumes, known at the press (`0` = the start). A conversion is negotiated
     /// to begin there, so the landing does not replace an encoder it has only just started.
     pub start_ns: i64,
-    /// The viewer's Plex Pass audio-DSP preference (`player::audio_enhancements`), captured at the
-    /// request like the quality: the worker must not read the atomic the main thread moves. Only
-    /// ever reaches the wire through [`desired_audio`]. A preview and a start-failure retry
-    /// capture `NONE` (`request_play_inner`).
-    pub audio_enhancements: crate::catalog::AudioEnhancements,
     /// **This attempt's capability snapshot**, derived ONCE at the play-start edge on the main
     /// thread (`catalog::capabilities::start_caps`: the boot snapshot less the stored refusals in
     /// force) and narrowed only by a recovery of this request. Every local gate below and the
@@ -993,22 +776,17 @@ pub(crate) struct Plan {
     /// `contents.immersive` node. Set on the DIRECT-PLAY branch only, for the same reason `dovi`
     /// is: it describes the FILE's own elementary stream.
     pub immersive: bool,
-    /// The encode's flavor/delivery/ceiling/audio-DSP shape — see [`crate::catalog::EncodeContract`].
-    /// Was four independent fields (`remux`, `delivery`, `no_video_copy`, `ceiling`) until issue
-    /// #266 needed a fifth that only ever means anything alongside `remux == true`; one value
+    /// The encode's flavor/delivery/ceiling shape — see [`crate::catalog::EncodeContract`]. One value
     /// installed as [`Session::cur_contract`] is what lets a seek or a track switch rebuild the
-    /// exact same query instead of four/five fields that could drift out of the coupling that
-    /// matters (`no_video_copy` only under re-encode, `ceiling` only under re-encode, `audio` only
-    /// under remux — see the field docs on `EncodeContract` itself).
+    /// exact same query instead of four fields that could drift out of the coupling that
+    /// matters (`no_video_copy` and `ceiling` only under re-encode — see the field docs on
+    /// `EncodeContract` itself).
     pub contract: crate::catalog::EncodeContract,
     /// The audio track this plan carries, installed as `Session::cur_audio` (the one source of the
     /// timeline's `audioStreamID`). `CarriedAudio::from_stream` of the fetched stream the route
     /// names; [`CarriedAudio::named`] (id only, every fact unknown) when the route names an id
     /// whose stream was never read; `None` when it names no track (server default).
     pub audio: Option<CarriedAudio>,
-    /// What the server did with the requested audio enhancement (`contract.audio`), installed as
-    /// `Session::cur_enhancement`: `Off` unless an enhanced decision was asked for.
-    pub(super) enhancement: super::decision::EnhancementOutcome,
     /// What this plan MEASURED the source at — `(kbps, w, h)`, any of them `0` for "nobody said".
     /// Carried so [`set_quality`] can re-ask [`quality_policy`] for the item already playing when
     /// the user picks a different rung, instead of guessing. See [`Session::cur_src`].
@@ -1278,11 +1056,8 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         _ => None,
     };
     let audio_id = audio_sel.as_ref().map(|(_, _, id)| *id).unwrap_or(0);
-    // What the connection allows (`link_policy` — a relay forbids the two flavours that ship the
-    // file's own bytes) and what the direct-play mode setting allows, composed so the stricter
-    // wins.
     let location = client.link();
-    let allowed = direct_play_policy(env.direct_play_mode, crate::catalog::link_policy(location));
+    let allowed = direct_play_policy(env.direct_play_mode, crate::catalog::LinkPolicy::UNRESTRICTED);
     if forced {
         let failure = if part.is_empty() { Some(ForcedFailure::NoOriginal) }
             else if !streamable { Some(ForcedFailure::Container) }
@@ -1926,7 +1701,7 @@ pub(super) struct Unproven<'a> {
 /// True when every gate that could decide passed and the one that failed failed on a BLANK codec:
 /// the video names none, or no audio track names one. A server that converts nothing
 /// (`jf::playback::Ask::direct_unproven`) then plays the file rather than refusing. Any real
-/// decline keeps it false: the user's Disabled setting, a relay, an explicit rung the source
+/// decline keeps it false: the user's Disabled setting, an explicit rung the source
 /// exceeds, a container the pipeline cannot stream, a KNOWN codec the panel cannot decode (VC-1,
 /// MPEG-2, TrueHD), or a Dolby Vision refusal. Audio is all-or-nothing: one track with a known,
 /// refused codec beside blank ones is a decline, not a gap — the server's default could be it.
@@ -2041,10 +1816,7 @@ pub(super) fn video_direct_plays(
 /// **THREE answers, not two, and the third is the one a two-valued preview got wrong.** "The
 /// server has to do something" and "the server has to re-encode the picture" are different facts
 /// (`is_remux`'s doc says so for the LIVE session; this is the same distinction before Play), and
-/// the UI hangs a Plex Pass claim on the difference: hardware conversion and HDR tone mapping are
-/// both properties of an ENCODE, so naming either one for a stream where no encoder runs points
-/// the user at a purchase that would fix nothing — `player::error_shape`'s own rule, and the
-/// polarity issue #22 is about.
+/// the detail page's facts row says which.
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub(crate) enum Preview {
     DirectPlay,
