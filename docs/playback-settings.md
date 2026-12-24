@@ -2,7 +2,8 @@
 
 Settings has **Video & playback** and **Audio & subtitle languages** pages. Quality and Direct Play
 are saved on this television; language preferences are saved to the signed-in Jellyfin user on
-the server and are shared with that user's other Jellyfin clients.
+the server and are shared with that user's other Jellyfin clients. *Prefer external subtitles*
+stands beside them but is saved on this television.
 
 ## Quality and Direct Play
 
@@ -116,12 +117,12 @@ LG soundbar on eARC.
 | Row | Field | Options |
 |---|---|---|
 | Preferred audio language | `AudioLanguagePreference` | No preference, or one of the server's languages |
-| Subtitles | `SubtitleMode` | As the file marks them (`Default`), When audio isn't in the subtitle language (`Smart`), Always, Only forced subtitles (`OnlyForced`), Off (`None`) |
+| Subtitles | `SubtitleMode` | External files and marked tracks (`Default`), When audio isn't in the subtitle language (`Smart`), Always, Only forced subtitles (`OnlyForced`), Off (`None`) |
 | Subtitle language | `SubtitleLanguagePreference` | No preference, or one of the server's languages |
-| Default audio track | `PlayDefaultAudioTrack` | Play the file's default track, or Prefer my audio language |
+| Default audio track | `PlayDefaultAudioTrack` | File's default (play the track the file marks as default), or My language (prefer the audio language); OK switches between them in the row |
 
-The values live on the server, per user, so every Jellyfin client of that user shares them, and
-nothing is stored on the television. Playback reads them from `/Users/Me` at each start
+These four values live on the server, per user, so every Jellyfin client of that user shares them,
+and none of them is stored on the television. Playback reads them from `/Users/Me` at each start
 (`Jf::language_prefs`), so a save applies from the next playback.
 
 A load reads `GET /Users/Me` (its `Id` must be the signed-in user, or the answer is refused as
@@ -139,6 +140,18 @@ fails; the page offers Retry. A request captured under one sign-in cannot be sav
 
 Jellyfin has no forced-subtitle preference beside the mode, so the Plex-era *Forced subtitles*
 row is gone; `OnlyForced` is a Subtitles mode.
+
+### Prefer external subtitles
+
+A switch in its row, off by default and saved on this television (`prefer_external_subtitles`),
+because Jellyfin has no user setting for it. On, a text file beside the video starts before the
+tracks inside it when it is in the subtitle language or names no language; with no subtitle language
+set, any text file does. A file in another language gives way to full embedded subtitles in the
+subtitle language. The setting works in the modes that start subtitles by themselves: `Default`,
+`Always`, and `Smart` when the audio is not in the subtitle language. In the last two a file without
+a language then also starts where the server's rule finds no track. The rule is
+`route::plan::choose_subtitle`; the row is a `Switch` of `screens::preferences`, the form of an
+On/Off setting on these pages.
 
 ## Verification boundary
 

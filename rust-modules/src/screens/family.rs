@@ -93,7 +93,7 @@ pub(crate) enum SettingsPage {
 }
 
 /// Which preference a [`SettingsPage::Picker`] edits. The parent page (`Playback` for the local ones,
-/// `AudioSubtitles` for the four account ones) and the page's own title/options live in `screens::preferences`;
+/// `AudioSubtitles` for the three account ones) and the page's own title/options live in `screens::preferences`;
 /// the NAME of the field lives here because the parent pushes it through this vocabulary rather
 /// than through the module that implements it (the module doc's rule).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,10 +108,6 @@ pub(crate) enum PickerKind {
     AudioLanguage,
     SubtitleMode,
     SubtitleLanguage,
-    DefaultAudioTrack,
-    InstantDpadSeeking,
-    BackHidesControls,
-    EpisodeNavigation,
     DtsPassthrough,
     TruehdPassthrough,
     HbrSupport,
@@ -135,8 +131,8 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub(crate) fn parent(self) -> SettingsPage {
         match self {
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::NextEpisode | PickerKind::StillWatching | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::BackHidesControls | PickerKind::EpisodeNavigation | PickerKind::DtsPassthrough | PickerKind::TruehdPassthrough | PickerKind::HbrSupport | PickerKind::SubtitleFont | PickerKind::PlayerTitle => SettingsPage::Playback,
-            PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::DefaultAudioTrack => SettingsPage::AudioSubtitles,
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::NextEpisode | PickerKind::StillWatching | PickerKind::SkipInterval | PickerKind::DtsPassthrough | PickerKind::TruehdPassthrough | PickerKind::HbrSupport | PickerKind::SubtitleFont | PickerKind::PlayerTitle => SettingsPage::Playback,
+            PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage => SettingsPage::AudioSubtitles,
         }
     }
 }

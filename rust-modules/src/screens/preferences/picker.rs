@@ -270,24 +270,18 @@ impl PickerPage {
     }
     fn commit(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         match value {
-            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
             value => {
                 let mut update = PreferenceUpdate::default();
                 match (self.state.field, value) {
                     (PickerKind::AudioLanguage, Value::Language(v)) => update.audio_language = Some(v),
                     (PickerKind::SubtitleLanguage, Value::Language(v)) => update.subtitle_language = Some(v),
                     (_, Value::Mode(v)) => update.subtitle_mode = Some(v),
-                    (_, Value::DefaultTrack(v)) => update.play_default_audio_track = Some(v),
                     _ => return,
                 }
                 self.txn.start_account(&mut self.state.io, Some(update), fx);
             }
         }
-    }
-    /// An account write, or an HBR install/removal, is in flight: leaving now would orphan its
-    /// receipt (and, for HBR, the reason a failure gives).
-    fn writing_account(&self) -> bool {
-        self.txn.saving && matches!(self.txn.pending, Some(Pending::Account(_) | Pending::Hbr(_)))
     }
 }
 
@@ -364,7 +358,7 @@ impl Machine<InnerHost> for PickerPage {
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
-            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) if self.writing_account() => Handled::Yes,
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) if self.txn.writing_account() => Handled::Yes,
             _ => Handled::No,
         }
     }

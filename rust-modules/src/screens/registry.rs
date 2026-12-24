@@ -252,15 +252,14 @@ pub(crate) enum PreferenceCmd {
     Quality { quality: crate::catalog::session::PlaybackQuality, reply: std::sync::mpsc::Sender<bool> },
     DirectPlay { mode: crate::catalog::session::DirectPlayMode, reply: std::sync::mpsc::Sender<bool> },
     NextEpisode { mode: crate::catalog::session::NextEpisodeMode, reply: std::sync::mpsc::Sender<bool> },
-    InstantDpadSeeking { value: crate::catalog::session::InstantDpadSeeking, reply: std::sync::mpsc::Sender<bool> },
     StillWatching { value: crate::catalog::session::StillWatching, reply: std::sync::mpsc::Sender<bool> },
-    BackHidesControls { value: crate::catalog::session::BackHidesControls, reply: std::sync::mpsc::Sender<bool> },
+    /// An On/Off row of a preference page (`preferences::Switch`): `save` runs on the storage worker.
+    Switch { save: fn(bool) -> bool, on: bool, reply: std::sync::mpsc::Sender<bool> },
     DtsPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
     TruehdPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
     /// Download, verify and install (`true`) or remove the HBR support on a rooted webOS 6 TV
     /// (`player::hbr_support`). Seconds, not milliseconds; the error says why it did not finish.
     HbrSupport { install: bool, reply: std::sync::mpsc::Sender<Result<(), crate::player::hbr_support::HbrError>> },
-    EpisodeNavigation { value: crate::catalog::session::EpisodeNavigation, reply: std::sync::mpsc::Sender<bool> },
     SkipInterval { interval: crate::catalog::session::SkipInterval, reply: std::sync::mpsc::Sender<bool> },
     RootBack { choice: crate::catalog::session::RootBack, reply: std::sync::mpsc::Sender<bool> },
     SubtitleSize { size: crate::catalog::session::SubtitleSize, reply: std::sync::mpsc::Sender<bool> },

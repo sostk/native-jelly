@@ -601,6 +601,10 @@ pub struct Session {
     pub(crate) trailer_autoplay: bool,
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cinema_mode: bool,
+    /// **An external subtitle file starts before the tracks inside the video**
+    /// (`route::plan::choose_subtitle`). Install-wide: Jellyfin has no such user setting.
+    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) prefer_external_subtitles: bool,
     /// **The clock at the top right** (`appkit::wall_clock`). Install-wide, off unless asked for.
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     pub(crate) show_clock: bool,
@@ -785,6 +789,8 @@ struct CanonicalSessionPreferences {
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     cinema_mode: bool,
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
+    prefer_external_subtitles: bool,
+    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     show_clock: bool,
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
     compress_library_data: Option<bool>,
@@ -853,6 +859,7 @@ impl Default for CanonicalSessionPreferences {
             last_hero_blur: None,
             trailer_autoplay: true,
             cinema_mode: false,
+            prefer_external_subtitles: false,
             show_clock: false,
             compress_library_data: None,
             subtitle_tone: SubtitleTone::White,
@@ -928,6 +935,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         last_hero_blur: session.last_hero_blur,
         trailer_autoplay: session.trailer_autoplay,
         cinema_mode: session.cinema_mode,
+        prefer_external_subtitles: session.prefer_external_subtitles,
         show_clock: session.show_clock,
         compress_library_data: session.compress_library_data,
         subtitle_tone: session.subtitle_tone,
@@ -1015,6 +1023,7 @@ pub(crate) fn join_canonical(
         last_hero_blur: preferences.last_hero_blur,
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
+        prefer_external_subtitles: preferences.prefer_external_subtitles,
         show_clock: preferences.show_clock,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
@@ -1061,6 +1070,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         last_hero_blur: preferences.last_hero_blur,
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
+        prefer_external_subtitles: preferences.prefer_external_subtitles,
         show_clock: preferences.show_clock,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
@@ -6646,6 +6656,21 @@ mod playback_navigation_preferences_tests {
         let session = Session { cinema_mode: true, ..Default::default() };
         let saved = serde_json::to_string(&session).unwrap();
         assert!(serde_json::from_str::<Session>(&saved).unwrap().cinema_mode);
+    }
+
+    #[test]
+    fn external_subtitles_first_is_opt_in_and_survives_the_split() {
+        for json in ["{}", r#"{"prefer_external_subtitles":"on"}"#, r#"{"prefer_external_subtitles":null}"#] {
+            let session: Session = serde_json::from_str(json).unwrap();
+            assert!(!session.prefer_external_subtitles, "{json}");
+            assert!(!serde_json::to_string(&session).unwrap().contains("prefer_external_subtitles"));
+        }
+        let session = Session { prefer_external_subtitles: true, ..Default::default() };
+        let (public, protected) = split_canonical(&session).unwrap();
+        for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap()] {
+            assert!(restored.prefer_external_subtitles);
+        }
     }
 
     #[test]

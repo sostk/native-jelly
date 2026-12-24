@@ -195,7 +195,7 @@ fn a_stale_request_leaves_the_picker_without_a_write_and_the_list_reloads() {
     let _session = crate::catalog::session::TempSession::new("picker-stale");
     let account = Account::new("picker-stale", 23, AudioPreferences::default());
     let mut parent = super::super::tests::loaded_audio_page(&account);
-    let mut page = PickerPage::new(EntryId(0), PickerKind::DefaultAudioTrack);
+    let mut page = PickerPage::new(EntryId(0), PickerKind::SubtitleMode);
     assert!(page.txn.snapshot.is_some(), "the picker starts from its parent's confirmed snapshot");
     account.go_stale();
     let emitted = drive(&mut page, tick(), 0);
@@ -211,8 +211,8 @@ fn back_is_held_while_an_account_write_is_in_flight() {
     let _serial = nj_base::testlock::serial();
     let _session = crate::catalog::session::TempSession::new("picker-back-held");
     let account = Account::new("picker-back-held", 24, AudioPreferences::default());
-    let mut page = audio_picker(&account, PickerKind::DefaultAudioTrack);
-    let other = key_of(&page, &Value::DefaultTrack(true));
+    let mut page = audio_picker(&account, PickerKind::SubtitleMode);
+    let other = key_of(&page, &Value::Mode(crate::jf::preferences::SubtitleMode::Always));
     drive(&mut page, ScreenEvent::Activate(other), other);
     let back = ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::RemoteFifo,
         kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } });

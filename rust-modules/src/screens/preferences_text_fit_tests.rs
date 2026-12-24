@@ -18,13 +18,13 @@ fn frame_w() -> f32 {
 }
 
 fn playback(quality: Quality, direct_play: DirectPlayMode) -> FieldListInputs<'static> {
-    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, busy: false, show_retry: false, hbr_row: true }
+    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, flips: &[], busy: false, show_retry: false, hbr_row: true }
 }
 
 fn audio(prefs: Option<&AudioPreferences>) -> FieldListInputs<'_> {
     FieldListInputs {
         kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs, busy: false, show_retry: false, hbr_row: true,
+        prefs, flips: &[], busy: false, show_retry: false, hbr_row: true,
     }
 }
 
@@ -113,6 +113,8 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
         for on in [true, false] {
             prefs.play_default_audio_track = on;
             check_field_section(&format!("{tag} default_track={on}"), &audio(Some(&prefs)), &mut out);
+            let flips = [Flip { switch: &PREFER_EXTERNAL_SUBTITLES, on, saved: mpsc::channel().1 }];
+            check_field_section(&format!("{tag} prefer_external={on}"), &FieldListInputs { flips: &flips, ..audio(Some(&prefs)) }, &mut out);
         }
     }
     crate::ui::table::assert_no_fit_failures(&out);
@@ -132,7 +134,7 @@ fn every_picker_level_fits_its_column_in_every_language() {
             let prefs = AudioPreferences::default();
             let fields: &[PickerKind] = match kind {
                 Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval],
-                Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
+                Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage],
             };
             for &field in fields {
                 let current = resolve_value(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs));
@@ -232,7 +234,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     let layout = RouteLayout::screen();
     let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
         PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
-        PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack];
+        PickerKind::SubtitleLanguage];
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -292,7 +294,7 @@ fn each_local_picker_has_its_own_explanation_in_every_language() {
             assert_eq!(forced(Subject::Picker(field)), copies[i], "{tag} {field:?} is untouched by Force");
         }
         // The account pickers keep the account note under every mode.
-        for field in [PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack] {
+        for field in [PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage] {
             assert_eq!(copy_text(Subject::Picker(field), "", DirectPlayMode::Forced), nj_platform::i18n::msg::settings_audio_account_note(), "{tag} {field:?}");
         }
         // A status wins, with the Force note appended only where Force matters.

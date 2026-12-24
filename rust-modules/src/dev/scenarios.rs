@@ -975,8 +975,6 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 "picker-next-episode" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::NextEpisode),
                 "picker-still-watching" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::StillWatching),
                 "picker-skip-interval" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::SkipInterval),
-                "picker-instant-dpad-seeking" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::InstantDpadSeeking),
-                "picker-episode-navigation" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::EpisodeNavigation),
                 "picker-dts-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::DtsPassthrough),
                 "picker-truehd-passthrough" => crate::screens::family::SettingsPage::Picker(crate::screens::family::PickerKind::TruehdPassthrough),
                 "audio" => crate::screens::family::SettingsPage::AudioSubtitles,

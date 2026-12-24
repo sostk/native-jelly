@@ -658,6 +658,93 @@ fn a_conversion_carries_the_preferred_subtitle_as_the_servers_external_file() {
     );
 }
 
+/// An external file that starts by itself is the one asked for, whether the file plays as it is or
+/// is converted: the client draws its own copy of the file on a direct play, and the copy the server
+/// names on a conversion.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn an_external_file_that_starts_by_itself_is_asked_for_on_every_path() {
+    let path = format!("/Videos/{JF_GUID}/{JF_GUID}/Subtitles/2/0/Stream.ass");
+    let subs = format!(r#"{{"Type":"Subtitle","Codec":"ass","Index":2,"IsExternal":true,"DeliveryMethod":"External","DeliveryUrl":{path:?}}},{{"Type":"Subtitle","Codec":"PGSSUB","Index":3,"Language":"eng","IsDefault":true,"DeliveryMethod":"Embed"}}"#);
+    let file = || crate::metadata::Stream { external: true, key: path.clone(), ..jf_track(2, "ass", 0, "", false) };
+    let tracks = || vec![file(), jf_track(3, "pgs", 0, "eng", true)];
+    let me = || user_config(None, true, Some("chi"), "Default");
+
+    let (plan, requests) = resolve_jf(playback_info(true, "mkv", HEVC_EAC3, None), me(), eac3_only(), tracks(), |_| {});
+    assert_eq!(playback_info_body(&requests)["SubtitleStreamIndex"], 2, "a direct play");
+    assert_eq!((plan.sub_sidecar_sid, plan.sub_sid), (Some(3), 0));
+
+    resolve_and_apply_jf(
+        playback_info(false, "mkv", &truehd_streams(&subs), Some(&truehd_remux_url())),
+        me(),
+        truehd_only(),
+        tracks(),
+        |plan, requests| {
+            assert_eq!(playback_info_body(requests)["SubtitleStreamIndex"], 2, "a conversion");
+            assert_eq!(plan.sub_sid, 3);
+        },
+        |ps| {
+            assert_eq!(cur_sub_sid(ps), 3);
+            assert!(crate::player::sidecar::selected(), "the server's file is the sidecar");
+        },
+    );
+}
+
+/// Smart is judged by the audio that will play, also when that is not a track the television could
+/// play directly: one picked by hand, and one that a conversion carries for its language. The file's
+/// default track is in another language in both cases.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn smart_subtitles_are_judged_by_the_audio_a_conversion_carries() {
+    let streams = r#"{"Type":"Video","Codec":"hevc","Index":0},{"Type":"Audio","Codec":"eac3","Index":1,"Channels":6,"Language":"eng","IsDefault":true},{"Type":"Audio","Codec":"truehd","Index":2,"Channels":8,"Language":"chi"},{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi"},{"Type":"Subtitle","Codec":"subrip","Index":4,"Language":"chi","IsForced":true}"#;
+    let subs = || vec![
+        jf_track(3, "srt", 0, "chi", false),
+        crate::metadata::Stream { forced: true, ..jf_track(4, "srt", 0, "chi", false) },
+    ];
+    let audio = || vec![jf_track(1, "eac3", 6, "eng", true), jf_track(2, "truehd", 8, "chi", false)];
+    let ask = |audio_language, configure: fn(&mut ResolveEnv)| {
+        let info = playback_info(false, "mkv", streams, Some(&truehd_remux_url()));
+        let (_, requests) = resolve_jf(info, user_config(audio_language, false, Some("chi"), "Smart"), audio(), subs(), configure);
+        let body = playback_info_body(&requests);
+        (body["AudioStreamIndex"].as_i64(), body["SubtitleStreamIndex"].as_i64())
+    };
+    assert_eq!(ask(None, |_| {}), (Some(1), Some(3)), "English audio: the full Chinese track");
+    assert_eq!(ask(None, |env| { env.audio_sid = 3; env.audio_explicit = true; }), (Some(2), Some(4)),
+        "the Chinese audio was picked: only the forced track");
+    assert_eq!(ask(Some("chi"), |env| env.direct_play_mode = DirectPlayMode::Disabled), (Some(2), Some(4)),
+        "the conversion carries the Chinese audio: only the forced track");
+}
+
+/// *Prefer external subtitles* reaches the choice of a playback: with Smart and a Chinese track inside
+/// the video, a file without a language starts only when the setting is on.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_playback_follows_the_external_subtitle_setting() {
+    let file = || crate::metadata::Stream {
+        external: true, key: format!("/Videos/{JF_GUID}/{JF_GUID}/Subtitles/3/0/Stream.srt"), ..jf_track(3, "srt", 0, "", false)
+    };
+    for (on, asked, embedded, sidecar) in [(false, 2, 3, None), (true, 3, 0, Some(4))] {
+        let (plan, requests) = resolve_jf(playback_info(true, "mkv", HEVC_EAC3, None), user_config(None, true, Some("chi"), "Smart"),
+            eac3_only(), vec![jf_track(2, "srt", 0, "chi", false), file()], |env| env.prefer_external_subtitles = on);
+        assert_eq!(playback_info_body(&requests)["SubtitleStreamIndex"], asked, "setting {on}");
+        assert_eq!((plan.sub_sid, plan.sub_sidecar_sid), (embedded, sidecar), "setting {on}");
+    }
+}
+
+/// The television's setting reaches a playback's environment from the stored session.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_playback_reads_the_stored_external_subtitle_setting() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let _session = crate::catalog::session::TempSession::new("prefer-external-subtitles");
+    let snapshot = || ResolveEnv::snapshot(&PlaybackSession::IDLE,
+        crate::stores::metadata::MetadataStore::default().view(), ServerId::UNSET, "").prefer_external_subtitles;
+    assert!(!snapshot(), "off until it is chosen");
+    assert!(set_prefer_external_subtitles(true), "the write is durable");
+    assert!(snapshot());
+}
+
 /// A bitmap subtitle the server muxes into the converted Matroska is the ONLY subtitle stream of
 /// that output, so the renderer is pointed at ordinal 0 — not at the track's ordinal in the
 /// source, where an earlier text track puts it at 1.

@@ -124,7 +124,6 @@ fn every_playback_field_pushes_its_picker() {
         [SettingsPage::Picker(PickerKind::Quality), SettingsPage::Picker(PickerKind::DirectPlay),
          SettingsPage::Picker(PickerKind::SubtitleSize), SettingsPage::Picker(PickerKind::SubtitlePosition), SettingsPage::Picker(PickerKind::SubtitleFont), SettingsPage::Picker(PickerKind::PlayerTitle),
          SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::StillWatching), SettingsPage::Picker(PickerKind::SkipInterval),
-         SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::BackHidesControls), SettingsPage::Picker(PickerKind::EpisodeNavigation),
          SettingsPage::Picker(PickerKind::DtsPassthrough), SettingsPage::Picker(PickerKind::TruehdPassthrough)]);
     assert_every_nav_item_pushes_exactly_its_dest("playback", &items, &|| consent_opened(SettingsPage::Playback));
 }
@@ -136,7 +135,7 @@ fn every_audio_and_subtitles_field_pushes_its_picker() {
     let _signed_in = crate::jf::preferences::LiveSignInForTest::new("http://10.0.0.2:8096", "nav-structure-audio");
     let (request, snapshot) = PreferenceRequest::fixture_for_test("http://10.0.0.2:8096", "nav-structure-audio", AudioPreferences::default());
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&AudioPreferences::default()));
-    assert_eq!(items.len(), 4, "{items:?}");
+    assert_eq!(items.len(), 3, "{items:?}");
     assert_every_nav_item_pushes_exactly_its_dest("audio & subtitles", &items, &|| {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::AudioSubtitles);
         frame(&mut d, &mut rig, 32, vec![]);
