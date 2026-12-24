@@ -68,8 +68,10 @@ Build timing and ARM size must be assessed independently of this deterministic g
 with a confirmed Dolby Vision capability and an AV1 decoder row. The codec remains `AV1`;
 existing AV1 framing preserves metadata OBUs. This follows upstream #838; a later scoped
 Native Jelly check on webOS 6.5.3 displayed a public P10.0 sample in Dolby Vision. Profile/codec pairing is enforced at planning, route installation and Load;
-HEVC P7 conversion cannot apply to AV1. Jellyfin range-only AV1 metadata implies Profile 10,
-and video-copy conversions preserve the frozen declaration. Re-encoded output clears it.
+HEVC P7 conversion cannot apply to AV1. Jellyfin range-only AV1 metadata implies Profile 10.
+A conversion carries the frozen declaration as a precondition only: the node is sent when the
+stream the demuxer opened still carries the DOVI configuration record (a copied video does), and
+an opened stream without it — re-encoded output — clears it (`route::adopt_stream_facts`).
 Jellyfin offers compatible HDR10/SDR/HLG bases only according to panel capabilities, with the
 non-compatible `DOVI` range requiring confirmed DV support. No AV1 enhancement-layer range is
 offered. Later device checks confirmed decoded pictures, Dolby Vision panel state and ordinary
@@ -172,9 +174,14 @@ reading the layout, the title or the channel count badges nothing, forever and s
 own AC-4 spec §3.1.1.1 says the same from the other end: *"It is not possible to derive whether
 content is branded as Dolby Atmos by inspecting the channel configuration."*
 
-It is taken off **the track we actually picked**, not off the part — a film ships an Atmos track
-beside a plain one and a commentary — and only on the direct-play branch, because a transcode
-re-encodes the audio and its Atmos is gone.
+That is the server's statement; **the Load declares the stream the demuxer opened**
+(`player::load_facts`, `ff_stream_facts.rs`). An E-AC-3 track is declared Atmos when its first frame
+carries the `flag_ec3_extension_type_a` bit (Joint Object Coding) in the independent substream's
+`addbsi` — the bit FFmpeg's `ac3_parser.c` reads and does not export, and the bundled FFmpeg has no
+E-AC-3 decoder to put it in the profile — so the demuxer reads ahead to that frame (up to 5 MB, the
+probe's own reach) before the Load is issued. A copied JOC track is declared Atmos whatever the
+route; a re-encode to E-AC-3 or AC-3 carries no JOC and is not. A TrueHD track's Atmos is the
+profile the TrueHD decoder sets during the probe (it is the audio bypass's fact, not the Load's).
 
 ---
 

@@ -4,10 +4,11 @@
  * ioctl(fd, 0x40285207, arg). The executable exports this ioctl (Makefile: --export-dynamic-symbol),
  * so that call binds here; every call is forwarded with the raw syscall.
  *
- * Only while a playback has armed the carrier (nj_es_armed, set by es_carrier::set_on, and only on
- * the firmware the layout was measured on) is the argument read at all. An ES-renderer write
- * (word 8 == 1) is then offered to nj_es_swap, which may point words 0 and 2 at a queued burst;
- * nj_es_swap_done puts liblxa's own words back after the syscall. */
+ * Only while a playback has armed the carrier (nj_es_armed, set by es_carrier::set_on, and only
+ * where LG's liblxa is) is the argument read at all. An ES-renderer write (word 8 == 1) is then
+ * offered to nj_es_swap, which touches only a write of the size it knows (24576 bytes)
+ * and may point words 0 and 2 at a queued burst; nj_es_swap_done puts liblxa's own words back
+ * after the syscall. */
 #include <stdarg.h>
 #include <sys/syscall.h>
 #include <unistd.h>

@@ -36,9 +36,10 @@ combining it with `--server`/`--fps` is refused rather than silently resolved.
 
 They are complements, not a ladder. The synthetic tier is what isolates *"the player is broken"*
 from *"the library layer is broken"* when a server case fails — and it is the only tier a stranger
-can run at all. **What it cannot prove, ever:** that the declaration it feeds is the one a real item
-would produce. It writes those five route fields itself, so the whole `metadata → plan → apply_plan`
-half is bypassed and a regression there passes it green. Nor does it reach resume, markers, Up Next,
+can run at all. **What it cannot prove, ever:** that a real item reaches the route it plays. It installs
+that route itself, so the whole `metadata → plan → apply_plan` half is bypassed and a regression there
+passes it green. The Load declaration is not part of that gap: both tiers read it from the opened
+stream (`player::load_facts`). Nor does it reach resume, markers, Up Next,
 timeline reporting, subtitle or audio-track *selection*, or any transcode. **Never ship on the
 default alone.**
 
@@ -731,20 +732,16 @@ The app enters the player straight from boot on that trigger alone — no home g
 which matters because with no session there isn't one. Everything downstream is the same engine,
 byte for byte; only the *choosing* is bypassed.
 
-**Why the declaration is carried separately, and why it is the interesting half.** The Starfish
-`Load` payload takes its codecs from `route::stream_vcodec`/`stream_acodec` and its Dolby nodes from
-`stream_dovi`/`stream_immersive` — five fields normally installed together by `route::apply_plan`
-from a PMS decision and replaced together by later route transitions. The older `nativejelly-url`
-trigger hands over a URL and nothing else, so a URL-fed 4K HEVC file was declared to the television
-as whatever the route happened to hold. An absent or unsupported audio declaration now fails
-before Load instead of silently declaring AC3.
-The declaration is precisely what governs HEVC-vs-H264 payload selection, LG's `"AC3 PLUS"`
-renaming of E-AC-3, and both Dolby nodes — so a tier that cannot set it cannot test any of them.
-`nativejelly-playurl` sets all five in one write (`route::set_stream_declaration`).
+**What the trigger's declaration still does.** The Starfish `Load` is declared from the stream the
+demuxer opened (`player::load_facts`): `route::adopt_stream_facts` overwrites `stream_vcodec`,
+`stream_acodec`, `stream_fps` and `stream_immersive` before every Load, so the trigger's `vcodec`,
+`acodec`, `fps` and `atmos` no longer reach the payload. They still pass admission
+(`route::set_stream_declaration` refuses an absent or unsupported declaration before any Load), and
+`dovi` gates the Dolby Vision node, which is sent only when the clip itself carries a DOVI record.
 
 The matrix carries codec-specific `load_audio` expectations, including `"AC3 PLUS"`, `"AAC"` and
-`"DTS"`. Together with the `load_decl` assertion, these prove that each fixture supplies its
-intended declaration rather than relying on generic playback liveness.
+`"DTS"`. Together with the `load_decl` assertion, these prove that each fixture's own stream produces
+the declaration the case expects rather than relying on generic playback liveness.
 
 **Assertions.** `stream_path` (the demuxer opened *this* case's fixture, not something a stale
 trigger pointed it at), `load_decl` (above), `codec` and `audio_stream_index` (what the demuxer

@@ -34,7 +34,7 @@ they no longer do, because the TV's version moves with the firmware (libavformat
 
 | Shipped file | Upstream | Licence |
 |---|---|---|
-| `libavutil-plx.so.61`, `libavcodec-plx.so.63`, `libavformat-plx.so.63` | FFmpeg **9.0.2**, unmodified | LGPL-2.1-or-later |
+| `libavutil-plx.so.61`, `libavcodec-plx.so.63`, `libavformat-plx.so.63`, `libswresample-plx.so.7` | FFmpeg **9.0.2**, unmodified | LGPL-2.1-or-later |
 
 **These libraries are covered by the GNU Lesser General Public License, version 2.1 or later.** A
 complete copy of that licence is supplied with this package at `licenses/LGPL-2.1.txt`.
@@ -49,7 +49,8 @@ repository, which is also attached to each release.
 **Configuration.** Built with `--disable-everything` plus an explicit component list, **without**
 `--enable-gpl`, `--enable-version3` or `--enable-nonfree`, so no GPL-licensed or non-free FFmpeg
 component is present. Only demuxers, parsers, bitstream filters, subtitle decoders, the lossless
-and raw audio decoders (TrueHD/MLP, FLAC, ALAC, Vorbis, PCM) and the AC-3 encoder are enabled.
+and raw audio decoders (TrueHD/MLP, FLAC, ALAC, Vorbis, PCM), the DTS decoder, the AC-3 and E-AC-3 encoders and the audio
+resampling library (libswresample) are enabled.
 Video, and audio the television takes as it is, are decoded by its hardware; audio it cannot decode
 is decoded by this FFmpeg and re-encoded to AC-3 on the set. The one
 external library enabled is **zlib**, the television's own `libz.so.1` (not redistributed — see
@@ -457,7 +458,7 @@ of a bundled copy alone does not establish that no obligation applies.
 
 | Library | Version on this build | Licence | Note |
 |---|---|---|---|
-| FFmpeg (libavformat / libavcodec / libavutil) | **9.0, shipped in this package** | LGPL-2.1-or-later | See section 1.1 |
+| FFmpeg (libavformat / libavcodec / libavutil / libswresample) | **9.0, shipped in this package** | LGPL-2.1-or-later | See section 1.1 |
 | GLib | 2.48.2 | LGPL-2.1-or-later | See section 1 |
 | GNU C Library | 2.24 | LGPL-2.1-or-later | See section 1 |
 | SDL2 (LG fork) | 2.0.4 | Zlib | Copyright (C) 1997-2016 Sam Lantinga |

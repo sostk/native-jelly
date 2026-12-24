@@ -7684,3 +7684,246 @@ fn a_zero_byte_abandoned_acquisition_still_drives_the_recovery_decision() {
     );
     assert_eq!(controller.window_len(), bag, "acquisition bag untouched");
 }
+
+/// An H.264 response carrying `audio`.
+fn family(audio: &str) -> CodecFamily {
+    CodecFamily { video: "h264".into(), audio: audio.into() }
+}
+
+/// The live 12 Mbit trace of [`a_runway_emergency_floor_is_terminal_before_the_buffer_reaches_zero`]:
+/// a completed bag whose reserve can no longer replay it, so the controller proposes the floor
+/// under `ReservePolicy::TerminalFloor`.
+fn runway_emergency(controller: &mut Controller) -> Proposal {
+    let current = sample_bytes_with_total(2_873_000, 1_819_000, 2_409_000, 2_000, 2_168);
+    let Decision::Prime(proposal) = controller.observe(current, 2_409) else {
+        panic!("B<R_o must issue the minimax recovery response")
+    };
+    assert_eq!(controller.pending_reserve_policy(proposal), Some(ReservePolicy::TerminalFloor));
+    proposal
+}
+
+/// **Codec family first, as hls.js: an upshift stays in the playing family.** The server encodes
+/// one rung's audio and copies another's, so a ladder can change codec between rungs; a candidate
+/// whose response is in another family is discarded (no fresh Load) and that rung is not proposed
+/// again, while a rung of the playing family still is.
+#[test]
+fn an_upshift_into_another_codec_family_is_discarded_and_not_proposed_again() {
+    let mut controller = bootstrap_controller();
+    let first = prime_up(&mut controller);
+    assert!(
+        !controller.admit_family(first, family("ac3"), family("eac3")),
+        "an upshift that changes the codec family is no emergency",
+    );
+    assert!(controller.reject(first, RejectCause::CodecFamily, controller.clock_ms()));
+    let second = prime_up(&mut controller);
+    assert_ne!(second.rung, first.rung, "the rung learnt to be in another family is not proposed again");
+    assert!(second.rung > controller.current());
+    assert!(controller.admit_family(second, family("ac3"), family("ac3")), "the playing family commits");
+    assert!(controller.commit(second, controller.clock_ms()));
+}
+
+/// **A downshift that is no emergency stays in the family too.** The completed bag is losing
+/// (`A > D`) but still survivable, so the controller picks a lower rung its model supports; a
+/// response in another family is discarded, and the next proposal is another rung or none.
+#[test]
+fn a_downshift_that_is_no_emergency_does_not_cross_codec_families() {
+    let mut controller = controller_at(Rung::P1080);
+    let losing = sample(32_000, 1_001, 30_000);
+    let Decision::Prime(down) = controller.observe_next(losing) else {
+        panic!("A>D must move even with a deep starting reserve")
+    };
+    assert_eq!(down.direction, Direction::Down);
+    assert_eq!(controller.last_reason(), Some(DecisionReason::Hls(HlsReason::UnsafeCurrentState)));
+    assert!(
+        !controller.admit_family(down, family("eac3"), family("ac3")),
+        "a survivable bag is no imminent stall",
+    );
+    assert!(controller.reject(down, RejectCause::CodecFamily, controller.clock_ms()));
+    match controller.observe_next(losing) {
+        Decision::Prime(next) => {
+            assert_ne!(next.rung, down.rung, "the rung learnt to be in another family is not proposed again");
+            assert!(next.rung < controller.current());
+        }
+        Decision::Stay => {
+            assert_eq!(controller.last_reason(), Some(DecisionReason::Hls(HlsReason::LadderFloor)))
+        }
+    }
+}
+
+/// **Only an emergency downshift crosses families**: the reserve can no longer replay the playing
+/// rung (`TerminalFloor`), or a fetch was abandoned at the reserve boundary — hls.js's fall to
+/// `minAutoLevel`, whatever its codec.
+#[test]
+fn an_emergency_downshift_crosses_codec_families() {
+    let mut runway = Controller::starting_at(Rung::P1080M12, None, hd_catalog());
+    let floor = runway_emergency(&mut runway);
+    assert!(runway.admit_family(floor, family("eac3"), family("ac3")), "the stall is imminent");
+
+    let mut abandoned = controller_at(Rung::P1080High);
+    observe_without_upshift(&mut abandoned, sample(40_000, 400, 8_000));
+    let Decision::Prime(down) = abandoned.observe_next(sample(12_000, 1_500, 8_000).abandoned()) else {
+        panic!("the abandoned live request must propose a downshift")
+    };
+    assert_eq!(down.direction, Direction::Down);
+    assert!(abandoned.admit_family(down, family("eac3"), family("ac3")), "the reserve already ran out");
+}
+
+/// **After crossing, the new family is the playing one and there is no automatic return.** The
+/// emergency committed the AC-3 floor; the E-AC-3 rung it left is never proposed again, and every
+/// higher rung that answers in E-AC-3 is proposed once, discarded and left: the playback stays at
+/// the AC-3 family's best rung.
+#[test]
+fn after_crossing_codec_families_the_old_family_is_not_proposed_again() {
+    let mut controller = Controller::starting_at(Rung::P1080M12, None, hd_catalog());
+    let floor = runway_emergency(&mut controller);
+    assert!(controller.admit_family(floor, family("eac3"), family("ac3")));
+    assert!(controller.commit(floor, 2_409));
+
+    let mut proposed = Vec::new();
+    for _ in 0..WINDOW_CAPACITY * LADDER.len() {
+        let Decision::Prime(up) = controller.observe_next(sample(20_000, 200, 10_000)) else {
+            continue;
+        };
+        assert_ne!(up.rung, Rung::P1080M12, "the rung of the family the playback left");
+        assert!(!proposed.contains(&up.rung), "{:?} proposed again after its family was learnt", up.rung);
+        proposed.push(up.rung);
+        assert!(!controller.admit_family(up, family("ac3"), family("eac3")), "{:?} returns to E-AC-3", up.rung);
+        assert!(controller.reject(up, RejectCause::CodecFamily, controller.clock_ms()));
+    }
+    assert_eq!(controller.current(), floor.rung);
+    assert_eq!(controller.last_reason(), Some(DecisionReason::Hls(HlsReason::AtBestRung)));
+}
+
+fn codecs(list: &[&str]) -> Vec<String> {
+    list.iter().map(|codec| (*codec).to_owned()).collect()
+}
+
+/// **A master's CODECS names a family only when every entry is known.** RFC 6381 strings map by the
+/// format table (`devcaps::rfc6381_audio`, `rfc6381_video`) to the FFmpeg names the demuxer reports
+/// (`LoadFacts`), so a family read from the manifest and one demuxed from a segment compare equal;
+/// without CODECS (a SHOULD in RFC 8216), with an entry not mapped or with two of a kind there is
+/// no family and the first segment decides.
+#[test]
+fn a_masters_codecs_name_a_family_only_when_every_entry_is_known() {
+    let named = |list: &[&str]| CodecFamily::from_codecs(&codecs(list));
+    let pair = |video: &str, audio: &str| Some(CodecFamily { video: video.into(), audio: audio.into() });
+    for (list, expected) in [
+        (&["avc1.640028", "mp4a.40.2"][..], pair("h264", "aac")),
+        (&["avc3.64001f", "mp4a.40.5"], pair("h264", "aac")),
+        (&["avc1.640028", "mp4a.40.29"], pair("h264", "aac")),
+        (&["hvc1.2.4.L153.B0", "ac-3"], pair("hevc", "ac3")),
+        (&["hev1.1.6.L120.90", "ec-3"], pair("hevc", "eac3")),
+        (&["av01.0.08M.10", "Opus"], pair("av1", "opus")),
+        (&["vp09.00.40.08", "opus"], pair("vp9", "opus")),
+        (&["avc1.640028", "dtsc"], pair("h264", "dts")),
+        (&["avc1.640028", "dtsh"], pair("h264", "dts")),
+        (&["avc1.640028", "dtsl"], pair("h264", "dts")),
+        (&["avc1.640028", "dtse"], pair("h264", "dts")),
+        (&["avc1.640028", "fLaC"], pair("h264", "flac")),
+        (&["avc1.640028", "alac"], pair("h264", "alac")),
+        (&["avc1.640028", "mlpa"], pair("h264", "truehd")),
+        (&["avc1.640028"], pair("h264", "")),
+        // Absent: judged from the demuxed segment.
+        (&[], None),
+        // Not in the format table: Dolby Vision's sample entries, MP3 (no format the app takes),
+        // MPEG-2 audio, a bare `mp4a.40`, junk.
+        (&["dvh1.08.06", "ec-3"], None),
+        (&["avc1.640028", "mp4a.40.34"], None),
+        (&["avc1.640028", "mp4a.6B"], None),
+        (&["avc1.640028", "mp4a.69"], None),
+        (&["avc1.640028", "mp4a.40"], None),
+        (&["avc1.640028", "xyz1"], None),
+        // Two of a kind: which track the demuxer selects is not known.
+        (&["avc1.640028", "ac-3", "ec-3"], None),
+        (&["avc1.640028", "hvc1.1.6.L93.B0", "ac-3"], None),
+        // No video: no family of a playback here.
+        (&["ec-3"], None),
+    ] {
+        assert_eq!(named(list), expected, "{list:?}");
+    }
+    assert_eq!(named(&["avc1.640028", "mp4a.40.2"]), Some(family("aac")), "the demuxer's names");
+}
+
+/// **A master whose CODECS name another family discards the candidate before its first segment.**
+/// The judgement is the controller's at the master stage (`ff::hls_demux` asks it before the
+/// candidate's first segment is requested, which is what starts the server's encode): an upshift
+/// whose master declares E-AC-3 under an AC-3 playback is refused, the rung is learnt and not
+/// proposed again; a master declaring the playing family goes on to its segment.
+#[test]
+fn a_master_naming_another_codec_family_discards_the_candidate_before_its_segment() {
+    let mut controller = bootstrap_controller();
+    let first = prime_up(&mut controller);
+    assert_eq!(
+        controller.admit_master(first, family("ac3"), &codecs(&["avc1.640028", "ec-3"])),
+        Some(false),
+        "an upshift whose master declares another family is no emergency",
+    );
+    assert!(controller.reject(first, RejectCause::CodecFamily, controller.clock_ms()));
+    let second = prime_up(&mut controller);
+    assert_ne!(second.rung, first.rung, "the rung its master named another family is not proposed again");
+    assert_eq!(
+        controller.admit_master(second, family("ac3"), &codecs(&["avc1.64001f", "ac-3"])),
+        Some(true),
+        "a master declaring the playing family goes on to its first segment",
+    );
+}
+
+/// **Without CODECS the demuxed first segment decides**, as before: the master stage gives no
+/// answer and learns nothing, and the segment's facts then discard the other family.
+#[test]
+fn a_master_without_codecs_leaves_the_family_to_the_demuxed_segment() {
+    let mut controller = bootstrap_controller();
+    let first = prime_up(&mut controller);
+    assert_eq!(controller.admit_master(first, family("ac3"), &[]), None, "no CODECS: no judgement");
+    assert_eq!(
+        controller.admit_master(first, family("ac3"), &codecs(&["dvh1.08.06", "ec-3"])),
+        None,
+        "CODECS not mapped: no judgement",
+    );
+    assert_eq!(controller.families()[first.rung.index()], None, "nothing learnt from the master");
+    assert!(!controller.admit_family(first, family("ac3"), family("eac3")), "the segment's facts decide");
+    assert_eq!(controller.families()[first.rung.index()], Some(family("eac3")));
+}
+
+/// **Learnt families survive into a fresh controller.** A seek or reload builds a new controller
+/// (`ff::hls_demux`); seeded with the families the route carried
+/// (`route::HlsAbrControl::initial_families`), it does not propose a rung already known to be in
+/// another family, where an unseeded one would learn it again by discarding a candidate.
+#[test]
+fn learnt_codec_families_carried_into_a_fresh_controller_keep_other_family_rungs_out() {
+    let mut learnt = bootstrap_controller();
+    let first = prime_up(&mut learnt);
+    assert_eq!(learnt.admit_master(first, family("ac3"), &codecs(&["avc1.640028", "ec-3"])), Some(false));
+    assert!(learnt.reject(first, RejectCause::CodecFamily, learnt.clock_ms()));
+
+    let mut unseeded = bootstrap_controller();
+    assert_eq!(prime_up(&mut unseeded).rung, first.rung, "a fresh controller knows nothing");
+    let mut seeded = bootstrap_controller().with_families(learnt.families().clone());
+    let proposal = prime_up(&mut seeded);
+    assert_ne!(proposal.rung, first.rung, "the carried family keeps the rung out");
+    assert!(proposal.rung > seeded.current());
+}
+
+/// **A pin obeys the codec family too.** The dev pin is no emergency, so its candidate in another
+/// family is discarded like any other; once that rung's family is learnt the pin holds the playing
+/// rung instead of re-proposing it every segment.
+#[test]
+fn a_pin_into_a_rung_learnt_in_another_codec_family_is_not_proposed_again() {
+    let mut pinned = controller_at(Rung::P240).pinned_to(Some(Rung::P480));
+    let reserve_ms = 8 * 2_000;
+    let Some(Decision::Prime(up)) =
+        (0..6).map(|_| pinned.observe_next(sample(40_000, 300, reserve_ms))).find(|d| !matches!(d, Decision::Stay))
+    else {
+        panic!("the pin proposes its rung while its family is unknown");
+    };
+    assert_eq!(up.rung, Rung::P480);
+    assert!(!pinned.admit_family(up, family("ac3"), family("eac3")), "a pin is no emergency");
+    assert!(pinned.reject(up, RejectCause::CodecFamily, pinned.clock_ms()));
+    for _ in 0..12 {
+        assert!(
+            matches!(pinned.observe_next(sample(40_000, 300, reserve_ms)), Decision::Stay),
+            "the pinned rung is known to be in another family",
+        );
+    }
+    assert_eq!(pinned.current(), Rung::P240);
+}

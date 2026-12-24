@@ -43,8 +43,10 @@ fn install(ps: &mut PlaybackSession, lb: &JfLoopback) {
                 ordinal: 0,
                 codec: "eac3".into(),
                 channels: 6,
+                rate: 0,
                 can_normalize_loudness: false,
                 immersive: false,
+                dts_hd: false,
             }),
             ..Default::default()
         },
@@ -127,7 +129,7 @@ fn a_claimed_retranscode_negotiates_on_a_worker_and_lands_the_new_stream() {
     settle(&mut ps, &action, tail);
     assert!(ps.url.contains("PlaySessionId=ps-loopback"), "{}", ps.url);
     assert_ne!(ps.tsession, "claim-encoder-1", "the rebuild runs under a fresh encoder session");
-    assert_eq!((ps.stream_vcodec.as_str(), ps.stream_acodec.as_str()), ("h264", "aac"));
+    assert_eq!((ps.stream_vcodec.as_str(), ps.stream_acodec.as_str()), ("", ""), "the opened stream's, once opened");
     assert!(matches!(phase(), ControlPhase::Prepared(_)), "the reload onto the new stream is next");
 
     let requests = lb.finish();

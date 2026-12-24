@@ -305,9 +305,16 @@ impl DemuxRun {
             SendPtr(&mut *hs as *mut HttpStream),
         );
         let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
+        // No main thread answers the stream's facts here: the answer the engine would give for
+        // this track is given in advance (`player::load_facts`).
+        SHARED.load_handoff.decide_in_advance(crate::player::load_facts::LaneDecision {
+            acodec: codec.clone(),
+            achannels: channels,
+            ..Default::default()
+        });
         let thread = std::thread::spawn(move || {
-            // `acodec` is the Load payload's audio codec: the demuxer feeds the track that matches.
-            demux(origin, "/library/parts/1/file.mkv".into(), codec, channels, false, false, 0, None, None, vp, ap, hp)
+            // `codec` also picks the track to feed: the demuxer feeds the track that matches.
+            demux(origin, "/library/parts/1/file.mkv".into(), codec, 0, None, None, vp, ap, hp)
         });
         DemuxRun { video, audio, thread: Some(thread), hs }
     }

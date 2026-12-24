@@ -69,9 +69,9 @@ fn a_refused_native_opus_is_converted_keeping_track_position_and_copied_video() 
 
     assert!(is_transcoding(&ps));
     assert_eq!(cur_audio_sid(&ps), 3, "the session still carries the viewer's track");
-    assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("h264", "aac"));
+    assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("", ""), "the opened stream's, once opened");
     assert!(!attempt_caps(&ps).audio_has("opus"), "the attempt no longer offers the refused audio");
-    assert!(!audio_track_direct_plays(&ps, "opus", 2), "nor does a later track switch of this request");
+    assert!(!audio_track_direct_plays(&ps, "opus", false, 2), "nor does a later track switch of this request");
     assert_eq!(*nj_platform::devcaps::caps(), boot, "the boot snapshot is untouched");
 
     assert_eq!(ps.open_recovery.converting(), Some(&audio));
@@ -145,8 +145,9 @@ fn a_forced_route_is_never_rebuilt_by_the_recovery() {
 }
 
 /// The answer Jellyfin 12.0 gave on the TV (2026-10-30) for an audio-only conversion of an HEVC
-/// file: `AudioCodecNotSupported,DirectPlayError` with the HEVC copied. The rebuilt route must
-/// declare the copied HEVC, and the rescue changed only the audio, so it is a proof.
+/// file: `AudioCodecNotSupported,DirectPlayError` with the HEVC copied. `DirectPlayError` names no
+/// lane, so the server's statement is that it copies the video: the rescue changed only the audio,
+/// and it is a proof. (The Load declares the HEVC the opened stream carries.)
 #[test]
 fn a_direct_play_error_in_the_answer_still_copies_the_video() {
     let mut ps = PlaybackSession::IDLE;
@@ -157,7 +158,6 @@ fn a_direct_play_error_in_the_answer_still_copies_the_video() {
     let audio = refused_direct_play(&mut ps, &lb, Default::default(), OpenFailure::Refused { num: Some(601) });
     assert!(convert_refused_audio(&mut ps, &audio, 0).is_some());
     let _ = lb.finish();
-    assert_eq!(stream_vcodec(&ps), "hevc", "the server copied the HEVC; the Load must say so");
     note_open_recovery_load(&mut ps);
     assert_eq!(open_recovery_first_picture(&mut ps), Some(Record::Proof(audio)));
     reset_session(&mut ps);
