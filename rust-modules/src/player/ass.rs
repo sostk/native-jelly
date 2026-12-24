@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod mailbox;
 use mailbox::{Job, Kind, Mailbox};
 use super::ass_timing::{self, Validity};
+use nj_gfx::text::CjkFace;
 
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -150,6 +151,8 @@ struct Key {
     epoch: u64,
     source_id: u64,
     revision: u64,
+    /// Whose regional forms Han characters without a font of their own take ([`han_face`]).
+    han: CjkFace,
     width: i32,
     height: i32,
     storage_width: i32,
@@ -194,6 +197,7 @@ fn runtime() -> &'static Runtime {
 /// completed frame. Contention drops this tick's request rather than waiting.
 pub(crate) fn request(
     source: Arc<Source>,
+    han: CjkFace,
     now_ms: i64,
     width: i32,
     height: i32,
@@ -212,6 +216,7 @@ pub(crate) fn request(
         epoch: runtime().epoch.load(Ordering::Acquire),
         source_id: source.id,
         revision: source.revision,
+        han,
         width,
         height,
         storage_width: if storage_width > 0 {
@@ -472,6 +477,8 @@ fn same_embedded_resources(old: &Source, new: &Source) -> bool {
 #[derive(Default)]
 struct Engine {
     source: Option<Arc<Source>>,
+    /// The regional face `native` was opened with.
+    han: CjkFace,
     native: Option<Native>,
     script: Option<ass_timing::ScriptTimings>,
     align_spans: Vec<(i64, i64, super::text_ass::AlignClass)>,
@@ -506,27 +513,24 @@ impl Engine {
 
     fn render_frame(&mut self, request: &Job) -> Arc<Frame> {
         let key = request.key;
-        let source_changed = self.source.as_ref().is_none_or(|old| {
+        let same_han = self.han == key.han;
+        let source_changed = !same_han || self.source.as_ref().is_none_or(|old| {
             old.id != request.source.id || old.revision != request.source.revision
         });
         if source_changed {
             self.align_spans = super::text_ass::alignment_spans(&request.source);
             self.error = validate(&request.source).err();
             if self.error.is_none() {
-                let append = self
-                    .source
-                    .as_ref()
-                    .and_then(|old| append_from(old, &request.source));
+                // The faces are chosen when a renderer opens, so other forms need another renderer.
+                let reusable = self.source.as_ref().filter(|_| same_han);
+                let append = reusable.and_then(|old| append_from(old, &request.source));
                 let result = if let (Some(from), Some(native)) = (append, self.native.as_mut()) {
                     let Content::Embedded { events, .. } = &request.source.content else {
                         unreachable!()
                     };
                     unsafe { plx_ass_prune_before(native.0, prune_deadline(events)) };
                     native.append(&request.source, from)
-                } else if self
-                    .source
-                    .as_ref()
-                    .is_some_and(|old| same_embedded_resources(old, &request.source))
+                } else if reusable.is_some_and(|old| same_embedded_resources(old, &request.source))
                     && self.native.is_some()
                 {
                     // An out-of-order or size-capped window may not be expressible
@@ -537,7 +541,7 @@ impl Engine {
                 } else {
                     self.native = None;
                     self.script = None;
-                    Native::open(&request.source).map(|native| {
+                    Native::open(&request.source, key.han).map(|native| {
                         self.native = Some(native);
                         if let Content::Script { bytes, .. } = &request.source.content {
                             // Parse only after the native facade accepts the bounded script.
@@ -548,6 +552,7 @@ impl Engine {
                 self.error = result.err();
             }
             self.source = Some(request.source.clone());
+            self.han = key.han;
             if let Some(error) = self.error {
                 self.native = None;
                 nj_base::eventlog::log(&format!("subtitle: ASS refused: {error:?}"));
@@ -709,12 +714,12 @@ pub(crate) fn face_em(font: &[u8]) -> Option<f64> {
 }
 
 impl Native {
-    fn open(source: &Source) -> Result<Self, Fault> {
+    fn open(source: &Source, han: CjkFace) -> Result<Self, Fault> {
         if !native_ready() {
             return Err(Fault::Unavailable);
         }
-        let fallback = asset_dir().join("appfont-cjk.ttc");
-        let fallback = CString::new(fallback.to_string_lossy().as_bytes())
+        let cjk = asset_dir().join("appfont-cjk.ttc");
+        let fallback = CString::new(cjk.to_string_lossy().as_bytes())
             .map_err(|_| Fault::FontsUnavailable)?;
         let ptr = unsafe { plx_ass_create(fallback.as_ptr()) };
         if ptr.is_null() {
@@ -728,12 +733,15 @@ impl Native {
         }
         #[cfg(test)]
         NATIVE_OPENS.with(|n| n.set(n.get() + 1));
-        // Inter, Inter Bold, the CJK face, then the per-script Noto faces (`fonts.rs`: the order
+        // Inter, Inter Bold, the CJK faces, then the per-script Noto faces (`fonts.rs`: the order
         // is load-bearing, and the files are read here, per renderer, never kept).
         let mut faces = fonts::bundled(asset_dir())?;
-        faces.insert(2, asset_dir().join("appfont-cjk.ttc"));
+        faces.insert(2, cjk.clone());
         for path in faces {
-            let bytes = std::fs::read(&path).map_err(|_| Fault::FontsUnavailable)?;
+            let mut bytes = std::fs::read(&path).map_err(|_| Fault::FontsUnavailable)?;
+            if path == cjk {
+                fonts::answer_to_inter(&mut bytes, han).ok_or(Fault::FontsUnavailable)?;
+            }
             if bytes.len() > MAX_FONT_BYTES {
                 return Err(Fault::FontTooLarge);
             }
@@ -882,6 +890,7 @@ impl Native {
 }
 
 mod fonts;
+pub(crate) use fonts::han_face;
 
 #[cfg(test)]
 mod tests;

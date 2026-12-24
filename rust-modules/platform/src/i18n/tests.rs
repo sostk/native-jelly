@@ -157,6 +157,10 @@ fn chinese_resolves_by_script_then_by_region() {
     // …so the television's own UI region stands in: 繁體中文 chosen on a Hong Kong set is HK.
     let chosen_on_hk = LocaleContext::resolve(Preference::ZhHant, Some("zh-HK"), None, None, None);
     assert_eq!(chosen_on_hk.ui_region(), Some("HK"));
+    // The menu language itself stays readable, also one the app has no catalog for.
+    let english_on_ja = LocaleContext::resolve(Preference::En, Some("ja_JP.UTF-8"), None, None, None);
+    assert_eq!((english_on_ja.language(), english_on_ja.television()), (Language::En, Some("ja-JP")));
+    assert_eq!(tw.television(), None);
     // A Chinese TV locale with a region supplies the formatting region, and keeps the region.
     let sg = LocaleContext::resolve(Preference::System, Some("zh-SG"), None, None, None);
     assert_eq!(sg.format_locale(), "zh-SG");

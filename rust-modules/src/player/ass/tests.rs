@@ -193,6 +193,7 @@ fn request_key(source: &Source) -> Key {
         epoch: 1,
         source_id: source.id,
         revision: source.revision,
+        han: CjkFace::default(),
         width: 320,
         height: 180,
         storage_width: 320,
@@ -345,6 +346,10 @@ fn script(lines: &str) -> Arc<Source> {
 }
 
 fn render(engine: &mut Engine, source: &Arc<Source>, now_ms: i64) -> Arc<Frame> {
+    render_forms(engine, source, CjkFace::default(), now_ms)
+}
+
+fn render_forms(engine: &mut Engine, source: &Arc<Source>, han: CjkFace, now_ms: i64) -> Arc<Frame> {
     let frame = engine.render_frame(&Job {
         kind: Kind::Normal, seq: 1, queued: None, now_ms,
         source: source.clone(),
@@ -352,6 +357,7 @@ fn render(engine: &mut Engine, source: &Arc<Source>, now_ms: i64) -> Arc<Frame> 
             epoch: 1,
             source_id: source.id,
             revision: source.revision,
+            han,
             width: 320,
             height: 180,
             storage_width: 320,
@@ -398,6 +404,7 @@ fn native_pixels_preserve_position_layers_alpha_motion_karaoke_and_readorder() {
             epoch: 1,
             source_id: source.id,
             revision: source.revision,
+            han: CjkFace::default(),
             width: 320,
             height: 180,
             storage_width: 720,
@@ -653,6 +660,7 @@ fn native_fragmented_script_stays_bounded_without_dropping_signs() {
             epoch: 1,
             source_id: source.id,
             revision: 1,
+            han: CjkFace::default(),
             width: 1920,
             height: 1080,
             storage_width: 1920,
@@ -710,7 +718,11 @@ fn native_text_sidecar_and_embedded_cues_share_pixels_and_overlap_timing() {
 // face's `.notdef` box, so "this text rendered" is never ink alone: it is "this text does NOT draw
 // as the boxes of the same number of codepoints nobody has" (U+10FFFD).
 
-fn drawn(family: &str, body: &str) -> Vec<(i32, i32, i32, i32, Vec<u8>)> {
+fn drawn(family: &str, body: &str) -> Vec<Rect> {
+    drawn_forms(CjkFace::default(), family, body)
+}
+
+fn drawn_forms(han: CjkFace, family: &str, body: &str) -> Vec<Rect> {
     let source = Arc::new(Source {
         id: next_source_id(),
         revision: 1,
@@ -725,8 +737,7 @@ fn drawn(family: &str, body: &str) -> Vec<(i32, i32, i32, i32, Vec<u8>)> {
             fonts: Arc::from([]),
         },
     });
-    let frame = render(&mut Engine::default(), &source, 100);
-    frame.rects.iter().map(|r| (r.x, r.y, r.width, r.height, r.rgba.to_vec())).collect()
+    render_forms(&mut Engine::default(), &source, han, 100).rects.clone()
 }
 
 /// A server's fallback fonts are often WOFF2 (#82), which needs FreeType built with Brotli.
@@ -847,4 +858,102 @@ fn native_hebrew_renders_hebrew_not_tofu() {
         assert!(!text.is_empty(), "{family}: Hebrew drew nothing");
         assert_ne!(text, drawn(family, &boxes), "{family}: Hebrew drew as missing-glyph boxes");
     }
+}
+
+// ---- the regional forms of Han characters (`fonts::han_face`, `fonts::answer_to_inter`) ----
+
+/// The five regional faces, each with the family name that asks for it outright.
+const REGIONS: [(CjkFace, &str); 5] = [
+    (CjkFace::Korean, "Noto Sans CJK KR"),
+    (CjkFace::Japanese, "Noto Sans CJK JP"),
+    (CjkFace::SimplifiedChinese, "Noto Sans CJK SC"),
+    (CjkFace::TraditionalChineseTaiwan, "Noto Sans CJK TC"),
+    (CjkFace::TraditionalChineseHongKong, "Noto Sans CJK HK"),
+];
+/// No two of the five faces draw this string alike.
+const HAN: &str = "达放直骨关";
+
+/// Inter and a family nothing carries both leave Han characters to the bundled faces. They come
+/// out as the glyphs of the chosen region, in every style, and nothing else changes with it.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_han_takes_the_forms_of_the_chosen_region() {
+    for tags in ["", "{\\b1}", "{\\i1}"] {
+        let text = format!("{tags}{HAN}");
+        let own = REGIONS.map(|(_, name)| drawn(name, &text));
+        for (i, a) in own.iter().enumerate() {
+            assert!(!a.is_empty() && own[i + 1..].iter().all(|b| a != b), "{} looks like another", REGIONS[i].1);
+        }
+        for ((han, name), own) in REGIONS.iter().zip(&own) {
+            for family in ["Inter", "NoSuchFamily"] {
+                assert!(drawn_forms(*han, family, &text) == *own, "{family} {tags}: not the glyphs of {name}");
+            }
+            assert!(drawn_forms(*han, REGIONS[1].1, &text) == drawn(REGIONS[1].1, &text), "an authored family is kept");
+        }
+    }
+    let latin = "Aé 12, \u{201c}Жы\u{201d}";
+    let inter = drawn("Inter", latin);
+    let hebrew = drawn("Inter", "שלום");
+    for (han, name) in REGIONS {
+        for family in ["Inter", "NoSuchFamily"] {
+            assert!(drawn_forms(han, family, latin) == inter, "{family}: Latin is not Inter beside {name}");
+            assert!(drawn_forms(han, family, "שלום") == hebrew, "{family}: Hebrew changed beside {name}");
+        }
+    }
+}
+
+/// The captions the app styles itself (SRT, WebVTT) follow the same choice.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_text_captions_take_the_forms_of_the_chosen_region() {
+    use crate::player::{text_ass, text_style::TextStyle};
+    let style = TextStyle::default();
+    let caption = text_ass::script_from_srt(&format!("00:00:00,000 --> 00:00:02,000\n{HAN}\n")).assemble(&style);
+    let drawn = |han, family: &str| {
+        let source = Arc::new(Source {
+            id: next_source_id(),
+            revision: 1,
+            origin: Origin::Text(style),
+            content: Content::Script {
+                bytes: caption.replace(text_ass::STYLE_FONT, family).into_bytes().into(),
+                fonts: Arc::from([]),
+            },
+        });
+        render_forms(&mut Engine::default(), &source, han, 100).rects.clone()
+    };
+    for (han, name) in REGIONS {
+        assert!(drawn(han, text_ass::STYLE_FONT) == drawn(CjkFace::default(), name), "not the glyphs of {name}");
+    }
+}
+
+/// Text tracks share one header, so a switch between two of them reuses the renderer. It must not
+/// when the forms differ, and neither may a track whose language became known after it started.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_other_forms_open_another_renderer() {
+    let track = || {
+        Arc::new(Source {
+            id: next_source_id(),
+            revision: 1,
+            origin: Origin::Authored,
+            content: Content::Embedded {
+                header: HEADER.as_bytes().into(),
+                fonts: Arc::from([]),
+                events: Arc::from([Event {
+                    start_ms: 0,
+                    duration_ms: 2000,
+                    payload: format!("0,0,Default,,0,0,0,,{HAN}").into_bytes().into(),
+                }]),
+            },
+        })
+    };
+    let (first, second) = (track(), track());
+    let fresh = |han| render_forms(&mut Engine::default(), &second, han, 100).rects.clone();
+    let [korean, simplified, traditional] =
+        [CjkFace::Korean, CjkFace::SimplifiedChinese, CjkFace::TraditionalChineseTaiwan].map(fresh);
+    let mut engine = Engine::default();
+    let mut shown = |track, han| render_forms(&mut engine, track, han, 100).rects.clone();
+    assert!(shown(&first, CjkFace::Korean) == korean);
+    assert!(shown(&second, CjkFace::SimplifiedChinese) == simplified, "a switch kept the other track's forms");
+    assert!(shown(&second, CjkFace::TraditionalChineseTaiwan) == traditional, "the same track kept its first forms");
 }

@@ -190,6 +190,9 @@ pub struct LocaleContext {
     /// was an explicit choice naming none, the region of the television's own UI locale. A
     /// Traditional Chinese interface reads it to pick Hong Kong glyph forms.
     ui_region: Option<String>,
+    /// The television's own menu language as it reports it, whatever language was chosen here and
+    /// also when the app has no catalog for it.
+    television: Option<String>,
     format_locale: String,
     clock: Clock,
     plural: PluralRules,
@@ -216,10 +219,9 @@ impl LocaleContext {
         clock: Option<&str>,
         env: Option<&str>,
     ) -> Self {
+        let television = ui.and_then(normalize).or_else(|| env.and_then(normalize));
         let selected = if preference == Preference::System {
-            ui.and_then(normalize)
-                .or_else(|| env.and_then(normalize))
-                .unwrap_or_else(|| "en".into())
+            television.clone().unwrap_or_else(|| "en".into())
         } else {
             preference.tag().into()
         };
@@ -263,6 +265,7 @@ impl LocaleContext {
             preference,
             language,
             ui_region,
+            television,
             format_locale,
             clock: match clock {
                 Some("12") => Clock::H12,
@@ -283,6 +286,9 @@ impl LocaleContext {
     }
     pub fn ui_region(&self) -> Option<&str> {
         self.ui_region.as_deref()
+    }
+    pub fn television(&self) -> Option<&str> {
+        self.television.as_deref()
     }
     pub fn format_locale(&self) -> &str {
         &self.format_locale

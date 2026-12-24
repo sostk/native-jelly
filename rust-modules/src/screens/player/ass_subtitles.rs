@@ -21,7 +21,7 @@ pub(crate) struct AssSubtitles {
 }
 
 impl AssSubtitles {
-    pub(crate) fn update(&mut self, ps: &crate::route::PlaybackSession, now: u32) {
+    pub(crate) fn update(&mut self, ps: &crate::route::PlaybackSession, meta: crate::metadata::MetadataView<'_>, now: u32) {
         let renderable = crate::route::client_renders_subtitle(ps);
         if renderable && crate::player::loading(ps) {
             if self.source != 0 {
@@ -68,8 +68,9 @@ impl AssSubtitles {
             self.viewport = viewport;
             self.frame = None;
         }
+        let han = ass::han_face(nj_gfx::text::ui_cjk_face(), selected_language(ps, meta));
         if let Some(frame) =
-            ass::request(source, clock, viewport.width, viewport.height, coded_w, coded_h)
+            ass::request(source, han, clock, viewport.width, viewport.height, coded_w, coded_h)
         {
             self.frame = Some(frame);
         }
@@ -225,6 +226,15 @@ fn moving_top(regions: &[(i32, i32)], dys: &[f32]) -> Option<i32> {
 }
 
 
+/// The language tag of the subtitle being played, as the server names it; empty when it names none.
+/// The track is the one the track menu marks, whichever way the route delivers it.
+fn selected_language<'a>(ps: &crate::route::PlaybackSession, meta: crate::metadata::MetadataView<'a>) -> &'a str {
+    let selected = crate::route::cur_sub_sid(ps);
+    meta.playing()
+        .and_then(|item| item.subs.iter().find(|s| s.id == selected))
+        .map_or("", |s| s.lang_code.as_str())
+}
+
 struct CachedTexture {
     id: u32,
     width: i32,
@@ -312,5 +322,21 @@ mod tests {
             [Some(0), None]
         );
         assert!(retained_regions(&old, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_forms_follow_the_selected_track_as_the_server_tags_it() {
+        let track = |id, lang_code: &str| crate::metadata::Stream { id, lang_code: lang_code.into(), ..Default::default() };
+        let item = crate::metadata::PlayingItem::with_subs(vec![track(3, "zh-hant"), track(4, "jpn")]);
+        let mut store = crate::stores::metadata::MetadataStore::default();
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::set_subtitle(&mut ps, 4);
+        assert_eq!(selected_language(&ps, store.view()), "", "no playing item yet");
+        assert!(store.run(crate::stores::metadata::MetadataCmd::InstallPlaying(Some(item))));
+        assert_eq!(selected_language(&ps, store.view()), "jpn");
+        crate::route::set_subtitle(&mut ps, 3);
+        assert_eq!(selected_language(&ps, store.view()), "zh-hant");
+        crate::route::set_subtitle(&mut ps, 0);
+        assert_eq!(selected_language(&ps, store.view()), "", "Off");
     }
 }

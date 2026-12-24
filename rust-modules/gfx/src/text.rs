@@ -71,7 +71,6 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::ptr::{addr_of, addr_of_mut};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 
 use nj_base::surface::{LOGICAL_H as SCR_H, LOGICAL_W as SCR_W};
 use crate::overdraw::{gate, Class};
@@ -783,7 +782,7 @@ enum Link {
     /// bold companion. 2853 codepoints.
     Base = 0,
     /// The bundled `appfont-cjk.ttc` (Noto Sans CJK, five regional faces, `tools/cut-noto-cjk.py`),
-    /// opened at the [`CjkFace`] the UI language chose. 44810 codepoints in every face: all of
+    /// opened at the [`CjkFace`] the language settings chose. 44810 codepoints in every face: all of
     /// Hangul, Kana, Han and CJK punctuation. Shipped rather than borrowed because a submission is
     /// graded on whichever firmware the reviewer has.
     Cjk = 1,
@@ -810,12 +809,12 @@ const CJK_FONT: &str = "appfont-cjk.ttc";
 ///
 /// SDL2_ttf has no shaper, so OpenType `locl` cannot choose a form; the face does, through its
 /// `cmap` (Korean and Simplified Chinese differ at 9015 codepoints). The face follows the UI
-/// language and is set once at boot, before any text is drawn ([`set_cjk_face`], `app::boot`'s
-/// `cjk_face`): Simplified Chinese takes SC, Traditional Chinese takes TC, or HK on a set whose UI
-/// region is Hong Kong or Macau. Korean is the default for every other language — upstream's
-/// choice for an LG submission, kept as is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// language, or else the television's own menu language, and is set once at boot, before any text
+/// is drawn ([`set_cjk_face`], `app::boot`'s `cjk_face`). Korean is the default when neither is
+/// written with Han characters — upstream's choice for an LG submission, kept as is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CjkFace {
+    #[default]
     Korean = 0,
     Japanese = 1,
     SimplifiedChinese = 2,
@@ -823,12 +822,49 @@ pub enum CjkFace {
     TraditionalChineseHongKong = 4,
 }
 
-static CJK_FACE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(CjkFace::Korean as i32);
+impl CjkFace {
+    /// The forms a language tag names, `None` for a language that is not written with Han
+    /// characters. The tag is an ISO 639 code or a BCP-47 tag in any case, as media files and
+    /// servers write them.
+    pub fn of_language(tag: &str) -> Option<Self> {
+        let tag = tag.trim().to_ascii_lowercase();
+        let mut subtags = tag.split(['-', '_']);
+        let primary = subtags.next().unwrap_or("");
+        let names = |wanted: &[&str]| subtags.clone().any(|s| wanted.contains(&s));
+        match primary {
+            "ja" | "jpn" => Some(Self::Japanese),
+            "ko" | "kor" => Some(Self::Korean),
+            // `chs` and `cht` are no ISO codes, but files carry them.
+            "zh" | "zho" | "chi" | "cmn" | "yue" | "chs" | "cht" => {
+                // A script names the forms outright; a region only says which are usual there.
+                Some(if names(&["hans"]) {
+                    Self::SimplifiedChinese
+                } else if primary == "yue" || names(&["hk", "mo"]) {
+                    Self::TraditionalChineseHongKong
+                } else if primary == "cht" || names(&["hant", "tw"]) {
+                    Self::TraditionalChineseTaiwan
+                } else {
+                    Self::SimplifiedChinese
+                })
+            }
+            _ => None,
+        }
+    }
+}
 
-/// Choose the CJK link's face. Boot calls this once, after the UI language resolves and before the
-/// first frame; a face already opened at some size keeps its form, so a later call would mix forms.
-pub fn set_cjk_face(face: CjkFace) {
-    CJK_FACE.store(face as i32, Ordering::Relaxed);
+static CJK_FACE: std::sync::OnceLock<Option<CjkFace>> = std::sync::OnceLock::new();
+
+/// Choose the CJK link's face, `None` when the language settings name none. Boot calls this once,
+/// after the UI language resolves and before the first frame; a face already opened at some size
+/// keeps its form, so a later call would mix forms and is ignored.
+pub fn set_cjk_face(face: Option<CjkFace>) {
+    let _ = CJK_FACE.set(face);
+}
+
+/// The face the language settings name, `None` when they name none and the interface draws the
+/// default forms. Subtitles follow it too (`player::ass::han_face`).
+pub fn ui_cjk_face() -> Option<CjkFace> {
+    CJK_FACE.get().copied().flatten()
 }
 /// The television's pan-CJK fallback. Distinct from [`DROIDSANS`], which is the *Latin* face and a
 /// defect path: reaching this one is normal and expected on a Korean library.
@@ -926,7 +962,7 @@ unsafe fn link_font(link: Link, sz: c_int, bold: c_int) -> *mut TtfFont {
             return std::ptr::null_mut();
         };
         arr[sz] = match link {
-            Link::Cjk => TTF_OpenFontIndex(c.as_ptr(), sz as c_int, CJK_FACE.load(Ordering::Relaxed) as c_long),
+            Link::Cjk => TTF_OpenFontIndex(c.as_ptr(), sz as c_int, ui_cjk_face().unwrap_or_default() as c_long),
             _ => TTF_OpenFont(c.as_ptr(), sz as c_int),
         };
         if !arr[sz].is_null() {

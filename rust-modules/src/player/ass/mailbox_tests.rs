@@ -45,6 +45,7 @@ fn key_of(epoch: u64, revision: u64) -> Key {
         epoch,
         source_id: 1,
         revision,
+        han: Default::default(),
         width: 320,
         height: 180,
         storage_width: 320,

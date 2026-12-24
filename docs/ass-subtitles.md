@@ -29,7 +29,7 @@ ASS/SSA and image subtitles are unaffected.
 Fonts. libass runs with no font provider, so it finds a face by family name among the faces the
 engine adds when a renderer is created (`ass/fonts.rs`): `appfont.ttf` and `appfont-bold.ttf`
 (Inter, the family the synthesized style names), `appfont-cjk.ttc` (all five regional faces,
-"Noto Sans CJK KR/JP/SC/TC/HK"), then the
+"Noto Sans CJK KR/JP/SC/TC/HK", of which the chosen one answers to "Inter" too), then the
 22 `fonts/subs/NotoSans<Script>-Bold.ttf` faces listed in `fonts/subs/manifest.json`, in manifest
 order. Each Noto face answers to "PlxSubs" and "Inter" too, carries nothing Inter Bold covers, and
 has Inter Bold's win-metric proportions, so authored ASS naming an unknown family falls to a face
@@ -41,6 +41,13 @@ are uncovered because Noto Sans ships them in Regular only: Yi (`ii`), Avestan (
 traditional Mongolian (`mn`, whose Cyrillic form is Inter's). U+2060 is not carried by any face:
 libass skips the default-ignorables (U+200B-200F, U+2060-206F) before it looks a glyph up.
 
+Han characters have regional forms behind one codepoint. A character that neither the script's own
+font nor Inter carries is drawn in the forms the interface took from the language settings
+(`docs/localization.md`), else in those of the track's language tag, else in the interface's
+default (`han_face` in `ass/fonts.rs`). libass offers no choice of face for its default
+font: it opens a path at face 0. So the chosen face gets a second family name, "Inter", in memory
+when the renderer is created, and libass finds it by coverage like the per-script faces.
+
 The demuxer copies ASS headers, complete timed packets and font attachments out of FFmpeg.
 `Shared` owns the ASS source store and renderer mailbox alongside the other playback transport
 state. `player::ass_source` retains immutable snapshots and a bounded event window, including the
@@ -49,8 +56,8 @@ can use the already-read portion of the file. A seek changes source identities w
 events, headers and fonts: Matroska does not resend earlier signs spanning the seek target.
 Reread packets are deduplicated, and pruning follows a backward seek before the native clock
 rebases; a new playback discards the previous media's sources.
-Embedded timelines with identical complete headers and font attachments reuse the native
-renderer across seeks and track switches, replacing its events while retaining font caches.
+Embedded timelines with identical complete headers, font attachments and regional forms reuse the
+native renderer across seeks and track switches, replacing its events while retaining font caches.
 Publications still name the current timeline, and a failed render retires its native renderer
 before another source can reuse it.
 Temporary seek/buffering states fence and hide old frames while preserving the bounded native

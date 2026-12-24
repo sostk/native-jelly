@@ -332,3 +332,58 @@ fn every_language_has_exactly_one_bucket_and_the_claim_holds() {
         assert!(faces().iter().all(|f| !subs_cov(f).contains(cp)), "a face covers U+{cp:04X}; update `uncovered`");
     }
 }
+
+/// The face the interface settled on is used whatever the track is tagged as; only when the language
+/// settings name none does the track's tag choose, and without a usable tag the default is Korean.
+#[test]
+fn the_language_settings_choose_the_han_forms_before_the_track_does() {
+    use CjkFace::*;
+    let tracks = [
+        (Some(SimplifiedChinese), ["zh-Hans", "zh-hans", "zh-CN", "zh_SG", "zh", "zho", "chi", "cmn", "chs", "zh-Hans-HK", "yue-Hans"].as_slice()),
+        (Some(TraditionalChineseTaiwan), &["zh-Hant", "zh-hant", "zh-TW", "zh_tw", "zh-Hant-TW", "cmn-Hant", "cht"]),
+        (Some(TraditionalChineseHongKong), &["zh-HK", "zh-MO", "zh-Hant-HK", "yue"]),
+        (Some(Japanese), &["ja", "jpn", "ja-JP", " JPN "]),
+        (Some(Korean), &["ko", "kor", "ko-KR"]),
+        (None, &["", "und", "eng", "en-HK", "rus", "za", "zha"]),
+    ];
+    for (own, tags) in tracks {
+        for tag in tags {
+            assert_eq!(CjkFace::of_language(tag), own, "{tag:?}");
+            assert_eq!(han_face(None, tag), own.unwrap_or(Korean), "{tag:?} without a face from the settings");
+            for ui in [SimplifiedChinese, TraditionalChineseTaiwan, TraditionalChineseHongKong, Japanese, Korean] {
+                assert_eq!(han_face(Some(ui), tag), ui, "{tag:?} beside a face from the settings");
+            }
+        }
+    }
+}
+
+/// The chosen face gains a family and loses none, and the others are left as they are. Its name
+/// for FreeType stays its own, because the added record is not an English one.
+#[test]
+fn only_the_chosen_cjk_face_answers_to_inter_too() {
+    let shipped = read("appfont-cjk.ttc");
+    let families = |collection: &[u8], face: usize| {
+        let tables = be32(collection, 12 + 4 * face);
+        // `names` reads a table directory at the start of a file, where offsets count from.
+        let mut alone = collection.to_vec();
+        alone.copy_within(tables..tables + 12 + 16 * be16(collection, tables + 4), 0);
+        let mut found: Vec<String> = family_records(&alone, 1).into_iter().map(|r| r.1).collect();
+        found.dedup();
+        (freetype_family(&alone, false), found)
+    };
+    for (chosen, region) in ["KR", "JP", "SC", "TC", "HK"].into_iter().enumerate() {
+        let face = [CjkFace::Korean, CjkFace::Japanese, CjkFace::SimplifiedChinese,
+            CjkFace::TraditionalChineseTaiwan, CjkFace::TraditionalChineseHongKong][chosen];
+        let mut bytes = shipped.clone();
+        answer_to_inter(&mut bytes, face).expect("the shipped collection");
+        assert!(bytes.len() - shipped.len() < 8 * 1024, "no second copy of the outlines");
+        let own = format!("Noto Sans CJK {region}");
+        assert_eq!(families(&bytes, chosen), (own.clone(), vec![own, "Inter".to_string()]));
+        for other in (0..5).filter(|&i| i != chosen) {
+            assert_eq!(families(&bytes, other), families(&shipped, other));
+        }
+    }
+    for broken in [&b""[..], b"not a font", &shipped[..64]] {
+        assert_eq!(answer_to_inter(&mut broken.to_vec(), CjkFace::Korean), None);
+    }
+}

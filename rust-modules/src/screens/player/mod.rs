@@ -630,7 +630,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
         match ev {
             ScreenEvent::Tick(tick) => {
                 self.step_channel_entry(H::session(cx), tick.ms, fx);
-                self.render.ass.update(H::session(cx), tick.ms);
+                self.render.ass.update(H::session(cx), H::metadata(cx), tick.ms);
                 let failed = player_hud::readout_owns_frame(self.busy);
                 if failed && !self.failure_up {
                     self.failure_sel = 0;

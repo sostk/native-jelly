@@ -361,19 +361,18 @@ pub(crate) fn replay_budget(raw: Option<&str>) -> u32 {
     }
 }
 
-/// The CJK fallback face for the resolved UI locale: Simplified Chinese gets the Simplified glyph
-/// forms, Traditional Chinese the Taiwan forms — or the Hong Kong forms on a set whose UI region is
-/// Hong Kong or Macau — and every other language keeps the Korean forms the app has always drawn
-/// (`text.rs`'s `CjkFace` says why Korean is the default).
-pub(crate) fn cjk_face(locale: &nj_platform::i18n::LocaleContext) -> nj_gfx::text::CjkFace {
+/// The CJK fallback face the language settings name. The interface language comes first: Simplified
+/// Chinese gets the Simplified glyph forms, Traditional Chinese the Taiwan forms, or the Hong Kong
+/// forms on a set whose UI region is Hong Kong or Macau. Under any other interface language the
+/// television's own menu language decides, when it is Chinese, Japanese or Korean. `None` when
+/// neither names one: the interface then keeps the Korean forms the app has always drawn
+/// (`text.rs`'s `CjkFace` says why Korean is the default), and subtitles ask the track's language
+/// (`player::ass::han_face`).
+pub(crate) fn cjk_face(locale: &nj_platform::i18n::LocaleContext) -> Option<nj_gfx::text::CjkFace> {
     use nj_gfx::text::CjkFace;
-    use nj_platform::i18n::Language;
-    match locale.language() {
-        Language::ZhHans => CjkFace::SimplifiedChinese,
-        Language::ZhHant if matches!(locale.ui_region(), Some("HK" | "MO")) => CjkFace::TraditionalChineseHongKong,
-        Language::ZhHant => CjkFace::TraditionalChineseTaiwan,
-        _ => CjkFace::Korean,
-    }
+    let language = locale.language().tag();
+    let interface = locale.ui_region().map_or_else(|| language.to_owned(), |region| format!("{language}-{region}"));
+    CjkFace::of_language(&interface).or_else(|| locale.television().and_then(CjkFace::of_language))
 }
 
 #[cfg(test)]
@@ -382,23 +381,49 @@ mod cjk_face_tests {
     use nj_platform::i18n::{LocaleContext, Preference};
 
     #[test]
-    fn chinese_interfaces_take_their_own_forms_and_every_other_keeps_the_korean_ones() {
+    fn the_interface_language_names_the_forms_before_the_television_language_does() {
         let face = |p: Preference, ui: Option<&str>| super::cjk_face(&LocaleContext::resolve(p, ui, None, None, None));
         for preference in nj_platform::i18n::SHIPPED {
             let want = match preference {
-                Preference::ZhHans => CjkFace::SimplifiedChinese,
-                Preference::ZhHant => CjkFace::TraditionalChineseTaiwan,
-                _ => CjkFace::Korean,
+                Preference::ZhHans => Some(CjkFace::SimplifiedChinese),
+                Preference::ZhHant => Some(CjkFace::TraditionalChineseTaiwan),
+                _ => None,
             };
             assert_eq!(face(preference, None), want, "{preference:?}");
         }
-        assert_eq!(face(Preference::System, Some("zh-TW")), CjkFace::TraditionalChineseTaiwan);
-        assert_eq!(face(Preference::System, Some("zh-HK")), CjkFace::TraditionalChineseHongKong);
-        assert_eq!(face(Preference::System, Some("zh-MO")), CjkFace::TraditionalChineseHongKong);
-        assert_eq!(face(Preference::ZhHant, Some("zh-HK")), CjkFace::TraditionalChineseHongKong);
-        assert_eq!(face(Preference::System, Some("zh-CN")), CjkFace::SimplifiedChinese);
+        assert_eq!(face(Preference::System, Some("zh-TW")), Some(CjkFace::TraditionalChineseTaiwan));
+        assert_eq!(face(Preference::System, Some("zh-HK")), Some(CjkFace::TraditionalChineseHongKong));
+        assert_eq!(face(Preference::System, Some("zh-MO")), Some(CjkFace::TraditionalChineseHongKong));
+        assert_eq!(face(Preference::ZhHant, Some("zh-HK")), Some(CjkFace::TraditionalChineseHongKong));
+        assert_eq!(face(Preference::System, Some("zh-CN")), Some(CjkFace::SimplifiedChinese));
+        // Every other interface language leaves it to the television's own menu language. The app
+        // has no Japanese or Korean catalog, so System resolves to English there.
+        let televisions = [
+            (Some("zh-CN"), Some(CjkFace::SimplifiedChinese)),
+            (Some("zh-Hans-SG"), Some(CjkFace::SimplifiedChinese)),
+            (Some("zh-TW"), Some(CjkFace::TraditionalChineseTaiwan)),
+            (Some("zh-Hant-TW"), Some(CjkFace::TraditionalChineseTaiwan)),
+            (Some("zh-HK"), Some(CjkFace::TraditionalChineseHongKong)),
+            (Some("zh-Hant-HK"), Some(CjkFace::TraditionalChineseHongKong)),
+            (Some("ja-JP"), Some(CjkFace::Japanese)),
+            (Some("ko-KR"), Some(CjkFace::Korean)),
+            (Some("en-US"), None),
+            (Some("ru-RU"), None),
+            (None, None),
+        ];
+        for (television, want) in televisions {
+            for preference in nj_platform::i18n::SHIPPED {
+                if !matches!(preference, Preference::System | Preference::ZhHans | Preference::ZhHant) {
+                    assert_eq!(face(preference, television), want, "{preference:?} on {television:?}");
+                }
+            }
+            assert_eq!(face(Preference::System, television), want, "System on {television:?}");
+            assert_eq!(face(Preference::ZhHans, television), Some(CjkFace::SimplifiedChinese), "{television:?}");
+        }
+        assert_eq!(face(Preference::ZhHant, Some("ja-JP")), Some(CjkFace::TraditionalChineseTaiwan));
         // The collection's face order (`tools/cut-noto-cjk.py::FACES`), which these index.
-        assert_eq!(CjkFace::Korean as i32, 0, "face 0 is what an index-less reader (libass) opens");
+        assert_eq!(CjkFace::default() as i32, 0, "when neither names a face the interface draws face 0, the Korean forms");
+        assert_eq!(CjkFace::Japanese as i32, 1);
         assert_eq!(CjkFace::SimplifiedChinese as i32, 2);
         assert_eq!(CjkFace::TraditionalChineseTaiwan as i32, 3);
         assert_eq!(CjkFace::TraditionalChineseHongKong as i32, 4);
@@ -918,7 +943,7 @@ pub(crate) unsafe fn construct(
     crate::dev::scenarios::restart_watch::arm_at_boot();
     #[cfg(not(test))]
     nj_platform::i18n::initialize(session.language, controlled);
-    // The CJK fallback's regional glyph forms follow the UI language; the CJK face opens lazily,
+    // The CJK fallback's regional glyph forms follow the language settings; the CJK face opens lazily,
     // on the first Han/Kana/Hangul run, which is after this.
     #[cfg(not(test))]
     nj_gfx::text::set_cjk_face(cjk_face(nj_platform::i18n::current()));

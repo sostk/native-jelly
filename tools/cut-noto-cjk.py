@@ -13,13 +13,13 @@ which is how Android's `fonts.xml` selects `NotoSansCJK-Regular.ttc` faces by la
 keeps that sharing: the faces differ only in `cmap` and `name`, so all five cost ~0.9 MB over one.
 
 **Face order is this file's own, KR first** ([`FACES`]). Face 0 is what a reader that does not ask
-for an index gets — libass's `default_font` path and `fontcov`'s coverage read — and the Korean
-form has been every such reader's answer since this face first shipped. The other faces keep the
-upstream relative order. `text.rs`'s `CjkFace` names the same indices; change both together.
+for an index gets: `fontcov`'s coverage read, and libass's `default_font` path, which is left with
+the characters no face has (subtitles reach the region's face by family name,
+`player/ass/fonts.rs`). The other faces keep the upstream relative order. `text.rs`'s `CjkFace`
+names the same indices; change both together.
 
-Korean stays the default form for every UI language that is not Chinese, Japanese or Korean. That
-is upstream's choice for an LG submission and it is kept; a Simplified Chinese interface opens the
-SC face instead (`app::boot`).
+Which face the app opens follows the language settings; `cjk_face` in `app/boot.rs` states the rule.
+Korean is the default when they name none, upstream's choice for an LG submission.
 
 This is the sibling of `tools/cut-inter.py`. Inter is the app's TYPEFACE; this is the app's
 **fallback face** — the second link of `text.rs`'s chain, reached only for codepoints Inter does

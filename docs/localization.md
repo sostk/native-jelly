@@ -86,12 +86,12 @@ Chinese characters come from the bundled CJK fallback collection (`appfont-cjk.t
 regional faces of Noto Sans CJK). The renderer does no shaping, so the regional glyph forms come
 from which face opens, as Android selects faces of `NotoSansCJK-Regular.ttc` by language: the
 Simplified Chinese interface opens the SC face, the Traditional Chinese interface the TC face (the
-HK face when the television's UI region is Hong Kong or Macau), and every other interface language
-keeps the Korean forms — upstream's choice for an LG submission, unchanged. Titles and overviews follow the
-interface language too; Jellyfin's `OriginalLanguage` is a bare `zh` and names the work's original
-language rather than the metadata's, so it cannot choose a form. Subtitles keep the Korean forms
-for now (libass opens face 0); choosing a form from the subtitle track's language is separate
-work.
+HK face when the television's UI region is Hong Kong or Macau). Under any other interface language
+the television's own menu language chooses when it is Chinese, Japanese or Korean, and otherwise the
+Korean forms stay, upstream's choice for an LG submission. Titles and overviews follow the same
+face; Jellyfin's `OriginalLanguage` is a bare `zh` and names the work's original language rather
+than the metadata's, so it cannot choose a form. Subtitles use that face too, and ask the subtitle
+track's language only when the settings name none (`docs/ass-subtitles.md`).
 Multi-line text breaks at spaces and beside CJK characters; closing punctuation such as `，。）`
 never starts a line and opening punctuation never ends one. Chinese catalog text uses full-width
 punctuation and no spaces between Chinese and numbers. Arabic/Hebrew and other scripts requiring
