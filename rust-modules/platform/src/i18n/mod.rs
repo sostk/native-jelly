@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 mod collate;
 pub mod initials;
+mod romanize;
 
 pub const CONTRIBUTE_URL: &str =
     "https://github.com/sostk/native-jelly/blob/main/docs/localization.md";
@@ -136,6 +137,16 @@ impl Language {
             Self::ZhHant => "zh_Hant",
             Self::PtBr => "pt",
             other => other.tag(),
+        }
+    }
+    /// The rule by which ICU writes this language's own alphabet in Latin letters, where that
+    /// differs from the general one ([`romanize`]) that reads the rest. Chinese has none of its
+    /// own: the general rule gives pinyin, and ICU knows neither a Cantonese nor a Taiwanese one.
+    fn romanization(self) -> Option<&'static str> {
+        match self {
+            Self::Ru => Some("Russian-Latin/BGN"),
+            Self::Be => Some("Belarusian-Latin/BGN"),
+            Self::En | Self::Es | Self::ZhHans | Self::ZhHant | Self::PtBr | Self::Cs | Self::Pseudo => None,
         }
     }
     fn regional(self) -> &'static str {

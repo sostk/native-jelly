@@ -327,8 +327,14 @@ the app tries again by itself.
 The lists open with the chosen values at the top, focused, then *All*, then the other values ordered
 by index letter; a value checked later joins the top the next time the list opens. A list long enough to scroll has the **A–Z strip** at its right
 edge: RIGHT enters it, moving along it jumps the list to that letter's first value, and LEFT, OK or
-BACK returns to the list. Chinese names file under their pinyin initial in every interface language;
-a name no letter fits, and Chinese on a television without ICU's pinyin collation, files under `#`.
+BACK returns to the list. The strip has Latin letters in every interface language, and a name in any
+script files under the first letter of its romanized form: "Драма" and "动作" are both under D. The
+interface language decides how names are romanized (`docs/localization.md`, "Runtime behavior"), so
+"Хоррор" is under K in a Russian interface and under H in an English one. The A–Z rail of the grid
+cannot follow: its letters come from the server, which has one rule for everybody. Names that begin
+with a number, have no letter, or are in a script ICU has no rules for (Lao, Khmer) file under `#`. A
+television whose ICU lacks the transliteration data gives letters only to Latin names and, if it can
+collate by pinyin, Chinese ones.
 
 ### 5.5 Search
 

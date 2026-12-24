@@ -48,7 +48,7 @@ In scope if the diff touches any of:
 | `rust-modules/base/src/dynlib.rs` | the one door for runtime-bound libraries; the macro's shape *is* the calling convention |
 | `rust-modules/src/ff.rs` | the four bundled-FFmpeg `dynlib!` blocks + the pinned-major gate |
 | `rust-modules/net/src/net.rs` | the libcurl `dynlib!` block — variadic wrappers over two C symbols, plus the candidate list |
-| `rust-modules/platform/src/i18n/collate.rs` | the system ICU: a `dlopen` over `libicui18n.so.99`..`.50` and five version-suffixed `ucol_*` symbols cast to C signatures |
+| `rust-modules/platform/src/i18n/collate.rs` | the system ICU: a `dlopen` over `libicui18n.so.99`..`.50` and five version-suffixed `ucol_*` symbols cast to C signatures; `romanize.rs` beside it adds three optional `utrans_*` ones |
 | `src/starfish.c` | 15 mangled C++ externs against real libraries, plus its own `dlopen` of ACB |
 | any new `extern "C"` block, `#[link]`, or `__asm__("<mangled>")` declaration | each one adds an undefined symbol, or a whole `DT_NEEDED` entry |
 | `Makefile`'s `LIBS_REAL` / the link line (currently line 256 / 444) | a new `-l` is a new hard `DT_NEEDED` |

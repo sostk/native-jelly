@@ -461,7 +461,8 @@ kills the process at `exec()` — before `main`, before the event log exists. So
   50 on 1.2.0 up to 74 on 11.2.0) the same way, through `dynlib::Handle`, trying N from 99 down;
   the SONAME that opens fixes the `_N` suffix of its five `ucol_*` symbols. It opens at boot, when
   the locale is resolved (before the frame loop starts), and a firmware without it sorts by
-  lowercased code point instead.
+  lowercased code point instead. **`i18n/romanize.rs`** takes three optional `utrans_*` symbols from
+  the same library for the index letters of value lists (`i18n/initials.rs`).
 - Adding a new FFmpeg/curl call means **adding it to the `dynlib!` block**. There is no link error
   to catch you any more — the failure is a logged `Incomplete` at boot and a refusal to demux.
 - **A VARIADIC C function keeps its `...`, in the position `curl.h` puts it** —

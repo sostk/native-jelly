@@ -14,14 +14,17 @@ use std::sync::{Mutex, OnceLock};
 use nj_base::dynlib::Handle;
 
 type UCollator = c_void;
-type UErrorCode = c_int;
+pub(super) type UErrorCode = c_int;
 
 /// `UColAttribute` / `UColAttributeValue` / `UCollationStrength`, stable across ICU releases.
 const UCOL_NUMERIC_COLLATION: c_int = 7;
 const UCOL_ON: c_int = 17;
 const UCOL_PRIMARY: c_int = 0;
 
-struct Icu {
+pub(super) struct Icu {
+    handle: Handle,
+    /// what this ICU appends to every symbol name
+    suffix: String,
     version: u32,
     open: unsafe extern "C" fn(*const c_char, *mut UErrorCode) -> *mut UCollator,
     close: unsafe extern "C" fn(*mut UCollator),
@@ -31,10 +34,22 @@ struct Icu {
         unsafe extern "C" fn(*mut UCollator, *const c_char, i32, *const c_char, i32, *mut UErrorCode) -> c_int,
 }
 
+impl Icu {
+    /// The address of the C function `name` in this ICU.
+    pub(super) fn sym(&self, name: &str) -> Option<*mut c_void> {
+        sym(&self.handle, name, &self.suffix)
+    }
+}
+
+fn sym(handle: &Handle, name: &str, suffix: &str) -> Option<*mut c_void> {
+    // A null address is refused here: transmuting it into a fn pointer would be UB.
+    handle.sym(&format!("{name}{suffix}")).filter(|p| !p.is_null())
+}
+
 /// The newest ICU this process can open, once. Versions are tried from the top down so a firmware
 /// newer than the inventories still resolves; macOS (the desktop simulator) carries ICU as
 /// `libicucore` with unsuffixed symbols.
-fn icu() -> Option<&'static Icu> {
+pub(super) fn icu() -> Option<&'static Icu> {
     static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     ICU.get_or_init(|| {
         let mut candidates: Vec<(String, String, u32)> = (50..=99)
@@ -46,11 +61,12 @@ fn icu() -> Option<&'static Icu> {
         }
         let icu = candidates.iter().find_map(|(soname, suffix, version)| {
             let (handle, _) = Handle::open(&[soname.as_str()])?;
-            // A null address is refused here: transmuting it into a fn pointer would be UB.
-            let sym = |name: &str| handle.sym(&format!("{name}{suffix}")).filter(|p| !p.is_null());
+            let sym = |name: &str| sym(&handle, name, suffix);
             // SAFETY: the five signatures are ICU's C API (`ucol.h`), unchanged since ICU 50.
             unsafe {
                 Some(Icu {
+                    handle,
+                    suffix: suffix.clone(),
                     version: *version,
                     open: std::mem::transmute(sym("ucol_open")?),
                     close: std::mem::transmute(sym("ucol_close")?),

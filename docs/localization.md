@@ -120,13 +120,36 @@ without a script is Traditional in TW, HK and MO and Simplified elsewhere. Missi
 default. Numeric Gregorian dates and numbers use the formatting locale; playback clocks remain
 durations. Locale data and catalogs are bundled, so translating the UI requires no network.
 
-Whole lists shown by name whose order carries no meaning — the library's genres, the playlists,
-the audio and subtitle language pickers, the subtitle download languages and the subtitle menu's
-other languages — follow the UI language's collation (`i18n::sort_by_name`): CLDR's order for
-that language through the television's own ICU (`libicui18n`, present on every supported
-firmware), with numbers compared by value and case and accents ignored. Where no ICU loads, names
-compare case-insensitively by code point. Paged lists (library grids, the alphabet rail), ranked
-lists (search), arranged lists (playlist entries, cast, tracks) keep their own order.
+Whole lists shown by name whose order carries no meaning — the playlists, the audio and subtitle
+language pickers, the subtitle download languages and the subtitle menu's other languages — follow
+the UI language's collation (`i18n::sort_by_name`): CLDR's order for that language through the
+television's own ICU (`libicui18n`, present on every supported firmware), with numbers compared by
+value and case and accents ignored. Where no ICU loads, names compare case-insensitively by code
+point. The library's genre and tag lists are grouped by index letter first. Paged lists (library
+grids, the alphabet rail), ranked lists (search), arranged lists (playlist entries, cast, tracks)
+keep their own order.
+
+The index letters of the genre and tag lists (`docs/ux-scenario.md` §5.4) are Latin in every UI
+language, and the UI language decides how a name is romanized (`Language::romanization`). Russian and
+Belarusian have a rule of their own, ICU's BGN/PCGN one; a letter it does not know, and every name
+under the other languages, takes the general rule, the one a Jellyfin server applies to sort names.
+These initials differ:
+
+| Initial | Russian UI | Belarusian UI | Any other UI |
+|---|---|---|---|
+| Х | K | K | H |
+| Ц | T | T | C |
+| Е, Ё | Y | Y | E |
+| Й | Y | Y (J on ICU 57 and older) | J |
+| Ю | Y | Y | U |
+| Я | Y | Y | A |
+| Г | G | H | G |
+| Ў | U | W (U on ICU 57 and older) | U |
+
+Chinese names take their pinyin letter in every UI language: ICU has no Cantonese or Taiwanese rule.
+Within a letter the UI language's collation orders the names, so К comes before Х under K; Chinese
+names follow in pinyin order. A television whose ICU lacks the language's own rule uses the general
+one for everything.
 
 Requests to the Jellyfin server do not carry the UI language: the server returns its metadata in the
 language it stored it in. This preference does not change media audio/subtitle selection or library

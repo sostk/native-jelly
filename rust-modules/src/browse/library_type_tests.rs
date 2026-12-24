@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "devtriggers")]
-    fn genres_read_in_the_ui_languages_order() {
+    fn genres_group_by_letter_and_read_in_the_ui_languages_order_within_one() {
         let _guard = nj_base::testlock::serial();
         let _ru = nj_platform::i18n::language_on_this_thread_for_test(nj_platform::i18n::Preference::Ru);
         assert!(nj_net::net::global_init());
@@ -92,7 +92,9 @@ mod tests {
                     {"Name":"Драма","Id":"10000000000000000000000000000002"},
                     {"Name":"Фантастика","Id":"10000000000000000000000000000003"},
                     {"Name":"Комедия","Id":"10000000000000000000000000000004"},
-                    {"Name":"Ужасы","Id":"10000000000000000000000000000005"}]}"#.into();
+                    {"Name":"Ужасы","Id":"10000000000000000000000000000005"},
+                    {"Name":"Хоррор","Id":"10000000000000000000000000000007"},
+                    {"Name":"Детектив","Id":"10000000000000000000000000000006"}]}"#.into();
             }
             "{}".into()
         }
@@ -104,7 +106,7 @@ mod tests {
             .map(|g| FilterEntry { id: g.key.clone(), title: g.title.clone() }).collect();
         order_values(FilterDim::Genre, &mut list);
         let names: Vec<&str> = list.iter().map(|g| g.title.as_str()).collect();
-        assert_eq!(names, ["Боевик", "Драма", "Комедия", "Ужасы", "Фантастика"]);
+        assert_eq!(names, ["Боевик", "Детектив", "Драма", "Фантастика", "Комедия", "Хоррор", "Ужасы"], "B D D F K K U");
     }
 
     fn table_with_every_section_loaded() -> BrowseState {
