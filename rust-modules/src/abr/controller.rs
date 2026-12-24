@@ -206,6 +206,54 @@ pub(crate) enum RejectCause {
     /// prime (`route::PrimeRefusal::Session` / `Control` — the encoder changed, the client is gone,
     /// or the control-plane call never answered). Does not arm the backoff.
     Circumstance,
+    /// The candidate's response is in another codec family than the one playing and the
+    /// transaction was no emergency downshift ([`Controller::admit_family`]). The rung's family is
+    /// what keeps it from being proposed again, so this arms no backoff either.
+    CodecFamily,
+}
+
+/// **A response's codec family: its video and audio codec**, as FFmpeg names them
+/// (`player::load_facts::LoadFacts::codec_family`). hls.js groups levels the same way —
+/// `Level.codecSet`, the first four characters of each codec string, so a profile (`mp4a.40.2` /
+/// `mp4a.40.5`), the channel count, the sample rate and E-AC-3's JOC (Atmos) are no part of it — and
+/// its ABR skips candidates "which change codec-family". A switch inside the family may still need
+/// a fresh Load when another `LoadFacts` field changes; a switch across families always does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodecFamily {
+    pub(crate) video: String,
+    pub(crate) audio: String,
+}
+
+/// The codec family each rung's response was seen to carry, by ladder index; `None` until one was.
+pub(crate) type RungFamilies = [Option<CodecFamily>; LADDER.len()];
+
+impl CodecFamily {
+    /// **The family a variant's `CODECS` names**, as hls.js reads a level's `codecSet` from the
+    /// manifest: one video and at most one audio entry, each mapped to the FFmpeg name the demuxer
+    /// reports by the format table (`devcaps::rfc6381_video`, `devcaps::rfc6381_audio`). `None` —
+    /// judge from the demuxed segment instead — without `CODECS` (RFC 8216 makes it a SHOULD), with
+    /// an entry the table does not name, or with two of a kind.
+    pub(crate) fn from_codecs(codecs: &[String]) -> Option<CodecFamily> {
+        use nj_platform::devcaps::{rfc6381_audio, rfc6381_video};
+        let mut family = CodecFamily::default();
+        for codec in codecs {
+            let (slot, name) = match rfc6381_video(codec) {
+                Some(name) => (&mut family.video, name),
+                None => (&mut family.audio, rfc6381_audio(codec)?),
+            };
+            if !slot.is_empty() {
+                return None;
+            }
+            *slot = name.to_owned();
+        }
+        (!family.video.is_empty()).then_some(family)
+    }
+}
+
+impl std::fmt::Display for CodecFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}+{}", self.video, if self.audio.is_empty() { "-" } else { &self.audio })
+    }
 }
 
 /// Monotone failure memory for one actuator. Completed candidate evidence is ordered by response
@@ -410,6 +458,16 @@ pub(crate) struct Controller {
     /// live state here follows.
     visible_switches: u32,
     last_switch_ms: Option<u64>,
+    /// **The codec family each rung's response was seen to carry**, learnt from the candidates
+    /// ([`Self::admit_family`]: their master's `CODECS`, else their first segment) or carried in
+    /// with the route ([`Self::with_families`]); `None` until one was. Adaptation stays in the playing rung's family
+    /// ([`Self::in_family`]); only an emergency downshift leaves it, and the family it lands in is
+    /// the playing one from then on, so the playback does not return on its own.
+    families: RungFamilies,
+    /// The pending proposal is an emergency downshift: the reserve can no longer carry the current
+    /// rung — a fetch abandoned at the reserve boundary, or a completed bag the reserve cannot
+    /// replay (`ReservePolicy::TerminalFloor`). The one transaction that may cross codec families.
+    pending_emergency: bool,
 }
 
 impl Controller {
@@ -454,6 +512,8 @@ impl Controller {
             active_variant_evidence_kbps: None,
             visible_switches: 0,
             last_switch_ms: None,
+            families: Default::default(),
+            pending_emergency: false,
         }
     }
 
@@ -584,7 +644,7 @@ impl Controller {
         if self
             .catalog
             .feasible()
-            .filter(|candidate| candidate.rung > self.current)
+            .filter(|candidate| candidate.rung > self.current && self.in_family(candidate.rung))
             .any(|candidate| {
                 !self.failures[candidate.rung.index()].blocks(exploration_budget, &self.delivery)
             })
@@ -635,11 +695,16 @@ impl Controller {
     /// Reusing their existing conjunction loses less picture without adding a threshold or
     /// pretending the demand-capped sample measured unused capacity. The selected actuator is
     /// still only a proposal; its own completed acquisition must validate before it can commit. If
-    /// the model supports no lower point, the floor remains the only bounded exit.
+    /// the model supports no lower point, the floor remains the only bounded exit. This is no
+    /// emergency, so both stay in the playing codec family: its floor, or the current rung (a
+    /// `LadderFloor` stay) when no lower rung of the family is known.
     fn completed_recovery_target(&self, safe_budget_kbps: u32, buffered_ms: i64) -> Rung {
-        self.catalog
-            .feasible()
-            .filter(|candidate| candidate.rung < self.current)
+        let lower = || {
+            self.catalog
+                .feasible()
+                .filter(|candidate| candidate.rung < self.current && self.in_family(candidate.rung))
+        };
+        lower()
             .filter(|candidate| {
                 self.catalog.modeled_sustainable(
                     *candidate,
@@ -649,8 +714,18 @@ impl Controller {
                 )
             })
             .max_by_key(|candidate| candidate.expected_wire_kbps)
+            .or_else(|| lower().min_by_key(|candidate| candidate.rung))
             .map(|candidate| candidate.rung)
-            .unwrap_or_else(|| self.recovery_floor())
+            .unwrap_or(self.current)
+    }
+
+    /// Whether `rung` may be proposed without an emergency: its response is not known to be in
+    /// another codec family than the playing rung's ([`Self::families`]).
+    fn in_family(&self, rung: Rung) -> bool {
+        match (&self.families[rung.index()], &self.families[self.current.index()]) {
+            (Some(family), Some(playing)) => family == playing,
+            _ => true,
+        }
     }
 
     /// Wall-clock budget an exploratory upshift may spend while the current picture keeps
@@ -1007,6 +1082,7 @@ impl Controller {
                 };
                 self.pending = Some(proposal);
                 self.pending_reserve_policy = Some(ReservePolicy::Preserve);
+                self.pending_emergency = true;
                 self.last_reason = Some(DecisionReason::Hls(HlsReason::DeadlineRollback));
                 return Decision::Prime(proposal);
             }
@@ -1016,9 +1092,10 @@ impl Controller {
         // The dev pin (`pinned_to`) short-circuits the decision and NOTHING above it: every
         // estimator has already taken this segment. Reaching the pinned rung goes through the
         // ordinary prime/validate/commit transaction, so a pinned run exercises the real transport
-        // path rather than a shortcut into it.
+        // path rather than a shortcut into it. A pin is no emergency, so it stays in the playing
+        // codec family too: a pinned rung once learnt to be in another family is not proposed again.
         if let Some(pin) = self.pin {
-            if self.current == pin {
+            if self.current == pin || !self.in_family(pin) {
                 return Decision::Stay;
             }
             let direction = if pin.kbps() > self.current.kbps() {
@@ -1094,6 +1171,7 @@ impl Controller {
             } else {
                 ReservePolicy::TerminalFloor
             });
+            self.pending_emergency = !current_physics.survivable;
             self.last_reason = Some(DecisionReason::Hls(if !current_physics.survivable {
                 HlsReason::BufferConstraint
             } else {
@@ -1134,7 +1212,7 @@ impl Controller {
         if !self
             .catalog
             .feasible()
-            .any(|candidate| candidate.rung > self.current)
+            .any(|candidate| candidate.rung > self.current && self.in_family(candidate.rung))
         {
             if self.active_variant_needs_refresh() {
                 self.last_reason = Some(DecisionReason::Hls(HlsReason::ResponseLimited));
@@ -1162,7 +1240,7 @@ impl Controller {
         let service_ceiling = self
             .catalog
             .feasible()
-            .filter(|candidate| candidate.rung > self.current)
+            .filter(|candidate| candidate.rung > self.current && self.in_family(candidate.rung))
             .filter(|candidate| {
                 self.failures[candidate.rung.index()]
                     .service_blocks(Some(exploration_budget), &self.delivery)
@@ -1172,7 +1250,7 @@ impl Controller {
         let eligible = || {
             self.catalog
                 .feasible()
-                .filter(|candidate| candidate.rung > self.current)
+                .filter(|candidate| candidate.rung > self.current && self.in_family(candidate.rung))
                 .filter(|candidate| {
                     !self.failures[candidate.rung.index()]
                         .blocks(Some(exploration_budget), &self.delivery)
@@ -1502,6 +1580,7 @@ impl Controller {
         }
         self.pending = None;
         self.pending_reserve_policy = None;
+        self.pending_emergency = false;
         self.pending_exploration_budget_ms = 0;
         // A committed candidate is direct counter-evidence to the common no-endpoint frontier:
         // this serial path produced a Pareto-improving response. Future failures start a new
@@ -1533,6 +1612,44 @@ impl Controller {
         true
     }
 
+    /// Seed the families learnt before this controller: the route carries them across seeks and
+    /// reloads (`route::HlsAbrControl::initial_families`), so a fresh worker does not learn them
+    /// again by discarding a candidate per other-family rung.
+    pub(crate) fn with_families(mut self, families: RungFamilies) -> Self {
+        self.families = families;
+        self
+    }
+
+    /// The codec families learnt so far, for the route to carry.
+    pub(crate) fn families(&self) -> &RungFamilies {
+        &self.families
+    }
+
+    /// **The candidate judged at its master, before any segment is requested** (hls.js reads a
+    /// level's codecs from the manifest). `None` when the master names no family — no `CODECS`, or
+    /// one [`CodecFamily::from_codecs`] does not map — and the first segment's demuxed facts decide
+    /// instead; otherwise [`Self::admit_family`]'s answer for the family `CODECS` names.
+    pub(crate) fn admit_master(&mut self, proposal: Proposal, playing: CodecFamily, codecs: &[String]) -> Option<bool> {
+        let candidate = CodecFamily::from_codecs(codecs)?;
+        Some(self.admit_family(proposal, playing, candidate))
+    }
+
+    /// **Codec family first (hls.js).** Learn the codec families of the response playing and of
+    /// the candidate — named by its master's `CODECS` ([`CodecFamily::from_codecs`]) before any
+    /// segment is requested, else demuxed from its first segment — and answer whether the candidate may be committed: it stays in
+    /// the playing family, or it is an emergency downshift. hls.js likewise adapts only within the
+    /// playing `codecSet` and falls to `minAutoLevel`, whatever its codec, only when no level of the
+    /// family fits or a fragment is abandoned. A crossing commits as usual and the playback reloads
+    /// onto the new family (`AutomaticRouteIntent::StreamFormatChanged`); a refused candidate is
+    /// rejected with [`RejectCause::CodecFamily`] and, its family now known, not proposed again.
+    pub(crate) fn admit_family(&mut self, proposal: Proposal, playing: CodecFamily, candidate: CodecFamily) -> bool {
+        let same = playing == candidate;
+        // The playing response last: a same-request refresh names the current rung twice.
+        self.families[proposal.rung.index()] = Some(candidate);
+        self.families[self.current.index()] = Some(playing);
+        same || (self.pending == Some(proposal) && self.pending_emergency)
+    }
+
     /// **A reject now records what failed** (N11), where it recorded nothing and set a
     /// `cooldown = 1` that provably never blocked a segment.
     ///
@@ -1545,8 +1662,9 @@ impl Controller {
         }
         self.pending = None;
         self.pending_reserve_policy = None;
+        self.pending_emergency = false;
         self.now_ms = self.now_ms.max(now_ms);
-        if cause == RejectCause::Circumstance {
+        if matches!(cause, RejectCause::Circumstance | RejectCause::CodecFamily) {
             self.pending_exploration_budget_ms = 0;
             return true;
         }
@@ -1617,7 +1735,7 @@ impl Controller {
                     self.failures[rung.index()].structural = true;
                 }
             }
-            RejectCause::Circumstance => unreachable!("handled above"),
+            RejectCause::Circumstance | RejectCause::CodecFamily => unreachable!("handled above"),
         }
         self.pending_exploration_budget_ms = 0;
         true

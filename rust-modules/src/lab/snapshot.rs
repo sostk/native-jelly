@@ -90,7 +90,7 @@ pub(crate) struct Caps {
     pub vp9: bool,
     /// the device table lists an AV1 decoder row (false on the assumed set)
     pub av1: bool,
-    /// the direct-playable audio subset, in `plex::DP_AUDIO_CODECS`'s comma form
+    /// the direct-playable audio subset, in `devcaps::dp_audio_codecs`'s comma form
     pub audio: String,
 }
 

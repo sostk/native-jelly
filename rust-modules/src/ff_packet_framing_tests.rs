@@ -728,28 +728,20 @@ fn every_fed_codec_has_a_framing_and_nothing_else_does() {
     }
 }
 
-/// The demuxer's framing and the Load's declaration are one table: every framing maps to the
-/// `LoadVideo` whose diag code the agreement check compares, and that is the same enum the Load is
-/// built from, so the two cannot be edited apart.
+/// Every codec the demuxer can frame has a Load declaration: the Load is built from the opened
+/// stream's codec as FFmpeg names it (`player::load_facts`), and each of those names reaches the
+/// declaration of the same codec.
 #[test]
-fn a_framing_names_the_load_declaration_it_goes_with() {
+fn every_framed_codec_has_a_load_declaration() {
     use crate::player::engine::LoadVideo;
-    for (id, lv) in [
-        (AV_CODEC_ID_H264, LoadVideo::H264),
-        (AV_CODEC_ID_HEVC, LoadVideo::H265),
-        (AV_CODEC_ID_AV1, LoadVideo::Av1),
-        (AV_CODEC_ID_VP9, LoadVideo::Vp9),
+    for (id, name, lv) in [
+        (AV_CODEC_ID_H264, "h264", LoadVideo::H264),
+        (AV_CODEC_ID_HEVC, "hevc", LoadVideo::H265),
+        (AV_CODEC_ID_AV1, "av1", LoadVideo::Av1),
+        (AV_CODEC_ID_VP9, "vp9", LoadVideo::Vp9),
     ] {
-        let f = VideoFraming::of_codec_id(id).unwrap();
-        assert_eq!(f.load_video(), lv, "{id}");
-        // and the route's own spelling of that codec round-trips to the same declaration
-        let spelling = match lv {
-            LoadVideo::H264 => "h264",
-            LoadVideo::H265 => "hevc",
-            LoadVideo::Av1 => "av1",
-            LoadVideo::Vp9 => "vp9",
-        };
-        assert_eq!(LoadVideo::of_stream(spelling), Some(lv));
+        assert!(VideoFraming::of_codec_id(id).is_some(), "{name}");
+        assert_eq!(LoadVideo::of_stream(name), Some(lv), "{name}");
     }
 }
 

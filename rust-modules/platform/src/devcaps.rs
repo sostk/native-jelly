@@ -46,27 +46,7 @@ pub mod dv;
 pub mod hdr;
 pub mod volume;
 pub mod sound_output;
-
-/// The AUDIO codec set the buffer-feed PIPELINE decodes. This is the software half of a
-/// two-sided test — what our demuxer/payload path can feed, before asking whether this
-/// particular SoC can decode it. The live set is [`Caps::audio`] (this list ∩ the device's own
-/// codec table), and the ONE-definition rule lives with it: the Normal routing uses
-/// `plex::is_dp_audio_track` for membership and channel bounds, shared with the device profile.
-/// Forced mode instead uses the implemented software feed formats and its separate profile,
-/// without conservative device bounds.
-///
-/// Defined here, not in `plex`, because this module is the one that intersects it with the
-/// device's own table and `plex` sits above the platform layer; `plex` re-exports it
-/// (`plex::DP_AUDIO_CODECS`) for the profile string and route's plan.
-pub const DP_AUDIO_CODECS: &str = "aac,ac3,eac3,dts";
-
-/// The AUDIO codecs the app decodes itself and feeds the pipeline as AC-3 (`ff_audio_convert.rs`):
-/// lossless and raw formats no webOS decoder takes. A track in one of these direct-plays instead
-/// of making the server convert its audio, when the bundled converter loaded
-/// ([`Caps::audio_converter`]) and the set decodes AC-3. Names are FFmpeg's, which Jellyfin's
-/// `MediaStream.Codec` repeats. Opus is not here: it has its own staged native feed.
-pub const CONVERTED_AUDIO_CODECS: &str =
-    "truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd";
+pub mod readiness;
 
 /// The widest source the converter takes: 7.1, folded into AC-3's 5.1.
 pub const CONVERTED_AUDIO_MAX_CHANNELS: u32 = 8;
@@ -83,13 +63,13 @@ pub const DTS_SOURCE_MAX_CHANNELS: u32 = 8;
 /// The width the decoder is fed for a `codec` stream declaring `channels`: DTS as its core
 /// ([`DTS_CORE_MAX_CHANNELS`]), everything else as declared. An unknown width (0) stays unknown.
 pub fn fed_audio_channels(codec: &str, channels: i64) -> i64 {
-    if audio_codec_id(codec) == "dts" { channels.min(i64::from(DTS_CORE_MAX_CHANNELS)) } else { channels }
+    if audio_kind(codec) == AudioKind::Dts { channels.min(i64::from(DTS_CORE_MAX_CHANNELS)) } else { channels }
 }
 
 /// The channel ceiling to advertise to a server for `codec`, given the decoder's own ceiling
 /// `max`: a DTS decoder that takes a full core takes any DTS source, since only its core is fed.
 pub fn source_channel_ceiling(codec: &str, max: u32) -> u32 {
-    if audio_codec_id(codec) == "dts" && max >= DTS_CORE_MAX_CHANNELS { DTS_SOURCE_MAX_CHANNELS } else { max }
+    if audio_kind(codec) == AudioKind::Dts && max >= DTS_CORE_MAX_CHANNELS { DTS_SOURCE_MAX_CHANNELS } else { max }
 }
 
 /// Whether the bundled converter is usable on this run: set once by `ff::boot` after the FFmpeg
@@ -102,39 +82,817 @@ pub fn set_audio_converter(available: bool) {
     AUDIO_CONVERTER.store(available, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The owner's DTS passthrough setting, restored at boot and written when it changes. Folded into
-/// an attempt's snapshot by [`effective_caps`] only while the set reports a receiver output
-/// ([`sound_output`]).
-static DTS_PASSTHROUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The DTS passthrough setting as last recorded.
-pub fn dts_passthrough() -> bool {
-    DTS_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed)
+/// How one audio format leaves the app, as the owner set it in Settings → Audio output, one per
+/// [`AudioRow`]: followed as chosen. Stored by these names; what a route is CALLED depends on its
+/// row (`track_menu::audio_route_label`): GStreamer, liblxa, System, Passthrough on the
+/// rows that send the track as it is, "PCM via …"/"Core via …" where the app changes it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRoute {
+    /// The bitstream as it is through the app's own LG audiosink (`player::bypass`): GStreamer.
+    GstPassthrough,
+    /// The whole bitstream through LG's liblxa and the DD+ pass-through carrier, widened to
+    /// 8 channels by the HBR Plugin (`player::es_carrier`): liblxa + HBR Plugin.
+    LiblxaHbr,
+    /// The DTS core through LG's liblxa and the 2-channel DD+ pass-through carrier: liblxa on the
+    /// DTS row, Core via liblxa on DTS-HD.
+    Liblxa,
+    /// Declared to the TV's decoder as it is: System (the DTS rows; DTS-HD sends the core).
+    DecodeOnTv,
+    /// The DTS core as IEC 61937 bursts in PCM the TV forwards to the receiver: Passthrough,
+    /// Core via Passthrough.
+    Passthrough,
+    /// PCM through the app's own audiosink, decoded first where the track is not PCM: GStreamer on
+    /// the PCM row, PCM via GStreamer elsewhere.
+    GstLpcm,
+    /// PCM handed to the TV's decoder, declared with its channels, rate and width (`route::audio_output::tv_pcm`),
+    /// decoded first where the track is not PCM: System on the PCM row, PCM via System elsewhere.
+    TvPcm,
+    /// Decoded by the app and encoded to E-AC-3 (`ff_audio_convert`).
+    ConvertEac3,
+    /// Decoded by the app and encoded to AC-3.
+    ConvertAc3,
+    /// Converted by the Jellyfin server (the open recovery's conversion, asked for up front).
+    ServerTranscode,
 }
 
-/// Record the DTS passthrough setting, and when it is on, ask where the sound goes.
-pub fn set_dts_passthrough(on: bool) {
-    DTS_PASSTHROUGH.store(on, std::sync::atomic::Ordering::Relaxed);
-    if on {
-        sound_output::refresh();
+/// The formats Settings → Audio output has a route row for, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRow {
+    Truehd,
+    Dts,
+    /// DTS with an HD extension: DTS-HD MA, DTS-HD HRA, DTS:X.
+    Dtshd,
+    /// PCM, FLAC and ALAC.
+    Lpcm,
+}
+
+impl AudioRow {
+    pub const ALL: [AudioRow; 4] = [AudioRow::Truehd, AudioRow::Dts, AudioRow::Dtshd, AudioRow::Lpcm];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The routes this row offers, in their order. One this set cannot take is still listed,
+    /// greyed out ([`unmet`]).
+    pub fn choices(self) -> &'static [AudioRoute] {
+        use AudioRoute::*;
+        match self {
+            AudioRow::Truehd => &[GstPassthrough, LiblxaHbr, GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode],
+            AudioRow::Dts => &[GstPassthrough, Liblxa, DecodeOnTv, Passthrough, GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode],
+            AudioRow::Dtshd => &[GstPassthrough, LiblxaHbr, GstLpcm, TvPcm, Liblxa, DecodeOnTv, Passthrough, ConvertEac3, ConvertAc3, ServerTranscode],
+            AudioRow::Lpcm => &[GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode],
+        }
+    }
+
+    /// The route an owner who never set this row gets: what the app has always done with it.
+    pub fn default_route(self) -> AudioRoute {
+        match self {
+            AudioRow::Truehd | AudioRow::Lpcm => AudioRoute::ConvertAc3,
+            AudioRow::Dts | AudioRow::Dtshd => AudioRoute::DecodeOnTv,
+        }
     }
 }
 
-/// The owner's TrueHD passthrough setting, kept like [`DTS_PASSTHROUGH`] and folded into an
-/// attempt's snapshot under the same receiver-output rule.
-static TRUEHD_PASSTHROUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The profiles Jellyfin names a DTS track with an HD extension by: FFmpeg's names
+/// (`libavcodec/profiles.c`), which Jellyfin reports as the stream's `AudioProfile`.
+pub const DTS_HD_PROFILES: [&str; 4] = ["DTS-HD MA", "DTS-HD HRA", "DTS-HD MA + DTS:X", "DTS-HD MA + DTS:X IMAX"];
 
-/// The TrueHD passthrough setting as last recorded.
-pub fn truehd_passthrough() -> bool {
-    TRUEHD_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed)
+/// FFmpeg's numeric ids of [`DTS_HD_PROFILES`], in their order (`AV_PROFILE_DTS_HD_MA`, `_HD_HRA`,
+/// `_HD_MA_X`, `_HD_MA_X_IMAX`, `libavcodec/defs.h`): the DTS parser sets them on an opened stream.
+/// DTS Express (70) is a low-bitrate stream with no core extension, not DTS-HD.
+pub const DTS_HD_PROFILE_IDS: [i32; 4] = [60, 50, 61, 62];
+
+/// How an opened track of an [`AudioFormat`] signals Dolby Atmos (`ff_stream_facts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atmos {
+    /// The JOC flag in the first frame's `addbsi` (E-AC-3), read ahead of the Load.
+    Joc,
+    /// This FFmpeg profile id, set by the decoder the stream probe runs (TrueHD's
+    /// `AV_PROFILE_TRUEHD_ATMOS`).
+    Profile(i32),
 }
 
-/// Record the TrueHD passthrough setting, and when it is on, ask where the sound goes.
-pub fn set_truehd_passthrough(on: bool) {
-    TRUEHD_PASSTHROUGH.store(on, std::sync::atomic::Ordering::Relaxed);
-    if on {
-        sound_output::refresh();
+/// What the app's bitstream and route code branches on for an [`AudioFormat`] (the Opus head and
+/// feed, the DTS core, the E-AC-3 Atmos declaration): matched on this rather than on a codec name,
+/// so the compiler sees the branch and the format table stays the one place that spells names.
+/// A format no such code treats apart is [`AudioKind::Other`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioKind {
+    Other,
+    Opus,
+    Eac3,
+    /// DTS and DTS-HD: the demuxer feeds both as the DTS core.
+    Dts,
+}
+
+/// Which tracks of its codecs an [`AudioFormat`] covers, by Jellyfin's `AudioProfile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profiles {
+    Any,
+    Only(&'static [&'static str]),
+    Except(&'static [&'static str]),
+}
+
+impl Profiles {
+    /// Does a track whose profile is `profile` belong here? A track with no profile is in no
+    /// [`Profiles::Only`] set.
+    pub fn covers(self, profile: &str) -> bool {
+        let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(profile.trim()));
+        match self {
+            Profiles::Any => true,
+            Profiles::Only(names) => named(names),
+            Profiles::Except(names) => !named(names),
+        }
     }
+}
+
+/// One audio format as playback and the server tell it apart: its codecs, which of their tracks
+/// (by profile), the Settings → Audio output row that decides how it goes out, whether the app's
+/// converter decodes it, its place in a conversion's audio list, and how an opened stream and an
+/// HLS master tell it. This table is the one place these codec facts live; a fact gets its column
+/// when its readers move here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub name: &'static str,
+    /// Canonical ids ([`audio_codec_id`]).
+    pub codecs: &'static [&'static str],
+    /// Which tracks of the codecs, by Jellyfin's `AudioProfile` (FFmpeg's profile names).
+    pub profiles: Profiles,
+    /// FFmpeg's numeric ids of a [`Profiles::Only`] format's names, in their order, for a reader
+    /// that holds an opened stream's `AVCodecParameters::profile` ([`audio_format_by_id`]).
+    pub profile_ids: &'static [i32],
+    pub row: Option<AudioRow>,
+    /// Decoded by the app's converter ([`converted_audio_codecs`]) rather than taken as it is.
+    pub converted: bool,
+    /// Its place in a conversion's audio list (`Capabilities::conversion_audio_codecs`), preferred
+    /// first; a format with `None` is not on that list, which the server copies into a query of
+    /// 40 characters at most. E-AC-3, AC-3 and AAC lead, the codecs the server encodes to; DTS,
+    /// TrueHD and FLAC follow, for the server to copy. E-AC-3 leads: the client
+    /// no longer predicts the arriving codec from the list's head (`lane_codec` is gone), it reads
+    /// it from the stream.
+    pub transcode_rank: Option<u8>,
+    /// How an opened track signals Atmos; `None` for a format that carries none. FFmpeg n9.0 has a
+    /// profile id for both (`libavcodec/defs.h:105` `AV_PROFILE_EAC3_DDP_ATMOS 30`, `:107`
+    /// `AV_PROFILE_TRUEHD_ATMOS 30`), but only a decoder sets it: TrueHD's is set by the TrueHD
+    /// decoder during the probe (`libavcodec/mlpdec.c:413`), which the app bundles for its converter;
+    /// E-AC-3's only by the E-AC-3 decoder (`libavcodec/ac3dec.c:1668`, from
+    /// `eac3_extension_type_a`), which the bundled build does not carry, so E-AC-3 Atmos is read from
+    /// the JOC flag in the first frame's `addbsi` instead ([`Atmos::Joc`]).
+    pub atmos: Option<Atmos>,
+    /// Its MPEG-TS frames carry ADTS headers, which state the channels and rate a probe without
+    /// the decoder leaves unknown (AAC: the bundled FFmpeg has no AAC decoder).
+    pub adts: bool,
+    /// RFC 6381 codec strings (an HLS master's `CODECS`) that name this format, each with the
+    /// FFmpeg name the demuxer reports for it (one of [`Self::codecs`]); [`rfc6381_audio`]. An
+    /// `mp4a` string names its MPEG-4 audio object type (ISO/IEC 14496-3): AAC is `.40.2`, `.40.5`,
+    /// `.40.29`; MP3 is `mp4a.40.34`, `mp4a.6B` or `mp4a.69`, which no format here takes, so it is
+    /// matched whole and never as AAC. hls.js reads them the same way (51629f99:
+    /// `src/utils/codecs.ts:166-168` takes `mp4a.40.34` as MP3, `src/controller/stream-controller.ts:596-597`
+    /// `mp4a.40.2` / `.5` as AAC). The server today writes `mp4a.40.5` for HE-AAC and `mp4a.40.2`
+    /// for every other AAC, and `mp4a.40.34` for MP3 (Jellyfin 27d29796,
+    /// `Jellyfin.Api/Helpers/HlsCodecStringHelpers.cs:17` and `:63-77`): recorded as its current
+    /// behaviour, not relied on. A string not in the table names no family, and the first segment's
+    /// demuxed facts decide.
+    pub rfc6381: &'static [(&'static str, &'static str)],
+    /// What the bitstream and route code branches on ([`audio_kind`]).
+    pub kind: AudioKind,
+    /// Other spellings of the format's one codec ([`Self::codecs`]`[0]`) that data arrives in, lower
+    /// case: [`audio_codec_id`] maps them onto it. Jellyfin and FFmpeg say `dts` and `eac3`; PMS
+    /// said `dca`, and the RFC 6381 and Dolby name for E-AC-3 is `ec-3`.
+    pub aliases: &'static [&'static str],
+    /// How a Load payload declares the format to the television's pipeline, with the code the
+    /// diagnostics read-out stores for it ([`audio_load`], [`load_format`]); `None` for a format
+    /// the pipeline takes no declaration of. LG's name for E-AC-3 is `AC3 PLUS` (Dolby Digital
+    /// Plus), not `EAC3`: the wrong string leaves the audio ES unconfigured and, with audioSync,
+    /// the video sink slaves to the dead audio clock and stalls.
+    pub load: Option<(&'static str, u8)>,
+    /// The name the track menu and the track lists show for the format's codecs
+    /// ([`track_menu_name`]); `None` shows the codec as it is named, upper-cased.
+    pub track_menu: Option<&'static str>,
+    /// The name the Info card's audio lines show ([`info_card_name`]); `None` shows
+    /// [`Self::track_menu`]'s, so one entry per format says only where the Info card differs.
+    pub info_card: Option<&'static str>,
+    /// A premium format, worth a badge on the Info card's meta line ([`is_premium_audio`]),
+    /// named there as the track menu names it.
+    pub badge: bool,
+    /// The pipeline takes the format's codecs as they are ([`dp_audio_codecs`]): what the demuxer
+    /// feeds it and the Load declares ([`Self::load`]). Opus is fed apart, on its own staged path.
+    pub direct_play: bool,
+    /// Every webOS set decodes the format ([`baseline_audio_codecs`]): the codecs a table read that
+    /// names none of them is taken to say nothing about, and a refusal of one is no audio evidence.
+    pub baseline: bool,
+    /// The decoders whose GStreamer rank says whether the set decodes the format
+    /// ([`apply_audio_restrictions_with`]); `None` for one the ranks do not speak for.
+    pub decoders: Option<Decoders>,
+    /// The sample rates (Hz) the format goes out at as it is, where the pipeline takes only these
+    /// ([`audio_rates`]); empty where any rate does.
+    pub rates: &'static [u32],
+}
+
+/// The GStreamer decoders of one [`AudioFormat`], by element name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decoders {
+    /// The hardware ones: the LG `*_audiodec` of webOS 4-6 and the OpenMAX `omx*dec` of webOS 11.
+    pub hardware: &'static [&'static str],
+    /// The software ones.
+    pub software: &'static [&'static str],
+    /// Every webOS set decodes the format in hardware, so a set is read as refusing it only when a
+    /// hardware decoder is named and ranked off (and no software one ranked on).
+    pub hardware_family: bool,
+}
+
+impl AudioFormat {
+    /// Every column but the name and codecs at its default, for the table's entries to start from.
+    pub const BASE: AudioFormat = AudioFormat {
+        name: "",
+        codecs: &[],
+        profiles: Profiles::Any,
+        profile_ids: &[],
+        row: None,
+        converted: false,
+        transcode_rank: None,
+        atmos: None,
+        adts: false,
+        rfc6381: &[],
+        kind: AudioKind::Other,
+        aliases: &[],
+        load: None,
+        track_menu: None,
+        info_card: None,
+        badge: false,
+        direct_play: false,
+        baseline: false,
+        decoders: None,
+        rates: &[],
+    };
+}
+
+/// The Load declaration of AC-3 (name, read-out code): what the app's converter writes, whatever
+/// the source, as well as the format AC-3 itself is declared as.
+pub const LOAD_AC3: (&str, u8) = ("AC3", 1);
+
+/// The Load declaration of PCM (name, read-out code): what the app sends where it hands the pipeline
+/// PCM (the TV's decoder, a DTS core's IEC 61937 carrier). No source format is declared as it.
+pub const LOAD_PCM: (&str, u8) = ("PCM", 5);
+
+/// Every audio format the app takes, one entry per (codec, profile set). The device profile is
+/// built from it in one pass ([`Caps::partly_declared_audio`], [`Caps::without_server_formats`]):
+/// a codec whose formats are all declared is listed, one with none declared is dropped, and one
+/// declared in part is named by profile. A format with no row has no choice of route: Dolby and
+/// AAC go to the TV, Opus to its own feed, and MLP and Vorbis, which no route sends on as they are,
+/// to the converter, so each is declared whenever this TV or the app takes it.
+pub const AUDIO_FORMATS: [AudioFormat; 12] = [
+    AudioFormat {
+        name: "AAC",
+        codecs: &["aac"],
+        transcode_rank: Some(2),
+        adts: true,
+        load: Some(("AAC", 3)),
+        direct_play: true,
+        baseline: true,
+        decoders: Some(Decoders { hardware: &["aac_audiodec", "omxaacdec"], software: &["avdec_aac", "faad"], hardware_family: true }),
+        // AAC-LC, HE-AAC and HE-AAC v2, the object types an HLS master names AAC by.
+        rfc6381: &[("mp4a.40.2", "aac"), ("mp4a.40.5", "aac"), ("mp4a.40.29", "aac")],
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "AC-3",
+        codecs: &["ac3"],
+        transcode_rank: Some(1),
+        rfc6381: &[("ac-3", "ac3")],
+        load: Some(LOAD_AC3),
+        track_menu: Some("Dolby Digital"),
+        info_card: Some("AC-3"),
+        badge: true,
+        direct_play: true,
+        baseline: true,
+        decoders: Some(Decoders { hardware: &["ac3_audiodec", "omxac3dec"], software: &["avdec_ac3"], hardware_family: true }),
+        // The rates the AC-3 encoder takes.
+        rates: &[32_000, 44_100, 48_000],
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "E-AC-3",
+        codecs: &["eac3"],
+        transcode_rank: Some(0),
+        atmos: Some(Atmos::Joc),
+        rfc6381: &[("ec-3", "eac3")],
+        kind: AudioKind::Eac3,
+        aliases: &["ec-3"],
+        load: Some(("AC3 PLUS", 2)),
+        track_menu: Some("Dolby Digital Plus"),
+        info_card: Some("E-AC-3"),
+        badge: true,
+        direct_play: true,
+        baseline: true,
+        decoders: Some(Decoders { hardware: &["ac3_audiodec", "omxac3dec"], software: &["avdec_eac3"], hardware_family: true }),
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "Opus",
+        codecs: &["opus"],
+        rfc6381: &[("Opus", "opus"), ("opus", "opus")],
+        kind: AudioKind::Opus,
+        load: Some(("OPUS", 6)),
+        track_menu: Some("Opus"),
+        decoders: Some(Decoders { hardware: &["opus_audiodec"], software: &["opusdec", "avdec_opus"], hardware_family: false }),
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "DTS",
+        codecs: &["dts"],
+        profiles: Profiles::Except(&DTS_HD_PROFILES),
+        row: Some(AudioRow::Dts),
+        rfc6381: &[("dtsc", "dts"), ("dtse", "dts")],
+        kind: AudioKind::Dts,
+        aliases: &["dca"],
+        transcode_rank: Some(3),
+        load: Some(("DTS", 4)),
+        track_menu: Some("DTS"),
+        badge: true,
+        direct_play: true,
+        // `avdec_dca` is libav's DTS decoder, FFmpeg's `dca`.
+        decoders: Some(Decoders { hardware: &["dts_audiodec", "omxdtsdec"], software: &["avdec_dca"], hardware_family: false }),
+        // The rates a DTS core goes out at over the Passthrough route: the IEC 61937 bursts ride
+        // LG's stereo PCM input at the core's own rate, and libpf declares only these of them.
+        rates: &[32_000, 44_100, 48_000],
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "DTS-HD",
+        codecs: &["dts"],
+        profiles: Profiles::Only(&DTS_HD_PROFILES),
+        profile_ids: &DTS_HD_PROFILE_IDS,
+        row: Some(AudioRow::Dtshd),
+        rfc6381: &[("dtsh", "dts"), ("dtsl", "dts")],
+        kind: AudioKind::Dts,
+        load: Some(("DTS", 4)),
+        track_menu: Some("DTS"),
+        info_card: Some("DTS-HD"),
+        badge: true,
+        direct_play: true,
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "TrueHD",
+        codecs: &["truehd"],
+        row: Some(AudioRow::Truehd),
+        converted: true,
+        atmos: Some(Atmos::Profile(30)),
+        transcode_rank: Some(4),
+        rfc6381: &[("mlpa", "truehd")],
+        track_menu: Some("Dolby TrueHD"),
+        badge: true,
+        ..AudioFormat::BASE
+    },
+    AudioFormat { name: "MLP", codecs: &["mlp"], converted: true, ..AudioFormat::BASE },
+    AudioFormat {
+        name: "FLAC",
+        codecs: &["flac"],
+        row: Some(AudioRow::Lpcm),
+        converted: true,
+        transcode_rank: Some(5),
+        rfc6381: &[("fLaC", "flac")],
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "ALAC",
+        codecs: &["alac"],
+        row: Some(AudioRow::Lpcm),
+        converted: true,
+        rfc6381: &[("alac", "alac")],
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "Vorbis",
+        codecs: &["vorbis"],
+        converted: true,
+        decoders: Some(Decoders { hardware: &["vorbis_audiodec"], software: &["vorbisdec", "ivorbisdec"], hardware_family: false }),
+        ..AudioFormat::BASE
+    },
+    AudioFormat {
+        name: "PCM",
+        codecs: &["pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_bluray", "pcm_dvd"],
+        row: Some(AudioRow::Lpcm),
+        converted: true,
+        info_card: Some("PCM"),
+        ..AudioFormat::BASE
+    },
+];
+
+/// The format of a `codec` track (any spelling) whose profile is `profile`; `None` for audio the
+/// app does not take.
+pub fn audio_format(codec: &str, profile: &str) -> Option<&'static AudioFormat> {
+    let id = audio_codec_id(codec);
+    AUDIO_FORMATS.iter().find(|f| f.codecs.contains(&id.as_ref()) && f.profiles.covers(profile))
+}
+
+/// Is `codec` one of FFmpeg's raw PCM codecs (`pcm_s16le`, `pcm_f32le`, ...)? The family is open: a
+/// name the table does not list (`pcm_u8`) is raw PCM too, which a lookup in [`AUDIO_FORMATS`]
+/// would not say.
+pub fn is_raw_pcm(codec: &str) -> bool {
+    audio_codec_id(codec).starts_with("pcm")
+}
+
+/// What the bitstream and route code branches on for a `codec` track (any spelling):
+/// [`AudioKind::Other`] for a codec the app does not take.
+pub fn audio_kind(codec: &str) -> AudioKind {
+    audio_format(codec, "").map_or(AudioKind::Other, |f| f.kind)
+}
+
+/// The distinct codecs of the formats `keep` selects, in the table's order.
+fn codecs_of(keep: impl Fn(&AudioFormat) -> bool) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for &codec in AUDIO_FORMATS.iter().filter(|f| keep(f)).flat_map(|f| f.codecs) {
+        if !out.contains(&codec) {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// The AUDIO codecs the buffer-feed PIPELINE takes as they are: the software half of a two-sided
+/// test, what our demuxer and payload path can feed before asking whether this SoC can decode it.
+/// The live set is [`Caps::audio`] (this list ∩ the device's own codec table), and the
+/// ONE-definition rule lives with it: the Normal routing uses `catalog::is_dp_audio_track` for
+/// membership and channel bounds, shared with the device profile. Forced mode instead uses the
+/// implemented software feed formats and its separate profile, without conservative device
+/// bounds. In the table's order, which is the profile string's.
+pub fn dp_audio_codecs() -> Vec<&'static str> {
+    codecs_of(|f| f.direct_play)
+}
+
+/// Does the pipeline take a track of the canonical codec `id` as it is ([`dp_audio_codecs`])?
+pub fn is_dp_audio(id: &str) -> bool {
+    AUDIO_FORMATS.iter().any(|f| f.direct_play && f.codecs.contains(&id))
+}
+
+/// The AUDIO codecs the app decodes itself and feeds the pipeline as AC-3 (`ff_audio_convert.rs`):
+/// lossless and raw formats no webOS decoder takes. A track in one of these direct-plays instead
+/// of making the server convert its audio, when the bundled converter loaded
+/// ([`Caps::audio_converter`]) and the set decodes AC-3. Names are FFmpeg's, which Jellyfin's
+/// `MediaStream.Codec` repeats. Opus is not here: it has its own staged native feed.
+pub fn converted_audio_codecs() -> Vec<&'static str> {
+    codecs_of(|f| f.converted)
+}
+
+/// Does the app's converter take a track of the canonical codec `id` ([`converted_audio_codecs`])?
+pub fn is_converted_audio(id: &str) -> bool {
+    AUDIO_FORMATS.iter().any(|f| f.converted && f.codecs.contains(&id))
+}
+
+/// The AUDIO codecs every webOS set decodes ([`AudioFormat::baseline`]): what [`Caps::assumed`]
+/// claims, and the ones a refusal tells nothing about.
+pub fn baseline_audio_codecs() -> Vec<&'static str> {
+    codecs_of(|f| f.baseline)
+}
+
+/// Does every webOS set decode the canonical codec `id` ([`baseline_audio_codecs`])?
+pub fn is_baseline_audio(id: &str) -> bool {
+    AUDIO_FORMATS.iter().any(|f| f.baseline && f.codecs.contains(&id))
+}
+
+/// The rates (Hz) a `codec` track (any spelling) goes out at as it is ([`AudioFormat::rates`]);
+/// empty where any rate does.
+pub fn audio_rates(codec: &str) -> &'static [u32] {
+    audio_format(codec, "").map_or(&[], |f| f.rates)
+}
+
+/// Does a track's profile text (Jellyfin's `Profile`, `"Dolby Digital Plus + Dolby Atmos"`) say
+/// Dolby Atmos? A substring test rather than an equality: the field is a human-readable
+/// composition and the codec half of it varies. Which formats can carry Atmos at all is
+/// [`AudioFormat::atmos`].
+pub fn profile_names_atmos(profile: &str) -> bool {
+    profile.to_ascii_lowercase().contains("atmos")
+}
+
+/// The name the track menu and the track lists give a `codec` (any spelling) track: its format's
+/// [`AudioFormat::track_menu`]; `None` where the codec is shown as it is named, upper-cased.
+pub fn track_menu_name(codec: &str) -> Option<&'static str> {
+    audio_format(codec, "").and_then(|f| f.track_menu)
+}
+
+/// The name the Info card's audio lines give a `codec` track whose profile is a DTS-HD one or not
+/// (`dts_hd`): its format's [`AudioFormat::info_card`]; `None` where the card shows the track
+/// menu's name. Any raw PCM codec is PCM there, listed or not ([`is_raw_pcm`]).
+pub fn info_card_name(codec: &str, dts_hd: bool) -> Option<&'static str> {
+    let format = audio_format_named(codec, dts_hd).or_else(|| is_raw_pcm(codec).then(|| audio_format("pcm_s16le", "")).flatten());
+    format.and_then(|f| f.info_card)
+}
+
+/// Is a `codec` track (any spelling) of a premium format, worth the Info card's badge?
+pub fn is_premium_audio(codec: &str) -> bool {
+    audio_format(codec, "").is_some_and(|f| f.badge)
+}
+
+/// The Load declaration (name, read-out code) of a `codec` track the pipeline takes as it is
+/// (any spelling); `None` for one the Load cannot name.
+pub fn audio_load(codec: &str) -> Option<(&'static str, u8)> {
+    audio_format(codec, "").and_then(|f| f.load)
+}
+
+/// The format a Load declares by `name` ([`AudioFormat::load`]); `None` for a name no format has
+/// (PCM, [`LOAD_PCM`], is no source format).
+pub fn load_format(name: &str) -> Option<&'static AudioFormat> {
+    AUDIO_FORMATS.iter().find(|f| f.load.is_some_and(|(n, _)| n == name))
+}
+
+/// What the bitstream and route code branches on for a Load's audio `name`: [`AudioKind::Other`]
+/// for one no format has.
+pub fn load_kind(name: &str) -> AudioKind {
+    load_format(name).map_or(AudioKind::Other, |f| f.kind)
+}
+
+/// The Load audio name the diagnostics read-out's `code` stands for; `None` for none declared.
+pub fn load_name_for_code(code: u8) -> Option<&'static str> {
+    AUDIO_FORMATS.iter().filter_map(|f| f.load).chain([LOAD_PCM]).find(|(_, c)| *c == code).map(|(name, _)| name)
+}
+
+/// The format of a `codec` track when only whether its profile is in its codec's named set is
+/// known (`named`: for DTS, a DTS-HD profile): a format of [`Profiles::Only`] takes the named
+/// tracks, one of [`Profiles::Except`] the others.
+pub fn audio_format_named(codec: &str, named: bool) -> Option<&'static AudioFormat> {
+    let id = audio_codec_id(codec);
+    AUDIO_FORMATS.iter().find(|f| {
+        f.codecs.contains(&id.as_ref())
+            && match f.profiles {
+                Profiles::Any => true,
+                Profiles::Only(_) => named,
+                Profiles::Except(_) => !named,
+            }
+    })
+}
+
+/// The format of an opened `codec` track whose FFmpeg profile id is `id`
+/// (`AVCodecParameters::profile`): [`audio_format`] by [`AudioFormat::profile_ids`].
+pub fn audio_format_by_id(codec: &str, id: i32) -> Option<&'static AudioFormat> {
+    let codec_id = audio_codec_id(codec);
+    let named = AUDIO_FORMATS.iter().any(|f| f.codecs.contains(&codec_id.as_ref()) && f.profile_ids.contains(&id));
+    audio_format_named(codec, named)
+}
+
+/// The FFmpeg audio codec name an RFC 6381 codec string (an HLS master's `CODECS` entry) names
+/// ([`AudioFormat::rfc6381`]); `None` for one not in the table.
+pub fn rfc6381_audio(codec: &str) -> Option<&'static str> {
+    AUDIO_FORMATS.iter().flat_map(|f| f.rfc6381).find(|(entry, _)| rfc6381_names(entry, codec)).map(|(_, name)| *name)
+}
+
+/// RFC 6381 video sample entries with the FFmpeg name the demuxer reports for each. The format
+/// table covers audio; video has no table yet, so its codec strings sit here beside it.
+const RFC6381_VIDEO: [(&str, &str); 6] =
+    [("avc1", "h264"), ("avc3", "h264"), ("hvc1", "hevc"), ("hev1", "hevc"), ("av01", "av1"), ("vp09", "vp9")];
+
+/// The FFmpeg video codec name an RFC 6381 codec string names ([`RFC6381_VIDEO`]).
+pub fn rfc6381_video(codec: &str) -> Option<&'static str> {
+    RFC6381_VIDEO.iter().find(|(entry, _)| rfc6381_names(entry, codec)).map(|(_, name)| *name)
+}
+
+/// Does `codec` match the table's `entry`: an entry with a `.` is matched whole (`mp4a.40.2`), one
+/// without by the sample entry before the codec's first `.` (`avc1` names `avc1.640028`).
+fn rfc6381_names(entry: &str, codec: &str) -> bool {
+    if entry.contains('.') {
+        return entry == codec;
+    }
+    codec.split('.').next() == Some(entry)
+}
+
+/// The best [`AudioFormat::transcode_rank`] among a `codec`'s formats (any spelling).
+pub fn transcode_rank(codec: &str) -> Option<u8> {
+    let id = audio_codec_id(codec);
+    AUDIO_FORMATS.iter().filter(|f| f.codecs.contains(&id.as_ref())).filter_map(|f| f.transcode_rank).min()
+}
+
+/// Is a track whose profile is `profile` one of the DTS-HD row's ([`DTS_HD_PROFILES`])?
+pub fn is_dts_hd_profile(profile: &str) -> bool {
+    audio_format("dts", profile).is_some_and(|f| f.row == Some(AudioRow::Dtshd))
+}
+
+/// A TV ability a route needs: the only facts that grey a route out (Settings) and send a stored
+/// route's track to the server instead (playback). The output (eARC, Digital Sound Output, the
+/// receiver's formats) and the track never do: an owner's choice is followed as chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// The audio check found the GStreamer audio output ([`readiness::Readiness::gst_routes`]).
+    Gstreamer,
+    /// LG's liblxa is there for the app to hook (`player::es_carrier`).
+    Liblxa,
+    /// The HBR Plugin is installed (`player::es_carrier::hbr_available`).
+    HbrPlugin,
+    /// The TV decodes DTS ([`dts_decoder_from`]: its codec table, the stored refusals, and its
+    /// decoder plugin or a trusted dts_restore_plus).
+    DtsDecoder,
+}
+
+/// The TV abilities, as read at run time ([`Need`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TvAbilities {
+    pub gstreamer: bool,
+    pub liblxa: bool,
+    pub hbr: bool,
+    pub dts_decoder: bool,
+    /// liblxa is there, but its DD+ route turned out silent this app run ([`note_liblxa_silent`]).
+    /// Greys nothing out; [`playable_route`] goes round it.
+    pub liblxa_silent: bool,
+}
+
+impl TvAbilities {
+    pub fn has(&self, need: Need) -> bool {
+        match need {
+            Need::Gstreamer => self.gstreamer,
+            Need::Liblxa => self.liblxa,
+            Need::HbrPlugin => self.hbr,
+            Need::DtsDecoder => self.dts_decoder,
+        }
+    }
+}
+
+/// The TV abilities `route` needs, in the order Settings lists them.
+pub fn needs(route: AudioRoute) -> &'static [Need] {
+    match route {
+        AudioRoute::GstPassthrough | AudioRoute::GstLpcm => &[Need::Gstreamer],
+        AudioRoute::LiblxaHbr => &[Need::Liblxa, Need::HbrPlugin],
+        AudioRoute::Liblxa => &[Need::Liblxa],
+        AudioRoute::DecodeOnTv => &[Need::DtsDecoder],
+        _ => &[],
+    }
+}
+
+/// The one judgement: the first ability `route` needs that this TV lacks, `None` when it has them
+/// all. Settings greys such a route out; playback sends a stored one's track to the server
+/// ([`playable_route`]).
+pub fn unmet(route: AudioRoute, tv: &TvAbilities) -> Option<Need> {
+    needs(route).iter().copied().find(|n| !tv.has(*n))
+}
+
+/// Settings → eARC multichannel sample rates, by default: the rates more than two channels go out
+/// at over eARC. A TV's eARC output can play fewer rates than the receiver declares, and nothing on
+/// the TV says which: a rate it lacks is silent, while one left out only costs a resample to the
+/// next. So the default is the 48 kHz family alone, and the owner ticks more. It goes when a TV's
+/// own eARC rates can be read.
+pub const EARC_RATES_DEFAULT: [u32; 3] = [48_000, 96_000, 192_000];
+
+/// Settings → E-AC-3 bitrate, for Convert to E-AC-3's 5.1: 2 Mb/s (`high`, the default) or 1 Mb/s
+/// (`standard`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Eac3Rate {
+    #[default]
+    High,
+    Standard,
+}
+
+static EAC3_STANDARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Settings → E-AC-3 bitrate as last recorded.
+pub fn eac3_rate() -> Eac3Rate {
+    if EAC3_STANDARD.load(std::sync::atomic::Ordering::Relaxed) { Eac3Rate::Standard } else { Eac3Rate::High }
+}
+
+/// Record Settings → E-AC-3 bitrate (restored at boot, written when it changes).
+pub fn set_eac3_rate(rate: Eac3Rate) {
+    EAC3_STANDARD.store(rate == Eac3Rate::Standard, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The rates a setting can tick, as `sound_output::SAD_RATES` bits.
+static EARC_RATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0b101_0100);
+
+/// `rates` as `sound_output::SAD_RATES` bits; a rate not among them is dropped.
+pub fn rate_bits(rates: &[u32]) -> u8 {
+    sound_output::SAD_RATES.iter().enumerate().filter(|(_, r)| rates.contains(r)).fold(0, |bits, (i, _)| bits | (1 << i))
+}
+
+/// The rates `bits` names, lowest first.
+pub fn rates_of(bits: u8) -> Vec<u32> {
+    sound_output::SAD_RATES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, r)| *r).collect()
+}
+
+/// Settings → eARC multichannel sample rates as last recorded ([`EARC_RATES_DEFAULT`] until set).
+pub fn earc_rates() -> Vec<u32> {
+    rates_of(EARC_RATES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Record Settings → eARC multichannel sample rates (restored at boot, written when they change).
+pub fn set_earc_rates(rates: &[u32]) {
+    EARC_RATES.store(rate_bits(rates), std::sync::atomic::Ordering::Relaxed);
+}
+
+static LIBLXA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HBR_PLUGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record what the player found of LG's liblxa and the HBR Plugin (at boot, and when the plugin is
+/// installed or removed): the two [`Need`]s only the player can see.
+///
+/// See [`note_liblxa_silent`] for a liblxa that is there but turned out not to reach the receiver.
+pub fn note_liblxa(liblxa: bool, hbr: bool) {
+    LIBLXA.store(liblxa, std::sync::atomic::Ordering::Relaxed);
+    HBR_PLUGIN.store(hbr, std::sync::atomic::Ordering::Relaxed);
+}
+
+static LIBLXA_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that LG's DD+ route did not run in pass-through on this output
+/// (`player::es_carrier::silent_route`): for the rest of the app run [`playable_route`] sends the
+/// liblxa routes' tracks another way. Not saved, and the owner's choice stays as it is.
+pub fn note_liblxa_silent(silent: bool) {
+    LIBLXA_SILENT.store(silent, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`note_liblxa`] recorded: (liblxa, the HBR Plugin installed).
+pub fn noted_liblxa() -> (bool, bool) {
+    (LIBLXA.load(std::sync::atomic::Ordering::Relaxed), HBR_PLUGIN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// This TV's abilities as last read, under the install's stored native audio refusals `rows`
+/// (the ones [`effective_caps`] applies): the audio check, the player's liblxa and HBR Plugin
+/// findings, and a DTS decoder ([`dts_decoder_from`]).
+///
+/// Only where a saved route needs GStreamer ([`routes_need_gstreamer`]) does this wait for the
+/// check ([`readiness::get`]); everywhere else it takes a finished result or none, and never blocks.
+pub fn tv_abilities(rows: &[Refusal]) -> TvAbilities {
+    let refused = learning_firmware()
+        .is_some_and(|(_, build)| rows.iter().any(|r| r.watched_on(&build) && audio_codec_id(&r.codec) == "dts"));
+    let r = readiness::get(routes_need_gstreamer());
+    TvAbilities {
+        gstreamer: r.gst_routes(),
+        liblxa: LIBLXA.load(std::sync::atomic::Ordering::Relaxed),
+        hbr: HBR_PLUGIN.load(std::sync::atomic::Ordering::Relaxed),
+        liblxa_silent: LIBLXA_SILENT.load(std::sync::atomic::Ordering::Relaxed),
+        dts_decoder: dts_decoder_from(caps().audio_has("dts"), refused,
+            DTS_RESTORE_TRUSTED.load(std::sync::atomic::Ordering::Relaxed), crate::tv::decoder_plugin_lacks_dts),
+    }
+}
+
+/// Does this TV decode DTS? Its codec table lists DTS (`table`), no refusal of a DTS Load is stored
+/// for this firmware build (`refused`), and LG's decoder plugin, where the set has one, takes DTS
+/// (`plugin_lacks_dts` is asked only when the answer rests on it). The table alone cannot be trusted:
+/// an LG G6's (`device_codec_capability_config.json`, dated 2018-03-09, still listing DRA, RA6 and
+/// Vorbis) lists `dts`, while its `libgstlgaudiodec.so` names no `audio/x-dts` and its pipeline
+/// answers a `DTS` Load with `type=18 num=601`. A set without that plugin keeps the table and the
+/// stored refusals. A trusted dts_restore_plus (`restored`: the `dtsrestore` trigger,
+/// [`apply_audio_restrictions_with`]) is itself a DTS decoder: it decodes through its own switch
+/// (`adecswitch`).
+pub fn dts_decoder_from(table: bool, refused: bool, restored: bool, plugin_lacks_dts: impl FnOnce() -> bool) -> bool {
+    table && !refused && (restored || !plugin_lacks_dts())
+}
+
+/// dts_restore_plus is active and trusted for this run (boot's `dtsrestore` decision).
+static DTS_RESTORE_TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a saved row's route needs GStreamer ([`Need::Gstreamer`]).
+pub fn routes_need_gstreamer() -> bool {
+    need_gstreamer(AudioRow::ALL.map(audio_route))
+}
+
+fn need_gstreamer(routes: [AudioRoute; 4]) -> bool {
+    routes.iter().any(|&route| needs(route).contains(&Need::Gstreamer))
+}
+
+/// `row`'s `route` as playback follows it: the server's transcode in place of a route this TV cannot
+/// take ([`unmet`]), as the app has always done with a format it cannot play. Where liblxa turned
+/// out silent this app run ([`note_liblxa_silent`]), its routes' tracks go what is left without it:
+/// the DTS core as Passthrough, TrueHD converted to AC-3.
+pub fn playable_route(row: AudioRow, route: AudioRoute, tv: &TvAbilities) -> AudioRoute {
+    if unmet(route, tv).is_some() {
+        AudioRoute::ServerTranscode
+    } else if !tv.liblxa_silent || !matches!(route, AudioRoute::Liblxa | AudioRoute::LiblxaHbr) {
+        route
+    } else if row == AudioRow::Truehd {
+        AudioRoute::ConvertAc3
+    } else {
+        AudioRoute::Passthrough
+    }
+}
+
+static AUDIO_ROUTES: [std::sync::atomic::AtomicU8; 4] = [const { std::sync::atomic::AtomicU8::new(0) }; 4];
+
+const ROUTES: [AudioRoute; 10] = [
+    AudioRoute::GstPassthrough,
+    AudioRoute::LiblxaHbr,
+    AudioRoute::Liblxa,
+    AudioRoute::DecodeOnTv,
+    AudioRoute::Passthrough,
+    AudioRoute::GstLpcm,
+    AudioRoute::TvPcm,
+    AudioRoute::ConvertEac3,
+    AudioRoute::ConvertAc3,
+    AudioRoute::ServerTranscode,
+];
+
+/// A row's route as last recorded (restored at boot, written when it changes).
+pub fn audio_route(row: AudioRow) -> AudioRoute {
+    match AUDIO_ROUTES[row.index()].load(std::sync::atomic::Ordering::Relaxed) {
+        0 => row.default_route(),
+        at => ROUTES.get(usize::from(at) - 1).copied().unwrap_or_else(|| row.default_route()),
+    }
+}
+
+/// Record a row's route, and ask where the sound goes (its readings feed PCM's fitting).
+pub fn set_audio_route(row: AudioRow, route: AudioRoute) {
+    let at = ROUTES.iter().position(|r| *r == route).map_or(0, |i| i as u8 + 1);
+    AUDIO_ROUTES[row.index()].store(at, std::sync::atomic::Ordering::Relaxed);
+    sound_output::refresh();
 }
 
 /// The widest DTS track passthrough admits: a DTS-HD MA or DTS:X 7.1 track, whose 5.1 core is what
@@ -236,8 +994,8 @@ pub struct Caps {
     /// The AV1 row's (max width, max height, ceil max frame rate), MIN-merged across duplicate
     /// rows; 0 = not stated. Read only when `av1`.
     pub av1_row: (u32, u32, u32),
-    /// The direct-playable AUDIO subset: [`DP_AUDIO_CODECS`] (what the pipeline decodes)
-    /// intersected with the table's audio rows, in `DP_AUDIO_CODECS`'s own URL form/order.
+    /// The direct-playable AUDIO subset: [`dp_audio_codecs`] (what the pipeline decodes)
+    /// intersected with the table's audio rows, in `dp_audio_codecs`'s own URL form/order.
     /// Normal routing reads this and the channel ceilings through `plex::is_dp_audio_track`,
     /// as does its PMS profile. Forced mode starts from the pipeline's feed set with no channel
     /// ceiling and admits DTS only with a DTS row in `audio_channels` (`Caps::forced_feeds_audio`).
@@ -250,7 +1008,7 @@ pub struct Caps {
     pub opus_max_channels: u32,
     /// Hard exclusions from firmware evidence; apply to Forced mode as well.
     pub native_audio_limits: std::collections::BTreeMap<String, u32>,
-    /// The bundled converter can turn [`CONVERTED_AUDIO_CODECS`] into AC-3 on this run
+    /// The bundled converter can turn [`converted_audio_codecs`] into AC-3 on this run
     /// ([`set_audio_converter`]). False in `assumed()` and in the table read; [`effective_caps`]
     /// sets it for a play attempt.
     pub audio_converter: bool,
@@ -260,14 +1018,10 @@ pub struct Caps {
     /// `dvfirstpicture` dev trigger asks. Carried by the attempt's caps; it never reaches the
     /// server profile.
     pub dv_first_picture: DvFirstPicture,
-    /// DTS goes to an external receiver as IEC 61937 bursts, not to the set's decoder
-    /// ([`Caps::with_dts_passthrough`]). False in `assumed()` and in the table read;
-    /// [`effective_caps`] sets it for a play attempt.
-    pub dts_passthrough: bool,
-    /// Dolby TrueHD may go to an external receiver unconverted (MAT bursts, where the player has a
-    /// route for them). Its own switch since issue #50: a soundbar can decode TrueHD and not DTS.
-    /// False in `assumed()` and in the table read; [`effective_caps`] sets it for a play attempt.
-    pub truehd_passthrough: bool,
+    /// Each [`AudioRow`]'s route as this TV plays it ([`playable_route`] of the owner's choice), by
+    /// [`AudioRow::index`]. [`AudioRow::default_route`] in `assumed()` and in the table read; set by
+    /// [`effective_caps`].
+    pub audio_routes: [AudioRoute; 4],
 }
 
 /// The value [`caps`] answers before [`probe`] has run: [`Caps::assumed`].
@@ -292,19 +1046,18 @@ impl Caps {
             vp9_bit_depth: 8,
             av1: false,
             av1_row: (0, 0, 0),
-            audio: "aac,ac3,eac3".to_string(),
+            audio: baseline_audio_codecs().join(","),
             audio_channels: Default::default(),
             opus_max_channels: 0,
             native_audio_limits: Default::default(),
             audio_converter: false,
             dv_first_picture: DvFirstPicture::AnyIrap,
-            dts_passthrough: false,
-            truehd_passthrough: false,
+            audio_routes: AudioRow::ALL.map(AudioRow::default_route),
         }
     }
 
     /// Membership test on [`Caps::audio`]. `codec` is any spelling of the name
-    /// ([`audio_codec_id`]): PMS says `dca` where the table and the pipeline say `dts`.
+    /// ([`audio_codec_id`]).
     pub fn audio_has(&self, codec: &str) -> bool {
         let id = audio_codec_id(codec);
         self.audio.split(',').any(|c| c == id)
@@ -316,7 +1069,7 @@ impl Caps {
         let id = audio_codec_id(codec);
         self.audio_converter
             && self.audio_has("ac3")
-            && CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
+            && is_converted_audio(&id)
             && self.native_audio_limits.get(id.as_ref()) != Some(&0)
     }
 
@@ -345,7 +1098,7 @@ impl Caps {
         }
     }
 
-    /// Force Direct Play's audio gate: the pipeline's feed formats ([`DP_AUDIO_CODECS`]), with
+    /// Force Direct Play's audio gate: the pipeline's feed formats ([`dp_audio_codecs`]), with
     /// no channel ceiling. DTS additionally needs the evidence Auto asks for
     /// ([`Caps::forced_admits_dts`]). The planner and the forced profile both read this.
     pub fn forced_feeds_audio(&self, codec: &str) -> bool {
@@ -359,7 +1112,7 @@ impl Caps {
         if id == "dts" {
             return self.forced_admits_dts();
         }
-        DP_AUDIO_CODECS.split(',').any(|c| c == id)
+        is_dp_audio(&id)
     }
 
     /// Hard channel exclusions are never bypassed by Force. A constrained
@@ -467,17 +1220,16 @@ impl Drop for CapsGuard {
 }
 
 /// The one canonical spelling of an AUDIO codec name, for every comparison between vocabularies:
-/// lowercase, PMS's `dca` is the pipeline's `dts`, and `ec-3` is `eac3`. Applied at membership
-/// ([`Caps::audio_has`]) and at the Load payload; inbound data stays raw (track memory compares
-/// the raw string).
+/// lowercase, with a format's [`AudioFormat::aliases`] (`dca` is `dts`, `ec-3` is `eac3`) mapped
+/// onto its codec. Applied at membership ([`Caps::audio_has`]) and at the Load payload; inbound
+/// data stays raw (track memory compares the raw string).
 pub fn audio_codec_id(codec: &str) -> Cow<'_, str> {
     if codec.bytes().any(|b| b.is_ascii_uppercase()) {
         return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
     }
-    match codec {
-        "dca" => Cow::Borrowed("dts"),
-        "ec-3" => Cow::Borrowed("eac3"),
-        _ => Cow::Borrowed(codec),
+    match AUDIO_FORMATS.iter().find(|f| f.aliases.contains(&codec)) {
+        Some(format) => Cow::Borrowed(format.codecs[0]),
+        None => Cow::Borrowed(codec),
     }
 }
 
@@ -509,7 +1261,7 @@ struct Table {
     #[serde(default, rename = "videoCodecs")]
     video_codecs: Vec<VideoRow>,
     #[serde(default, rename = "audioCodecs")]
-    audio_codecs: Vec<AudioRow>,
+    audio_codecs: Vec<AudioCodecRow>,
 }
 #[derive(serde::Deserialize)]
 struct VideoRow {
@@ -526,7 +1278,7 @@ struct VideoRow {
     max_frame_rate: f64,
 }
 #[derive(serde::Deserialize)]
-struct AudioRow {
+struct AudioCodecRow {
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -600,8 +1352,8 @@ fn parse(s: &str) -> Option<Caps> {
         // whole rather than publish half a table's numbers as the device's.
         return None;
     }
-    // DP_AUDIO_CODECS ∩ the table, keeping DP_AUDIO_CODECS's order so the profile string stays
-    // stable across firmwares that merely reorder their rows.
+    // The pipeline's codecs ∩ the table, keeping [`dp_audio_codecs`]'s order so the profile string
+    // stays stable across firmwares that merely reorder their rows.
     let mut audio_channels = std::collections::BTreeMap::new();
     for row in &t.audio_codecs {
         if row.channels > 0 {
@@ -611,8 +1363,8 @@ fn parse(s: &str) -> Option<Caps> {
         }
     }
     let table_audio: Vec<String> = t.audio_codecs.iter().map(|r| canon(&r.name)).collect();
-    let audio: Vec<&str> = DP_AUDIO_CODECS
-        .split(',')
+    let audio: Vec<&str> = dp_audio_codecs()
+        .into_iter()
         .filter(|c| table_audio.iter().any(|t| t == c))
         .filter(|c| *c != "dts" || audio_channels.contains_key("dts"))
         .collect();
@@ -646,8 +1398,7 @@ fn parse(s: &str) -> Option<Caps> {
         native_audio_limits: Default::default(),
         audio_converter: false,
         dv_first_picture: DvFirstPicture::AnyIrap,
-        dts_passthrough: false,
-        truehd_passthrough: false,
+        audio_routes: AudioRow::ALL.map(AudioRow::default_route),
     })
 }
 
@@ -700,19 +1451,14 @@ pub fn apply_audio_restrictions_with(caps: &mut Caps, codename: &str, conf: &str
     }
     let ranks = parse_gst_ranks(conf);
     let restored_dts = trust_dts_restore && dts_restore_active(conf);
-    // Per codec: its HARDWARE decoders (the LG `*_audiodec` of webOS 4-6, the OpenMAX `omx*dec` of
-    // webOS 11), its SOFTWARE ones, and whether every webOS set decodes it in hardware.
-    for (codec, hardware, software, hardware_family) in [
-        ("aac", &["aac_audiodec", "omxaacdec"][..], &["avdec_aac", "faad"][..], true),
-        ("ac3", &["ac3_audiodec", "omxac3dec"][..], &["avdec_ac3"][..], true),
-        ("eac3", &["ac3_audiodec", "omxac3dec"][..], &["avdec_eac3"][..], true),
-        ("dts", &["dts_audiodec", "omxdtsdec"][..], &["avdec_dca"][..], false),
-        ("opus", &["opus_audiodec"][..], &["opusdec", "avdec_opus"][..], false),
-        ("vorbis", &["vorbis_audiodec"][..], &["vorbisdec", "ivorbisdec"][..], false),
-    ] {
+    // Per format with ranked decoders: its HARDWARE ones, its SOFTWARE ones, and whether every
+    // webOS set decodes it in hardware.
+    for format in AUDIO_FORMATS.iter().filter(|f| f.decoders.is_some()) {
+        let Some(Decoders { hardware, software, hardware_family }) = format.decoders else { continue };
+        let codec = format.codecs[0];
         // #50: when dts_restore_plus supplies the DTS decoder and the dev trigger trusts it, do not
         // withdraw DTS on the LG ranks alone.
-        if codec == "dts" && restored_dts {
+        if format.kind == AudioKind::Dts && restored_dts {
             continue;
         }
         let ranked = |names: &[&str]| names.iter().filter_map(|e| ranks.get(*e).copied()).collect::<Vec<i64>>();
@@ -804,6 +1550,66 @@ impl Caps {
         next
     }
 
+    /// Is `format` declared to the server on this attempt: this TV or the app takes its codec, and
+    /// its row (if it has one) does not go to the server's transcode ([`Self::audio_routes`], as
+    /// this TV plays them).
+    pub fn declares(&self, format: &AudioFormat) -> bool {
+        format.codecs.iter().any(|c| self.audio_has(c) || self.converts_audio(c))
+            && !self.on_server(format)
+    }
+
+    /// Does `format`'s row go to the server's transcode on this attempt?
+    fn on_server(&self, format: &AudioFormat) -> bool {
+        format.row.is_some_and(|row| self.audio_routes[row.index()] == AudioRoute::ServerTranscode)
+    }
+
+    /// Does the server convert a `codec` track on this attempt because of its row (`dts_hd`: its
+    /// profile is a DTS-HD one)? The codec alone cannot say: DTS has two rows, and stays declared
+    /// while either plays here.
+    pub fn track_on_server(&self, codec: &str, dts_hd: bool) -> bool {
+        audio_format_named(codec, dts_hd).is_some_and(|format| self.on_server(format))
+    }
+
+    /// A copy that no longer offers a codec none of whose [`AUDIO_FORMATS`] is declared under the
+    /// rows' `routes` (as playback follows them): the server is asked to convert it rather than
+    /// send it as it is. A codec declared in part stays; [`Self::partly_declared_audio`] names it.
+    pub fn without_server_formats(&self, routes: &[AudioRoute; 4]) -> Caps {
+        let under = Caps { audio_routes: *routes, ..self.clone() };
+        let mut next = under.clone();
+        for format in &AUDIO_FORMATS {
+            for &codec in format.codecs {
+                let none = AUDIO_FORMATS.iter().filter(|f| f.codecs.contains(&codec)).all(|f| !under.declares(f));
+                // Only a codec this TV or the app would take: one already absent stays as it was.
+                if none && (next.audio_has(codec) || next.converts_audio(codec)) {
+                    limit_codec(&mut next, codec, 0);
+                }
+            }
+        }
+        next
+    }
+
+    /// Each codec declared in part on this attempt, with the profiles of the one format of it that
+    /// is declared: the device profile names those tracks by `AudioProfile`. Today that is DTS with
+    /// one of its two rows on the server.
+    pub fn partly_declared_audio(&self) -> Vec<(&'static str, Profiles)> {
+        let mut out: Vec<(&'static str, Profiles)> = Vec::new();
+        for format in &AUDIO_FORMATS {
+            for &codec in format.codecs {
+                if out.iter().any(|(c, _)| *c == codec) {
+                    continue;
+                }
+                let group: Vec<&AudioFormat> = AUDIO_FORMATS.iter().filter(|f| f.codecs.contains(&codec)).collect();
+                let declared: Vec<&&AudioFormat> = group.iter().filter(|f| self.declares(f)).collect();
+                if let [only] = declared.as_slice() {
+                    if group.len() > 1 {
+                        out.push((codec, only.profiles));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// This value less the stored `rows` watched on `build`. Pure, monotone and
     /// idempotent: it only ever removes.
     /// DTS for a receiver: its core is sent as IEC 61937 bursts in stereo PCM and decoded by the
@@ -811,7 +1617,6 @@ impl Caps {
     /// stored refusal of the `DTS` declaration no longer apply. Any width is admitted up to
     /// [`DTS_PASSTHROUGH_MAX_CHANNELS`].
     pub fn with_dts_passthrough(mut self) -> Caps {
-        self.dts_passthrough = true;
         self.native_audio_limits.remove("dts");
         self.audio_channels.insert("dts".into(), DTS_PASSTHROUGH_MAX_CHANNELS);
         if !self.audio_has("dts") {
@@ -852,19 +1657,59 @@ pub fn effective_caps(rows: &[Refusal]) -> std::sync::Arc<Caps> {
         _ => boot.clone(),
     };
     next.audio_converter |= AUDIO_CONVERTER.load(std::sync::atomic::Ordering::Relaxed);
-    let dts = DTS_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed);
-    let truehd = TRUEHD_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed);
-    if dts || truehd {
-        // The reading this attempt uses is the one already in; the nudge keeps the next fresh.
+    // The stored routes, as chosen; one this TV cannot take sends the track to the server
+    // ([`playable_route`], at the start), so DTS is admitted only for a route this TV can take.
+    let tv = tv_abilities(rows);
+    // The output is read (three bus calls) only when a route needs it; the nudge keeps the next
+    // start's reading fresh, and this attempt uses the one already in.
+    let next = attempt_caps(next, AudioRow::ALL.map(audio_route), &tv, || {
         sound_output::refresh();
-        if sound_output::latest().is_receiver() {
-            if dts {
-                next = next.with_dts_passthrough();
+        sound_output::latest().is_receiver()
+    });
+    std::sync::Arc::new(next)
+}
+
+/// `caps` under the rows' `saved` routes on a TV with `tv`'s abilities: each row's route as this
+/// TV plays it ([`playable_route`]) decides what is declared. `receiver` says whether the sound goes
+/// to a receiver, asked only where a DTS row goes out through the TV's output
+/// ([`dts_through_tv_output`]): away from a receiver such a row is the TV's decoder's, and the
+/// server's on a TV without one.
+fn attempt_caps(caps: Caps, saved: [AudioRoute; 4], tv: &TvAbilities, receiver: impl FnOnce() -> bool) -> Caps {
+    let mut playable = AudioRow::ALL.map(|row| playable_route(row, saved[row.index()], tv));
+    let dts_rows = [AudioRow::Dts.index(), AudioRow::Dtshd.index()];
+    let through_tv = dts_rows.iter().any(|&row| dts_through_tv_output(playable[row]));
+    let to_receiver = through_tv && receiver();
+    if through_tv && !to_receiver && !tv.dts_decoder {
+        for row in dts_rows {
+            if dts_through_tv_output(playable[row]) {
+                playable[row] = AudioRoute::ServerTranscode;
             }
-            next.truehd_passthrough = truehd;
         }
     }
-    std::sync::Arc::new(next)
+    let mut next = with_audio_routes(caps, &playable, to_receiver);
+    next.audio_routes = playable;
+    next
+}
+
+/// Does `route` send DTS through the TV's own sound output (Passthrough, Core via Passthrough,
+/// liblxa, Core via liblxa, liblxa + HBR Plugin)? Those reach only a receiver: with the sound
+/// elsewhere the engine gives the track to the TV's decoder instead (`receiver_ready`), so DTS is
+/// admitted past the TV's codec table for them only while the output is a receiver.
+pub fn dts_through_tv_output(route: AudioRoute) -> bool {
+    matches!(route, AudioRoute::Passthrough | AudioRoute::Liblxa | AudioRoute::LiblxaHbr)
+}
+
+/// `caps` under the routes playback follows: DTS admitted past the TV's own codec table when a DTS
+/// row sends it on or decodes it in the app (a route through the TV's output only `to_receiver`), and
+/// the formats the server transcodes no longer declared ([`Caps::without_server_formats`]).
+fn with_audio_routes(caps: Caps, playable: &[AudioRoute; 4], to_receiver: bool) -> Caps {
+    let dts_rows = [playable[AudioRow::Dts.index()], playable[AudioRow::Dtshd.index()]];
+    let in_app = dts_rows.iter().any(|&r| {
+        !matches!(r, AudioRoute::DecodeOnTv | AudioRoute::ServerTranscode) && !dts_through_tv_output(r)
+    });
+    let through_tv = dts_rows.iter().any(|&r| dts_through_tv_output(r));
+    let caps = if in_app || (through_tv && to_receiver) { caps.with_dts_passthrough() } else { caps };
+    caps.without_server_formats(playable)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -971,6 +1816,7 @@ pub fn probe() {
             if trust_dts_restore { "is trusted for this run" } else { "is not used (unverified for buffer-stream playback)" }
         ));
     }
+    DTS_RESTORE_TRUSTED.store(trust_dts_restore, std::sync::atomic::Ordering::Relaxed);
     apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, &ranks, trust_dts_restore);
     if apply_dv_first_picture(&mut caps, &crate::tv::device::info().codename) {
         nj_base::eventlog::log("devcaps: dv-first-picture=idr (this firmware's Dolby Vision splitter takes only an IDR first)");
@@ -999,6 +1845,443 @@ pub fn measured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each surface names a format, as it did before the names moved into the table.
+    #[test]
+    fn each_surface_has_its_own_name_column() {
+        for (codec, menu, card, dts_hd, badge) in [
+            ("truehd", Some("Dolby TrueHD"), None, false, true),
+            ("eac3", Some("Dolby Digital Plus"), Some("E-AC-3"), false, true),
+            ("ec-3", Some("Dolby Digital Plus"), Some("E-AC-3"), false, true),
+            ("ac3", Some("Dolby Digital"), Some("AC-3"), false, true),
+            ("dts", Some("DTS"), None, false, true),
+            ("dts", Some("DTS"), Some("DTS-HD"), true, true),
+            ("dca", Some("DTS"), None, false, true),
+            ("opus", Some("Opus"), None, false, false),
+            ("aac", None, None, false, false),
+            ("flac", None, None, false, false),
+            ("alac", None, None, false, false),
+            ("vorbis", None, None, false, false),
+            ("mlp", None, None, false, false),
+            ("mp3", None, None, false, false),
+            ("pcm_s16le", None, Some("PCM"), false, false),
+            ("pcm_bluray", None, Some("PCM"), false, false),
+            ("pcm_u8", None, Some("PCM"), false, false),
+            ("pcm_f32le", None, Some("PCM"), true, false),
+            ("", None, None, false, false),
+        ] {
+            assert_eq!(track_menu_name(codec), menu, "{codec:?} track menu");
+            assert_eq!(info_card_name(codec, dts_hd), card, "{codec:?} Info card");
+            assert_eq!(is_premium_audio(codec), badge, "{codec:?} badge");
+        }
+    }
+
+    /// Every Load declaration, by codec in any spelling and by read-out code; the converter's AC-3
+    /// and PCM are the two constants beside the table.
+    #[test]
+    fn load_declarations_come_from_the_table() {
+        for (codec, load) in [
+            ("ac3", Some(("AC3", 1))), ("AC3", Some(("AC3", 1))), ("eac3", Some(("AC3 PLUS", 2))), ("ec-3", Some(("AC3 PLUS", 2))),
+            ("aac", Some(("AAC", 3))), ("dts", Some(("DTS", 4))), ("dca", Some(("DTS", 4))), ("DTS", Some(("DTS", 4))),
+            ("opus", Some(("OPUS", 6))), ("OPUS", Some(("OPUS", 6))),
+            ("truehd", None), ("flac", None), ("pcm_s16le", None), ("mp3", None), ("", None),
+        ] {
+            assert_eq!(audio_load(codec), load, "{codec:?}");
+        }
+        for (code, name) in [(1, Some("AC3")), (2, Some("AC3 PLUS")), (3, Some("AAC")), (4, Some("DTS")), (5, Some("PCM")), (6, Some("OPUS")),
+            (0, None), (7, None), (255, None)] {
+            assert_eq!(load_name_for_code(code), name, "code {code}");
+        }
+        assert_eq!((LOAD_AC3, LOAD_PCM), (("AC3", 1), ("PCM", 5)));
+        for (name, kind) in [("DTS", AudioKind::Dts), ("AC3 PLUS", AudioKind::Eac3), ("OPUS", AudioKind::Opus),
+            ("AC3", AudioKind::Other), ("AAC", AudioKind::Other), ("PCM", AudioKind::Other), ("", AudioKind::Other)] {
+            assert_eq!(load_kind(name), kind, "{name:?}");
+        }
+        assert_eq!(load_format("PCM"), None);
+        assert_eq!(load_format("AC3 PLUS").map(|f| f.codecs[0]), Some("eac3"));
+    }
+
+    /// The kinds the bitstream and route code branches on, in every spelling the app is handed; a
+    /// codec outside the table is `Other`, and raw PCM is an open family.
+    #[test]
+    fn audio_kinds_cover_every_spelling() {
+        for (codec, kind) in [
+            ("opus", AudioKind::Opus), ("OPUS", AudioKind::Opus), ("Opus", AudioKind::Opus),
+            ("eac3", AudioKind::Eac3), ("EAC3", AudioKind::Eac3), ("ec-3", AudioKind::Eac3),
+            ("dts", AudioKind::Dts), ("DTS", AudioKind::Dts), ("dca", AudioKind::Dts),
+            ("ac3", AudioKind::Other), ("aac", AudioKind::Other), ("truehd", AudioKind::Other),
+            ("flac", AudioKind::Other), ("mp3", AudioKind::Other), ("", AudioKind::Other),
+        ] {
+            assert_eq!(audio_kind(codec), kind, "{codec}");
+        }
+        for codec in ["pcm_s16le", "PCM_S24BE", "pcm_u8", "pcm_f32le"] {
+            assert!(is_raw_pcm(codec), "{codec}");
+        }
+        for codec in ["flac", "alac", "truehd", ""] {
+            assert!(!is_raw_pcm(codec), "{codec}");
+        }
+    }
+
+    /// The lists the table derives are the literals they replaced: the pipeline's codecs, the
+    /// converter's (in the order the device profile writes them), and the ones every set decodes.
+    #[test]
+    fn the_derived_codec_lists_are_the_old_literals() {
+        assert_eq!(dp_audio_codecs().join(","), "aac,ac3,eac3,dts");
+        assert_eq!(
+            converted_audio_codecs().join(","),
+            "truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd"
+        );
+        assert_eq!(baseline_audio_codecs().join(","), "aac,ac3,eac3");
+        assert_eq!(Caps::assumed().audio, "aac,ac3,eac3");
+        for id in ["aac", "ac3", "eac3", "dts"] {
+            assert!(is_dp_audio(id), "{id}");
+        }
+        for id in ["opus", "truehd", "flac", "dca", "DTS", ""] {
+            assert!(!is_dp_audio(id), "{id:?}: membership takes the canonical id");
+        }
+        for id in ["truehd", "mlp", "flac", "alac", "vorbis", "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_bluray", "pcm_dvd"] {
+            assert!(is_converted_audio(id), "{id}");
+        }
+        for id in ["aac", "ac3", "eac3", "dts", "opus", "pcm_u8", "mp3", ""] {
+            assert!(!is_converted_audio(id), "{id:?}");
+        }
+        for id in ["aac", "ac3", "eac3"] {
+            assert!(is_baseline_audio(id), "{id}");
+        }
+        for id in ["dts", "opus", "truehd", "flac", "vorbis", "mp3", ""] {
+            assert!(!is_baseline_audio(id), "{id:?}");
+        }
+    }
+
+    /// The rates the AC-3 encoder takes and a DTS core goes out at, from the table; none for a format
+    /// any rate fits. Profile text says Atmos in any case, and only there.
+    #[test]
+    fn rates_and_atmos_text_come_from_the_table() {
+        assert_eq!(audio_rates("ac3"), [32_000, 44_100, 48_000]);
+        assert_eq!(audio_rates("dts"), [32_000, 44_100, 48_000]);
+        assert_eq!(audio_rates("dca"), [32_000, 44_100, 48_000]);
+        for codec in ["eac3", "aac", "truehd", "mp3", ""] {
+            assert!(audio_rates(codec).is_empty(), "{codec:?}");
+        }
+        for profile in ["Dolby Digital Plus + Dolby Atmos", "dolby truehd + dolby atmos", "ATMOS", "Atmos"] {
+            assert!(profile_names_atmos(profile), "{profile:?}");
+        }
+        for profile in ["", "DTS-HD MA", "LC", "Dolby Digital Plus"] {
+            assert!(!profile_names_atmos(profile), "{profile:?}");
+        }
+    }
+
+    /// Every format with ranked decoders, as the restrictions read them (the codecs and ranks that
+    /// withdraw one are pinned by the `apply_audio_restrictions` tests).
+    #[test]
+    fn the_decoder_ranks_name_the_codecs_they_always_did() {
+        let named: Vec<(&str, bool)> = AUDIO_FORMATS
+            .iter()
+            .filter_map(|f| Some((f.codecs[0], f.decoders?.hardware_family)))
+            .collect();
+        assert_eq!(
+            named,
+            [("aac", true), ("ac3", true), ("eac3", true), ("opus", false), ("dts", false), ("vorbis", false)]
+        );
+    }
+
+    /// Every row has a format, and each of FFmpeg's DTS profile names belongs to one of the two DTS
+    /// formats.
+    #[test]
+    fn the_format_table_matches_the_converter_and_the_rows() {
+        for row in AudioRow::ALL {
+            assert!(AUDIO_FORMATS.iter().any(|f| f.row == Some(row)), "{row:?}");
+        }
+        for profile in ["DTS", "DTS-ES", "DTS 96/24", "DTS Express", ""] {
+            assert_eq!(audio_format("dts", profile).map(|f| f.row), Some(Some(AudioRow::Dts)), "{profile:?}");
+            assert!(!is_dts_hd_profile(profile), "{profile:?}");
+        }
+        for profile in DTS_HD_PROFILES {
+            assert_eq!(audio_format("dts", profile).map(|f| f.row), Some(Some(AudioRow::Dtshd)), "{profile}");
+            assert!(is_dts_hd_profile(&profile.to_ascii_lowercase()), "{profile}: any case");
+        }
+        assert_eq!(audio_format("mlp", "").map(|f| f.row), Some(None), "MLP has no row");
+        assert_eq!(audio_format("mp3", ""), None);
+    }
+
+    /// A conversion's audio list is E-AC-3, AC-3, AAC, then DTS, TrueHD, FLAC (`transcode_rank`), any
+    /// spelling.
+    #[test]
+    fn the_transcode_rank_puts_eac3_first() {
+        let mut ranked: Vec<(u8, &str)> =
+            AUDIO_FORMATS.iter().filter_map(|f| Some((f.transcode_rank?, f.codecs[0]))).collect();
+        ranked.sort_unstable();
+        assert_eq!(ranked.iter().map(|(_, c)| *c).collect::<Vec<_>>(), ["eac3", "ac3", "aac", "dts", "truehd", "flac"]);
+        assert_eq!(transcode_rank("ec-3"), Some(0));
+        assert_eq!(transcode_rank("dca"), Some(3));
+        assert_eq!(transcode_rank("alac"), None);
+    }
+
+    /// An opened stream's FFmpeg profile id finds the same format as Jellyfin's profile name: the
+    /// DTS-HD ids are the DTS-HD format's, every other DTS id (core, ES, 96/24, Express, unknown)
+    /// the DTS format's; TrueHD signals Atmos by its profile id, E-AC-3 by its first frame's JOC.
+    #[test]
+    fn an_opened_streams_profile_id_finds_its_format() {
+        for f in &AUDIO_FORMATS {
+            match f.profiles {
+                Profiles::Only(names) => assert_eq!(f.profile_ids.len(), names.len(), "{}", f.name),
+                _ => assert!(f.profile_ids.is_empty(), "{}: ids only name an Only format's profiles", f.name),
+            }
+        }
+        for (name, id) in DTS_HD_PROFILES.iter().zip(DTS_HD_PROFILE_IDS) {
+            assert_eq!(audio_format_by_id("dts", id), audio_format("dts", name), "{name} = {id}");
+            assert_eq!(audio_format_by_id("dts", id).map(|f| f.row), Some(Some(AudioRow::Dtshd)), "{id}");
+        }
+        for id in [20, 30, 40, 70, -99] {
+            assert_eq!(audio_format_by_id("dts", id).map(|f| f.row), Some(Some(AudioRow::Dts)), "{id}");
+        }
+        assert_eq!(audio_format_by_id("truehd", 30).and_then(|f| f.atmos), Some(Atmos::Profile(30)));
+        assert_eq!(audio_format_by_id("eac3", -99).and_then(|f| f.atmos), Some(Atmos::Joc));
+        assert_eq!(audio_format_by_id("ac3", -99).and_then(|f| f.atmos), None);
+        let adts: Vec<&str> = AUDIO_FORMATS.iter().filter(|f| f.adts).map(|f| f.name).collect();
+        assert_eq!(adts, ["AAC"]);
+    }
+
+    /// Each RFC 6381 string names one of its format's codecs, no string is named twice, and the
+    /// audio and video strings do not overlap.
+    #[test]
+    fn rfc6381_strings_name_the_demuxers_codecs() {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &AUDIO_FORMATS {
+            for (entry, codec) in f.rfc6381 {
+                assert!(f.codecs.contains(codec), "{}: {entry} names {codec}", f.name);
+                assert!(seen.insert(*entry), "{entry} twice");
+                assert_eq!(rfc6381_video(entry), None, "{entry}");
+            }
+        }
+        for (codec, name) in [("mp4a.40.2", "aac"), ("mp4a.40.5", "aac"), ("ec-3", "eac3"), ("dtsh", "dts"), ("mlpa", "truehd"), ("alac", "alac")] {
+            assert_eq!(rfc6381_audio(codec), Some(name), "{codec}");
+        }
+        for codec in ["mp4a.40", "mp4a.40.34", "mp4a.6B", "dvh1.08.06", "avc1.640028"] {
+            assert_eq!(rfc6381_audio(codec), None, "{codec}");
+        }
+        assert_eq!(rfc6381_video("hvc1.2.4.L153.B0"), Some("hevc"));
+        assert_eq!(rfc6381_video("dvh1.08.06"), None);
+    }
+
+    /// One pass over the table: a codec whose formats are all or none declared is not named; DTS
+    /// with one row on the server is named by the profiles of the format still declared.
+    #[test]
+    fn a_codec_declared_in_part_is_named_by_its_declared_formats_profiles() {
+        use AudioRoute::*;
+        let with = |dts, dtshd| {
+            let mut routes = AudioRow::ALL.map(AudioRow::default_route);
+            routes[AudioRow::Dts.index()] = dts;
+            routes[AudioRow::Dtshd.index()] = dtshd;
+            converting_caps().without_server_formats(&routes)
+        };
+        assert_eq!(with(DecodeOnTv, ServerTranscode).partly_declared_audio(), [("dts", Profiles::Except(&DTS_HD_PROFILES))]);
+        assert_eq!(with(ServerTranscode, DecodeOnTv).partly_declared_audio(), [("dts", Profiles::Only(&DTS_HD_PROFILES))]);
+        assert!(with(ServerTranscode, ServerTranscode).partly_declared_audio().is_empty());
+        assert!(!with(ServerTranscode, ServerTranscode).audio_has("dts"), "no DTS format declared: dts dropped");
+        assert!(with(DecodeOnTv, DecodeOnTv).partly_declared_audio().is_empty());
+    }
+
+    fn converting_caps() -> Caps {
+        Caps { audio: "aac,ac3,eac3,dts".into(), audio_converter: true, ..Caps::assumed() }
+    }
+
+    /// A row saved to a route this TV lacks plays through the server, and the attempt's caps say
+    /// so: the DTS-HD row on liblxa + HBR Plugin, on a TV with neither, reads as Server transcode.
+    #[test]
+    fn a_row_saved_to_a_route_the_tv_lacks_reads_as_the_server() {
+        let mut saved = AudioRow::ALL.map(AudioRow::default_route);
+        saved[AudioRow::Dtshd.index()] = AudioRoute::LiblxaHbr;
+        let caps = attempt_caps(converting_caps(), saved, &TvAbilities::default(), || false);
+        assert_eq!(caps.audio_routes[AudioRow::Dtshd.index()], AudioRoute::ServerTranscode);
+    }
+
+    /// MLP has no row (no route sends it on as itself): the converter decodes it whatever the TrueHD
+    /// row says, so sending TrueHD to the server leaves it declared.
+    #[test]
+    fn mlp_stays_declared_when_the_truehd_row_goes_to_the_server() {
+        let mut saved = AudioRow::ALL.map(AudioRow::default_route);
+        saved[AudioRow::Truehd.index()] = AudioRoute::ServerTranscode;
+        let tv = TvAbilities { dts_decoder: true, ..TvAbilities::default() };
+        let caps = attempt_caps(converting_caps(), saved, &tv, || false);
+        assert!(!caps.converts_audio("truehd"), "TrueHD goes to the server");
+        assert!(caps.converts_audio("mlp"), "MLP is still decoded by the app");
+    }
+
+    #[test]
+    fn the_earc_rates_setting_keeps_only_rates_a_descriptor_names() {
+        assert_eq!(rates_of(rate_bits(&EARC_RATES_DEFAULT)), EARC_RATES_DEFAULT.to_vec());
+        assert_eq!(rates_of(rate_bits(&[192_000, 32_000, 50_000])), vec![32_000, 192_000]);
+        assert_eq!(rate_bits(&EARC_RATES_DEFAULT), 0b101_0100, "the stored default");
+    }
+
+    #[test]
+    fn each_row_lists_its_routes_and_defaults_to_what_the_app_always_did() {
+        use AudioRoute::*;
+        assert_eq!(AudioRow::Truehd.choices(), &[GstPassthrough, LiblxaHbr, GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode]);
+        assert_eq!(AudioRow::Dts.choices(), &[GstPassthrough, Liblxa, DecodeOnTv, Passthrough, GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode]);
+        assert_eq!(AudioRow::Dtshd.choices(), &[GstPassthrough, LiblxaHbr, GstLpcm, TvPcm, Liblxa, DecodeOnTv, Passthrough, ConvertEac3, ConvertAc3, ServerTranscode]);
+        assert_eq!(AudioRow::Lpcm.choices(), &[GstLpcm, TvPcm, ConvertEac3, ConvertAc3, ServerTranscode]);
+        for row in AudioRow::ALL {
+            assert!(row.choices().contains(&row.default_route()), "{row:?}");
+        }
+        assert_eq!(AudioRow::ALL.map(AudioRow::default_route), [ConvertAc3, DecodeOnTv, DecodeOnTv, ConvertAc3]);
+        for route in ROUTES {
+            let stored = serde_json::to_string(&route).unwrap();
+            assert_eq!(serde_json::from_str::<AudioRoute>(&stored).unwrap(), route, "{stored}");
+        }
+        assert!(serde_json::from_str::<AudioRoute>(r#""auto""#).is_err(), "no Automatic in this build");
+    }
+
+    #[test]
+    fn only_a_saved_gstreamer_route_makes_the_check_needed() {
+        use AudioRoute::*;
+        assert!(!need_gstreamer(AudioRow::ALL.map(AudioRow::default_route)), "the default configuration");
+        assert!(!need_gstreamer([LiblxaHbr, Liblxa, Passthrough, ConvertAc3]));
+        assert!(need_gstreamer([ConvertAc3, DecodeOnTv, GstPassthrough, ConvertAc3]));
+        assert!(need_gstreamer([ConvertAc3, DecodeOnTv, DecodeOnTv, GstLpcm]));
+    }
+
+    #[test]
+    fn only_the_four_tv_abilities_grey_a_route_out_or_send_it_to_the_server() {
+        use AudioRoute::*;
+        let all = TvAbilities { gstreamer: true, liblxa: true, hbr: true, dts_decoder: true, ..TvAbilities::default() };
+        for row in AudioRow::ALL {
+            for &route in row.choices() {
+                assert_eq!(unmet(route, &all), None, "{row:?} {route:?}");
+                assert_eq!(playable_route(row, route, &all), route);
+            }
+        }
+        let g6 = TvAbilities { gstreamer: true, ..TvAbilities::default() };
+        let c1 = TvAbilities { liblxa: true, ..TvAbilities::default() };
+        #[rustfmt::skip]
+        let table: &[(AudioRoute, TvAbilities, Option<Need>)] = &[
+            (GstPassthrough, g6, None), (GstPassthrough, c1, Some(Need::Gstreamer)),
+            (GstLpcm, c1, Some(Need::Gstreamer)),
+            (LiblxaHbr, g6, Some(Need::Liblxa)), (LiblxaHbr, c1, Some(Need::HbrPlugin)),
+            (LiblxaHbr, TvAbilities { hbr: true, ..c1 }, None),
+            (Liblxa, c1, None), (Liblxa, g6, Some(Need::Liblxa)),
+            (DecodeOnTv, g6, Some(Need::DtsDecoder)), (DecodeOnTv, TvAbilities { dts_decoder: true, ..g6 }, None),
+            (Passthrough, TvAbilities::default(), None), (TvPcm, TvAbilities::default(), None),
+            (ConvertEac3, TvAbilities::default(), None), (ConvertAc3, TvAbilities::default(), None),
+            (ServerTranscode, TvAbilities::default(), None),
+        ];
+        for (route, tv, want) in table {
+            assert_eq!(unmet(*route, tv), *want, "{route:?} on {tv:?}");
+            assert_eq!(playable_route(AudioRow::Dtshd, *route, tv), if want.is_some() { ServerTranscode } else { *route }, "{route:?}");
+        }
+        assert_eq!(needs(LiblxaHbr), &[Need::Liblxa, Need::HbrPlugin], "listed in this order");
+    }
+
+    /// Where liblxa turned out silent, its routes play what they did in the releases before the rows:
+    /// DTS as the PCM core, declared as before, TrueHD converted in the app; no other route moves.
+    #[test]
+    fn a_silent_liblxa_leaves_dts_to_passthrough_and_truehd_to_the_converter() {
+        use AudioRoute::*;
+        let tv = TvAbilities { liblxa: true, hbr: true, liblxa_silent: true, ..TvAbilities::default() };
+        let caps = attempt_caps(converting_caps(), [LiblxaHbr, Liblxa, LiblxaHbr, ConvertAc3], &tv, || true);
+        assert_eq!(caps.audio_routes, [ConvertAc3, Passthrough, Passthrough, ConvertAc3]);
+        assert!(caps.audio_has("dts") && caps.converts_audio("truehd") && caps.partly_declared_audio().is_empty());
+        for row in AudioRow::ALL {
+            for &route in row.choices().iter().filter(|r| !matches!(r, Liblxa | LiblxaHbr)) {
+                assert_eq!(playable_route(row, route, &tv), playable_route(row, route, &TvAbilities { liblxa_silent: false, ..tv }), "{row:?} {route:?}");
+            }
+        }
+        assert_eq!(playable_route(AudioRow::Dts, Liblxa, &TvAbilities { liblxa: false, ..tv }), ServerTranscode, "never there: the server");
+    }
+
+    /// LG's decoder plugin decides where the set has one: without the DTS caps in it the TV has no
+    /// DTS decoder, whatever its table says. It is read only when the answer rests on it.
+    #[test]
+    fn a_decoder_plugin_without_dts_takes_the_dts_decoder_away() {
+        let unread = || -> bool { panic!("the plugin was read") };
+        assert!(!dts_decoder_from(true, false, false, || true), "an LG G6");
+        assert_eq!(unmet(AudioRoute::DecodeOnTv, &TvAbilities { dts_decoder: false, ..Default::default() }), Some(Need::DtsDecoder));
+        assert!(dts_decoder_from(true, false, false, || false), "a plugin with DTS, or none: the table");
+        assert!(!dts_decoder_from(false, false, false, unread), "a table without DTS");
+        assert!(!dts_decoder_from(true, true, true, unread), "a stored refusal still counts");
+        assert!(dts_decoder_from(true, false, true, unread), "a trusted dts_restore_plus decodes DTS itself");
+    }
+
+    /// A TV whose table lists DTS but whose pipeline refused a DTS Load on this build has no DTS
+    /// decoder: System and Core via System read as unavailable. A refusal from another build, or a
+    /// set that cannot name its build, changes nothing.
+    #[test]
+    fn a_dts_refusal_on_this_build_takes_the_dts_decoder_away() {
+        let with_dts = Caps { audio: "aac,ac3,eac3,dts".into(), ..Caps::assumed() };
+        let _caps = caps_on_this_thread_for_test(with_dts);
+        let refused = |build: &str| Refusal { codec: "dts".into(), channels: 6, build: build.into() };
+        let _fw = firmware_on_this_thread_for_test("g6", "B");
+        assert!(tv_abilities(&[]).dts_decoder, "the table's claim until a play is refused");
+        let tv = tv_abilities(&[refused("B")]);
+        assert!(!tv.dts_decoder);
+        assert_eq!(unmet(AudioRoute::DecodeOnTv, &tv), Some(Need::DtsDecoder));
+        assert!(tv_abilities(&[refused("A")]).dts_decoder, "another build's refusal is not evidence");
+        let opus = Refusal { codec: "opus".into(), channels: 2, build: "B".into() };
+        assert!(tv_abilities(&[opus]).dts_decoder);
+        let _unnamed = firmware_on_this_thread_for_test("", "");
+        assert!(tv_abilities(&[refused("B")]).dts_decoder, "a set that cannot name its build applies none");
+    }
+
+    /// A DTS route through the TV's output declares DTS only while the sound goes to a receiver;
+    /// with the sound on the TV's speakers a TV without a DTS decoder is not told it takes DTS (the
+    /// engine would give it the track). The output is read only when such a route is chosen.
+    #[test]
+    fn a_dts_route_through_the_tv_output_declares_dts_only_to_a_receiver() {
+        use AudioRoute::*;
+        let no_dts = Caps { audio: "aac,ac3,eac3".into(), ..Caps::assumed() };
+        for through in [Passthrough, Liblxa, LiblxaHbr] {
+            let routes = [ConvertAc3, through, through, ConvertAc3];
+            assert!(!with_audio_routes(no_dts.clone(), &routes, false).audio_has("dts"), "{through:?}, speakers");
+            assert!(with_audio_routes(no_dts.clone(), &routes, true).audio_has("dts"), "{through:?}, receiver");
+        }
+        let gst = TvAbilities { gstreamer: true, ..TvAbilities::default() };
+        for in_app in [GstPassthrough, GstLpcm, TvPcm, ConvertEac3, ConvertAc3] {
+            let saved = [ConvertAc3, in_app, DecodeOnTv, ConvertAc3];
+            assert!(attempt_caps(no_dts.clone(), saved, &gst, || panic!("{in_app:?}: the output was read")).audio_has("dts"), "{in_app:?}");
+        }
+        let _ = attempt_caps(no_dts, [ConvertAc3, DecodeOnTv, DecodeOnTv, ConvertAc3], &gst, || panic!("the defaults read the output"));
+    }
+
+    /// One DTS row decoded in the app and the other sent through the TV's output, both ways round:
+    /// away from a receiver the second goes to the server on a TV without a DTS decoder, so its
+    /// tracks are no longer declared; a TV with one keeps the route, and so does either to a receiver.
+    #[test]
+    fn a_dts_row_through_the_tv_output_goes_to_the_server_only_where_nothing_else_plays_it() {
+        use AudioRoute::*;
+        let caps = Caps { audio: "aac,ac3,eac3".into(), ..converting_caps() };
+        let tv = TvAbilities { liblxa: true, hbr: true, ..TvAbilities::default() };
+        let decodes = TvAbilities { dts_decoder: true, ..tv };
+        for through in [Passthrough, Liblxa, LiblxaHbr] {
+            for (row, saved) in [(AudioRow::Dtshd, [ConvertAc3, ConvertAc3, through, ConvertAc3]), (AudioRow::Dts, [ConvertAc3, through, ConvertAc3, ConvertAc3])] {
+                let speakers = attempt_caps(caps.clone(), saved, &tv, || false);
+                assert_eq!(speakers.audio_routes[row.index()], ServerTranscode, "{row:?} {through:?}");
+                assert!(speakers.audio_has("dts"), "the other row still plays here");
+                assert!(speakers.track_on_server("dca", row == AudioRow::Dtshd) && !speakers.track_on_server("dca", row != AudioRow::Dtshd));
+                assert_eq!(speakers.partly_declared_audio().len(), 1, "the server is told which DTS tracks play here");
+                for (tv, receiver) in [(&tv, true), (&decodes, false), (&decodes, true)] {
+                    let kept = attempt_caps(caps.clone(), saved, tv, || receiver);
+                    assert_eq!(kept.audio_routes, saved, "{through:?}, decoder {}, receiver {receiver}", tv.dts_decoder);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_format_sent_to_the_server_is_no_longer_declared() {
+        use AudioRoute::*;
+        let caps = Caps { audio_converter: true, audio: "aac,ac3,eac3,dts".into(), ..Caps::assumed() };
+        assert!(caps.converts_audio("truehd") && caps.converts_audio("flac") && caps.audio_has("dts"));
+        let some = caps.without_server_formats(&[ServerTranscode, DecodeOnTv, ServerTranscode, ConvertAc3]);
+        assert!(!some.converts_audio("truehd"), "TrueHD goes to the server");
+        assert!(some.converts_audio("mlp"), "MLP has no row: the converter still decodes it");
+        assert!(some.converts_audio("flac"), "the PCM row stays");
+        assert!(some.audio_has("dts"), "DTS-HD alone: the DTS row still takes the shared codec");
+        let all = caps.without_server_formats(&[ServerTranscode; 4]);
+        assert!(!all.audio_has("dts") && !all.converts_audio("pcm_s24le") && !all.converts_audio("alac"));
+        assert!(all.audio_has("ac3") && all.audio_has("aac"), "what the server converts to stays");
+        assert_eq!(caps.without_server_formats(&AudioRow::ALL.map(AudioRow::default_route)), caps, "the defaults send nothing to the server");
+    }
 
     /// The dev set's real file, trimmed but formatting-verbatim (the ` : ` spacing, the license
     /// blurb, the fields nothing consumes): the parser has to survive the platform's own
@@ -1106,23 +2389,33 @@ mod tests {
         let frac = parse(r#"{"videoCodecs":[{"name":"H.264","maxWidth":1920,"maxHeight":1088,"maxFrameRate":59.94}]}"#).unwrap();
         assert_eq!(frac.h264_row, (1920, 1088, 60));
         // FLAC/MPEG are in the table but not in the pipeline's decode set; the subset keeps
-        // DP_AUDIO_CODECS's own order, not the table's.
+        // `dp_audio_codecs`'s own order, not the table's.
         assert_eq!(c.audio, "aac,ac3,eac3,dts");
     }
 
-    /// PMS names DTS `dca` (every DTS entry in the profiles shipped with PMS spells it so); the
-    /// pipeline and the device table say `dts`. Both spellings must reach the same answer.
+    /// The table's other spellings reach their codec, in any case: PMS's `dca` is `dts` and `ec-3`
+    /// is `eac3`. The one test that spells a codec by an alias; the rest say `dts`.
     #[test]
-    fn pms_spelling_dca_is_dts_for_membership_and_channel_bounds() {
-        let caps = parse(REAL).unwrap();
-        assert!(caps.audio_supports("dca", 6));
-        assert!(caps.audio_supports("dca", 8), "a DTS-HD 7.1 source is fed as its 5.1 core");
-        assert!(!caps.audio_supports("dca", 0));
-        assert!(caps.audio_supports("DCA", 6), "case folds too");
-        assert!(caps.audio_supports("ec-3", 8), "ec-3 is eac3");
-        assert!(!Caps::assumed().audio_has("dca"));
+    fn aliases_reach_their_codec() {
+        assert_eq!(audio_codec_id("dca"), "dts");
         assert_eq!(audio_codec_id("DCA"), "dts");
+        assert_eq!(audio_codec_id("ec-3"), "eac3");
+        assert_eq!(audio_codec_id("EC-3"), "eac3");
         assert_eq!(audio_codec_id("AC3"), "ac3");
+        assert_eq!(audio_codec_id("mp3"), "mp3");
+        assert!(parse(REAL).unwrap().audio_supports("dca", 6));
+    }
+
+    /// The device table's DTS row bounds DTS in any case, and a 7.1 source is judged by its core.
+    #[test]
+    fn dts_membership_and_channel_bounds_follow_the_table() {
+        let caps = parse(REAL).unwrap();
+        assert!(caps.audio_supports("dts", 6));
+        assert!(caps.audio_supports("dts", 8), "a DTS-HD 7.1 source is fed as its 5.1 core");
+        assert!(!caps.audio_supports("dts", 0));
+        assert!(caps.audio_supports("DTS", 6), "case folds too");
+        assert!(caps.audio_supports("ec-3", 8), "ec-3 is eac3");
+        assert!(!Caps::assumed().audio_has("dts"));
     }
 
     /// Forced mode admits DTS only on table evidence (a DTS row with channels), but skips the
@@ -1130,13 +2423,13 @@ mod tests {
     #[test]
     fn forced_dts_needs_a_table_row_but_no_channel_ceiling() {
         let caps = parse(REAL).unwrap();
-        assert!(caps.forced_feeds_audio("dca"));
         assert!(caps.forced_feeds_audio("dts"));
-        assert!(caps.forced_supports_audio("dca", 8));
-        assert!(!Caps::assumed().forced_feeds_audio("dca"));
+        assert!(caps.forced_feeds_audio("dts"));
+        assert!(caps.forced_supports_audio("dts", 8));
+        assert!(!Caps::assumed().forced_feeds_audio("dts"));
         assert!(!Caps::assumed().forced_feeds_audio("dts"));
         let no_row = parse(&REAL.replace("DTS", "WMA")).unwrap();
-        assert!(!no_row.forced_feeds_audio("dca"));
+        assert!(!no_row.forced_feeds_audio("dts"));
         for c in ["aac", "ac3", "eac3", "EAC3"] {
             assert!(Caps::assumed().forced_feeds_audio(c), "{c}");
         }
@@ -1147,7 +2440,7 @@ mod tests {
     /// DTS source, and is advertised so; a narrower decoder or a learned refusal still bounds it.
     #[test]
     fn dts_is_judged_by_its_core_width() {
-        assert_eq!(fed_audio_channels("dca", 8), 6);
+        assert_eq!(fed_audio_channels("dts", 8), 6);
         assert_eq!(fed_audio_channels("dts", 2), 2);
         assert_eq!(fed_audio_channels("dts", 0), 0);
         assert_eq!(fed_audio_channels("eac3", 8), 8);
@@ -1453,7 +2746,7 @@ mod tests {
         }
         let mut caps = table.clone();
         apply_audio_restrictions(&mut caps, "unmeasured", "[rank]\navdec_dca=0\nopusdec=0\n[sw_decoder]\navdec_opus=-1");
-        assert!(!caps.audio_has("dts") && !caps.forced_feeds_audio("dca"));
+        assert!(!caps.audio_has("dts") && !caps.forced_feeds_audio("dts"));
         assert!(!caps.native_opus_supports(1));
         let mut on = table.clone();
         apply_audio_restrictions(&mut on, "unmeasured", "[rank]\nopusdec=0\n[sw_decoder]\navdec_opus=256");
@@ -1535,10 +2828,9 @@ mod tests {
         let mut caps = parse(REAL).unwrap();
         apply_audio_restrictions(&mut caps, "unmeasured", "[rank]\navdec_dca=0");
         caps.native_audio_limits.insert("dts".into(), 0);
-        assert!(!caps.audio_supports("dts", 6) && !caps.forced_feeds_audio("dca"));
+        assert!(!caps.audio_supports("dts", 6) && !caps.forced_feeds_audio("dts"));
         let on = caps.clone().with_dts_passthrough();
-        assert!(on.dts_passthrough);
-        assert!(on.audio_has("dca"));
+        assert!(on.audio_has("dts"));
         for channels in [2, 6, 8] {
             assert!(on.audio_supports("dts", channels), "{channels}");
             assert!(on.forced_supports_audio("dts", channels), "{channels}");
@@ -1549,8 +2841,6 @@ mod tests {
         let mut no_dts = Caps::assumed();
         no_dts.audio.clear();
         assert_eq!(no_dts.with_dts_passthrough().audio, "dts");
-        assert!(!Caps::assumed().dts_passthrough, "off unless an attempt turns it on");
-        assert!(!Caps::assumed().truehd_passthrough, "off unless an attempt turns it on");
     }
 
     #[test]

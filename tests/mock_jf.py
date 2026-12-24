@@ -8,13 +8,25 @@ so committed fixtures remain scrub-free. Serve until Ctrl-C:
 
 `--seed N` serves a generated library instead (movie, show, mixed and home video libraries), the
 same for the same seed, for the simulator's focus flows (`tests/focusfp.sh --server jf`).
+
+`--convert-file <file>` adds to the fixed library one more movie that the server only CONVERTS: its PlaybackInfo
+answers a `TranscodingUrl` asking for `AudioCodec=ac3`, and the stream behind it is that file.
+Give it an H.264 + E-AC-3 Matroska and it is the case the server really produces when a rung's
+bitrate lets it copy E-AC-3 off a list that does not name it — the Load must declare the E-AC-3
+the stream carries (`AC3 PLUS`), not the AC-3 the URL asked for:
+
+    ffmpeg -f lavfi -i testsrc=s=1280x720:r=24:d=120 -f lavfi -i sine=sample_rate=48000:d=120 \
+        -c:v libx264 -c:a eac3 -ac 6 /tmp/convert.mkv
+    python3 tests/mock_jf.py --port 8096 --convert-file /tmp/convert.mkv
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import random
+import re
 import struct
 import threading
 import time
@@ -34,6 +46,9 @@ VIDEO_ID = "8" * 32
 COLLECTION_ID = "5" * 32
 PERSON_ID = "7" * 32
 BARE_PERSON_ID = "6" * 32
+CONVERT_ID = "4" * 32
+# The file the conversion's TranscodingUrl streams (`--convert-file`); None serves no such movie.
+CONVERT_FILE: str | None = None
 
 
 def item(iid: str, itype: str, name: str, **extra) -> dict:
@@ -74,6 +89,18 @@ CATALOG = [
     item(MOVIE_ID, "Movie", "s3fa90c12", ProductionYear=2011, PremiereDate="2011-03-14", People=CAST),
     item(SHOW_ID, "Series", "s8bb12c00", ChildCount=1),
     item(VIDEO_ID, "Video", "s5d0e7a21"),
+    item(CONVERT_ID, "Movie", "s6c1b2a30", ProductionYear=2012, PremiereDate="2012-05-02",
+         MediaSources=[{
+             "Id": CONVERT_ID,
+             "Path": "convert.mkv",
+             "Container": "mkv",
+             "MediaStreams": [
+                 {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720,
+                  "AverageFrameRate": 24.0, "IsDefault": True},
+                 {"Index": 1, "Type": "Audio", "Codec": "eac3", "Channels": 6,
+                  "SampleRate": 48000, "Language": "eng", "IsDefault": True},
+             ],
+         }]),
 ]
 
 # The libraries /UserViews lists, and what each holds. A "Mixed Movies and Shows" library is a
@@ -131,6 +158,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_file(self, name: str):
+        """The file, whole or from a `Range: bytes=<n>-` offset (the demuxer seeks that way)."""
+        size = os.path.getsize(name)
+        m = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
+        start = min(int(m.group(1)), size) if m else 0
+        self.send_response(206 if m else 200)
+        self.send_header("Content-Type", "video/x-matroska")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size - start))
+        if m:
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+        self.end_headers()
+        with open(name, "rb") as f:
+            f.seek(start)
+            while chunk := f.read(64 * 1024):
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
     def do_GET(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
         if path == "/System/Info/Public":
@@ -154,8 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             if types:
                 rows = [r for r in rows if r["Type"] in types.split(",")]
             return self._send(200, json_bytes({"Items": rows, "TotalRecordCount": len(rows)}))
-        if path.startswith("/Items/") and path.endswith("/SpecialFeatures"):
-            return self._send(200, json_bytes([]))
+        if path in ("/UserItems/Resume", "/Shows/NextUp"):
+            return self._send(200, json_bytes({"Items": [CATALOG[1]], "TotalRecordCount": 1}))
         if path == "/Items/Latest":
             return self._send(200, json_bytes([CATALOG[1]]))
         if path == "/Items/Filters2":
@@ -164,16 +211,21 @@ class Handler(BaseHTTPRequestHandler):
             iid = path.split("/")[2]
             rows = [c for c in COLLECTIONS if any(m["Id"] == iid for m in CONTENTS[c["Id"]])]
             return self._send(200, json_bytes({"Items": rows, "TotalRecordCount": len(rows)}))
-        if path.startswith("/Items/") and "/Images/" not in path:
-            iid = path.split("/")[2]
+        if path.startswith("/Items/") and (path.endswith("/SpecialFeatures") or path.endswith("/LocalTrailers")):
+            return self._send(200, json_bytes([]))
+        if path.startswith("/Items/") and path.endswith("/Similar"):
+            return self._send(200, json_bytes({"Items": [], "TotalRecordCount": 0}))
+        parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "Items":
+            iid = parts[1]
             found = PEOPLE.get(iid) or next((x for x in CATALOG + COLLECTIONS if x["Id"] == iid), CATALOG[1])
             return self._send(200, json_bytes(found))
-        if path in ("/UserItems/Resume", "/Shows/NextUp"):
-            return self._send(200, json_bytes({"Items": [CATALOG[1]], "TotalRecordCount": 1}))
         if path == "/QuickConnect/Enabled":
             return self._send(200, b"true")
         if path == "/QuickConnect/Connect":
             return self._send(200, json_bytes({"Authenticated": False}))
+        if path.startswith(f"/Videos/{CONVERT_ID}/stream") and CONVERT_FILE:
+            return self._send_file(CONVERT_FILE)
         if path.startswith("/Videos/") and "/stream" in path:
             self._send(200, b"\x00" * 16, "application/octet-stream")
             return
@@ -195,6 +247,31 @@ class Handler(BaseHTTPRequestHandler):
             }))
         if path == "/QuickConnect/Initiate":
             return self._send(200, json_bytes({"Secret": "sec", "Code": "123456"}))
+        if path == f"/Items/{CONVERT_ID}/PlaybackInfo" and CONVERT_FILE:
+            # Converted only, and the URL names AC-3 while the stream is the file's E-AC-3: what
+            # TranscodingUrl's AudioCodec says is the request's list, not the server's output.
+            return self._send(200, json_bytes({
+                "MediaSources": [{
+                    "Id": CONVERT_ID,
+                    "SupportsDirectPlay": False,
+                    "SupportsDirectStream": False,
+                    "SupportsTranscoding": True,
+                    "TranscodingUrl": (f"/Videos/{CONVERT_ID}/stream.mkv?VideoCodec=h264&AudioCodec=ac3"
+                                       "&AudioChannels=6&PlaySessionId=play2"
+                                       "&TranscodeReasons=AudioCodecNotSupported"),
+                    "TranscodingSubProtocol": "http",
+                    "TranscodingContainer": "mkv",
+                    "Path": "convert.mkv",
+                    "Container": "mkv",
+                    "MediaStreams": [
+                        {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720,
+                         "AverageFrameRate": 24.0, "IsDefault": True},
+                        {"Index": 1, "Type": "Audio", "Codec": "eac3", "Channels": 6,
+                         "SampleRate": 48000, "Language": "eng", "IsDefault": True},
+                    ],
+                }],
+                "PlaySessionId": "play2",
+            }))
         if path.endswith("/PlaybackInfo"):
             return self._send(200, json_bytes({
                 "MediaSources": [{
@@ -730,8 +807,15 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8096)
-    p.add_argument("--seed", type=int)
+    # The converted-only movie is one of the fixed answers; the seeded library has its own items.
+    library = p.add_mutually_exclusive_group()
+    library.add_argument("--seed", type=int)
+    library.add_argument("--convert-file", help="serve a converted-only movie streaming this file")
     args = p.parse_args()
+    global CONVERT_FILE
+    CONVERT_FILE = args.convert_file
+    if CONVERT_FILE:
+        CONTENTS[LIBRARY_ID].append(CATALOG[4])
     serve(args.host, args.port, args.seed)
 
 

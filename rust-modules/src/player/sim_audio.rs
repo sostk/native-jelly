@@ -50,13 +50,9 @@ fn lead_ns() -> i64 {
 fn demuxer_for(payload: &str) -> Option<&'static str> {
     let at = payload.find("\"audio\":\"")? + "\"audio\":\"".len();
     let name = &payload[at..at + payload[at..].find('"')?];
-    match name {
-        "AC3" => Some("ac3"),
-        "AC3 PLUS" => Some("eac3"),
-        "AAC" => Some("aac"),
-        "DTS" => Some("dts"),
-        _ => None,
-    }
+    // Opus has no raw demuxer here; PCM is no source format.
+    let format = nj_platform::devcaps::load_format(name)?;
+    (format.kind != nj_platform::devcaps::AudioKind::Opus).then_some(format.codecs[0])
 }
 
 struct Session {
@@ -185,6 +181,9 @@ mod tests {
         assert_eq!(demuxer_for(&p("AC3 PLUS")), Some("eac3"));
         assert_eq!(demuxer_for(&p("AAC")), Some("aac"));
         assert_eq!(demuxer_for(&p("DTS")), Some("dts"));
+        for unplayable in ["OPUS", "PCM", "TRUEHD", ""] {
+            assert_eq!(demuxer_for(&p(unplayable)), None, "{unplayable:?} has no raw demuxer");
+        }
         assert_eq!(demuxer_for(r#"{"codec":{"video":"H264"}}"#), None, "a video-only Load plays nothing");
     }
 }

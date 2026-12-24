@@ -1,0 +1,2 @@
+# count: 1
+rust-modules/src/telemetry/classes.rs	the wire spelling of the telemetry codec class (AudioCodecClass): a reporting schema, not a playback decision

@@ -76,6 +76,12 @@ pub(crate) fn start_caps() -> std::sync::Arc<Caps> {
     devcaps::effective_caps(&crate::catalog::session::peek().applied_refusals())
 }
 
+/// This TV's abilities under the same stored refusals [`start_caps`] applies
+/// (`devcaps::tv_abilities`): what Settings greys out and playback follows.
+pub(crate) fn tv_abilities() -> devcaps::TvAbilities {
+    devcaps::tv_abilities(&crate::catalog::session::peek().applied_refusals())
+}
+
 impl<'a> Capabilities<'a> {
     /// One attempt's measured capabilities: `device` is the attempt's own snapshot, the Dolby
     /// Vision and HDR10 answers are the platform's.
@@ -143,18 +149,18 @@ impl<'a> Capabilities<'a> {
         rows
     }
 
-    /// Audio codecs the pipeline feeds AND this television decodes, in Jellyfin's spelling.
-    /// Then the formats the app converts to AC-3 itself (`devcaps::CONVERTED_AUDIO_CODECS`), when
+    /// Audio codecs the pipeline feeds AND this television decodes, in Jellyfin's spelling (the table's).
+    /// Then the formats the app converts to AC-3 itself (`devcaps::converted_audio_codecs`), when
     /// this attempt's converter is usable.
     pub(crate) fn audio_codecs(&self) -> Vec<&'a str> {
-        let mut codecs: Vec<&'a str> = self.device.audio.split(',').filter(|c| !c.is_empty()).map(jf_codec).collect();
+        let mut codecs: Vec<&'a str> = self.device.audio.split(',').filter(|c| !c.is_empty()).collect();
         codecs.extend(self.converted_audio_codecs());
         codecs
     }
 
     /// The source formats this attempt converts to AC-3 on the television.
     fn converted_audio_codecs(&self) -> Vec<&'static str> {
-        devcaps::CONVERTED_AUDIO_CODECS.split(',').filter(|c| self.device.converts_audio(c)).collect()
+        devcaps::converted_audio_codecs().into_iter().filter(|c| self.device.converts_audio(c)).collect()
     }
 
     /// The converter's width bound per converted codec, under any narrower refusal.
@@ -170,7 +176,7 @@ impl<'a> Capabilities<'a> {
     /// takes the Load and never starts.
     pub(crate) fn pipeline_audio_codecs(&self) -> Vec<&'static str> {
         let mut codecs: Vec<&'static str> =
-            devcaps::DP_AUDIO_CODECS.split(',').filter(|c| self.device.forced_feeds_audio(c)).map(jf_codec).collect();
+            devcaps::dp_audio_codecs().into_iter().filter(|c| self.device.forced_feeds_audio(c)).collect();
         codecs.extend(self.converted_audio_codecs());
         codecs
     }
@@ -190,7 +196,7 @@ impl<'a> Capabilities<'a> {
             }
         }
         let mut limits: Vec<(&'a str, u32)> = limits.into_iter()
-            .map(|(c, ch)| (jf_codec(c), devcaps::source_channel_ceiling(c, ch))).collect();
+            .map(|(c, ch)| (c, devcaps::source_channel_ceiling(c, ch))).collect();
         limits.extend(self.converted_channel_limits());
         limits
     }
@@ -200,7 +206,7 @@ impl<'a> Capabilities<'a> {
     pub(crate) fn forced_audio_channel_limits(&self) -> impl Iterator<Item = (&str, u32)> {
         self.device.native_audio_limits.iter()
             .filter(|(codec, max)| **max > 0 && self.device.forced_feeds_audio(codec) && !self.device.converts_audio(codec))
-            .map(|(codec, max)| (jf_codec(codec), devcaps::source_channel_ceiling(codec, *max)))
+            .map(|(codec, max)| (codec.as_str(), devcaps::source_channel_ceiling(codec, *max)))
             .chain(self.converted_channel_limits())
     }
 
@@ -244,9 +250,26 @@ impl<'a> Capabilities<'a> {
         codecs
     }
 
-    /// Audio codecs a re-encode may target, preferred first: the surround codecs before AAC.
-    pub(crate) fn transcode_audio_codecs(&self) -> Vec<&'static str> {
-        ["ac3", "eac3", "aac", "dts"].into_iter().filter(|c| self.device.audio_has(c)).collect()
+    /// The audio a conversion may send, for both `TranscodingProfiles` (progressive and HLS): of
+    /// what this television plays under the current settings ([`Self::audio_codecs`], whose
+    /// attempt caps already leave out what Settings → Audio output sends to the server), the codecs
+    /// with a `transcode_rank` in the format table, in its order (E-AC-3, AC-3, AAC, DTS, TrueHD, FLAC).
+    /// The list is short on purpose: the server copies it into the stream's `audioCodec` query,
+    /// which takes 40 characters at most (`docs/jf-api/jellyfin-openapi-12.0.json`,
+    /// `^[a-zA-Z0-9\-\._,|]{0,40}$`). The DeviceProfile states what the client can play; what the
+    /// server then copies or encodes is its own choice, and the Load is declared from the stream
+    /// that arrives (`player::load_facts`).
+    pub(crate) fn conversion_audio_codecs(&self) -> Vec<&'a str> {
+        let mut codecs = self.audio_codecs();
+        codecs.retain(|c| devcaps::transcode_rank(c).is_some());
+        codecs.sort_by_key(|c| devcaps::transcode_rank(c));
+        codecs
+    }
+
+    /// Each audio codec declared in part (`devcaps::Caps::partly_declared_audio`), with the profiles
+    /// of its declared format: the device profile names those tracks by `AudioProfile`.
+    pub(crate) fn partly_declared_audio(&self) -> Vec<(&'static str, nj_platform::devcaps::Profiles)> {
+        self.device.partly_declared_audio()
     }
 
     /// Whether the panel takes Dolby Vision, as the webOS port probed it.
@@ -385,11 +408,6 @@ impl<'a> Capabilities<'a> {
             if devcaps::measured() { "measured" } else { "assumed" },
         )
     }
-}
-
-/// Jellyfin's spelling of one of the pipeline's codec ids.
-fn jf_codec(c: &str) -> &str {
-    if c == "dca" { "dts" } else { c }
 }
 
 /// Whether the renderer draws an embedded subtitle of this codec.

@@ -71,8 +71,11 @@ RE_RANGE = re.compile(r"^bytes=(\d+)-(\d*)$")
 # deletes it), so nothing about the existing cases changes; a case that declares
 # `source_raster: [3840, 2160]` can reach it.
 ABR_RUNGS = "320|720|2000|4000|6000|8000|10000|12000|14000|16000|18000|20000|22000"
-RE_ABR_PLAYLIST = re.compile(rf"^/__abr/({ABR_RUNGS})/(master|media)\.m3u8$")
-RE_ABR_SEGMENT = re.compile(rf"^/__abr/({ABR_RUNGS})/segment\.ts$")
+# A per-codec ladder (`ABR_LADDER_CLIP`) is named before the rung: `/__abr/ac3/720/master.m3u8`.
+ABR_LADDERS = "ac3|eac3|ac3_eac3"
+RE_ABR_PLAYLIST = re.compile(
+    rf"^/__abr/(?:(?P<ladder>{ABR_LADDERS})/)?(?P<rung>{ABR_RUNGS})/(?P<kind>master|media)\.m3u8$")
+RE_ABR_SEGMENT = re.compile(rf"^/__abr/(?:(?P<ladder>{ABR_LADDERS})/)?(?P<rung>{ABR_RUNGS})/segment\.ts$")
 RE_SEQUENCE = re.compile(r"(?:^|&)sequence=(\d+)")
 RE_ABR_GENERATION = re.compile(r"(?:^|&)fixtureGeneration=(\d+)")
 # What a rung asks PMS for is a BITRATE CEILING and the raster is the consequence; the controller's
@@ -117,6 +120,37 @@ ABR_FALLBACK = "pipe_abr_1080p.ts"
 # it: the acceptance test is a bounding box, so a smaller picture is admitted and the case passes
 # having proved nothing.
 ABR_RASTER_FALLBACK = "1920x1080"
+# **The per-codec ladders** (`make_fixtures.py`'s `pipe_abr_<codec>_<raster>`): the server copies a
+# source's E-AC-3 on a high rung and encodes AC-3 on a low one, so a rung switch can change the audio
+# codec, and the Load is declared from the stream the app opens. Each rung of a ladder serves the
+# clip of its raster in the ladder's codec; `ac3_eac3` is AC-3 up to rung 2000 and E-AC-3 above, so
+# a switch across it needs a fresh Load. 240p is AC-3 only (`pipe_abr_ac3_240p`, the floor a server
+# encodes): the `ac3` and `ac3_eac3` ladders' emergency floor. A raster a ladder does not carry
+# (240p on `eac3`, 4K) is a 404, never the AAC clip, which would decode as a different stream.
+ABR_LADDER_CLIP = {"426x240": "240p", "854x480": "480p", "1280x720": "720p", "1920x1080": "1080p"}
+# A ladder's master names its rung's family in CODECS, as Jellyfin's does (RFC 8216 makes CODECS a
+# SHOULD), so a candidate in another family is judged at its master. The video is the clips' own
+# H.264 High@4.0 (`make_fixtures.py`).
+ABR_LADDER_CODECS = {"ac3": "avc1.640028,ac-3", "eac3": "avc1.640028,ec-3"}
+
+
+def abr_ladder_codec(ladder, rung):
+    """The audio codec a ladder's rung carries: `ac3_eac3` is AC-3 up to rung 2000."""
+    return ladder if ladder != "ac3_eac3" else ("ac3" if int(rung) <= 2000 else "eac3")
+
+
+def abr_clip(ladder, rung):
+    """The clip a rung serves: the AAC ladder's own (`ABR_FIXTURE`) without a ladder, else the
+    ladder's clip for the rung's raster, or None when the ladder carries no such raster."""
+    if ladder is None:
+        return ABR_FIXTURE[rung]
+    name = ABR_LADDER_CLIP.get(ABR_RASTER[rung])
+    codec = abr_ladder_codec(ladder, rung)
+    if name is None or (name == "240p" and codec != "ac3"):
+        return None
+    return f"pipe_abr_{codec}_{name}.ts"
+
+
 assert set(ABR_FIXTURE) == set(ABR_RUNGS.split("|")) == set(ABR_RASTER), (
     "a rung the route can request but this server cannot answer reads on the TV as a rejected "
     "candidate, which is indistinguishable from a real refusal"
@@ -169,6 +203,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
         rel = self._abr_segment_file(seg) if seg else target.lstrip("/")
         if rel is None:
             return None
+        if seg and seg.group("ladder") and not os.path.isfile(os.path.join(self.server.root, rel)):
+            # A codec ladder never falls back to the AAC clip: that would be another stream.
+            self.server.note(f"!! {rel} missing — re-run `make fixtures-pipeline`")
+            return None
         if seg and not os.path.isfile(os.path.join(self.server.root, rel)):
             # A pack built before the per-rung ladder existed has only `pipe_abr_1080p.ts`. Serve
             # it rather than 404: a 404 on a rung reads to the controller as a REJECTED CANDIDATE,
@@ -176,21 +214,21 @@ class FixtureHandler(BaseHTTPRequestHandler):
             # pack look like a controller bug. Said out loud every time, because the fallback also
             # silently defeats measurement step M4 — the whole point of the per-rung clips is that
             # the rungs deliver different bitrates.
-            if ABR_RASTER[seg.group(1)] != ABR_RASTER_FALLBACK:
+            if ABR_RASTER[seg.group("rung")] != ABR_RASTER_FALLBACK:
                 # **A rung whose RASTER is the point may not fall back.** `hls_raster_within`
                 # grades the decoded picture against the rung's BOX rather than equality, so
                 # serving 1080p at the 4K rung would be ADMITTED and the case would pass having
                 # proved nothing — a false pass with no symptom, which is worse than the rejected
                 # candidate the fallback exists to avoid. 404 instead, and say why: a missing
                 # fixture is an operator error and reads as one.
-                self.server.note(f"!! {rel} missing and rung {seg.group(1)} is "
-                                 f"{ABR_RASTER[seg.group(1)]} — REFUSING the "
+                self.server.note(f"!! {rel} missing and rung {seg.group('rung')} is "
+                                 f"{ABR_RASTER[seg.group('rung')]} — REFUSING the "
                                  f"{ABR_RASTER_FALLBACK} fallback, which would be admitted by the "
                                  f"raster box test and pass the case for the wrong reason. "
                                  f"Re-run `make fixtures-pipeline`.")
                 return None
             self.server.note(f"!! {rel} missing — falling back to pipe_abr_1080p.ts; rung "
-                             f"{seg.group(1)} will NOT deliver its own bitrate. "
+                             f"{seg.group('rung')} will NOT deliver its own bitrate. "
                              f"Re-run `make fixtures-pipeline`.")
             rel = ABR_FALLBACK
         full = os.path.realpath(os.path.join(self.server.root, rel))
@@ -212,11 +250,14 @@ class FixtureHandler(BaseHTTPRequestHandler):
         unsuffixed name, which is what lets an OLD pack keep working: if no `_01` exists the list
         is one long and the behaviour is exactly what it was.
         """
-        requested = seg.group(1)
+        requested = seg.group("rung")
+        self.server.count_abr_segment(requested)
         effective = self.server.abr_response_rung(requested, self._abr_generation())
         if effective is None:
             return None
-        base = ABR_FIXTURE[effective]
+        base = abr_clip(seg.group("ladder"), effective)
+        if base is None:
+            return None
         parts = self.server.abr_parts(base)
         # The sequence lives in the QUERY, which `_resolve` has already stripped off the path it
         # matched — so it is read from `self.path` here rather than from a capture group.
@@ -252,15 +293,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
         match = RE_ABR_PLAYLIST.match(target)
         if not match:
             return None
-        requested, kind = match.groups()
+        requested, kind = match.group("rung"), match.group("kind")
         if kind == "master":
             generation, effective = self.server.begin_abr_response(requested)
             child = "media.m3u8"
             if generation is not None:
                 child += f"?fixtureGeneration={generation}"
+            ladder = match.group("ladder")
+            codecs = (f",CODECS=\"{ABR_LADDER_CODECS[abr_ladder_codec(ladder, effective)]}\""
+                      if ladder else "")
             text = ("#EXTM3U\n#EXT-X-VERSION:3\n"
                     f"#EXT-X-STREAM-INF:BANDWIDTH={int(effective) * 1000},"
-                    f"RESOLUTION={ABR_RASTER[effective]}\n"
+                    f"RESOLUTION={ABR_RASTER[effective]}{codecs}\n"
                     f"{child}\n")
         else:
             generation = self._abr_generation()
@@ -362,6 +406,16 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         # The REQUEST-indexed schedule, and the count it is indexed by. See `set_segment_profile`.
         self.segment_profile = []
         self.n_segments = 0
+        self.init_abr_state()
+        # The instant the shared link next falls idle. See `write_body`.
+        self.link_free_at = None
+        super().__init__((bind, port), FixtureHandler)
+
+    def init_abr_state(self):
+        """Every piece of state the `/__abr/` ladder reads, in one place: `__init__` and any
+        harness test that hand-builds a server (`FixtureServer.__new__` in tests/test_harness.py)
+        to serve the ladder call this, so such a server cannot lack a field the ladder code
+        touches. A hand-built server that only exercises one helper may set just what it reads."""
         # Per-case PMS response mapping. The request path remains the actuator the app sent;
         # each fresh master gets a generation whose media/segments remain pinned to the rendition
         # that master declared. This is what lets an old underfilled session keep playing while a
@@ -369,10 +423,9 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         self.abr_response_profile = {}
         self.abr_response_counts = {}
         self.abr_response_generations = {}
-        # The instant the shared link next falls idle. See `write_body`.
-        self.link_free_at = None
+        # Segment requests per requested rung (`count_abr_segment`).
+        self.abr_segments = {}
         self._abr_parts = {}
-        super().__init__((bind, port), FixtureHandler)
 
     def abr_parts(self, base):
         """The ordered clip list for one rung: `[base, base_01, base_02, ...]`, cached.
@@ -622,6 +675,16 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         with self.lock:
             self.n_opens += 1
             self.n_ranged += bool(partial)
+
+    def count_abr_segment(self, rung):
+        """One ABR segment request at this requested rung."""
+        with self.lock:
+            self.abr_segments[rung] = self.abr_segments.get(rung, 0) + 1
+
+    def abr_segment_counts(self):
+        """Segment requests per requested rung so far, for a case to grade by difference."""
+        with self.lock:
+            return dict(self.abr_segments)
 
     def count_accept(self):
         with self.lock:

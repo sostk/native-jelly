@@ -176,7 +176,6 @@ pub(super) fn language(code: &str) -> Option<(&'static str, &'static str)> {
 pub fn codec(jf: &str) -> String {
     let c = jf.to_ascii_lowercase();
     match c.as_str() {
-        "dts" => "dca".into(),
         "subrip" => "srt".into(),
         "pgssub" | "hdmv_pgs_subtitle" => "pgs".into(),
         "dvdsub" | "dvd_subtitle" => "vobsub".into(),
@@ -271,6 +270,7 @@ pub fn stream(s: &MediaStream, item_guid: &str, source_id: &str) -> Stream {
         profile: s.profile.clone().unwrap_or_default().to_ascii_lowercase(),
         bit_depth: s.bit_depth.unwrap_or(0),
         channels: s.channels.unwrap_or(0),
+        sampling_rate: s.sample_rate.unwrap_or(0),
         audio_channel_layout: s.channel_layout.clone().unwrap_or_default(),
         display_title: s.display_title.clone().unwrap_or_default(),
         title: s.title.clone().unwrap_or_default(),
@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(s.iter().map(|x| x.id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
         assert_eq!(s[0].dovi_present, 1);
         assert_eq!(s[0].dovi_bl_compat_id, 1);
-        assert_eq!(s[2].codec, "dca");
+        assert_eq!(s[2].codec, "dts");
         assert_eq!((s[1].language.as_str(), s[1].language_code.as_str(), s[1].language_tag.as_str()), ("English", "eng", "en"));
         assert_eq!(s[3].codec, "pgs");
         assert_eq!(s[3].forced, 1);

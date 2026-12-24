@@ -122,7 +122,8 @@ pub(super) fn ticket_is_current(control: &PlayerControl, ticket: &WorkerTicket) 
 pub(super) fn automatic_ticket(intent: &AutomaticRouteIntent) -> &WorkerTicket {
     match intent {
         AutomaticRouteIntent::OriginalToHls { ticket, .. }
-        | AutomaticRouteIntent::HlsToOriginal { ticket, .. } => ticket,
+        | AutomaticRouteIntent::HlsToOriginal { ticket, .. }
+        | AutomaticRouteIntent::StreamFormatChanged { ticket, .. } => ticket,
     }
 }
 
@@ -146,11 +147,16 @@ pub(crate) struct CarriedAudio {
     pub(crate) ordinal: i32,
     pub(crate) codec: String,
     pub(crate) channels: i64,
+    /// The sample rate in Hz, 0 when unknown.
+    pub(crate) rate: i64,
     /// PMS 1.43.4+ Plex Pass: can the server honor `boostDialog`/`normalizeLoudness` for this
     /// track (issue #266; wire field is `plex::Stream::can_normalize_loudness`).
     pub(crate) can_normalize_loudness: bool,
     /// Dolby Atmos (`metadata::Stream::has_atmos`) — the Load payload's `contents.immersive`.
     pub(crate) immersive: bool,
+    /// A DTS track with an HD extension (DTS-HD MA, DTS-HD HRA, DTS:X), by its profile: the DTS-HD
+    /// row of Settings → Audio output, not the DTS one.
+    pub(crate) dts_hd: bool,
 }
 
 impl CarriedAudio {
@@ -166,8 +172,10 @@ impl CarriedAudio {
             // payload disagree with the direct play it restores.
             codec: s.codec.to_lowercase(),
             channels: s.channels,
+            rate: s.sample_rate,
             can_normalize_loudness: s.can_normalize_loudness,
             immersive: s.has_atmos(),
+            dts_hd: s.is_dts_hd(),
         }
     }
 
@@ -182,8 +190,10 @@ impl CarriedAudio {
             ordinal,
             codec: String::new(),
             channels: 0,
+            rate: 0,
             can_normalize_loudness: false,
             immersive: false,
+            dts_hd: false,
         }
     }
 }
@@ -358,7 +368,7 @@ pub(super) fn transcode_spec<'a>(
 }
 
 
-pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, StillWatching, SkipInterval, RootBack, InstantDpadSeeking, BackHidesControls, DtsPassthrough, EpisodeNavigation, SubtitleSize, SubtitlePosition};
+pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, StillWatching, SkipInterval, RootBack, InstantDpadSeeking, BackHidesControls, AudioRoute, AudioRow, EpisodeNavigation, SubtitleSize, SubtitlePosition};
 
 
 /// The ladder IN ORDER, best first. The ONE place row order lives, so the picker's index mapping
@@ -529,8 +539,8 @@ pub(crate) enum EnhancementRoute {
     /// The ordinary uncapped progressive-MKV remux: no subtitle on screen, or an external one the
     /// client draws itself. A declared Dolby Vision source whose base layer IS self-displayable
     /// (P7/P8, `!dovi.base_layer_unusable()`) takes this route too: a server that copies the video
-    /// keeps the `DolbyHdrInfo` the direct play would have declared ([`copied_video_dv`]); one
-    /// that re-encodes the lane drops it.
+    /// keeps the `DolbyHdrInfo` the direct play would have declared (the opened stream still
+    /// carries the record, `route::adopt_stream_facts`); one that re-encodes the lane drops it.
     Remux,
     /// A forced re-encode carrying `subtitleStreamID=<id>&subtitles=burn` (M7): the only shape that
     /// keeps an EMBEDDED subtitle in view once the audio enhancement is on.
@@ -967,23 +977,22 @@ pub(crate) struct Plan {
     pub machine_id: String, // "" = leave the cached one alone
     pub vcodec: String,
     pub acodec: String,
-    /// The SOURCE file's codecs, kept beside the ones above because on a transcode those are the
-    /// server's OUTPUT. "hevc → h264" is the whole server-side transform, and it is invisible if
-    /// only one half is recorded. Equal to `vcodec`/`acodec` for a direct play and for a remux.
+    /// The SOURCE file's codecs, kept beside the ones above, which a conversion leaves empty: what
+    /// it sends is known once the stream is opened (`route::adopt_stream_facts`). Equal to
+    /// `vcodec`/`acodec` for a direct play.
     pub src_vcodec: String,
     pub src_acodec: String,
     /// The SOURCE file's video frame rate (0 = unknown), whichever route carries it. Beside
-    /// `src_*` and not beside `fps`: `fps` is what the Load declares for THIS stream (the file's
-    /// rate on a direct play and on a conversion that copies the video, 0 on a re-encode), while
-    /// this stays the file's, so a later rebuild of the route ([`copied_video_fps`]) can decide again.
+    /// `src_*` and not beside `fps`: `fps` is the stream's (the file's on a direct play, 0 on a
+    /// conversion until the opened stream states it), while this stays the file's.
     pub src_fps: f64,
     pub fps: f64,
     /// The fed stream's Dolby Vision layering, for the Load payload's `DolbyHdrInfo` node: the
-    /// file's on a direct play and on a conversion that copies the video, `NONE` on a re-encode,
-    /// whose payload describes the server's OUTPUT ([`copied_video_dv`]).
+    /// file's, on a direct play and on a conversion alike; a node is sent only while the opened
+    /// stream carries the record (`route::adopt_stream_facts`).
     pub dovi: crate::metadata::Dovi,
     /// The declaration resolved from one cached capability snapshot. Payload builds, reloads and
-    /// recovery consume this stored answer; a re-encode leaves it at `NONE`.
+    /// recovery consume this stored answer.
     pub dv_decision: crate::metadata::DvDecision,
     /// The FILE's own record and declaration whatever the route, so a later rebuild that copies
     /// the video can hand it on (`PlaybackSession::src_dovi`).
@@ -1096,7 +1105,7 @@ fn queue_and_playing(
 /// the method it will serve — `DirectPlay` (the file's own bytes) or `Transcode` (its
 /// `TranscodingUrl`: a remux when the video lane is copied, a re-encode otherwise). The ask names
 /// the part's media source, so the track indexes apply to it. The Load payload is built from the
-/// codecs the server says will ARRIVE, never from the source.
+/// stream the demuxer opens (`player::load_facts`), never from the source or this answer.
 ///
 /// PURE: runs on the resolve worker. It must neither WRITE nor READ any `static mut` — every
 /// input arrives in `ResolveEnv`, every output leaves in `Plan`, and `apply_plan` installs both
@@ -1221,7 +1230,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     };
     let audio_sel = if env.audio_sid > 0 {
         tracks.iter().enumerate().find(|(_, t)| t.id == env.audio_sid
-            && audio_direct_plays_with(caps, env.direct_play_mode, &t.codec, t.channels))
+            && audio_direct_plays_with(caps, env.direct_play_mode, &t.codec, t.is_dts_hd(), t.channels))
             .map(|(i, t)| (i as i32, t.codec.to_lowercase(), t.id))
             .or_else(|| (!forced && !env.audio_explicit).then(|| pick_dp_audio_mode(caps, tracks, acodec, audio_prefs, DirectPlayMode::Auto)).flatten())
     } else if rk.is_empty() {
@@ -1287,7 +1296,9 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         let failure = if part.is_empty() { Some(ForcedFailure::NoOriginal) }
             else if !streamable { Some(ForcedFailure::Container) }
             else if !video_dp { Some(ForcedFailure::Video) }
-            else if audio_sel.is_none() && (!tracks.is_empty() || !audio_direct_plays_with(caps, env.direct_play_mode, acodec, 0)) {
+            // With tracks listed, the pick is the answer (a chosen one that fails is not replaced).
+            else if audio_sel.is_none() && !(tracks.is_empty() && audio_allows_direct_play(tracks, acodec,
+                |codec, dts_hd, channels| audio_direct_plays_with(caps, env.direct_play_mode, codec, dts_hd, channels))) {
                 Some(ForcedFailure::Audio)
             } else { None };
         if let Some(failure) = failure {
@@ -1408,10 +1419,10 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         }
     };
     crate::player::log(&format!(
-        "playbackinfo: {} video {}->{}{} audio {}->{}{} ceiling={}",
+        "playbackinfo: {} video {}{} audio {}{} ceiling={}",
         n.method.as_str(),
-        n.video.source, n.video.output, if n.video.copied { " (copy)" } else { "" },
-        n.audio.source, n.audio.output, if n.audio.copied { " (copy)" } else { "" },
+        n.video.source, if n.video.copied { " (copy)" } else { "" },
+        n.audio.source, if n.audio.copied { " (copy)" } else { "" },
         ceiling.map_or_else(|| "none".to_string(), |c| format!("{}kbps", c.max_kbps)),
     ));
     let direct = n.method == crate::catalog::PlayMethod::DirectPlay;
@@ -1445,15 +1456,12 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         fill_direct_plan(&mut plan, n.url, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
         return plan;
     }
-    // A conversion: describe what the server will SEND, and keep the shape a seek or a track
-    // switch re-negotiates from (`Session::cur_contract`).
-    (plan.dovi, plan.dv_decision) = copied_video_dv(&n.video, dovi, dv_decision);
-    plan.fps = copied_video_fps(&n.video, plan.src_fps);
-    if plan.dv_decision.presentation.declared().is_some() {
-        crate::player::log("route: the conversion copies the video; keeping the Dolby Vision declaration");
-    }
-    plan.vcodec = n.video.output;
-    plan.acodec = n.audio.output;
+    // A conversion: what the server SENDS is the server's to decide, and the Load is declared from
+    // the stream once it is opened (`route::adopt_stream_facts`), so the stream codecs stay unknown
+    // here. The file's Dolby Vision decision rides along as the precondition for a node, sent only
+    // if the opened stream still carries the record. Keep the shape a seek or a track switch
+    // re-negotiates from (`Session::cur_contract`).
+    (plan.dovi, plan.dv_decision) = (dovi, dv_decision);
     // A remux is a conversion whose video lane is copied; the wire method says `Transcode` for it,
     // as for every TranscodingUrl.
     plan.contract.remux = n.video.copied;
@@ -1471,33 +1479,6 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     plan
 }
 
-/// The Dolby Vision a conversion's stream carries. A video lane the server COPIES hands on the
-/// file's own HEVC or AV1 elementary stream, DOVI configuration record and RPUs included, so the Load
-/// declares it as the direct play would have (upstream #839; an LG C1 has no DTS decoder, so every
-/// DV file with DTS audio arrives this way). A re-encoded lane carries the server's picture and
-/// nothing is declared. A source whose base layer is unusable is never offered a copy
-/// (`EncodeContract::no_video_copy`), and is refused here too should a server copy it anyway.
-pub(super) fn copied_video_dv(
-    video: &crate::catalog::Lane,
-    dovi: crate::metadata::Dovi,
-    decision: crate::metadata::DvDecision,
-) -> (crate::metadata::Dovi, crate::metadata::DvDecision) {
-    if video.copied && crate::metadata::dv_video_codec(dovi.profile, &video.output) && !dovi.base_layer_unusable() {
-        (dovi, decision)
-    } else {
-        (crate::metadata::Dovi::NONE, crate::metadata::DvDecision::NONE)
-    }
-}
-
-/// The video frame rate the Load may declare for a conversion: the SOURCE's own when the server
-/// copies the video lane (the file's elementary stream, so direct play's rule holds there too), 0
-/// (unknown) when it re-encodes it, whose rate the encoder owns. An H.264 24p stream declared at
-/// the 60 an unknown rate keeps is presented at ~13 fps (`player/CLAUDE.md`; upstream #832). The
-/// one place the rule lives: the plan, the recovery install and the retranscode landing ask it.
-pub(super) fn copied_video_fps(video: &crate::catalog::Lane, src_fps: f64) -> f64 {
-    if video.copied { src_fps } else { 0.0 }
-}
-
 /// The offset a conversion starts at: the resume in whole seconds, the unit a transcode seek
 /// restarts at (`player::resume_at`), so both paths ask the server for the same position.
 fn encoder_start_secs(env: &ResolveEnv) -> i64 {
@@ -1509,7 +1490,7 @@ fn encoder_start_secs(env: &ResolveEnv) -> i64 {
 /// pipeline as the AC-3 the television converts it to, so its line must not claim a declaration
 /// the Load payload never makes.
 fn atmos_plan_line(codec: &str) -> String {
-    if codec == "eac3" {
+    if nj_platform::devcaps::audio_kind(codec) == nj_platform::devcaps::AudioKind::Eac3 {
         "audio: dolby atmos — declaring contents.immersive=ATMOS".to_owned()
     } else {
         format!("audio: dolby atmos in {codec} — not declared (only E-AC-3 carries immersive)")
@@ -1663,16 +1644,33 @@ pub(super) fn pick_dp_audio_pref(
 
 /// [`audio_direct_plays_with`] against what the next play start would offer; for pages, not for
 /// an attempt in flight (which reads its own snapshot).
-pub(super) fn audio_direct_plays(mode: DirectPlayMode, codec: &str, channels: i64) -> bool {
-    audio_direct_plays_with(&crate::catalog::capabilities::start_caps(), mode, codec, channels)
+pub(super) fn audio_direct_plays(mode: DirectPlayMode, codec: &str, dts_hd: bool, channels: i64) -> bool {
+    audio_direct_plays_with(&crate::catalog::capabilities::start_caps(), mode, codec, dts_hd, channels)
+}
+
+/// The audio condition of a direct play: a track of the item passes `passes`, and an item without
+/// an audio track has no audio that could fail it. With no track listed, `default_acodec` (the
+/// item's own codec, "" when it names none) stands for one.
+pub(super) fn audio_allows_direct_play(
+    tracks: &[crate::metadata::Stream], default_acodec: &str, passes: impl Fn(&str, bool, i64) -> bool,
+) -> bool {
+    if tracks.is_empty() {
+        default_acodec.is_empty() || passes(default_acodec, false, 0)
+    } else {
+        tracks.iter().any(|t| passes(&t.codec, t.is_dts_hd(), t.channels))
+    }
 }
 
 /// [`audio_direct_plays`] over an explicit capability snapshot. Auto and Forced both go through
-/// `devcaps`' canonicaliser (the catalog's `dca` is the table's `dts`), so they cannot drift apart.
+/// `devcaps`' canonicaliser, so they cannot drift apart. A track whose row goes to the server
+/// (`Caps::track_on_server`; `dts_hd`: its profile is a DTS-HD one) does not play here in either
+/// mode: the device profile leaves it out, so the server would convert it.
 pub(super) fn audio_direct_plays_with(
-    caps: &nj_platform::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+    caps: &nj_platform::devcaps::Caps, mode: DirectPlayMode, codec: &str, dts_hd: bool, channels: i64,
 ) -> bool {
-    if mode == DirectPlayMode::Forced {
+    if caps.track_on_server(codec, dts_hd) {
+        false
+    } else if mode == DirectPlayMode::Forced {
         caps.forced_supports_audio(codec, channels)
     } else {
         caps.audio_supports(codec, channels)
@@ -1685,14 +1683,14 @@ fn pick_dp_audio_mode(
     prefs: AudioLangPrefs<'_>, mode: DirectPlayMode,
 ) -> Option<(i32, String, i64)> {
     pick_dp_audio_eligible(tracks, default_acodec, prefs,
-        |codec, channels| audio_direct_plays_with(caps, mode, codec, channels))
+        |codec, dts_hd, channels| audio_direct_plays_with(caps, mode, codec, dts_hd, channels))
 }
 
 fn pick_dp_audio_eligible(
     tracks: &[crate::metadata::Stream], default_acodec: &str, prefs: AudioLangPrefs<'_>,
-    eligible: impl Fn(&str, i64) -> bool,
+    eligible: impl Fn(&str, bool, i64) -> bool,
 ) -> Option<(i32, String, i64)> {
-    let dp = |codec: &str| eligible(codec, 0);
+    let dp = |codec: &str| eligible(codec, false, 0);
     if tracks.is_empty() {
         // no track info — fall back to the codec-default (or a conversion if that isn't DP)
         return if dp(default_acodec) {
@@ -1702,7 +1700,7 @@ fn pick_dp_audio_eligible(
         };
     }
     let pick = |i: usize| (i as i32, tracks[i].codec.to_lowercase(), tracks[i].id);
-    let dp_at = |s: &crate::metadata::Stream| eligible(&s.codec, s.channels);
+    let dp_at = |s: &crate::metadata::Stream| eligible(&s.codec, s.is_dts_hd(), s.channels);
     let honoured = audio_intents(tracks, prefs).into_iter().find_map(|intent| match intent {
         AudioIntent::Language(l) => tracks
             .iter()
@@ -2029,7 +2027,7 @@ pub(super) fn video_direct_plays(
 
 /// The detail page's "how this plays" answer, BEFORE anything is played — the same FOUR gates
 /// `build_stream` will apply (codec+resolution via [`video_direct_plays`], container via
-/// [`part_is_streamable`], one direct-playable audio track, and the user's quality ceiling via
+/// [`part_is_streamable`], audio via [`audio_allows_direct_play`], and the user's quality ceiling via
 /// [`quality_policy`] — applied last and able only to downgrade), asked of the loaded `Detail`.
 /// The ceiling is the one a reader debugging "why does this ordinary h264/AC-3 MKV say Converts"
 /// will not think of, which is why it is named in the list rather than left to the code.
@@ -2072,9 +2070,7 @@ pub(crate) fn playback_preview_of(
         return None; // nothing playable loaded (a show still resolving its episode)
     }
     let video = video_direct_plays(vcodec, width, height, dv, &crate::catalog::capabilities::start_caps());
-    let audio = audio_streams
-        .iter()
-        .any(|a| crate::catalog::is_dp_audio_track(&a.codec, a.channels));
+    let audio = audio_allows_direct_play(audio_streams, "", crate::catalog::is_dp_audio_track);
     // Mirrors `build_stream`'s own ladder: the video gate decides whether an ENCODER runs at all,
     // and only once it has passed do the container and the audio decide between pulling the file
     // ourselves and asking the server to repackage it.

@@ -268,17 +268,10 @@ pub(crate) fn resume_ns(resume_ms: i64, dur_ms: i64) -> i64 {
 /// menu's section accessory and the Info card's track line both read it, so the same track
 /// can't be named two ways).
 pub(crate) fn friendly_codec(codec: &str) -> String {
-    match codec.to_lowercase().as_str() {
-        "truehd" => "Dolby TrueHD".to_string(),
-        "eac3" | "ec-3" => "Dolby Digital Plus".to_string(),
-        "ac3" => "Dolby Digital".to_string(),
-        "dts" | "dca" => "DTS".to_string(),
-        "aac" => "AAC".to_string(),
-        "flac" => "FLAC".to_string(),
-        "opus" => "Opus".to_string(),
-        "mp3" => "MP3".to_string(),
-        other if other.is_empty() => String::new(),
-        other => other.to_uppercase(),
+    let id = nj_platform::devcaps::audio_codec_id(codec);
+    match nj_platform::devcaps::track_menu_name(&id) {
+        Some(name) => name.to_string(),
+        None => id.to_uppercase(),
     }
 }
 
@@ -782,6 +775,10 @@ pub(crate) struct Stream {
     pub(crate) language_tag: String,
     pub(crate) codec: String,
     pub(crate) channels: i64,
+    /// Audio track only: the sample rate in Hz, 0 when the server did not say. Kept off the wire
+    /// when 0 for the same round-trip reason as `language_tag`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) sample_rate: i64,
     pub(crate) layout: String, // audioChannelLayout, e.g. "5.1(side)"
     /// Per-STREAM bitrate in kbps (0 = the server did not say) — NOT the file's. It is what tells
     /// seven same-language AC3 tracks apart in `screens::tracks_panel`, where language and codec alone
@@ -827,6 +824,10 @@ pub(crate) struct Stream {
     pub(crate) can_normalize_loudness: bool,
 }
 
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -869,7 +870,14 @@ impl Stream {
     /// composition and the codec half of it varies (`"dolby digital plus + dolby atmos"` here,
     /// but TrueHD and AC-4 compose the same way). "atmos" is the part that means Atmos.
     pub(crate) fn has_atmos(&self) -> bool {
-        self.profile.to_ascii_lowercase().contains("atmos")
+        nj_platform::devcaps::profile_names_atmos(&self.profile)
+    }
+
+    /// A DTS track with an HD extension, by its profile (`DTS-HD MA`, `DTS-HD HRA`, `DTS:X`), as
+    /// Jellyfin's probe names it: Settings → Audio output's DTS-HD row. A bare `DTS` (or no profile)
+    /// is the core alone.
+    pub(crate) fn is_dts_hd(&self) -> bool {
+        nj_platform::devcaps::is_dts_hd_profile(&self.profile)
     }
 }
 
@@ -2271,6 +2279,7 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
             language_tag: s.language_tag.clone(),
             codec: s.codec.clone(),
             channels: s.channels,
+            sample_rate: s.sampling_rate,
             layout: s.audio_channel_layout.clone(),
             bitrate: s.bitrate,
             profile: s.profile.clone(),
@@ -5294,6 +5303,10 @@ mod watch_state_tests;
 #[cfg(test)]
 #[path = "metadata_credits_tests.rs"]
 mod credits_tests;
+
+#[cfg(test)]
+#[path = "metadata_codec_names_tests.rs"]
+mod codec_names_tests;
 
 #[cfg(test)]
 #[cfg(feature = "devtriggers")]

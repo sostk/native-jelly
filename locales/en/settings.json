@@ -666,7 +666,7 @@
     "description": "Settings, consent or sign-in UI: settings.playback.title"
   },
   "settings.playback.detail": {
-    "value": "Default quality and Direct Play.",
+    "value": "Quality, Direct Play and audio output.",
     "description": "Settings, consent or sign-in UI: settings.playback.detail"
   },
   "settings.audio.title": {

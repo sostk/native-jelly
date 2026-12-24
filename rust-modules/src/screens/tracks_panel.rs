@@ -1313,6 +1313,26 @@ mod tests {
             ..Default::default()
         }
     }
+    /// A track's detail line names its codec as the server spells it, upper-cased, and adds the
+    /// Atmos clause from the profile. Written before the Atmos test moved into `devcaps`, and
+    /// unchanged by the move.
+    #[test]
+    fn the_audio_detail_upper_cases_the_codec_and_reads_atmos_from_the_profile() {
+        for codec in ["eac3", "EAC3", "ec-3", "ac3", "dts", "dca", "truehd", "aac", "flac", "opus", "mp3", "pcm_s16le", ""] {
+            let plain = Stream { codec: codec.into(), ..Default::default() };
+            assert_eq!(audio_detail(&plain), codec.to_uppercase(), "{codec:?}");
+            for profile in ["Dolby Digital Plus + Dolby Atmos", "dolby truehd + dolby atmos", "ATMOS", "Atmos"] {
+                let atmos = Stream { codec: codec.into(), profile: profile.into(), ..Default::default() };
+                let want = if codec.is_empty() { "Atmos".to_owned() } else { format!("{} + Atmos", codec.to_uppercase()) };
+                assert_eq!(audio_detail(&atmos), want, "{codec:?} {profile:?}");
+            }
+            for profile in ["", "DTS-HD MA", "LC", "Dolby Digital Plus"] {
+                let none = Stream { codec: codec.into(), profile: profile.into(), ..Default::default() };
+                assert_eq!(audio_detail(&none), codec.to_uppercase(), "{codec:?} {profile:?}");
+            }
+        }
+    }
+
     fn sub(lang: &str, codec: &str) -> Stream {
         Stream {
             lang: lang.into(),

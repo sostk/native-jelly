@@ -505,8 +505,8 @@ real regression look expected, and it makes a genuine 18/18 look like a fluke.
 changing its error semantics — **stop**. Every token-based cancellation on this board is then
 unsound, and step 3's C3 claim must retreat to flag-only (discard the result, let the socket time
 out), which costs most of the reason to centralise. If the `ff::demux(acodec)` capture changes any
-observed codec in the Load payload on device (check the event log's `decision output: v= a=`
-against the Load payload on a retranscode), the respawn assumption is wrong.
+observed codec in the Load payload on device (check the event log's `stream facts:` line, then
+the `load:` line, on a retranscode), the respawn assumption is wrong.
 
 **Step 3.** If `cancel_interrupts_a_job_blocked_in_recv` cannot be made to pass through the real
 `http_open`/`close_owned` path, or review finds any path closing an fd outside `close_owned`, the

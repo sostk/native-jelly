@@ -1,4 +1,4 @@
-//! The `nativejelly-playurl` trigger: a stream to play and the Load payload declaration to play it
+//! The `nativejelly-playurl` trigger: a stream to play and the declaration its route is admitted
 //! with, parsed beside the one module that acts on it ([`super::engine`]'s `start_bufferfeed`).
 //!
 //! It is a TYPED dev trigger. Its value is a JSON object whose decision half is a
@@ -8,20 +8,18 @@
 //! release build still folds it away at COMPILE time exactly as before: `read` is `None` without
 //! the `devtriggers` feature, so [`playurl`] answers `None` and no declaration can be injected.
 
-/// A stream to play and **the Load payload declaration to play it with**, with no library item
+/// A stream to play and **the declaration its route is admitted with**, with no library item
 /// behind it — `/tmp/nativejelly-playurl`, the player-PIPELINE test tier's one entry point.
 ///
 /// This is the trigger that makes the pipeline testable without Plex. `nativejelly-url` already
 /// hands the engine a URL, and everything downstream of it — `stream.rs`, `ff.rs`, `aq.rs`, the
-/// pump's `Feed()`, the ACB bind — is byte-identical to a real playback. What it CANNOT do is say
-/// what the stream *is*: the Starfish `Load` payload takes its codecs from `route::stream_vcodec`
-/// / `stream_acodec`, and its Dolby nodes from `stream_dovi` / `stream_immersive`, all five of
-/// which are normally installed together by `route::apply_plan` from a PMS decision and replaced
-/// together by later route transitions. So a URL-fed 4K HEVC file was declared to the television
-/// as whatever the route happened to hold — in a fresh boot, the empty string, which falls through
-/// [`crate::player::engine`]'s `_ =>` arm to `"AC3"` (and `LoadVideo::of_stream` deliberately maps it to H264). The declaration is
-/// precisely what governs HEVC-vs-H264 payload selection, the `"AC3 PLUS"` naming trap, and both
-/// Dolby nodes, so a tier that cannot set it cannot test them.
+/// pump's `Feed()`, the ACB bind — is byte-identical to a real playback. The Load itself is
+/// declared from the stream the demuxer opens (`super::load_facts`): `route::adopt_stream_facts`
+/// overwrites `stream_vcodec` / `stream_acodec` / `stream_fps` / `stream_immersive` before every
+/// Load, so this declaration's `vcodec`, `acodec`, `fps` and `atmos` no longer reach the payload.
+/// They pass the route's admission (`route::set_stream_declaration` refuses an absent or
+/// unsupported declaration before any Load), and `dovi` gates the Dolby Vision node, which is sent
+/// only when the clip itself carries a DOVI record.
 ///
 /// JSON, whole-file, one object. Chosen over a `key=value` line for three reasons: the DV node is
 /// nested, `serde_json` is already a dependency and `crate::dev::DevServer` is the established precedent for
@@ -55,10 +53,20 @@ pub(crate) struct PlayUrl {
     /// engine does the LG-side renaming, which is the trap this tier exists to keep testing.
     #[serde(default)]
     pub(crate) acodec: String,
-    /// Explicit source width for Opus pipeline tests. Zero means unknown for the
-    /// legacy codecs; Opus requires mono/stereo rather than guessing a header.
+    /// Explicit source width: Opus pipeline tests need it (mono/stereo rather than guessing a
+    /// header), and PCM's fitting reads it as it reads a server's track. Zero means
+    /// unknown.
     #[serde(default)]
     pub(crate) achannels: i64,
+    /// Explicit source sample rate in Hz, read by PCM's fitting as it reads a server's track (it
+    /// carries only with `achannels`). Zero means unknown.
+    #[serde(default)]
+    pub(crate) arate: i64,
+    /// The track's profile as a server names it (`"DTS-HD MA"`, `"DTS-HD MA + DTS:X"`), read as a server's
+    /// track is (`metadata::Stream::is_dts_hd`): it puts a DTS track on the DTS-HD row. Empty
+    /// means none.
+    #[serde(default)]
+    pub(crate) aprofile: String,
     /// Explicit permission for a bounded 3–8 channel pipeline experiment. This
     /// does not affect Auto/Force capabilities and is unavailable without dev triggers.
     #[serde(default)]
@@ -93,6 +101,11 @@ pub(crate) struct PlayUrl {
     /// NOT set it: the transition is what that case grades.
     #[serde(default)]
     pub(crate) auto_start_hls: bool,
+    /// The rung (request kbps, `abr::Rung::from_request_kbps`) an `auto_start_hls` case starts
+    /// at; absent or unknown starts at the 480p bootstrap. A case that grades an emergency
+    /// downshift across codec families starts on a rung of the family it leaves.
+    #[serde(default)]
+    pub(crate) auto_start_kbps: u32,
     /// **The SOURCE raster, which decides whether the 4K actuator is feasible at all.**
     ///
     /// `route::arm_auto_fixture` hardcoded `1920x1080`, and its comment gave the honest reason:
@@ -147,7 +160,7 @@ impl PlayUrl {
     /// Permission belongs to this exact fixture declaration, never a subsequent
     /// library route or another track width that happens to share the boot.
     pub(super) fn permits_wide_opus(&self, url: &str, channels: i64) -> bool {
-        self.allow_wide_opus && self.acodec.eq_ignore_ascii_case("opus")
+        self.allow_wide_opus && nj_platform::devcaps::audio_kind(&self.acodec) == nj_platform::devcaps::AudioKind::Opus
             && self.url == url && self.achannels == channels
     }
 }
@@ -164,7 +177,7 @@ fn parse_playurl(s: &str) -> Result<PlayUrl, String> {
     if p.url.is_empty() {
         return Err("no `url`".to_string());
     }
-    if p.acodec.eq_ignore_ascii_case("opus")
+    if nj_platform::devcaps::audio_kind(&p.acodec) == nj_platform::devcaps::AudioKind::Opus
         && !(matches!(p.achannels, 1 | 2) || (p.allow_wide_opus && (3..=8).contains(&p.achannels))) {
         return Err("Opus needs explicit mono/stereo `achannels`".into());
     }

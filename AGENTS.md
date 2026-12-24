@@ -57,6 +57,12 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   `[port webos]` to `webos`, `keymanager`, `system`, `player::ffi` or `port`. Fix the reference
   (`docs/module-layers.md` says where code belongs and how to cut an upward name) instead of
   adding a (file, member) pair to `ci/allow/layers.txt`, which is empty and only shrinks.
+- **Audio codec facts live in one table.** `devcaps::AUDIO_FORMATS` (`rust-modules/platform/src/devcaps.rs`)
+  holds what is known per audio format: its spellings, kind, Load declaration, names per surface,
+  decoders and rates. Code reads a column (`audio_kind`, `audio_load`, `track_menu_name`, ...) and
+  never compares a codec name; a new per-codec fact is a new column read in the same change.
+  `ci/check-codecs.sh` (in `make check`) fails on non-test code outside that file that branches on a
+  codec name or a Load name, and `ci/allow/codecs.txt` lists only the telemetry wire spelling.
 - Preserve unrelated user changes and generated artifacts. Never clean or reset a dirty tree to
   make a task easier.
 - This repository is public. Never publish values from gitignored private files such as `.tv-host`,

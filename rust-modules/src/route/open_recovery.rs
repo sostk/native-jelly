@@ -86,7 +86,7 @@ impl FedAudio {
 /// of AAC, AC-3 or E-AC-3 is not audio evidence this rung can act on — the conversion would hand
 /// the pipeline the same codec — so it is neither converted nor learned.
 pub(crate) fn suspect(audio: Option<&FedAudio>) -> Option<&FedAudio> {
-    audio.filter(|a| !a.codec.is_empty() && !matches!(a.codec.as_str(), "aac" | "ac3" | "eac3"))
+    audio.filter(|a| !a.codec.is_empty() && !nj_platform::devcaps::is_baseline_audio(&a.codec))
 }
 
 /// What the driver read at the failure.
@@ -297,6 +297,20 @@ impl OpenRecovery {
 mod tests {
     use super::*;
 
+    /// A refusal of AAC, AC-3 or E-AC-3 is no audio evidence; any other codec, in any spelling the
+    /// feed canonicalised, is suspect.
+    #[test]
+    fn only_the_codecs_every_set_decodes_are_beyond_suspicion() {
+        for codec in ["aac", "AC3", "eac3", "ec-3"] {
+            assert_eq!(suspect(Some(&FedAudio::new(codec, 6))), None, "{codec}");
+        }
+        for codec in ["dts", "dca", "opus", "truehd", "flac", "vorbis", "mp3", "pcm_s16le"] {
+            assert!(suspect(Some(&FedAudio::new(codec, 6))).is_some(), "{codec}");
+        }
+        assert_eq!(suspect(Some(&FedAudio::new("", 2))), None, "no codec named");
+        assert_eq!(suspect(None), None);
+    }
+
     fn opus(channels: i64) -> Option<FedAudio> {
         Some(FedAudio::new("OPUS", channels))
     }
@@ -499,7 +513,7 @@ mod tests {
 
     #[test]
     fn an_unknown_width_and_dts_spelling_are_carried_as_stated() {
-        let step = OpenRecovery::default().on_failure(&failed(NAMED, Some(FedAudio::new("dca", 0))));
+        let step = OpenRecovery::default().on_failure(&failed(NAMED, Some(FedAudio::new("dts", 0))));
         assert_eq!(step.record, Some(Record::Named(FedAudio { codec: "dts".into(), channels: 0 })));
         assert_eq!(FedAudio::new("opus", -1).channels, 0);
     }

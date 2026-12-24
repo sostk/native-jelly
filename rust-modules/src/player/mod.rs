@@ -27,8 +27,10 @@ pub(crate) mod ass_source; // bounded embedded scripts and subtitle presentation
 pub(crate) mod dv_start; // the Dolby Vision landing guard: withdraw the node when the splitter would skip the landing
 pub(crate) mod engine;
 pub(crate) mod es_carrier; // lossless audio to a receiver: DTS-HD/TrueHD bursts swapped into LG's DD+ pass-through route
+pub(crate) mod bypass; // lossless audio to an eARC receiver when the owner chooses it: the bursts through the app's own LG audiosink
 pub(crate) mod hbr_support; // HBR on rooted webOS 6 TVs: download, verify and install earc_route on request
 pub(crate) mod lifecycle;
+pub(crate) mod load_facts; // the opened stream's facts and the two-phase start's hand-off
 pub(crate) mod machine;
 pub(crate) mod native_stall; // the pre-picture watchdog for a swallowed native surround Opus feed
 pub(crate) mod playurl; // the `nativejelly-playurl` dev trigger: a stream and its Load declaration, parsed beside the engine that acts on it
@@ -328,6 +330,63 @@ pub(crate) fn native_seek_refused() -> bool {
 
 pub(crate) fn set_native_seek_refused(refused: bool) {
     NATIVE_SEEK_REFUSED.store(refused, Relaxed);
+}
+
+/// The audio route this playback took (`None` for a track no Audio output row covers, and
+/// between playbacks): the Info card's *Audio output*.
+static AUDIO_OUTPUT: std::sync::Mutex<Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn audio_output() -> Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)> {
+    *AUDIO_OUTPUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn set_audio_output(route: Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)>) {
+    *AUDIO_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = route;
+}
+
+/// What the app actually sends the TV for the playing track, as the pipeline set it up: the
+/// converter's output, the DTS core's own header, or the demuxed stream as it is (the server's
+/// transcode included). The Info card's *Output format*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AudioFormat {
+    /// The name the Info card shows: "PCM", "AC-3", "E-AC-3", "DTS", "Dolby TrueHD Atmos".
+    pub(crate) codec: String,
+    pub(crate) channels: u32,
+    /// In Hz.
+    pub(crate) rate: u32,
+}
+
+/// A codec as the Info card's audio lines name it, in the words Settings uses: "AC-3",
+/// "E-AC-3", "Dolby TrueHD Atmos", "DTS-HD", "PCM". `atmos` and `dts_hd` are the track's own.
+pub(crate) fn audio_codec_name(codec: &str, atmos: bool, dts_hd: bool) -> String {
+    use nj_platform::devcaps::{audio_format_named, info_card_name};
+    let name = info_card_name(codec, dts_hd).map_or_else(|| crate::metadata::friendly_codec(codec), str::to_owned);
+    if atmos && audio_format_named(codec, dts_hd).is_some_and(|f| f.atmos.is_some()) { format!("{name} Atmos") } else { name }
+}
+
+static AUDIO_FORMAT: std::sync::Mutex<Option<AudioFormat>> = std::sync::Mutex::new(None);
+
+pub(crate) fn audio_format() -> Option<AudioFormat> {
+    AUDIO_FORMAT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Record what goes out, and log it once per change: the line the Info card reads. The engine
+/// names the track as it is at the start (no channels or rate yet, not logged); the demuxer then
+/// fills those in ([`fill_audio_format`]) or the converter or the DTS core replaces it.
+pub(crate) fn set_audio_format(format: Option<AudioFormat>) {
+    let mut slot = AUDIO_FORMAT.lock().unwrap_or_else(|e| e.into_inner());
+    if *slot != format {
+        if let Some(f) = format.as_ref().filter(|f| f.channels > 0 || f.rate > 0) {
+            log(&format!("audio out: {} {} ch {} Hz", f.codec, f.channels, f.rate));
+        }
+        *slot = format;
+    }
+}
+
+/// The demuxed stream goes out as it is: its channels and rate, under the name the engine gave.
+pub(crate) fn fill_audio_format(channels: u32, rate: u32) {
+    let named = audio_format().map(|f| AudioFormat { channels, rate, ..f });
+    set_audio_format(named);
 }
 
 /// This session's direct-play seek mode.
@@ -1408,6 +1467,12 @@ pub(crate) struct Diag {
     pub fed_a_pts: i64,
     pub load_v: u8,
     pub load_a: u8,
+    /// The sound goes through the audio bypass (`bypass::on`): the Load declares no audio
+    /// (`load_a` 0) and the audio lane is handed to the app's own GStreamer pipeline, not fed.
+    pub audio_bypass: bool,
+    /// The bypass has attached to the Load's pipeline (`bypass::attached`): only then does its
+    /// sound reach the sink.
+    pub bypass_attached: bool,
     pub feed_state: u8,
     pub cb_err: i32,
     pub cb_err_at: u32,
@@ -1502,14 +1567,7 @@ impl Diag {
     }
     /// …and the audio codec. `needAudio:false` is its own answer, not an absence.
     pub fn load_a_str(&self) -> &'static str {
-        match self.load_a {
-            1 => "AC3",
-            2 => "AC3 PLUS",
-            3 => "AAC",
-            4 => "DTS",
-            6 => "OPUS",
-            _ => "NONE (needAudio:false)",
-        }
+        nj_platform::devcaps::load_name_for_code(self.load_a).unwrap_or("NONE (needAudio:false)")
     }
     /// Why the VIDEO feeder is where it is. The video lane specifically: the picture is what a
     /// user complains about, and a two-lane string overflows the value column.
@@ -1568,6 +1626,8 @@ pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> Diag {
         pushed_any: crate::ff::pushed_any(),
         fed_v,
         fed_a,
+        audio_bypass: bypass::on(),
+        bypass_attached: bypass::attached(),
         frames: SHARED.frames.load(Relaxed),
         seen_frame: SHARED.seen_frame.load(Relaxed),
         aq_video: SHARED.dg_aq_video.load(Relaxed),
@@ -1655,11 +1715,11 @@ pub(crate) fn request_audio_track(ps: &mut crate::route::PlaybackSession, audio_
     crate::route::request_user_route_intent(ps, crate::route::UserRouteIntent::NativeAudioReload);
 }
 /// Everything a native audio switch needs BEFORE its direct-play reload, without queueing one:
-/// the Load payload codec, the demuxer's stream index, and the old track's embedded cues gone.
+/// the chosen track's codec, the demuxer's stream index, and the old track's embedded cues gone.
 /// A claimed action that owes a displaced pick its reload (issue #266) stages it here and runs
 /// the reload itself, so no second intent is queued mid-claim.
 pub(crate) fn stage_native_audio(ps: &mut crate::route::PlaybackSession, audio_idx: i32, codec: &str) {
-    crate::route::set_stream_acodec(ps, codec); // the reload's Load payload uses this audio codec
+    crate::route::set_stream_acodec(ps, codec); // until the reload's stream says (`route::adopt_stream_facts`)
     SHARED.desired_audio_idx.store(audio_idx, Relaxed);
     #[cfg(test)]
     SHARED.sub_cues.lock().unwrap().clear();
@@ -2518,6 +2578,45 @@ pub(crate) fn every_failure_row() -> Vec<(FailureKind, FailureContext, Vec<Failu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Info card's name for every codec in every spelling it accepts, with and without the
+    /// track's Atmos and DTS-HD facts. Written before the names moved into the audio format table
+    /// (`devcaps::AUDIO_FORMATS`), and unchanged by the move.
+    #[test]
+    fn the_info_card_names_every_codec_in_every_spelling() {
+        for (codec, atmos, dts_hd, name) in [
+            ("truehd", false, false, "Dolby TrueHD"), ("truehd", true, false, "Dolby TrueHD Atmos"),
+            ("TrueHD", true, true, "Dolby TrueHD Atmos"), ("truehd", false, true, "Dolby TrueHD"),
+            ("eac3", false, false, "E-AC-3"), ("eac3", true, false, "E-AC-3 Atmos"), ("EAC3", true, false, "E-AC-3 Atmos"),
+            ("ec-3", false, false, "E-AC-3"), ("ec-3", true, false, "E-AC-3 Atmos"),
+            ("ac3", false, false, "AC-3"), ("ac3", true, false, "AC-3"), ("AC3", false, true, "AC-3"),
+            ("dts", false, false, "DTS"), ("dts", false, true, "DTS-HD"), ("dts", true, true, "DTS-HD"),
+            ("dts", true, false, "DTS"), ("DTS", false, true, "DTS-HD"),
+            ("dca", false, false, "DTS"), ("dca", false, true, "DTS-HD"), ("DCA", false, true, "DTS-HD"),
+            ("alac", false, false, "ALAC"), ("ALAC", false, false, "ALAC"),
+            ("pcm_s16le", false, false, "PCM"), ("PCM_S24LE", false, false, "PCM"), ("pcm_s32le", false, false, "PCM"),
+            ("pcm_s16be", false, false, "PCM"), ("pcm_s24be", false, false, "PCM"), ("pcm_bluray", false, false, "PCM"),
+            ("pcm_dvd", false, false, "PCM"), ("pcm_u8", false, false, "PCM"), ("pcm_f32le", true, true, "PCM"),
+            ("flac", false, false, "FLAC"), ("flac", true, true, "FLAC"),
+            ("aac", false, false, "AAC"), ("aac", true, true, "AAC"),
+            ("opus", false, false, "Opus"), ("OPUS", false, false, "Opus"),
+            ("mp3", false, false, "MP3"), ("vorbis", false, false, "VORBIS"), ("mlp", false, false, "MLP"),
+            ("", false, false, ""),
+        ] {
+            assert_eq!(audio_codec_name(codec, atmos, dts_hd), name, "{codec:?} atmos={atmos} dts_hd={dts_hd}");
+        }
+    }
+
+    /// The read-out's word for each Load audio code, and for none.
+    #[test]
+    fn the_read_out_names_every_load_audio_code() {
+        for (code, name) in [
+            (1, "AC3"), (2, "AC3 PLUS"), (3, "AAC"), (4, "DTS"), (5, "PCM"), (6, "OPUS"),
+            (0, "NONE (needAudio:false)"), (7, "NONE (needAudio:false)"), (255, "NONE (needAudio:false)"),
+        ] {
+            assert_eq!(Diag { load_a: code, ..Default::default() }.load_a_str(), name, "code {code}");
+        }
+    }
 
     // The jail/rtkmem refusal (no Engine ever built, `state()` deriving `Error`, and the
     // refusal retiring on route exit) is exercised by

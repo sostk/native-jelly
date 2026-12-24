@@ -94,19 +94,24 @@ Built by `device_profile(&Capabilities, &ProfileAsk)`:
 
 * `DirectPlayProfiles`: containers `mkv,mp4,m4v,mov`; video = pipeline codecs the SoC decodes
   (`h264`, `hevc` where measured); audio = pipeline codecs the device table lists (`aac`, `ac3`,
-  `eac3`, `dts` where present), then `devcaps::CONVERTED_AUDIO_CODECS` (TrueHD, FLAC, PCM and the
+  `eac3`, `dts` where present), then `devcaps::converted_audio_codecs` (TrueHD, FLAC, PCM and the
   rest, converted to AC-3 on the television by `ff_audio_convert.rs`) when this attempt's converter
-  loaded, each bounded at 8 channels by a CodecProfile, in both the Auto and the Forced ask. They
-  are never a transcoding target.
+  loaded, each bounded at 8 channels by a CodecProfile, in both the Auto and the Forced ask. Of
+  these, the `TranscodingProfiles` list TrueHD and FLAC, so a conversion may copy such a track and
+  the television converts it.
 * `TranscodingProfiles`: progressive `mkv` over `http`, `Context: Streaming`, video target
-  `h264,hevc` (or `h264`), audio target the decodable surround codecs then AAC. The server encodes
-  to the head of each list after moving to the end what it will not pick
-  (`EncodingHelper.Shift{Video,Audio}CodecsIfNeeded`). For video, that is HEVC unless its
+  `h264,hevc` (or `h264`), audio target the E-AC-3, AC-3, AAC, DTS, TrueHD and FLAC the
+  television plays under the current settings, the first three leading
+  (`Capabilities::conversion_audio_codecs`, the same list for progressive and HLS). The list is
+  short because the server copies it into the stream's `audioCodec` query, which takes at most 40
+  characters (`docs/jf-api/jellyfin-openapi-12.0.json`); the server re-encodes any other track.
+  The server encodes to the head of each list after moving to the end what
+  it will not pick (`EncodingHelper.Shift{Video,Audio}CodecsIfNeeded`). For video, that is HEVC unless its
   administrator allowed HEVC encoding, which a client cannot read. H.264 is never moved, so it
   leads, as in the web client, and HEVC stays listed so an HEVC source can still be copied. For
   audio, the move depends on the source: DTS and TrueHD at six channels or more, AC-3 and E-AC-3
-  below. The video and audio lanes (`lane_codec`) report the codec that results. The pipeline is
-  loaded with them before the first byte arrives. An HLS contract
+  below. The client does not predict the result: the pipeline is loaded only after the stream has
+  opened, with the codecs, frame rate and Atmos read from it (`player::load_facts`). An HLS contract
   (`TranscodeDelivery::FixedHls`, Auto's rungs) sends the same codecs as `ts` over `hls`, with
   `SegmentLength` = the contract's seconds and `MinSegments: 1`. Its `TranscodingUrl` is
   `/videos/{id}/master.m3u8?…`. The ask withdraws video copy (`AllowVideoStreamCopy`,
@@ -276,8 +281,11 @@ report sends neither the code nor any server text.
 One event-log line per negotiation, ids and codecs only — never a URL or token:
 
 ```
-jf: playback item=<guid> source=<id> of <n> container=mkv protocol=File headers=- method=Transcode delivery=audio-transcode video=hevc->hevc audio=#1:truehd->eac3 subtitle=off start=1200s reasons=AudioCodecNotSupported play_session=<id>
+jf: playback item=<guid> source=<id> of <n> container=mkv protocol=File headers=- method=Transcode delivery=audio-transcode video=hevc audio=#1:truehd subtitle=off start=1200s reasons=AudioCodecNotSupported play_session=<id>
 ```
+
+`video` and `audio` are the source's codecs; what the server sends is the `stream facts:` line
+logged when the stream opens.
 
 `headers` lists the source's `RequiredHttpHeaders` names (`-` when none). `delivery` is the
 dashboard's vocabulary: `static`, `remux`, `audio-transcode`, `video-transcode`. `subtitle` is

@@ -167,11 +167,13 @@ fn bitrates_follow_the_output_width() {
 #[test]
 fn only_the_converted_formats_are_converted() {
     for codec in ["truehd", "TrueHD", "flac", "pcm_bluray", "vorbis"] {
-        assert!(wants_conversion(codec), "{codec}");
+        assert!(wants_conversion(codec, &ConvertPlan::default()), "{codec}");
     }
-    for codec in ["ac3", "eac3", "aac", "dts", "dca", "opus", ""] {
-        assert!(!wants_conversion(codec), "{codec}");
+    for codec in ["ac3", "eac3", "aac", "dts", "opus", ""] {
+        assert!(!wants_conversion(codec, &ConvertPlan::default()), "{codec}");
     }
+    // A DTS row's PCM and encoder routes decode DTS in the app.
+    assert!(wants_conversion("dts", &ConvertPlan { force: true, ..ConvertPlan::default() }));
 }
 
 // ---- through the real bundled FFmpeg (`make check-ffmpeg`) ------------------------------------
@@ -204,7 +206,7 @@ unsafe fn convert_file(path: &std::path::Path) -> Result<(String, Vec<(i64, Vec<
     assert!(avformat_open_input(&mut fmt, url.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) >= 0);
     assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
     let st = *(*fmt).streams;
-    let result = Converter::open(stream_codecpar(st)).map(|mut conv| {
+    let result = Converter::open(stream_codecpar(st), &ConvertPlan::default()).map(|mut conv| {
         let pkt = av_packet_alloc();
         let mut out = Vec::new();
         while av_read_frame(fmt, pkt) >= 0 {
@@ -262,8 +264,173 @@ fn lossless_sources_convert_to_ac3_that_a_decoder_accepts() {
         assert_eq!((got_codec.as_str(), channels, got_rate), ("ac3", out_channels, rate), "{name}");
         assert!((secs - 3.0).abs() < 0.1, "{name}: {secs:.3} s of AC-3 for a 3 s source");
     }
-    let Some(hi) = fixture(&dir, "flac96.mkv", "flac", "stereo", 96_000, 1) else { return };
-    let refused = unsafe { convert_file(&hi) }.err().expect("96 kHz has no AC-3 rate");
-    assert!(refused.contains("96000"), "{refused}");
+    // 96 kHz has no AC-3 rate: resampled to 48 kHz on the way in.
+    let Some(hi) = fixture(&dir, "flac96.mkv", "flac", "stereo", 96_000, 3) else { return };
+    let (got_desc, frames) = unsafe { convert_file(&hi) }.unwrap_or_else(|e| panic!("flac96: {e}"));
+    assert_eq!(got_desc, "FLAC 2ch -> AC3 stereo 256k (96000 Hz -> 48000 Hz, libswresample)");
+    let (got_codec, channels, got_rate, secs) = probe_ac3(&dir, &frames);
+    assert_eq!((got_codec.as_str(), channels, got_rate), ("ac3", 2, 48_000));
+    assert!((secs - 3.0).abs() < 0.1, "flac96: {secs:.3} s of AC-3 for a 3 s source");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pcm_for_the_bypass_keeps_every_channel_in_place_for_the_layouts_the_sink_takes() {
+    for (channels, name) in [(2, "stereo"), (6, "5.1"), (8, "7.1")] {
+        let mix = plan_pcm(ORDER_UNSPEC, channels, 0).expect("a layout the sink takes");
+        assert_eq!((mix.out_channels, mix.out_name), (channels as usize, name));
+        for (c, routes) in mix.routes.iter().enumerate() {
+            assert_eq!(routes, &vec![(c, 1.0)], "channel {c} of {channels} stays where it is");
+        }
+    }
+    for channels in [1, 3, 4, 5, 7] {
+        assert!(plan_pcm(ORDER_UNSPEC, channels, 0).is_none(), "{channels} channels");
+    }
+}
+
+#[test]
+fn pcm_the_sink_does_not_take_is_placed_by_position_into_stereo_5_1_or_7_1() {
+    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mono = plan_pad(ORDER_UNSPEC, 1, 0).unwrap();
+    assert_eq!((mono.out_channels, mono.routes.clone()), (2, vec![vec![(0, 1.0), (1, 1.0)]]), "mono on both sides");
+    // No layout, three channels: 2.1, into 5.1 with the centre and the surrounds silent.
+    let p = plan_pad(ORDER_UNSPEC, 3, 0).unwrap();
+    assert_eq!((p.out_channels, p.out_mask), (6, OUT_5_1));
+    assert_eq!(p.routes, vec![vec![(0, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)]]);
+    // 4.0: the back centre on both surrounds at -3 dB.
+    let p = plan_pad(NATIVE, 4, FL | FR | FC | BC).unwrap();
+    assert_eq!(p.routes[3], vec![(4, H), (5, H)]);
+    // 5.0 with back surrounds: onto 5.1's surround pair.
+    let p = plan_pad(NATIVE, 5, FL | FR | FC | BL | BR).unwrap();
+    assert_eq!((p.out_channels, p.routes[3].clone(), p.routes[4].clone()), (6, vec![(4, 1.0)], vec![(5, 1.0)]));
+    // No layout, seven channels: 6.1, into 7.1 (FL FR FC LFE BL BR SL SR), the back centre on both backs.
+    let p = plan_pad(ORDER_UNSPEC, 7, 0).unwrap();
+    assert_eq!((p.out_channels, p.out_mask), (8, OUT_5_1 | BL | BR));
+    assert_eq!(p.routes, vec![vec![(0, 1.0)], vec![(1, 1.0)], vec![(2, 1.0)], vec![(3, 1.0)], vec![(4, H), (5, H)], vec![(6, 1.0)], vec![(7, 1.0)]]);
+    assert!(plan_pad(ORDER_UNSPEC, 9, 0).is_none(), "wider than 7.1");
+}
+
+/// The layout inferred for a track that names none is what a downmix works from too.
+#[test]
+fn pcm_with_no_layout_still_mixes_to_an_output_that_takes_fewer_channels() {
+    for channels in [3, 4, 5, 6, 7, 8] {
+        let stereo = plan_pcm_out(ORDER_UNSPEC, channels, 0, 2).unwrap_or_else(|| panic!("{channels} channels to stereo"));
+        assert_eq!((stereo.out_channels, stereo.routes.len()), (2, channels as usize), "{channels}");
+    }
+    for channels in [7, 8] {
+        let five = plan_pcm_out(ORDER_UNSPEC, channels, 0, 6).unwrap_or_else(|| panic!("{channels} channels to 5.1"));
+        assert_eq!((five.out_channels, five.out_mask), (6, OUT_5_1), "{channels}");
+    }
+}
+
+/// The sink is told 5.1 or 7.1 by the count: a layout with other positions is placed by them, not
+/// passed on in its own order.
+#[test]
+fn six_or_eight_channels_at_other_positions_are_placed_by_position() {
+    let six = FL | FR | FC | BC | SL | SR;
+    let wide = FL | FR | FC | LFE | FLC | FRC | SL | SR;
+    assert!(plan_pcm(NATIVE, 6, six).is_none() && plan_pcm(NATIVE, 8, wide).is_none());
+    let outs = |m: &Mix| m.routes.iter().map(|r| r.iter().map(|&(o, _)| o).collect::<Vec<_>>()).collect::<Vec<_>>();
+    // 6.0, native order FL FR FC BC SL SR: the back centre in both surrounds, the LFE silent.
+    let six = plan_pcm_out(NATIVE, 6, six, 0).unwrap();
+    assert_eq!((six.out_mask, outs(&six)), (OUT_5_1, vec![vec![0], vec![1], vec![2], vec![4, 5], vec![4], vec![5]]));
+    // 7.1(wide), FL FR FC LFE FLC FRC SL SR: the front pairs together, the backs silent.
+    let wide = plan_pcm_out(NATIVE, 8, wide, 0).unwrap();
+    assert_eq!((wide.out_channels, outs(&wide)), (8, vec![vec![0], vec![1], vec![2], vec![3], vec![0], vec![1], vec![6], vec![7]]));
+    for mask in [OUT_5_1, BACK_5_1, OUT_7_1] {
+        let m = plan_pcm_out(NATIVE, mask.count_ones() as i32, mask, 0).unwrap();
+        assert!(m.routes.iter().enumerate().all(|(c, r)| *r == [(c, 1.0)]), "{mask:#x} goes out as it is");
+    }
+}
+
+/// Every channel at full scale at once reaches full scale and no more, on every PCM mix; the
+/// balance between the channels stays, and a layout sent as it is keeps its level.
+#[test]
+fn a_pcm_mix_never_exceeds_full_scale() {
+    for (mask, target) in [(OUT_5_1, 2), (BACK_5_1, 2), (OUT_7_1, 2), (OUT_7_1, 6), (FL | FR | FC | BC | SL | SR, 0),
+        (FL | FR | FC | LFE | FLC | FRC | SL | SR, 0), (FL | FR | FC, 2)] {
+        let channels = mask.count_ones() as i32;
+        let mix = plan_pcm_out(NATIVE, channels, mask, target).unwrap();
+        let full = vec![i32::MAX.to_le_bytes().to_vec(); channels as usize];
+        let mut out = vec![Vec::new(); mix.out_channels];
+        let mut sums = vec![0.0f32; mix.out_channels];
+        mix.routes.iter().flatten().for_each(|&(o, g)| sums[o] += g);
+        assert!(sums.iter().all(|s| *s <= 1.0 + 1e-6), "{mask:#x} to {target}: {sums:?}");
+        assert!(sums.iter().any(|s| *s > 1.0 - 1e-6), "no quieter than it has to be: {sums:?}");
+        assert!(mix_into(fmt::S32P, &full.iter().map(Vec::as_slice).collect::<Vec<_>>(), channels as usize, 1, &mix, &mut out));
+    }
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let stereo = plan_pcm_out(NATIVE, 6, OUT_5_1, 2).unwrap();
+    let (front, centre, side) = (stereo.routes[0][0].1, stereo.routes[2][0].1, stereo.routes[4][0].1);
+    assert!((front - 1.0 / (1.0 + 2.0 * h)).abs() < 1e-6, "FFmpeg's matrix for an integer output");
+    assert!((centre / front - h).abs() < 1e-6 && (side / front - h).abs() < 1e-6);
+}
+
+#[test]
+fn pcm_for_the_bypass_is_interleaved_s32le_and_carries_24_bit_exactly() {
+    let step = 1.0 / 8_388_608.0; // one 24-bit step
+    let planes = vec![vec![0.0f32, -1.0], vec![step as f32, 0.5]];
+    let mut out = Vec::new();
+    interleave_s32(&planes, &mut out);
+    let words: Vec<i32> = out.chunks(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    assert_eq!(words, vec![0, 256, i32::MIN, 1 << 30], "frame by frame, channel by channel");
+}
+
+#[test]
+fn pcm_for_the_tv_keeps_the_sources_width() {
+    for (codec, bits) in [("pcm_s16le", 16), ("pcm_u8", 16), ("pcm_s24le", 24), ("pcm_s24be", 24), ("pcm_s32le", 32), ("pcm_f32le", 32), ("PCM_F64LE", 32), ("truehd", 24), ("flac", 24)] {
+        assert_eq!(tv_pcm_bits(codec), bits, "{codec}");
+    }
+    let step24 = 1.0 / 8_388_608.0;
+    let planes = vec![vec![0.5f32, step24 as f32], vec![-1.0, 0.0]];
+    let mut seed = 1;
+    let mut out = Vec::new();
+    interleave_bits(&planes, 24, false, &mut seed, &mut out);
+    assert_eq!(out, vec![0x00, 0x00, 0x40, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], "packed, frame by frame");
+    interleave_bits(&planes, 16, false, &mut seed, &mut out);
+    assert_eq!(out, vec![0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00], "a 24-bit step rounds away undithered");
+    interleave_bits(&planes, 16, true, &mut seed, &mut out);
+    assert_eq!(out.len(), 8, "dither changes values, not the length");
+    interleave_bits(&planes, 32, false, &mut seed, &mut out);
+    assert_eq!(out.len(), 16);
+}
+
+#[test]
+fn e_ac3_runs_at_the_bitrate_settings_choice_within_the_encoders_ceiling() {
+    assert_eq!(eac3_bitrate(6, 48_000, false), 2_048_000, "2 Mb/s");
+    assert_eq!(eac3_bitrate(6, 48_000, true), 1_024_000, "1 Mb/s");
+    assert_eq!((eac3_bitrate(2, 48_000, false), eac3_bitrate(1, 48_000, false)), (384_000, 192_000));
+    assert!(eac3_bitrate(6, 44_100, false) < 2_048_000, "the three-block ceiling at 44.1 kHz");
+}
+
+/// Convert to E-AC-3 always sends 48 kHz, whatever the track's rate; Convert to AC-3 the track's
+/// rate fitted to the encoder's.
+#[test]
+fn e_ac3_always_goes_out_at_48_khz() {
+    for track in [32_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
+        assert_eq!(encoder_rate(true, track), 48_000, "E-AC-3 from {track}");
+    }
+    assert_eq!(encoder_rate(false, 44_100), 44_100, "AC-3 keeps 44.1");
+    assert_eq!(encoder_rate(false, 96_000), 48_000);
+}
+
+/// Every seven-channel layout pads to the 7.1 the declaration names (`route::audio_output::pcm_channels`), not
+/// only one with both a side and a back pair: 6.1(back) has no sides, 6.1(front) no backs.
+#[test]
+fn every_seven_channel_layout_pads_to_the_channels_declared() {
+    for (name, mask) in [("6.1(back)", FL | FR | FC | LFE | BL | BR | BC), ("6.1(front)", FL | FR | LFE | FLC | FRC | SL | SR),
+        ("6.1", FL | FR | FC | LFE | BC | SL | SR)] {
+        let p = plan_pad(NATIVE, 7, mask).unwrap();
+        assert_eq!(p.out_channels as u32, crate::route::audio_output::pcm_channels(7).unwrap(), "{name}");
+        assert_eq!(p.out_name, "7.1", "{name}");
+    }
+    let back = plan_pad(NATIVE, 7, FL | FR | FC | LFE | BL | BR | BC).unwrap();
+    // Native order FL FR FC LFE BL BR BC: the backs on the backs, the back centre on both at -3 dB.
+    assert_eq!(back.routes[4], vec![(4, 1.0)]);
+    assert_eq!(back.routes[6], vec![(4, std::f32::consts::FRAC_1_SQRT_2), (5, std::f32::consts::FRAC_1_SQRT_2)]);
+    // Fewer than seven still pad to the 5.1 declared.
+    for channels in 3..=6 {
+        let p = plan_pad(ORDER_UNSPEC, channels, 0).unwrap();
+        assert_eq!(p.out_channels as u32, crate::route::audio_output::pcm_channels(channels as u32).unwrap(), "{channels} ch");
+    }
 }
