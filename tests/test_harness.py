@@ -356,7 +356,7 @@ exit 0
 """
         result = self._run_isolated_focusfp(script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("=== focusfp: 3 passed, 0 failed, 9 skipped of 12 ===", result.stdout)
+        self.assertIn("=== focusfp: 3 passed, 0 failed, 8 skipped of 11 ===", result.stdout)
 
 
     def test_only_counts_a_failed_simulator_and_the_tv_root_as_selected_outcomes(self):
@@ -1006,14 +1006,6 @@ class FpsIdentity(unittest.TestCase):
         ]
         self.assertEqual(run.parse_fps(lines, "home", "consent"), [60])
         scenes = {s["name"]: s for s in _manifest()["fps_scenes"]}
-
-        sources = scenes["onboard-sources"]
-        self.assertEqual(sources["route"], "onboard")
-        self.assertNotIn("needs_shared_server", sources)
-        self.assertGreaterEqual(sources["loop_floor"], 50)
-        self.assertGreaterEqual(sources["fps_floor"], 50)
-        self.assertTrue(sources["triggers"]["nativejelly-firstrun"])
-        self.assertTrue(sources["triggers"]["nativejelly-onboardosc"])
 
         for name, stage in (("consent-crash", "crash"), ("consent-product", "product")):
             with self.subTest(scene=name):
@@ -1795,9 +1787,6 @@ class PipelineTier(unittest.TestCase):
             ("nativejelly-play", "1234"),
             ("nativejelly-quality", "original"),
             ("nativejelly-stats", None),
-            # issue #266 PR4 review: EVERY case forces the persisted audio-enhancement preference
-            # too, default "off" -- see test_audio_enhancement_boot_trigger_defaults_off_and_is_overridable.
-            ("nativejelly-audioenh", "off"),
         ])
 
     def test_an_integration_case_can_explicitly_grade_auto(self):
@@ -3306,23 +3295,6 @@ class AbrTraceMetrics(unittest.TestCase):
         self.assertFalse(run.op_audio_transcode([h264, "reload_transcode: fresh Load at offset 5s"])[0],
                          "a transcode reload with no switch line is not an audio switch")
 
-    def test_audio_enhancement_op_writes_a_named_target_not_a_row(self):
-        """issue #266 PR4 review: `audio_enhancement` reuses `nativejelly-menupick` at tab 0, but
-        writes a NAMED target (`TrackRow`/`TrackMenuState::row_for_audio_target` resolve it
-        against the panel's own row map) rather than a row number derived from the item's track
-        count -- the bug this review caught was exactly a hand-derived row going stale against the
-        real server's track count. There is no track count to fetch or get wrong any more: the
-        same two triggers are correct for every item, whatever it carries."""
-        case = {
-            "rk": "1",
-            "operations": [{"op": "play"}, {"op": "audio_enhancement", "which": "normalize_loudness"}],
-        }
-        files = run.triggers_for_case(case)
-        self.assertIn(("nativejelly-menupick", "0,loudness"), files)
-        case["operations"][1] = {"op": "audio_enhancement", "which": "boost_dialog"}
-        files = run.triggers_for_case(case)
-        self.assertIn(("nativejelly-menupick", "0,boost"), files)
-
     def test_subtitle_op_names_a_track_not_a_row(self):
         """`subtitle_text_srt` once hard-coded row 3, which became the Color row (`menupick: row 3
         already active -- no commit`). A `track` op derives the row in the app from the panel's own
@@ -3336,224 +3308,6 @@ class AbrTraceMetrics(unittest.TestCase):
         rows = [op for c in manifest["cases"] for op in c.get("operations", [])
                 if op.get("op") == "subtitle" and "row" in op]
         self.assertEqual(rows, [], "a hard-coded subtitle-menu row drifts; use `track`")
-
-    def test_audio_enhancement_boot_trigger_defaults_off_and_is_overridable(self):
-        """issue #266 PR4 review: EVERY case forces the persisted preference at boot (default
-        `off`), so a case's starting preference never depends on what an earlier case's pick left
-        behind; a case opts into a non-off start with `audio_enhancements_boot`."""
-        files = run.triggers_for_case({"rk": "1", "operations": [{"op": "play"}]})
-        self.assertIn(("nativejelly-audioenh", "off"), files)
-        files = run.triggers_for_case({
-            "rk": "1", "audio_enhancements_boot": "loudness", "operations": [{"op": "play"}],
-        })
-        self.assertIn(("nativejelly-audioenh", "loudness"), files)
-
-    def test_audio_enhancement_op_grades_applied_remux_and_ac3(self):
-        """A live Normalize Loudness pick that took effect: the server ran the DSP params
-        (`enhancement: applied ..`, printed only for `EnhancementOutcome::Applied`), the Load
-        declares the audio the decision NEGOTIATED (never a literal: PMS answers an AAC source's
-        DSP ask with a=aac, an AC-3 source's with ac3), the video codec is unchanged across the
-        switch (a copy, i.e. a remux and not a full re-encode), the resulting stream is
-        `start.mkv` (ProgressiveMkv), and no source failed to open after the toggle."""
-        h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        dp_load = 'load: v=H264 a="AAC" fps=25.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@25'
-        aac_load = 'load: v=H264 a="AAC" fps=0.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@60'
-        ac3_load = 'load: v=H264 a="AC3" fps=0.000 dv=present:0 P0/0 el:0 atmos:0 max=1920x1080@60'
-        remux = "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1"
-        applied = "enhancement: applied boost=0 loudness=1"
-        # PR4's device shape: the direct play was torn down before it logged `ff: v=`, so the
-        # pre-toggle video evidence is its `load: v=` line; the source is AAC and so is the output.
-        good = [dp_load, "decision output: v=h264 a=aac", applied,
-                "ff: aborted during open_input r=-1094995529", aac_load, remux, h264]
-        ok, why = run.op_audio_enhancement(good)
-        self.assertTrue(ok, why)
-        # The same with an AC-3 source: whatever the decision says, the Load must say it too.
-        ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=ac3", applied, ac3_load, remux, h264])
-        self.assertTrue(ok, why)
-        # E-AC3 is "AC3 PLUS" in LG's Load vocabulary.
-        eac3_load = ac3_load.replace('a="AC3"', 'a="AC3 PLUS"')
-        ok, why = run.op_audio_enhancement(
-            [h264, "decision output: v=h264 a=eac3", applied, eac3_load, remux, h264])
-        self.assertTrue(ok, why)
-        # No `enhancement: applied` line at all -- the pick never took effect.
-        no_commit = [h264, "menupick: row 2 already active — no commit"]
-        ok, why = run.op_audio_enhancement(no_commit)
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: applied` line", why)
-        # The row was never offered at all (`menupick: unknown target ".." — no commit`,
-        # dev/scenarios.rs) -- the miss preamble must quote this line too, not just the
-        # "row already active" shape.
-        unknown_target = [h264, 'menupick: unknown target "loudness" — no commit']
-        ok, why = run.op_audio_enhancement(unknown_target)
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: applied` line", why)
-        self.assertIn("unknown target", why)
-        refused = [h264, "enhancement: refused/ignored by server; current stream retained"]
-        ok, why = run.op_audio_enhancement(refused)
-        self.assertFalse(ok, why)
-        self.assertIn("refused/ignored", why)
-        # `enhancement: applied` present but for the WRONG field (boost, not loudness) fails --
-        # this case's row is specifically Normalize Loudness.
-        wrong_field = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=1 loudness=0", h264]
-        ok, why = run.op_audio_enhancement(wrong_field)
-        self.assertFalse(ok, why)
-        self.assertIn("loudness=1", why)
-        # The Load declared a codec the decision did not negotiate (the old hard-coded ac3).
-        mislabeled = [dp_load, "decision output: v=h264 a=aac", applied, ac3_load, remux, h264]
-        ok, why = run.op_audio_enhancement(mislabeled)
-        self.assertFalse(ok, why)
-        self.assertIn("negotiated", why)
-        # Applied, but the video was RE-ENCODED across the switch -- not a remux.
-        hevc = "ff: v=#0 codec=hevc codec_id=173 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        reencoded = [h264, "decision output: v=hevc a=ac3", applied,
-                     ac3_load.replace("v=H264", "v=H265"), remux, hevc]
-        ok, why = run.op_audio_enhancement(reencoded)
-        self.assertFalse(ok, why)
-        self.assertIn("RE-ENCODED", why)
-        # Applied and copied -- but the post-toggle stream is start.m3u8, a capped-rung re-encode
-        # rather than a remux.
-        no_remux = [h264, "decision output: v=h264 a=ac3", applied, ac3_load,
-                    "stream: example.com path=/video/:/transcode/universal/start.m3u8?a=1", h264]
-        ok, why = run.op_audio_enhancement(no_remux)
-        self.assertFalse(ok, why)
-        self.assertIn("not a remux", why)
-        # A source that really failed to open after the toggle.
-        failed = [dp_load, "decision output: v=h264 a=aac", applied,
-                  "ff: open_input failed r=-1094995529", aac_load, remux, h264]
-        ok, why = run.op_audio_enhancement(failed)
-        self.assertFalse(ok, why)
-        self.assertIn("open_input failed", why)
-
-    def test_audio_enhancement_release_op_grades_the_cleanup_leg(self):
-        """`audio_enhancement_normalize_reset`'s own assertion: a second pick of the same row,
-        from a fresh boot that inherited the persisted preference, must release the route back to
-        Original direct play and STAY there: the next stream is the item's `/library/parts/` Part,
-        no transcode stream follows (a failed trial rolls back to the enhanced remux), and no 503
-        answers it (PR4's first device run)."""
-        released = "enhancement: released to Original direct play; remux encoder held pending frames"
-        part = "stream: example.com path=/library/parts/1/2/file.mkv?a=1"
-        remux = "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1"
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "ff: open status=206 clen=1"])
-        self.assertTrue(ok, why)
-        # PR4's device run: the Part answered 503 and the rollback restored the enhanced remux.
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "stream: GET /library/parts/1/2/file.mkv status=503", remux])
-        self.assertFalse(ok, why)
-        self.assertIn("rolled back", why)
-        ok, why = run.op_audio_enhancement_release(
-            [remux, released, part, "stream: GET /library/parts/1/2/file.mkv status=503"])
-        self.assertFalse(ok, why)
-        self.assertIn("503", why)
-        # The admission found the Part refused and the release became the plain remux.
-        ok, why = run.op_audio_enhancement_release(
-            ["enhancement: server refused the Original Part (HTTP 503); restoring Original as a remux",
-             "enhancement: released to Original remux; previous encoder held pending frames", remux])
-        self.assertFalse(ok, why)
-        self.assertIn("refused the Original Part", why)
-        ok, why = run.op_audio_enhancement_release([released])
-        self.assertFalse(ok, why)
-        self.assertIn("no `stream: .. path=` line after the release", why)
-        ok, why = run.op_audio_enhancement_release(["menupick: row 2 already active — no commit"])
-        self.assertFalse(ok, why)
-        self.assertIn("no `enhancement: released` line", why)
-        ok, why = run.op_audio_enhancement_release(["some unrelated line"])
-        self.assertFalse(ok, why)
-
-    def test_audio_enhancement_burn_op_tells_reencode_from_remux(self):
-        """The grader used to fail EVERY correct Burn: it rejected any post-pick stream whose path
-        contained `start.mkv`, but a Burn (a real re-encode) is ALSO served from `start.mkv`
-        (`TranscodeDelivery::ProgressiveMkv`) — only the ordinary enhanced REMUX is disqualified,
-        and the two are told apart by the query fields `transcoder.rs`'s `transcode_query` sets
-        (transcoder.rs:311-324): a remux carries `directStreamAudio=1` and no cap; a re-encode
-        carries `videoResolution=`+`maxVideoBitrate=` and never `directStreamAudio`.
-
-        Fixture paths below are lifted from real TV log lines (redacted of nothing but the host,
-        which `redact()` already strips): the remux shape carries `directStreamAudio=1`, the burn
-        shape carries `directStream=1&videoResolution=3840x2160&maxVideoBitrate=60000&
-        audioStreamID=10976&normalizeLoudness=1&subtitleStreamID=10980&subtitleSize=100&
-        subtitles=burn`.
-        """
-        applied = "enhancement: applied boost=0 loudness=1"
-        burn_path = (
-            "/video/:/transcode/universal/start.mkv?directStream=1&videoResolution=3840x2160&"
-            "maxVideoBitrate=60000&audioStreamID=10976&normalizeLoudness=1&"
-            "subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        remux_path = (
-            "/video/:/transcode/universal/start.mkv?directStreamAudio=1&audioStreamID=10976&"
-            "normalizeLoudness=1&subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        burn_stream = f"stream: 1.2.3.4 path={burn_path}"
-        remux_stream = f"stream: 1.2.3.4 path={remux_path}"
-
-        # The correct Burn: the grader must accept it. This is the case that used to fail outright
-        # because `"start.mkv" in path` is true for a Burn too.
-        ok, why = run.op_audio_enhancement_burn([applied, burn_stream])
-        self.assertTrue(ok, why)
-
-        # The remux shape must still fail — a burn denies the remux flavour
-        # (`enhancement_policy`'s `remux: !force_burn`), so seeing `directStreamAudio=1` after the
-        # pick means the server never re-encoded at all.
-        ok, why = run.op_audio_enhancement_burn([applied, remux_stream])
-        self.assertFalse(ok, why)
-        self.assertIn("ordinary enhanced remux", why)
-
-        # A stream that is neither shape (no cap, no directStreamAudio) is caught too, distinctly.
-        neither_stream = "stream: 1.2.3.4 path=/video/:/transcode/universal/start.mkv?subtitleStreamID=10980&subtitles=burn"
-        ok, why = run.op_audio_enhancement_burn([applied, neither_stream])
-        self.assertFalse(ok, why)
-        self.assertIn("re-encode shape", why)
-
-    def test_audio_enhancement_burn_op_grades_the_second_identical_applied_line(self):
-        """A LIVE RECONCILE manifest logs TWO `enhancement: applied boost=.. loudness=..` lines
-        with IDENTICAL text: the boot-time preference decorates the candidate as an ordinary
-        remux first (no subtitle in the picture yet), then the pick reroutes it to a burn,
-        producing a second, textually-identical `applied` line. `hits[-1]` correctly picks the
-        LAST line by content, but `lines.index(hit)` then re-finds the FIRST occurrence of that
-        same text and grades the stream that follows the wrong (pre-reroute) pick — exactly what
-        happened on the real TV log at `/tmp/enh-burn-tv3/logs/
-        audio_enhancement_burns_embedded_subtitle.log`, where the grader failed a case whose
-        actual last-pick stream (around line 201) had the correct burn shape.
-        """
-        applied = "enhancement: applied boost=0 loudness=1"
-        remux_path = (
-            "/video/:/transcode/universal/start.mkv?directStreamAudio=1&audioStreamID=10976&"
-            "normalizeLoudness=1"
-        )
-        burn_path = (
-            "/video/:/transcode/universal/start.mkv?directStream=1&videoResolution=3840x2160&"
-            "maxVideoBitrate=60000&audioStreamID=10976&normalizeLoudness=1&"
-            "subtitleStreamID=10980&subtitleSize=100&subtitles=burn"
-        )
-        remux_stream = f"stream: 1.2.3.4 path={remux_path}"
-        burn_stream = f"stream: 1.2.3.4 path={burn_path}"
-        lines = [applied, remux_stream, applied, burn_stream]
-        ok, why = run.op_audio_enhancement_burn(lines)
-        self.assertTrue(ok, why)
-
-    def test_audio_enhancement_dispatch_picks_release_by_settle(self):
-        """`evaluate()`'s per-operation dispatch: `settle: "released"` grades the cleanup leg, and
-        its absence grades the ordinary apply leg."""
-        case = {
-            "rk": "1",
-            "operations": [{"op": "play"}, {"op": "audio_enhancement", "which": "normalize_loudness"}],
-            "expect": {},
-        }
-        h264 = "ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#1 dur_ns=1"
-        lines = [h264, "decision output: v=h264 a=ac3", "enhancement: applied boost=0 loudness=1",
-                 "stream: example.com path=/video/:/transcode/universal/start.mkv?a=1", h264]
-        _, results = run.evaluate(case, lines)
-        self.assertIn("audio_enhancement", dict((label, ok) for label, ok, _ in results))
-        release_case = dict(case)
-        release_case["operations"] = [
-            {"op": "play"},
-            {"op": "audio_enhancement", "which": "normalize_loudness", "settle": "released"},
-        ]
-        _, results = run.evaluate(release_case,
-                                  ["enhancement: released to Original direct play; remux encoder held pending frames"])
-        self.assertIn("audio_enhancement_release", dict((label, ok) for label, ok, _ in results))
 
     def test_seek_inplace_ignores_a_reload_that_preceded_the_seek(self):
         """`original_then_auto_and_seek`, 2026-09-02: handing playback to Auto now restarts the
@@ -6123,18 +5877,10 @@ class StreamSelectionReset(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_server_selected_subtitle_case_seeds_its_own_subtitle_after_the_reset(self):
-        """audio_enhancement_burns_server_selected_subtitle reads a SERVER-selected subtitle, and
-        `subtitle_text_srt` plays the same part -- its reset/pick leaves an explicit selection,
-        so relying on stream_reset: false made the case order-dependent. The case now declares
-        `setup.seed_subtitle`; `apply_stream_setup` must reset, THEN PUT a non-zero
-        subtitleStreamID resolved from live metadata (no id in the manifest)."""
-        case = {c["name"]: c for c in _manifest()["cases"]}[
-            "audio_enhancement_burns_server_selected_subtitle"]
-        case = {"rk": "72", **case}
-        self.assertTrue(case.get("stream_reset", True))
-        self.assertNotIn("stream_reset", case)
-        self.assertIn("seed_subtitle", case["setup"])
-        self.assertNotRegex(json.dumps(case["setup"]), r"\d{4}")
+        """A case that reads a SERVER-selected subtitle declares `setup.seed_subtitle`:
+        `apply_stream_setup` must reset, THEN PUT a non-zero subtitleStreamID resolved from live
+        metadata (no id in the manifest)."""
+        case = {"rk": "72", "setup": {"seed_subtitle": {"language": "eng"}}}
         streams = [
             {"id": 2694, "streamType": 1},
             {"id": 2695, "streamType": 2, "selected": 1},

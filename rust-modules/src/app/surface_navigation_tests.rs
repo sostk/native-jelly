@@ -980,7 +980,7 @@ fn a_replaced_host_draws_surfaces_only_whoever_owns_the_page() {
     assert_eq!(page_plan(false, false), PagePlan::LegacyThenSurfaces);
 }
 
-/// The other half of the coexistence contract: an OWNED PAGE (first-run Favourites) is the
+/// The other half of the coexistence contract: an OWNED PAGE is the
 /// dispatcher's to draw, and [`page_owned`] is what says so.
 ///
 /// **The second half of this test was a stale-frame guard and is retired with D1.** It asserted
@@ -989,13 +989,13 @@ fn a_replaced_host_draws_surfaces_only_whoever_owns_the_page() {
 /// `LoopReq` could flip it after the dispatcher's frame. There is one authority now, so the
 /// two cannot disagree and the predicate has no route argument left to compare against.
 #[test]
-fn the_first_run_favourites_page_is_owned_because_the_container_holds_it() {
+fn a_page_is_owned_because_the_container_holds_it() {
     let _g = nj_base::testlock::serial();
     let mut d = Dispatcher::<AppHost>::new();
     let mut rig = Bridge::for_test(|| 0);
     frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
     assert!(page_owned(&d), "Home now draws through its owned instance");
-    assert_eq!(frame(&mut d, &mut rig, AppArg::Onboard, tick(1), vec![]).0, "onboard");
+    assert_eq!(frame(&mut d, &mut rig, AppArg::Profiles, tick(1), vec![]).0, "profiles");
     assert!(d.owns_input(), "an owned page takes the ladders' input too, not only a surface");
     assert!(page_owned(&d), "…and the page the container holds is the one that is owned");
 }

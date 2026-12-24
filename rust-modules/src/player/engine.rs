@@ -1459,8 +1459,8 @@ pub(crate) fn start_bufferfeed_tracked(ps: &mut crate::route::PlaybackSession, p
 /// credential query params) by value only, stopping at the next `&` — so the token,
 /// which `Client::with_token` always appends last, never reaches the log. Truncating
 /// `path` here on top of that is redundant, and for a burn transcode URL it cuts the
-/// line off before `subtitleStreamID=`/`subtitles=burn`, which is exactly the evidence
-/// `tests/run.py`'s `op_audio_enhancement_burn` grader looks for.
+/// line off before `subtitleStreamID=`/`subtitles=burn`, which is the only
+/// on-device evidence of what the server was asked for.
 fn stream_open_log_line(origin_log_form: &str, path: &str) -> String {
     format!("stream: {origin_log_form} path={path}")
 }
@@ -4325,14 +4325,11 @@ mod payload_tests {
     }
 }
 
-/// A cropped diagnostic line cannot report what it never wrote down. `op_audio_enhancement_burn`
-/// in `tests/run.py` proves a Burn actually happened by grepping the app's own
-/// `stream: <origin> path=...` line for `subtitleStreamID=` and `subtitles=burn` — the only
-/// on-device evidence of the query PMS actually received. Device runs of
-/// `audio_enhancement_burns_embedded_subtitle` (rk 1804, 2026-09) show the grader failing even
-/// though [`crate::route::decision`]'s own tests prove the Burn route is chosen correctly: the
-/// line was cut to 80 characters, which lands inside `mediaIndex=`/`partIndex=`/`protocol=...`
-/// for a realistic transcode URL, well before either marker.
+/// A cropped diagnostic line cannot report what it never wrote down. The app's own
+/// `stream: <origin> path=...` line, with `subtitleStreamID=` and `subtitles=burn` in it, is the
+/// only on-device evidence that a Burn was asked for. The line was once cut to 80 characters, which
+/// lands inside `mediaIndex=`/`partIndex=`/`protocol=...` for a realistic transcode URL, well before
+/// either marker.
 #[cfg(test)]
 mod stream_open_log_line_tests {
     use super::stream_open_log_line;

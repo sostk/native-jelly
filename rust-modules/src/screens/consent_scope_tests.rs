@@ -208,9 +208,9 @@ fn the_two_switches_name_two_different_purposes() {
 #[test]
 fn first_run_separates_crash_and_product_consent() {
     assert!(nj_platform::i18n::msg::settings_consent_crash_body().contains("signal"));
-    assert!(nj_platform::i18n::msg::settings_consent_crash_body().contains("product analytics identifier"));
+    assert!(nj_platform::i18n::msg::settings_consent_crash_body().contains("the Analytics ID"));
     assert!(
-        nj_platform::i18n::msg::settings_consent_crash_body().contains("crash report identifier"),
+        nj_platform::i18n::msg::settings_consent_crash_body().contains("random Crash report ID"),
         "the crash question must disclose the identifier it now carries"
     );
     assert!(nj_platform::i18n::msg::settings_consent_product_body().contains("random Analytics ID"));

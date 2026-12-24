@@ -97,7 +97,6 @@ fn refresh_chrome(
 
 #[derive(Clone, Copy)]
 pub(crate) struct AppViews<'a> {
-    pub(crate) auth: crate::auth::SessionRead<'a>,
     pub(crate) hubs: crate::catalog_fetch::HubsView<'a>,
     pub(crate) listing: crate::stores::browse::ListingView<'a>,
     pub(crate) directory: crate::stores::browse::DirectoryView<'a>,
@@ -127,7 +126,7 @@ impl Bridge {
     /// [`Self::views`] reading `session` as the playback publication — what a test rig with no
     /// player of its own passes.
     pub(crate) fn views_with<'a>(&'a self, session: &'a crate::route::PlaybackSession) -> AppViews<'a> {
-        AppViews { auth: self.session.read(), hubs: self.hubs.view(), listing: self.listing.view(),
+        AppViews { hubs: self.hubs.view(), listing: self.listing.view(),
             directory: self.directory.view(), section_hubs: self.section_hubs.view(),
             search: self.search.view(), metadata: self.stores.metadata_view(),
             person: self.stores.person_view(), collection: self.stores.collection_view(), session }
@@ -181,19 +180,9 @@ impl crate::screens::registry::CollectionLike for AppHost {
     }
 }
 
-impl crate::screens::registry::AuthLike for AppHost {
-    fn auth<'a>(cx: &Cx<'a, Self>) -> crate::auth::SessionRead<'a> { cx.views.auth }
-}
-
 impl crate::auth::owner::SessionHost for AppHost {
     fn session_effect(effect: crate::auth::owner::SessionFx) -> AppFx {
         AppFx::SessionEffect(effect)
-    }
-}
-
-impl crate::stores::StoreEffectHost for AppHost {
-    fn endpoint_refresh(request: crate::stores::EndpointRefresh) -> AppFx {
-        AppFx::Session(crate::auth::SessionCmd::RequestEndpoint { sid: request.sid })
     }
 }
 
@@ -201,19 +190,6 @@ impl crate::stores::StoreEffectHost for AppHost {
 pub(crate) fn execute_session_command(d: &mut Dispatcher<AppHost>, command: crate::auth::SessionCmd) {
     d.emit(MachineId::Nav, Fx::Deliver(MachineId::Session,
         Delivery::Machine(AppMsg::Session(crate::auth::owner::SessionEvent::Command(command)))));
-}
-
-pub(crate) fn execute_endpoint_outcomes(d: &mut Dispatcher<AppHost>, endpoints: crate::stores::EndpointRefreshSet) {
-    execute_endpoint_outcomes_with(endpoints, |command| execute_session_command(d, command));
-}
-
-fn execute_endpoint_outcomes_with(
-    endpoints: crate::stores::EndpointRefreshSet,
-    mut execute: impl FnMut(crate::auth::SessionCmd),
-) {
-    for request in endpoints.iter() {
-        execute(crate::auth::SessionCmd::RequestEndpoint { sid: request.sid });
-    }
 }
 
 impl crate::screens::registry::PlayerLike for AppHost {
@@ -1062,7 +1038,6 @@ impl Bridge {
 /// whoever took it, which is this type.
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.session_adapter.cancel_all();
         for (_, cached, closing) in self.held.drain(..) {
             crate::ui::popover::surface_released(cached, closing);
         }
@@ -1125,7 +1100,7 @@ impl Bridge {
         self.stores.viewstate_run(cmd, self.directory.view())
     }
 
-    pub(crate) fn viewstate_pump(&mut self) -> crate::stores::EndpointRefreshSet {
+    pub(crate) fn viewstate_pump(&mut self) {
         self.stores.viewstate_pump(self.directory.view())
     }
 
@@ -1335,8 +1310,7 @@ impl Rig<AppHost> for Bridge {
     fn split(&mut self) -> Split<'_, AppHost> {
         Split {
             mounter: &mut self.mounter,
-            views: AppViews { auth: self.session.read(),
-                hubs: self.hubs.view(),
+            views: AppViews { hubs: self.hubs.view(),
                 listing: self.listing.view(),
                 directory: self.directory.view(),
                 section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), session: &self.playback,
@@ -1355,30 +1329,12 @@ impl Rig<AppHost> for Bridge {
             return Handled::Yes;
         }
         if let AppMsg::Session(event) = msg {
-            use crate::auth::owner::SessionEvent;
             if to != MachineId::Session { return Handled::No; }
-            match event {
-                SessionEvent::Result(envelope) if !self.session_adapter.admitted(envelope) => return Handled::No,
-                SessionEvent::Admission(reply) if !reply.accepted
-                    && self.session_adapter.resource_admitted(reply) => return Handled::No,
-                SessionEvent::Command(crate::auth::owner::Command::BackAtRoot { .. })
-                    if !self.session_adapter.claim_root_press() => return Handled::No,
-                _ => {}
-            }
-            // The owner reads its retained publication, not a borrow through its own mutable
-            // field. Every other view still comes from this same Bridge frame boundary.
-            let publication = self.session.publication();
-            let cx = parts.cx::<AppHost>(AppViews { auth: publication.read(),
+            let cx = parts.cx::<AppHost>(AppViews {
                 hubs: self.hubs.view(), listing: self.listing.view(), directory: self.directory.view(),
                 section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), session: &self.playback,
             }, &self.measure);
-            let handled = self.session.step(event, &cx, fx);
-            // #132: the owner logs nothing, and the Profiles screen cannot see a read-out that
-            // existed before it mounted — so the one step that ENTERED it is announced here.
-            if let Some(line) = crate::auth::owner::roster_readout_entered(&publication, &self.session.publication()) {
-                nj_base::eventlog::log(&line);
-            }
-            return handled;
+            return self.session.step(event, &cx, fx);
         }
         let store = match msg {
             AppMsg::Store(cmd) => cmd.store(),
@@ -1401,28 +1357,23 @@ impl Rig<AppHost> for Bridge {
             match msg {
                 AppMsg::Store(StoreCmd::Hubs(cmd)) => {
                     let directory = self.directory.view();
-                    io.hubs_with_directory(&mut self.stores.hubs, Some(cmd.clone()), 0.0, directory)
-                        .endpoints.emit(fx);
+                    io.hubs_with_directory(&mut self.stores.hubs, Some(cmd.clone()), 0.0, directory);
                     return Handled::Yes;
                 }
                 AppMsg::Store(StoreCmd::Browse(crate::stores::browse::BrowseCmd::Discovery(result))) => {
-                    let mut endpoints = crate::stores::EndpointRefreshSet::default();
                     let outcome = self.stores.browse.borrow_mut()
                         .apply_discovery(result, &io.preferences);
-                    endpoints.merge(outcome.endpoints);
                     // Results are ingested after the frame's ordinary publication capture. Make
-                    // the retained directory visible to Onboard's Tick in this same dispatcher
+                    // the retained directory visible to the Favourites editor's Tick in this same dispatcher
                     // turn instead of leaving the newly discovered rows one frame behind.
                     if outcome.changed {
                         self.stores.browse.borrow_mut().capture_directory(&mut self.directory);
                     }
-                    endpoints.emit(fx);
                     return Handled::Yes;
                 }
                 AppMsg::StoreWork(crate::stores::StoreWork::Hubs) => {
                     let directory = self.directory.view();
-                    io.hubs_with_directory(&mut self.stores.hubs, None, parts.tick.dt(), directory)
-                        .endpoints.emit(fx);
+                    io.hubs_with_directory(&mut self.stores.hubs, None, parts.tick.dt(), directory);
                     return Handled::Yes;
                 }
                 AppMsg::StoreWork(crate::stores::StoreWork::BrowseDiscovery) => {
@@ -1462,29 +1413,26 @@ impl Rig<AppHost> for Bridge {
             }
             AppMsg::Store(StoreCmd::Hubs(c)) => {
                 let directory = self.directory.view();
-                self.stores.hubs.run_with_directory(c.clone(), directory)
-                    .endpoints.emit(fx);
+                self.stores.hubs.run_with_directory(c.clone(), directory);
                 Handled::Yes
             }
             AppMsg::Store(cmd) => step_store(cmd, &cx, fx),
             AppMsg::HubsResult(result) => {
                 let directory = self.directory.view();
-                self.stores.hubs.land_with_directory(result, directory)
-                    .endpoints.emit(fx);
+                self.stores.hubs.land_with_directory(result, directory);
                 Handled::Yes
             }
             AppMsg::StoreWork(crate::stores::StoreWork::Hubs) => {
                 let directory = self.directory.view();
-                self.stores.hubs.tick_with_directory(parts.tick.dt(), directory)
-                    .endpoints.emit(fx);
+                self.stores.hubs.tick_with_directory(parts.tick.dt(), directory);
                 Handled::Yes
             }
             AppMsg::StoreWork(crate::stores::StoreWork::BrowseDiscovery) => {
-                self.stores.browse.borrow_mut().discover_pump_with_gate(&self.stores.landgate).endpoints.emit(fx);
+                self.stores.browse.borrow_mut().discover_pump_with_gate(&self.stores.landgate);
                 Handled::Yes
             }
             AppMsg::StoreWork(crate::stores::StoreWork::Browse) => {
-                self.stores.browse.borrow_mut().pump_with_gate(&self.stores.landgate).endpoints.emit(fx);
+                self.stores.browse.borrow_mut().pump_with_gate(&self.stores.landgate);
                 Handled::Yes
             }
             AppMsg::StoreWork(crate::stores::StoreWork::Search { dt_us }) => {
@@ -1562,8 +1510,6 @@ impl Bridge {
             }
         }
         match fx {
-            AppFx::Session(command) => out.push(Fx::Deliver(MachineId::Session,
-                Delivery::Machine(AppMsg::Session(crate::auth::owner::SessionEvent::Command(command))))),
             AppFx::SessionEffect(effect) => self.session_effect(effect, out),
             AppFx::Preferences(command) => super::preferences::execute(command),
             AppFx::Playlist { sid, request, reply } => {
@@ -1619,11 +1565,9 @@ impl Bridge {
     /// Resource execution returns typed deliveries to the existing FIFO. In particular a
     /// commit acknowledgement never recursively steps the owner outside drain/carry budgets.
     fn session_effect(&mut self, effect: crate::auth::owner::SessionFx, out: &mut Effects<'_, AppHost>) {
-        use crate::auth::owner::{SessionEvent, SessionFx, AdmissionReply};
-        use nj_machine::machine::{Addr, RequestId};
+        use crate::auth::owner::{SessionEvent, SessionFx};
         if let Some(io) = &mut self.home_io {
-            if matches!(effect, SessionFx::Capture { .. } | SessionFx::Work { .. }
-                | SessionFx::Coordinator(_) | SessionFx::Erase { .. } | SessionFx::Incident { .. }) {
+            if matches!(effect, SessionFx::Coordinator(_) | SessionFx::Erase { .. }) {
                 io.failure = Some("unsupported controlled Home Session operation");
                 return;
             }
@@ -1633,39 +1577,7 @@ impl Bridge {
         match effect {
             SessionFx::Commit { req, epoch, arrival, plan } => {
                 if let Some(permit) = self.session.commit_permit(req, epoch, arrival) {
-                    if let Some(reply) = self.session_adapter.begin_commit(permit, &plan) {
-                        deliver(SessionEvent::Commit(reply));
-                    }
-                    // Fixture/immediate resources can finish here. Live writes land through
-                    // take_live_results after the worker completes; in either case the
-                    // owner fences it before it may stand as saved-login evidence. A verdict that
-                    // the owner has already superseded is dropped by that fence, not here.
-                    if let Some(completion) = self.session_adapter.take_live_completion() {
-                        deliver(SessionEvent::Persistence(completion));
-                    }
-                }
-            }
-            SessionFx::Pump => deliver(SessionEvent::Pump),
-            SessionFx::Acknowledge(receipts) => {
-                self.session_adapter.acknowledge(&receipts);
-            }
-            SessionFx::Retire { req } => self.session_adapter.cancel(RequestId(req)),
-            SessionFx::Cancel { requests, .. } => {
-                for req in requests { self.session_adapter.cancel(RequestId(req)); }
-            }
-            SessionFx::Capture { req, epoch, request } => {
-                if self.session.read_is_current(req, epoch, request) {
-                    if let Some(reply) = self.session_adapter.begin_capture(req, epoch, request) {
-                        deliver(SessionEvent::Read(reply));
-                    }
-                }
-            }
-            SessionFx::Work { req, key, admission, input } => {
-                if self.session.work_is_current(req, key, admission) {
-                    let reply = self.session_adapter.start_work(RequestId(req), key, admission, input)
-                        .err().unwrap_or(AdmissionReply { addr: Addr { to: MachineId::Session, req: RequestId(req) },
-                            key, correlation: admission, accepted: true });
-                    deliver(SessionEvent::Admission(reply));
+                    deliver(SessionEvent::Commit(self.session_adapter.commit(permit, &plan)));
                 }
             }
             SessionFx::PublishProfile(publication) => {
@@ -1689,10 +1601,6 @@ impl Bridge {
                     deliver(SessionEvent::Erased { epoch, leftovers });
                 }
             }
-            SessionFx::Incident { id, lane, report } => {
-                let delivery = self.session_adapter.report_incident(id, lane, report);
-                deliver(SessionEvent::IncidentReported { id, delivery });
-            }
             SessionFx::Coordinator(action) => {
                 if matches!(action, crate::auth::owner::CoordinatorAction::LocalDataErased) {
                     self.reqs.push(LoopReq::LocalDataErased);
@@ -1700,22 +1608,8 @@ impl Bridge {
                 if matches!(action, crate::auth::owner::CoordinatorAction::CloseTelemetry) {
                     self.consent.forget(&mut self.consent_adapter);
                 }
+                #[cfg(test)]
                 self.session_adapter.coordinator(action);
-            }
-            SessionFx::RestartReply { to, accepted } => out.push(Fx::Deliver(
-                MachineId::Instance(InstanceId(to.instance)), Delivery::Screen(ScreenEvent::Async(
-                    RequestId(to.correlation), AppMsg::RestartReply { correlation: to.correlation, accepted })))),
-            SessionFx::SelectionReply { to, accepted, flow_epoch } => out.push(Fx::Deliver(
-                MachineId::Instance(InstanceId(to.instance)), Delivery::Screen(ScreenEvent::Async(
-                    RequestId(to.correlation), AppMsg::SelectionReply { correlation: to.correlation, accepted, flow_epoch })))),
-            SessionFx::PlaintextAnswer { machine_id, choice, account } => {
-                crate::app::adapters::session::record_plaintext_answer(&account, &machine_id, choice);
-            }
-            SessionFx::BackReply { to, resumed } => {
-                self.session_adapter.finish_back(resumed);
-                out.push(Fx::Deliver(MachineId::Instance(InstanceId(to.instance)),
-                    Delivery::Screen(ScreenEvent::Async(RequestId(to.correlation),
-                        AppMsg::BackReply { correlation: to.correlation, resumed }))));
             }
         }
     }
@@ -1761,9 +1655,6 @@ pub(crate) fn frame_with_tap(
     tap: &mut dyn crate::ui::dispatch::Tap<AppHost>,
 ) -> (&'static str, FrameReport) {
     let _frame_scope = nj_base::task::FrameScope::enter();
-    if matches!(d.top_arg(), Some(AppArg::Login | AppArg::Profiles)) && rig.session.needs_ready_commit() {
-        execute_session_command(d, crate::auth::SessionCmd::TakeReady);
-    }
     frame_ingest(d, rig, tick, inputs, Bridge::take_live_results, tap)
 }
 
@@ -1802,41 +1693,10 @@ impl Bridge {
     }
 
     fn take_live_results(&mut self) -> AppResults {
-        // Landing sequence within auth is authoritative. Do not sort it by request ID:
-        // profile Ready and its late roster can be separated by other requests' progress.
-        let mut results: AppResults = self.session_adapter.take_results().into_iter()
-            .map(|envelope| (envelope.addr, AppMsg::Session(crate::auth::owner::SessionEvent::Result(envelope))))
-            .collect();
-        if let Some(reply) = self.session_adapter.take_capture() {
-            results.push((reply.addr, AppMsg::Session(crate::auth::owner::SessionEvent::Read(reply))));
-        }
-        self.session_adapter.cancel_superseded_commits(|req, epoch, arrival|
-            self.session.commit_is_current(req, epoch, arrival));
-        if let Some(completed) = self.session_adapter.take_committed() {
-            let disk_event = completed.disk_event();
-            let disk_addr = nj_machine::machine::Addr { to: MachineId::Session,
-                req: nj_machine::machine::RequestId(completed.req) };
-            if let Some(permit) = self.session.commit_permit(completed.req, completed.epoch, completed.arrival) {
-                let reply = self.session_adapter.finish_commit(permit, completed);
-                let addr = nj_machine::machine::Addr { to: MachineId::Session, req: nj_machine::machine::RequestId(reply.req) };
-                results.push((addr, AppMsg::Session(crate::auth::owner::SessionEvent::Commit(reply))));
-                if let Some(completion) = self.session_adapter.take_live_completion() {
-                    results.push((addr, AppMsg::Session(crate::auth::owner::SessionEvent::Persistence(completion))));
-                }
-            }
-            // Losing the permit forbids registry/profile publication, not accounting for a
-            // durable write that already happened. Never strand the owner's next disk fence.
-            if let Some(event) = disk_event { results.push((disk_addr, AppMsg::Session(event))); }
-        }
+        let mut results = AppResults::new();
         if let Some(event) = self.session_adapter.take_erased(&mut self.stores.metadata) {
             results.push((nj_machine::machine::Addr { to: MachineId::Session, req: nj_machine::machine::RequestId(0) },
                 AppMsg::Session(event)));
-        }
-        // What became of the report whose Report ID the sign-in screen shows: held, delivered or
-        // dropped.
-        if let Some((id, delivery)) = self.session_adapter.take_incident_delivery() {
-            results.push((nj_machine::machine::Addr { to: MachineId::Session, req: nj_machine::machine::RequestId(0) },
-                AppMsg::Session(crate::auth::owner::SessionEvent::IncidentReported { id, delivery })));
         }
         results.extend(self.take_hubs_results());
         if self.home_io.is_some() {
@@ -1889,15 +1749,14 @@ fn frame_ingest(
     let _frame_scope = nj_base::task::FrameScope::enter();
     #[cfg(test)]
     nj_base::testlock::assert_held("the store pump behind an app::bridge frame");
-    // Library used to be the only route that pumped Browse. Onboard schedules the roster-only
+    // Library used to be the only route that pumped Browse. The Favourites editor schedules the roster-only
     // owner work from its Tick, but Tick runs after views are captured; land the roster first so
     // a discovery result and the directory publication are observed in one frame. Controlled
     // execution instead recaptures at its addressed result delivery above, preserving recording.
     if rig.home_io.is_none() {
         nj_base::storage_worker::pump_retained();
         rig.land_session_cache();
-        let outcome = rig.stores.browse_discover_pump();
-        execute_endpoint_outcomes(d, outcome.endpoints);
+        rig.stores.browse_discover_pump();
     }
     let (browse_changed, hubs_changed, search_changed) = rig.capture_views(d);
     rig.capture_chrome(d);
@@ -1933,12 +1792,6 @@ fn frame_ingest(
     // driving again. `ModalStack::tick` and `Dispatcher`'s per-surface step and draw open one
     // scope each (§4.4) now; the page's tick runs in none.
     let results = take(rig);
-    let session_records: Vec<_> = results.iter().filter_map(|(addr, message)| match message {
-        AppMsg::Session(crate::auth::owner::SessionEvent::Result(envelope)) => Some((*addr, envelope.clone())),
-        _ => None,
-    }).collect();
-    rig.session_adapter.validate_supplied(&session_records)
-        .expect("Session ingest requires an exactly addressed, admitted transfer batch");
     let report = nj_base::diag::spans::span("dframe", || d.frame_with(rig, tick, inputs, results, tap, false));
     d.prune(&report.unmounted);
     nj_base::diag::spans::span("dsync", || rig.sync_host(d));
@@ -2573,24 +2426,9 @@ pub(crate) fn nav_root_if_unsettled(d: &mut Dispatcher<AppHost>, arg: AppArg) {
 }
 
 /// **The per-frame Login/Profiles landing follower** — where the stack should stand this frame,
-/// asked every frame while the top is `Login` or `Profiles` so a slow worker's eventual answer
-/// (a credentials handoff, a persistence warning, a phase change) is caught the moment it lands.
-///
-/// This is the ONE production routing decision — `app/run.rs::land_results` calls it from the
-/// live loop, and the two tests that used to keep their own inline copy of this exact `match`
-/// (`session_picker_regression_tests.rs`'s `first_run_consent_over_the_picker_does_not_flip_
-/// mounts_every_frame` and `login_phase_follower_settles_and_does_not_recycle_the_qr_screen`) now
-/// call this function too, so a test can no longer pass by agreeing with its own copy of the bug
-/// instead of with production. (Mutation-tested 2026-09-17: reverting this function to the OLD
-/// shape — a bare `nav_root` every frame, `maybe_ask_consent` with no `top_settled_on` gate — fails
-/// the repro test; separately, making `NavStack::is_inert` always return `false` while routing
-/// `Root` through the OLD combined `Root`/`SelectTab` apply arm fails the container's own dedup
-/// tests. See the commit that added this doc for the exact runs.)
-///
-/// Guarded on the CALLER's route read (`app.route()`/`pages.top_arg()`) rather than inside: the
-/// guard is one `matches!` either way, and keeping it at the call site is what let the two tests
-/// below read `d.top_arg()` themselves before deciding whether to call this at all — asserting
-/// "outside the phase this asks nothing" needs no help from the function it is testing.
+/// asked every frame while the top is `Login` or `Profiles` so a credentials handoff is caught the
+/// moment it lands. The ONE production routing decision, called from `app/run.rs::land_results`,
+/// which guards on the route it read.
 pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut Bridge) {
     if let Some(c) = bridge.take_session_ready().or_else(|| bridge.jf_ready.take()) {
         // A sign-out followed by a fresh sign-in can replace the session without restarting the
@@ -2615,81 +2453,28 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
         crate::route::restore_truehd_passthrough(saved.truehd_passthrough());
         crate::route::restore_episode_navigation(saved.episode_navigation());
         crate::player::restore_subtitle_tone(saved.subtitle_tone());
-        crate::player::restore_audio_enhancements(saved.audio_enhancements());
-        let endpoints = super::boot::install_pms_owned(bridge, &c.origin,
+        super::boot::install_pms_owned(bridge, &c.origin,
             &c.address, &c.token, c.tier, c.pin.as_ref(), &c.install);
-        execute_endpoint_outcomes(pages, endpoints);
         // **A new user must never be able to walk BACK into the previous one's pages**, which is
         // the fourth store an identity change must not survive beside the `browse`/`pms`/`person`
         // resets `install_pms` performs. It was `trail.reset()`, which emptied the loop's mirror
         // and left the CONTAINER's entries — bodies, `ReturnState`s and all — exactly where they
         // were, because `sync_page` only ever moved the top. `reset_for_profile` is the whole tree.
         pages.reset_for_profile();
-        // …and only NOW can the first-run question be asked: `install_pms` registers the granted
-        // roster, which is the stable input to this decision even before asynchronous section
-        // discovery lands. It is asked per PROFILE, which is why it sits after the switch rather
-        // than after the sign-in. The sign-in's question first, before any per-profile step. On a
-        // Plex Home account it was already asked at the picker below and this is a no-op; on a
-        // single-user account this is the earliest authorized moment there is.
+        // On a television where someone signed in before, the sign-in's question was already asked
+        // and this is a no-op; otherwise this is the earliest authorized moment there is.
         super::input::maybe_ask_consent(pages);
         bridge.refresh_browse_directory();
-        if crate::stores::browse::onboard::asks(bridge.browse_directory()) {
-            nj_base::eventlog::log("login: server installed — asking which sources feed Home");
-            // no `enter()`: rooting the stack at the page is what mounts the owned screen
-            // (`boot.rs`), and a ROOT is right because the sweep above has just emptied the tree.
-            nav_root_if_unsettled(pages, AppArg::Onboard);
-        } else {
-            nj_base::eventlog::log("login: server installed — entering Home");
-            nav_root_if_unsettled(pages, AppArg::Home);
-        }
+        nj_base::eventlog::log("login: server installed — entering Home");
+        nav_root_if_unsettled(pages, AppArg::Home);
     } else if matches!(pages.top_arg(), Some(AppArg::Profiles)) && !crate::jf::store::roster().users.is_empty() {
         // The Jellyfin who's-watching screen: its own pick hands credentials over (the arm above),
         // and nothing the plex.tv Session owner says is about it.
-    } else if bridge.auth_read().0.persistence_warning.is_some() {
-        // A fresh save could not be confirmed durable: keep the report reachable before
-        // consent/profile routing, exactly as 0.6.6 did — the warning is answered on the login
-        // screen itself (AUTH-03), not by moving on as if it were acknowledged.
-        nav_root_if_unsettled(pages, AppArg::Login);
     } else {
-        match bridge.auth_read().0.phase {
-            // A Ready decision can still await its queued disk/registry ACK. Keep the current
-            // flow page until the exact owner handoff is available.
-            crate::auth::Phase::Ready => {}
-            crate::auth::Phase::Profiles | crate::auth::Phase::Switching => {
-                // No `enter()`-on-change guard any more (phase 6): the picker is an owned screen,
-                // so a route that is ALREADY `Profiles` mints nothing (`bridge::frame`'s
-                // `Some(_) => {}` arm) and the existing instance's state — the roster cursor, an
-                // open PIN pad — rides across this assignment untouched, exactly as it did behind
-                // the old guard; a route that is NOT yet `Profiles` gets a fresh `ProfilesScreen`
-                // the moment the tree follows it, which is the whole of what `ui::profiles::
-                // enter()` used to reset by hand.
-                //
-                // **`nav_root_if_unsettled` is a genuine no-op once the picker is the settled
-                // root — not merely "cheap".** The old comment here claimed calling a bare
-                // `Root(Profiles)` every frame was free because `Root`'s own `PopTo(root)` arm
-                // "did nothing" when the root already matched; it still restarted the `PageDip`
-                // transition from wherever its alpha was, every single frame, so the dip never
-                // reached `Idle`. Worse, `Root` and the strip's pill press shared one arm back
-                // then, so once Login (never retired) sat under the mint, this same call retired
-                // and re-minted `Profiles` every frame too. `Root` now truly replaces (§stack.rs)
-                // and `NavStack::request` drops an exactly-redundant request before it touches the
-                // transition at all, so the guard here is what lets the NEXT line ask "has the
-                // picker actually landed" honestly.
-                nav_root_if_unsettled(pages, AppArg::Profiles);
-                // BEFORE the picker: the account is authorized, so the consent question is
-                // answerable, and the person holding the remote at this moment is the one who
-                // signed the television in. It draws over the picker's route on its own opaque
-                // ground — which means it must not be asked until Profiles is the SETTLED top:
-                // presenting it while Login is still fading out underneath would host it on the
-                // entry the `Root` above is about to retire, and the very next commit would
-                // orphan it (TV 2026-09-17's mount/unmount loop).
-                if top_settled_on(pages, &AppArg::Profiles) {
-                    super::input::maybe_ask_consent(pages);
-                }
-            }
-            _ => {
-                nav_root_if_unsettled(pages, AppArg::Login);
-            }
+        // A Ready decision can still await its queued ACK: keep the current page until the exact
+        // owner handoff is available.
+        if bridge.auth_read().0.phase != crate::auth::Phase::Ready {
+            nav_root_if_unsettled(pages, AppArg::Login);
         }
     }
 }
@@ -2724,7 +2509,7 @@ pub(crate) fn show_page(d: &mut Dispatcher<AppHost>, want: AppArg) {
     if let Some(id) = existing {
         nav_pop_to(d, id);
     } else if d.nav.top_page().is_none()
-        || matches!(want, AppArg::Login | AppArg::Profiles | AppArg::Onboard | AppArg::Home) {
+        || matches!(want, AppArg::Login | AppArg::Profiles | AppArg::Home) {
         nav_root(d, want);
     } else {
         nav_push(d, want);
@@ -3226,12 +3011,8 @@ pub(crate) fn page_plan(host_replaced: bool, page_owned: bool) -> PagePlan {
 /// since phase 8, was invisible in the heartbeat for two phases. The prefix belongs to the
 /// heartbeat's own format string (`run`'s `route={rn}{ov}`), not to the word.
 ///
-/// **`"onboard"` is worth knowing about**, because it is one screen wearing two hats (§6.2
-/// "Onboard ×2"): `SettingsPage::Favourites` mounts the very same `OnboardScreen` the first-run
-/// ROUTE does, and `RouteSurface::top_word` (`screens/settings.rs`) answers whatever the top INNER
-/// page's own `Screen::name` says without caring which stack put it there. So the same word is an
-/// `overlay=` here and a `route=` there, which `tests/run.py` reads without ambiguity because a
-/// scene declares only the field it needs.
+/// **`"onboard"` is the Favourites editor's** (`SettingsPage::Favourites`): `RouteSurface::top_word`
+/// (`screens/settings.rs`) answers whatever the top INNER page's own `Screen::name` says.
 pub(crate) fn overlay_word(d: &Dispatcher<AppHost>) -> Option<&'static str> {
     d.top_surface_name()
 }
@@ -3394,17 +3175,6 @@ fn _measure_is_object_safe(m: &dyn Measure, s: &CStr) -> f32 {
 mod plex_session_app_tests;
 
 #[cfg(test)]
-#[path = "session_protocol_tests.rs"]
-mod session_protocol_tests;
-
-#[cfg(test)]
-#[path = "session_profile_regression_tests.rs"]
-mod session_profile_regression_tests;
-
-#[cfg(test)]
-#[path = "session_resource_tests.rs"]
-mod session_resource_tests;
-#[cfg(test)]
 #[path = "recording_erasure_tests.rs"]
 mod recording_erasure_tests;
 #[cfg(test)]
@@ -3417,36 +3187,12 @@ mod session_worker_adapter_tests;
 #[path = "session_erase_retry_tests.rs"]
 mod session_erase_retry_tests;
 #[cfg(test)]
-#[path = "session_roster_art_tests.rs"]
-mod session_roster_art_tests;
-
-#[cfg(test)]
-#[path = "session_controller_regression_tests.rs"]
-mod session_controller_regression_tests;
-
-#[cfg(test)]
-#[path = "session_picker_regression_tests.rs"]
-mod session_picker_regression_tests;
-
-#[cfg(test)]
 #[path = "session_dev_bootstrap_tests.rs"]
 mod session_dev_bootstrap_tests;
 
 #[cfg(test)]
-#[path = "session_endpoint_policy_tests.rs"]
-mod session_endpoint_policy_tests;
-
-#[cfg(test)]
-#[path = "session_stored_home_tests.rs"]
-mod session_stored_home_tests;
-
-#[cfg(test)]
 #[path = "bridge_test_support.rs"]
 mod test_support;
-
-#[cfg(test)]
-#[path = "session_plaintext_repair_tests.rs"]
-mod session_plaintext_repair_tests;
 
 #[cfg(test)]
 #[path = "session_dispatch_tests.rs"]

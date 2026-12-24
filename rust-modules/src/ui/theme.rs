@@ -97,8 +97,6 @@ const ATMOS_ASH: [f32; 4] = rgb8(0x42, 0x42, 0x4a);
 // Semantic — amber / red / green: state and verdict, never decoration.
 const AMBER_300: [f32; 4] = rgb8(0xfa, 0xb8, 0x2e);
 const AMBER_400: [f32; 4] = rgb8(0xf0, 0xb4, 0x29);
-const AMBER_500: [f32; 4] = rgb8(0xe5, 0xa0, 0x0d);
-const AMBER_950: [f32; 4] = rgb8(0x1a, 0x12, 0x04);
 const RED_400: [f32; 4] = rgb8(0xeb, 0x52, 0x4a);
 const RED_500: [f32; 4] = rgb8(0xf5, 0x34, 0x1a);
 const GREEN_400: [f32; 4] = rgb8(0x3e, 0xc9, 0x6b);
@@ -795,23 +793,6 @@ pub const CAUTION: [f32; 4] = AMBER_300;
 pub const AVATAR_TONES: [[f32; 4]; 4] = [ATMOS_WARM_GREY, ATMOS_ASH, ATMOS_UMBER, NEUTRAL_600];
 /// Warm amber Continue-Watching progress fill (Plex-specific; no player equivalent). `#fab82e`.
 pub const RESUME_FILL: [f32; 4] = with_a(AMBER_300, 0.95);
-/// Plex's own "Plex Pass" gold, `#e5a00d` — a BRAND REFERENCE, not a palette member
-/// (`Plex Pass Awareness.dc.html`, "the amber decision"). Two ambers exist ON PURPOSE and stay
-/// two tokens: [`RESUME_FILL`] is ours and tunable; this one names somebody else's colour and
-/// must not drift when the first is retuned. They never meet: progress fill lives on card art;
-/// pass-gold appears on exactly TWO surfaces, both derived from Plex's own Pass docs (the owner's
-/// directive — design as visual baseline, logic from the docs): the failure read-out's filled
-/// capsule, and the detail facts row's two Pass-gated states (`detail::play_note`, the docs-derived
-/// truth table — hardware conversion and HDR tone mapping are both Pass-gated server features, and
-/// the warning outranks the soft note because a wrong picture outranks a slower one). Every use of
-/// the name is load-bearing,
-/// which is the trademark position. [`crate::ui::widgets::pass_capsule`] is its only consumer
-/// besides ink; a line carries at most one gold thing, and warning severity is never amber — it
-/// is carried by glyph, stroke and contrast.
-pub const PASS_GOLD: [f32; 4] = AMBER_500;
-/// Near-black ink over a [`PASS_GOLD`] fill — the error read-out's FILLED capsule, the one place
-/// the capsule fills (on pure black an outline has no ground and reads as a hole). `#1a1204`.
-pub const PASS_GOLD_INK: [f32; 4] = AMBER_950;
 /// Unfilled track behind the Continue-Watching resume bar — the full-bleed card-bottom rail. A
 /// hair lighter than the player scrubber's so the amber reads against a bright poster.
 pub const RESUME_TRACK: [f32; 4] = with_a(WHITE, 0.22);
@@ -1141,14 +1122,14 @@ pub const OVERLAY_FOCUS_SOFT: [f32; 4] = with_a(WHITE, 0.07);
 /// Outlined-badge / meta-badge border.
 pub const OVERLAY_BORDER: [f32; 4] = with_a(WHITE, 0.55);
 /// The keyline PILL's stroke — a secondary action outlined over scrimmed video (the post-play
-/// card's "Watch credits"; `Plex Pass Awareness.dc.html` deliverable D: stroke 1.5, white .38).
+/// card's "Watch credits": stroke 1.5, white .38).
 /// Deliberately a step quieter than [`OVERLAY_BORDER`]: that value is tuned for a 2px chip border
 /// on a panel, and at .55 a 60px capsule outline over a ~.85 black scrim becomes the row's
 /// brightest object, outshining the filled primary beside it.
 pub const PILL_KEYLINE: [f32; 4] = with_a(WHITE, 0.38);
 /// The keyline pill's knockout interior — and here the knockout is the DESIGN, not a limitation.
-/// (`Painter::rring` draws a genuinely hollow outline now, which is what `keyline_chip` and the
-/// PLEX PASS capsule use.) This pill sits over LIVE VIDEO, where a hollow ring would leave the
+/// (`Painter::rring` draws a genuinely hollow outline now, which is what `keyline_chip`
+/// uses.) This pill sits over LIVE VIDEO, where a hollow ring would leave the
 /// label on whatever frame happens to be under it; the interior is a translucent near-black that
 /// keeps the scrimmed credits part of the surface instead of punching an opaque hole in them (and
 /// doubles as the quiet plate [`TEXT_HEADING`] ink needs).

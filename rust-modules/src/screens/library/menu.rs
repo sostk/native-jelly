@@ -251,7 +251,6 @@ fn stamp_tier(stamp: &mut Stamp, tier: Option<crate::catalog::probe::Location>) 
         None => 0,
         Some(crate::catalog::probe::Location::Local) => 1,
         Some(crate::catalog::probe::Location::Remote) => 2,
-        Some(crate::catalog::probe::Location::Relay) => 3,
     });
 }
 

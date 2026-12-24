@@ -176,7 +176,7 @@ something.
   the firmware's native initialization. ACB dispatch is additionally constrained by stage/bind
   ordering; the C Starfish gate does not wrap ACB calls.
 - **A claimed retranscode HOLDS presentation for its worker's flight (`claim_hold.rs`).** The PMS
-  half of a track pick / enhancement toggle / quality change runs on a worker for 1-15 s and the
+  half of a track pick / quality change runs on a worker for 1-15 s and the
   landing reloads at the offset captured at claim time, so a stream left playing showed the
   flight's seconds twice. `pump` calls `claim_hold::engage` when the claim dispatches `Pending`
   (the viewer's own `player::pause`, then `player::state()` answers `Buffering` so the HUD's

@@ -51,16 +51,15 @@ fn original_is_unchanged_and_auto_original_is_an_explicit_measured_state() {
             crate::catalog::LinkPolicy::UNRESTRICTED,
             "Auto's proven Original state must not start an encoder"
         );
-        // …and composed, on every link tier, Original is exactly what the link alone said.
+        // …on every link tier.
         for link in [
             None,
             Some(crate::catalog::probe::Location::Local),
             Some(crate::catalog::probe::Location::Remote),
-            Some(crate::catalog::probe::Location::Relay),
         ] {
             assert_eq!(
                 allowed(link, Quality::Original, src),
-                crate::catalog::link_policy(link),
+                crate::catalog::LinkPolicy::UNRESTRICTED,
                 "Original changed the answer for link {link:?} on {src:?}"
             );
         }
@@ -143,8 +142,7 @@ fn a_source_over_the_ceiling_is_refused_direct_play() {
 /// **GATE 4 — over-ceiling loses the REMUX too**, and this is the half a "force a transcode"
 /// instinct leaves behind, because a remux *feels* like a concession already. It is not: it
 /// copies the codecs and its query deliberately carries no cap, so it is the same 30 Mbit/s
-/// one container down. `link_policy` states this for the relay; a user ceiling inherits it
-/// unchanged, and what survives is the re-encode.
+/// one container down. What survives is the re-encode.
 #[test]
 fn a_source_over_the_ceiling_is_refused_the_remux_as_well() {
     let p = allowed(None, Quality::P1080, HD_BIG);
@@ -162,43 +160,6 @@ fn a_source_over_the_ceiling_is_refused_the_remux_as_well() {
     // A 4K remux — the flavor that exists to keep 4K/HDR intact — is exactly what a low rung
     // has to refuse, or the rung buys nothing on the biggest files in the library.
     assert!(!allowed(None, Quality::P720, UHD_REMUX).remux);
-}
-
-
-/// **GATE 6 — the link's policy and the user's compose to the STRICTER, per flavor.** A relay
-/// must not be loosened by picking a high rung (the tunnel is 2 Mbit/s whatever the user
-/// thinks), and a low rung must not be loosened by a fast LAN link. Graded as a full product
-/// of both axes rather than one example, because a `||` typed for a `&&` passes any single
-/// case that happens to agree.
-#[test]
-fn a_relay_link_and_a_user_ceiling_compose_to_the_stricter_of_the_two() {
-    for q in QUALITY_LADDER {
-        for src in [UHD_REMUX, HD_BIG, HD_SMALL, UNMEASURED] {
-            // relay denies both, and NOTHING a user can pick gives either back
-            assert_eq!(
-                allowed(Some(crate::catalog::probe::Location::Relay), q, src),
-                crate::catalog::LinkPolicy {
-                    direct_play: false,
-                    remux: false
-                },
-                "a relay was loosened by rung {q:?} on {src:?}"
-            );
-            // and on an unrestricted link the answer is the user's policy, unchanged
-            for link in [
-                None,
-                Some(crate::catalog::probe::Location::Local),
-                Some(crate::catalog::probe::Location::Remote),
-            ] {
-                let auto_original =
-                    q == Quality::Auto && link == Some(crate::catalog::probe::Location::Local);
-                assert_eq!(
-                    allowed(link, q, src),
-                    quality_policy(q, auto_original, src.0, src.1, src.2),
-                    "link {link:?} altered rung {q:?} on {src:?}"
-                );
-            }
-        }
-    }
 }
 
 

@@ -148,8 +148,7 @@ ALL_TRIGGERS = [
     "nativejelly-tabglassdim", "nativejelly-flattabs", "nativejelly-groundlog",
     # boot-flow and full-screen route triggers.  The list is documentary (cleanup is glob-based),
     # but keeping the real names here makes a new performance scene grep-discoverable.
-    "nativejelly-heroidx", "nativejelly-pickuser", "nativejelly-firstrun",
-    "nativejelly-onboardosc", "nativejelly-consent", "nativejelly-consentosc",
+    "nativejelly-heroidx", "nativejelly-consent", "nativejelly-consentosc",
     "nativejelly-settings", "nativejelly-settingsosc", "nativejelly-acct", "nativejelly-acctosc",
     # itemmenu snaps into the grid and opens the press-and-hold card context menu
     # (route=home overlay=itemmenu: the menu is a ModalStack surface since UI-restructure phase 10)
@@ -1121,14 +1120,6 @@ def triggers_for_case(case, url_base=None):
     gst_debug = case.get("gst_trace", {}).get("debug")
     if gst_debug:
         files.append(("nativejelly-gstlog", gst_debug))
-    # issue #266 PR4 review: force the PERSISTED Boost Dialog / Normalize Loudness preference at
-    # boot on EVERY case, not just the two that exercise it — `dev::scenarios::arm_audio_enhancements`
-    # calls the real persisting setter, so a case's starting preference is a property of the
-    # manifest instead of of whatever a PREVIOUS case's (or a real person's) toggle left behind. A
-    # case opts into a non-off start with `"audio_enhancements_boot": "loudness"` (used by the
-    # reset case below to prove the cold-start "a saved preference forces a remux" path);
-    # everything else gets `"off"`.
-    files.append(("nativejelly-audioenh", case.get("audio_enhancements_boot", "off")))
     # Arbitrary extra dev triggers, `{"name": content}` → `nativejelly-<name>` in the runtime root
     # (`null` for a bare flag). For the one-run experiments a trigger exists for — `sinkmax`,
     # `nofps` — without teaching the harness a key per knob; the case's own triggers above win on
@@ -1187,27 +1178,12 @@ def triggers_for_case(case, url_base=None):
             files.append(("nativejelly-menupick", f'{op["tab"]},{op["row"]}'))
         elif kind == "subtitle":
             files.append(("nativejelly-menupick", f'{op["tab"]},{subtitle_menupick_target(op)}'))
-        elif kind == "audio_enhancement":
-            # issue #266: the Boost Dialog / Normalize Loudness rows live on the Audio tab (0),
-            # appended after the audio tracks (`track_menu.rs`'s `audio_form`). `menupick` names
-            # them rather than stating a row: `TrackRow`/`TrackMenuState::row_for_audio_target`
-            # resolve "boost"/"loudness" through the SAME row map `on_ok` dispatches on, so the
-            # trigger is correct regardless of the item's own track count — the derived-row-number
-            # dance this replaced (PR4's fix for a row hardcoded against a wrong track count) is
-            # gone; there is no track count to get wrong any more.
-            which = op.get("which", "normalize_loudness")
-            name = "boost" if which == "boost_dialog" else "loudness"
-            files.append(("nativejelly-menupick", f'0,{name}'))
         elif kind == "pause_resume":
             files.append((
                 "nativejelly-autopause",
                 f'delay={int(op.get("delay_ms", 0))},hold={int(op["hold_ms"])}',
             ))
-        # "play", startup "resume" and "audio_enhancement_burn" (when it names no "row" — a
-        # cold-start proof against an item whose subtitle is already server-selected) need no extra
-        # trigger: the last of those grades the boot-forced preference the `nativejelly-audioenh`
-        # trigger above already wrote, and there is no menu row to pick — the candidate becomes an
-        # enhanced Burn before the first frame (resume rides the seeded viewOffset).
+        # "play" and startup "resume" need no extra trigger (resume rides the seeded viewOffset).
     return files
 
 
@@ -1575,22 +1551,6 @@ def a_offline_roster(lines):
     if failed is not None:
         return False, f"the primary's hub fetch failed offline :: {failed.strip()}"
     return True, f"{roster.strip()} ; {landed.strip()}"
-
-
-def a_offline_pick(lines):
-    """The who's-watching pick was seated from this television's cached credentials — the line
-    `auth::seat_offline` writes — and not through plex.tv, which the `offline` assertion beside
-    this proves was unreachable. A `-> failed` on the same profile is the 2026-09-06 outage."""
-    ok = find(lines, "-> ok (offline, cached credentials)")
-    if ok is not None:
-        return True, ok.strip()
-    failed = find(lines, "auth: switch '")
-    if failed is not None:
-        return False, f"the pick was not seated from the cache :: {failed.strip()}"
-    # Say what the picker DID do: every auth/pick line, so the verdict carries its own evidence.
-    saw = " | ".join(ln.strip() for ln in lines
-                     if any(k in ln for k in ("auth: ", "pickuser", "boot: ")))
-    return False, f"no `auth: switch` line at all: the picker never took the pick :: {saw}"
 
 
 def a_video_bound(lines):
@@ -3673,12 +3633,6 @@ def a_no_demux_failure(lines):
 # still grades.
 AUDIO_NATIVE_SWITCH_LINES = ("route transition: native audio idx=", "audio switch (native)")
 AUDIO_RETRANSCODE_LINES = ("route transition: user retranscode", "re-transcode:")
-# issue #266: `route/decision.rs`'s `retranscode_as` logs this ONLY when `EnhancementOutcome`
-# becomes `Applied` — the server demonstrably ran the DSP params, not merely accepted a request a
-# source-copy would have produced anyway (`EnhancementOutcome`'s own doc). `decision output: v=..
-# a=..` is the SAME call's statement of what the negotiated codecs actually are.
-RE_ENHANCEMENT_APPLIED = re.compile(r"enhancement: applied boost=(\d) loudness=(\d)")
-RE_DECISION_OUTPUT = re.compile(r"decision output: v=(\S+) a=(\S+)")
 
 
 def _find_any(lines, needles):
@@ -3731,246 +3685,6 @@ def op_audio_transcode(lines):
         return False, (f"video was RE-ENCODED across the audio switch ({cs[0][0]} -> {cs[-1][0]}); "
                        f"expected a copy :: {cs[-1][3].strip()}")
     return True, f"transcode switch OK (video copied, {cs[-1][0] if cs else '?'}) :: {rl_t.strip()}"
-
-
-# LG's buffer-feed audio vocabulary (`player::engine::audio_payload_codec`) back to the PMS codec
-# names a `decision output:` line uses, so the two can be compared.
-LOAD_AUDIO_TO_PMS = {"ac3": "ac3", "ac3 plus": "eac3", "aac": "aac", "dts": "dts"}
-# The Load vocabulary's video names back to the demuxer's (`ff: v=#0 codec=..`).
-LOAD_VIDEO_TO_FF = {"h264": "h264", "h265": "hevc", "hevc": "hevc"}
-
-
-def _video_codec(line):
-    """The video codec a `load: v=..` or `ff: v=#0 codec=..` line states, in the demuxer's names;
-    None for any other line."""
-    m = RE_CODEC.search(line)
-    if m:
-        return m.group(1).lower()
-    m = RE_LOAD.search(line)
-    if m:
-        v = m.group(1).lower()
-        return LOAD_VIDEO_TO_FF.get(v, v)
-    return None
-
-
-def _enhancement_miss(lines, hit_label, fallback_msg, refused_marker=None, refused_label=None):
-    """The shared "the expected line never showed up" preamble for the #266 audio-enhancement
-    graders below: check whether the trigger fired but the app logged no commit — either
-    `menupick: row .. already active — no commit` (the same marker `op_audio_switch`/`op_subtitle`
-    check) or `menupick: unknown target ".." — no commit` (the row for boost/loudness was never
-    offered, `dev/scenarios.rs`'s `arm_audio_enhancements` menupick handler) — then, if the caller
-    has one, whether the server explicitly refused/ignored the request, before falling back to the
-    caller's own generic message. `hit_label` names the missing line for the no-commit message;
-    `fallback_msg` is returned verbatim when neither more specific cause is found."""
-    no_commit = next((ln for ln in lines if "menupick: " in ln and "no commit" in ln), None)
-    if no_commit is not None:
-        return False, f"no `{hit_label}` line :: {no_commit.strip()}"
-    if refused_marker is not None:
-        refused = find(lines, refused_marker)
-        if refused is not None:
-            return False, f"{refused_label} :: {refused.strip()}"
-    return False, fallback_msg
-
-
-def op_audio_enhancement(lines):
-    """A live Boost Dialog / Normalize Loudness toggle (issue #266), asked for mid-play through
-    the SAME single-shot `nativejelly-menupick` mechanism `op_audio_switch`/`op_subtitle` use.
-
-    Graded in order:
-    1. The ask reached the server and TOOK EFFECT: the app's own `enhancement: applied boost=..
-       loudness=1` line, printed only on `EnhancementOutcome::Applied` (`route/decision.rs`'s
-       `retranscode_as`), so a request the server merely accepted (or silently ignored) fails.
-    2. The Load was declared with the audio the server actually negotiated: the `decision output:`
-       audio codec at/before the applied line (`retranscode_as` logs its own codecs first) equals
-       the post-toggle `load: .. a=".."` codec. Invariant I4: the payload follows /decision's
-       OUTPUT, never the source or a literal — PMS 1.43.4 answers a DSP param over an AAC source
-       with `a=aac`, over AC-3 with `ac3`.
-    3. The route is a REMUX, not a re-encode: the video codec after the toggle (`ff: v=`, else the
-       post-toggle `load: v=`) equals the codec before it (the last `ff: v=`/`load: v=` before the
-       applied line — a direct-play start may be torn down before it ever logged `ff: v=`).
-    4. The post-toggle stream is `start.mkv` (`TranscodeDelivery::ProgressiveMkv`), the one
-       delivery PMS answers a DSP param with; an HLS re-encode under a fixed rung would be
-       `start.m3u8`, a different, non-enhanced contract by design.
-    5. No `ff: open_input failed` after the applied line. The demuxer the reload tears down logs
-       `ff: aborted during open_input` instead (`ff::open_input_failure_note`), so this line is
-       only ever a source that really would not open.
-    """
-    hit = find(lines, "enhancement: applied boost=")
-    if hit is None:
-        return _enhancement_miss(
-            lines, "enhancement: applied",
-            "no `enhancement: applied boost=.. loudness=..` line (toggle never took effect)",
-            refused_marker="enhancement: refused/ignored by server",
-            refused_label="the server refused/ignored the enhancement")
-    m = RE_ENHANCEMENT_APPLIED.search(hit)
-    if not m or m.group(2) != "1":
-        return False, f"applied line does not show loudness=1 :: {hit.strip()}"
-    hit_i = lines.index(hit)
-    before, after = lines[:hit_i + 1], lines[hit_i + 1:]
-
-    dec = next((ln for ln in reversed(before) if RE_DECISION_OUTPUT.search(ln)), None)
-    if dec is None:
-        return False, f"no `decision output:` line at/before the toggle :: {hit.strip()}"
-    negotiated = RE_DECISION_OUTPUT.search(dec).group(2).lower()
-    load = next((ln for ln in after if RE_LOAD.search(ln)), None)
-    if load is None:
-        return False, f"no post-toggle `load: v=.. a=\"..\"` line :: {hit.strip()}"
-    declared_raw = RE_LOAD.search(load).group(2).lower()
-    declared = LOAD_AUDIO_TO_PMS.get(declared_raw, declared_raw)
-    if declared != negotiated:
-        return False, (f"Load declared audio {declared_raw!r} but the server negotiated "
-                       f"{negotiated!r} :: {dec.strip()} / {load.strip()}")
-
-    pre = next((c for c in map(_video_codec, reversed(before)) if c), None)
-    if pre is None:
-        return False, f"no pre-toggle `load: v=`/`ff: v=` line to compare the video against :: {hit.strip()}"
-    post_line = (next((ln for ln in after if RE_CODEC.search(ln)), None)
-                 or next((ln for ln in after if RE_LOAD.search(ln)), None))
-    post = _video_codec(post_line) if post_line else None
-    if post != pre:
-        return False, (f"video was RE-ENCODED across the enhancement toggle ({pre} -> {post}); "
-                       f"expected a copy (remux) :: {(post_line or hit).strip()}")
-
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None or "start.mkv" not in RE_STREAM_PATH.search(stream).group(1):
-        return False, (f"the post-toggle stream is not start.mkv (not a remux) :: "
-                       f"{redact((stream or hit).strip())}")
-    failed = next((ln for ln in after if "ff: open_input failed" in ln), None)
-    if failed is not None:
-        return False, f"a source failed to open after the toggle :: {failed.strip()}"
-    return True, (f"enhancement applied as a {post} remux declaring {declared_raw} audio "
-                  f"(negotiated {negotiated}) :: {hit.strip()} / {redact(stream.strip())}")
-
-
-def op_audio_enhancement_release(lines):
-    """The `audio_enhancement_normalize_reset` case's own settle grade: this case boots with
-    `nativejelly-audioenh=loudness` forcing the PERSISTED preference ON before the first frame (via
-    `dev::scenarios::arm_audio_enhancements` -> `player::set_audio_enhancements`, the SAME real
-    setter a person's pick calls) — proving the cold-start `route/plan.rs` path (a saved
-    preference turns an otherwise direct-playable candidate into an enhanced remux before route
-    ever runs) — then picks the SAME row `op_audio_enhancement` picks, which `on_ok` TOGGLES: from
-    ON, that reconciles the preference back to NONE. `enhancement_step` releases a directly-
-    playable candidate straight back to it (`route/decision.rs`'s `EnhancementStep::ReleaseToDirect`
-    -> `recover_auto_to_original_for(.. EnhancementReleased)`). Because the toggle goes through the
-    ordinary commit path (not a second boot trigger), it also re-persists the preference as OFF for
-    real — the case ends idempotent with no second op needed.
-
-    Graded on where the release actually LANDED, not on the line announcing it: `enhancement:
-    released to Original direct play`, then the next `stream: .. path=` is the item's
-    `/library/parts/` Part, no later `start.mkv`/`start.m3u8` stream line (a failed trial rolls
-    back to the enhanced remux the release was leaving), and no `status=503` stream line after the
-    release (the refusal PR 4's first device run met). The Part is admitted before the trial
-    (`route::decision::admit_original_part`); a server that refuses it gets the plain remux, logged
-    `enhancement: released to Original remux`, which this case — whose item direct-plays — fails.
-    """
-    hit = find(lines, "enhancement: released to Original")
-    if hit is None:
-        return _enhancement_miss(
-            lines, "enhancement: released",
-            "no `enhancement: released to Original ..` line (release never took effect)")
-    after = lines[lines.index(hit) + 1:]
-    refused = find(lines, "server refused the Original Part")
-    if refused is not None:
-        return False, f"the server refused the Original Part :: {redact(refused.strip())}"
-    if "released to Original direct play" not in hit:
-        return False, f"the release did not land on direct play :: {hit.strip()}"
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None:
-        return False, f"no `stream: .. path=` line after the release :: {hit.strip()}"
-    if not RE_STREAM_PATH.search(stream).group(1).startswith("/library/parts/"):
-        return False, f"the release's stream is not the Original Part :: {redact(stream.strip())}"
-    later = next((ln for ln in after if RE_STREAM_PATH.search(ln)
-                  and re.search(r"start\.(mkv|m3u8)", RE_STREAM_PATH.search(ln).group(1))), None)
-    if later is not None:
-        return False, (f"a transcode stream followed the release (the trial rolled back) :: "
-                       f"{redact(later.strip())}")
-    refusal = next((ln for ln in after if "stream:" in ln and "status=503" in ln), None)
-    if refusal is not None:
-        return False, f"the server answered 503 after the release :: {redact(refusal.strip())}"
-    return True, (f"enhancement released to Original direct play on the Part :: "
-                  f"{hit.strip()} / {redact(stream.strip())}")
-
-
-def op_audio_enhancement_burn(lines):
-    """The M7 device proof (issue #266): an EMBEDDED subtitle on screen while the audio
-    enhancement's persisted preference is ON must not silently withdraw the offer the way I6 used
-    to — `route::plan::enhancement_availability` now answers `Offered(EnhancementRoute::Burn)` for
-    this combination, and PMS is asked for a forced re-encode carrying BOTH the DSP params and an
-    explicit `subtitleStreamID=<id>&subtitles=burn` — never the old
-    `subtitles=embedded`/`=sidecar`/`=auto` shapes M4 measured. Two manifest shapes reach this
-    grader:
-
-    * A COLD START (`{"op": "audio_enhancement_burn"}`, no live pick): the item already carries a
-      server-selected embedded subtitle, so `route/plan.rs`'s cold-start branch computes
-      `Offered(Burn)` before the first frame and logs exactly ONE `enhancement: applied` line
-      (`route::decision::log_enhancement_outcome`, the same helper `retranscode_as` below calls —
-      before that helper existed, the cold-start branch classified the outcome but never logged it,
-      so this manifest shape had no line to grade at all).
-    * A LIVE RECONCILE (`{"op": "subtitle", "burn": true}`): the boot-time preference decorates an
-      otherwise-bare candidate as an ordinary enhanced remux first (one `enhancement: applied` line
-      with no subtitle in the picture), then the pick reroutes it to a burn
-      (`route::decision::reconcile_enhancement`), producing a SECOND `enhancement: applied` line.
-
-    Both are graded the same way, off the LAST `enhancement: applied boost=.. loudness=..` line and
-    the stream state after it:
-    1. The (last) applied line shows `loudness=1` — the DSP survives whichever path got here; a
-       route-flavour change (Remux -> Burn) must never silently drop the preference (I6/M7's whole
-       point).
-    2. The post-line stream path carries `subtitleStreamID=<id>` and `subtitles=burn` — the explicit
-       M7 shape, not `=auto`/`=embedded`/`=sidecar`.
-    3. The post-line stream is NOT `start.mkv` (`TranscodeDelivery::ProgressiveMkv`, the
-       enhancement's ordinary remux) — a burn denies the remux flavour too
-       (`enhancement_policy`'s `remux: !force_burn`), so it must show a re-encoded delivery instead.
-    4. No client-side `sub cue [..] len=N` line for the picked track AFTER the burn lands — once
-       PMS bakes the subtitle into the picture the client must not ALSO draw it, or the viewer would
-       see it twice.
-    """
-    hits = [ln for ln in lines if RE_ENHANCEMENT_APPLIED.search(ln)]
-    if not hits:
-        return _enhancement_miss(
-            lines, "enhancement: applied",
-            "no `enhancement: applied boost=.. loudness=..` line at all (boot-forced preference "
-            "never took effect)",
-            refused_marker="enhancement: refused/ignored by server",
-            refused_label="the server refused/ignored the enhancement")
-    hit = hits[-1]
-    m = RE_ENHANCEMENT_APPLIED.search(hit)
-    if not m or m.group(2) != "1":
-        return False, f"re-applied line does not show loudness=1 :: {hit.strip()}"
-    # `hit` is the LAST `enhancement: applied` line by content, but a live-reconcile manifest logs
-    # TWO identical such lines (the cold-start remux, then the burn reroute); `lines.index(hit)`
-    # would silently return the FIRST occurrence and grade the wrong (pre-reroute) stream. Find the
-    # actual position of the LAST matching line instead of the first equal-text one.
-    hit_index = next(i for i in range(len(lines) - 1, -1, -1)
-                      if RE_ENHANCEMENT_APPLIED.search(lines[i]))
-    after = lines[hit_index + 1:]
-
-    stream = next((ln for ln in after if RE_STREAM_PATH.search(ln)), None)
-    if stream is None:
-        return False, f"no post-pick `stream: .. path=` line :: {hit.strip()}"
-    path = RE_STREAM_PATH.search(stream).group(1)
-    if "subtitleStreamID=" not in path or "subtitles=burn" not in path:
-        return False, (f"post-pick stream is not the explicit burn shape "
-                       f"(want subtitleStreamID=..&subtitles=burn) :: {redact(stream.strip())}")
-    # Both the remux and the re-encode flavor can be served from `start.mkv`
-    # (`TranscodeDelivery::ProgressiveMkv`); the endpoint alone cannot tell them apart. The query
-    # fields `transcoder.rs`'s `transcode_query` sets DO (transcoder.rs:311-324): a remux carries
-    # `directStreamAudio=1` and no cap, a re-encode carries `videoResolution=`+`maxVideoBitrate=`
-    # and never `directStreamAudio`.
-    if "directStreamAudio=1" in path:
-        return False, (f"post-pick stream is the ordinary enhanced remux (directStreamAudio=1, no "
-                       f"re-encode cap), not a burn re-encode :: {redact(stream.strip())}")
-    if "videoResolution=" not in path or "maxVideoBitrate=" not in path:
-        return False, (f"post-pick stream is not the re-encode shape a burn always carries (want "
-                       f"videoResolution=..&maxVideoBitrate=..) :: {redact(stream.strip())}")
-
-    late_cue = next((ln for ln in after
-                     if RE_SUBCUE.search(ln) and int(RE_SUBCUE.search(ln).group(1)) > 0), None)
-    if late_cue is not None:
-        return False, (f"a client-rendered sub cue appeared after the burn landed (double "
-                       f"subtitles) :: {late_cue.strip()}")
-    return True, (f"enhancement re-applied as an explicit burn, DSP preserved :: "
-                  f"{hit.strip()} / {redact(stream.strip())}")
 
 
 def subtitle_menupick_target(op):
@@ -4570,8 +4284,6 @@ def evaluate(case, lines):
         results.append(("resolve_pin", *a_resolve_pin(lines, exp["resolve_pin"])))
     if exp.get("offline"):
         results.append(("offline", *a_offline_roster(lines)))
-    if exp.get("offline_pick"):
-        results.append(("offline_pick", *a_offline_pick(lines)))
 
     # per-operation assertions
     for op in case["operations"]:
@@ -4604,14 +4316,6 @@ def evaluate(case, lines):
             results.append(("audio_native", *op_audio_native(lines)))
         elif k == "audio_switch":
             results.append(("audio_transcode", *op_audio_transcode(lines)))
-        elif k == "audio_enhancement" and op.get("settle") == "released":
-            results.append(("audio_enhancement_release", *op_audio_enhancement_release(lines)))
-        elif k == "audio_enhancement":
-            results.append(("audio_enhancement", *op_audio_enhancement(lines)))
-        elif k == "audio_enhancement_burn":
-            results.append(("audio_enhancement_burn", *op_audio_enhancement_burn(lines)))
-        elif k == "subtitle" and op.get("burn"):
-            results.append(("audio_enhancement_burn", *op_audio_enhancement_burn(lines)))
         elif k == "subtitle" and op.get("image"):
             results.append(("image_subtitle", *op_image_subtitle(lines)))
         elif k == "subtitle":
@@ -4645,45 +4349,6 @@ def report_case(passed, results, elapsed, run_secs, stopped_early, settled, verb
         # the true disqualifier — which is NOT always the assertion printed above (see
         # failed_for_good), so losing it would point a reader at a symptom instead of the cause.
         print(f"       stopped early — settled: {redact(settled)}")
-
-
-def prime_online(case, cfg, files):
-    """`prime_online: [tile, ...]` — seat each roster tile ONCE, in order, with the uplink up,
-    and close the app after each. The offline picker seats a profile from the credentials its
-    last ONLINE seating cached (`Session::profiles`), so a case that grades the offline pick has
-    to make the seating happen on this install — otherwise it grades whether somebody happened
-    to use that profile since the last sign-in. Listing a SECOND tile last is what makes the
-    offline pick of the first one go through the cache rather than the same-user shortcut: the
-    active profile needs no network at all, which is a different (older) path.
-
-    Each launch is the case's own trigger set with `pickuser` overridden, so the play trigger
-    rides along exactly as it will offline; runs before `wan: off` cuts the link."""
-    tv = cfg["tv"]
-    tiles = case["prime_online"]
-    if tiles is True:
-        tiles = [int((case.get("triggers") or {}).get("pickuser", 0))]
-    def seated(_case, lines):
-        # Either road seats the profile online: the plex.tv switch, or the same-user shortcut
-        # when the tile was already the active profile (which also writes the record).
-        ok = (find(lines, "-> ok (per-user server token)") is not None
-              or find(lines, "already active — no switch needed") is not None)
-        return ok, [("primed", ok, "seated online")]
-    for tile in tiles:
-        print(f"    prime: seating roster tile {tile} online once, so the cache holds it ...")
-        primed = [(n, c) for n, c in files if n != "nativejelly-pickuser"]
-        primed.append(("nativejelly-pickuser", str(tile)))
-        apply_triggers(tv, primed)
-        lines, _, _, _ = stream_case(case, cfg, 60, early=True, inject=None, evaluator=seated)
-        make(["kill", f"TV={tv}"], timeout=40)
-        ok, _ = seated(case, lines)
-        if not ok:
-            # Say what the launch DID do: the lines that decide this, verbatim (already scrubbed).
-            for ln in lines:
-                if any(k in ln for k in ("auth: ", "pickuser", "boot: ")):
-                    print(f"      prime saw: {ln.strip()}")
-            raise RuntimeError(f"prime_online: roster tile {tile} was not seated online (is the "
-                               "uplink up, and does the stored roster hold that tile?)")
-    print("    prime: done")
 
 
 def run_case(case, cfg, token, verbose, cond=None):
@@ -4737,7 +4402,7 @@ def run_case(case, cfg, token, verbose, cond=None):
     # shape. Reset it to the item's default -- subtitles off, audio on its server-selected/first
     # track -- for the TEST identity, unless the case's own precondition is what PMS currently has
     # selected (`"stream_reset": false`), and then a case that NEEDS a selection establishes it
-    # itself (`setup.seed_subtitle`; see audio_enhancement_burns_server_selected_subtitle).
+    # itself (`setup.seed_subtitle`).
     apply_stream_setup(cfg["pms"]["host"], cfg["pms"]["port"], case, token)
 
     # 3. clear + set triggers, and inject the effective PMS token in the SAME round-trip.
@@ -4801,10 +4466,6 @@ def run_case(case, cfg, token, verbose, cond=None):
     # itself after a TTL whatever happens to this process; the explicit `on` below is the prompt
     # half of that promise, and teardown() repeats it.
     wan_off = case.get("wan") == "off"
-    if case.get("prime_online"):
-        prime_online(case, cfg, files)
-        # the priming launches wrote their own trigger sets; put the case's back
-        apply_triggers(tv, files, extra=extras)
     if wan_off:
         tv_wan("off", ttl_s=run_secs + 120)
     try:

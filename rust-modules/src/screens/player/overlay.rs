@@ -345,20 +345,11 @@ impl PlayerOverlayScreen {
         }
     }
 
-    /// Resolve `/tmp/nativejelly-menupick`'s second field to an absolute row: a plain row number
-    /// parses as itself (the original contract); the Audio tab's `"boost"`/`"loudness"` are tried
-    /// as NAMED targets through [`crate::appkit::track_menu::TrackMenuState::row_for_audio_target`].
-    /// `None` when neither applies — an unparseable number, a name on the wrong tab, or an
-    /// unrecognized name. The Subtitles tab's `"track:N"` is not a row at all (the track may sit
-    /// on a page that is not showing): see [`Self::resolve_menupick_track`].
+    /// Resolve `/tmp/nativejelly-menupick`'s second field to an absolute row: a plain row number.
+    /// The Subtitles tab's `"track:N"` is not a row at all (the track may sit on a page that is not
+    /// showing): see [`Self::resolve_menupick_track`].
     pub(crate) fn resolve_menupick_row(&self, target: &str) -> Option<c_int> {
-        if let Ok(row) = target.parse::<c_int>() {
-            return Some(row);
-        }
-        match &self.panel {
-            Panel::Tracks(p) => p.row_for_audio_target(target),
-            _ => None,
-        }
+        target.parse::<c_int>().ok()
     }
 
     /// Resolve a `"track:N"` target of `/tmp/nativejelly-menupick` to the subtitle's index in the

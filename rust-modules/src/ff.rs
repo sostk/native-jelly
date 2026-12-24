@@ -9559,7 +9559,7 @@ pub(crate) fn demux(
                     // "No video stream" alone reads as a demuxer fault. When audio IS present the
                     // demuxer worked fine — the stream itself arrived without video, which on a
                     // transcode URL means the server dropped the track (no usable video target —
-                    // issue #22: an HEVC-only target on a server without Plex Pass). Record which
+                    // issue #22: an HEVC-only target on a server that cannot encode it). Record which
                     // shape this is so the error the user sees can say so; the main thread words it.
                     if ai >= 0 {
                         SHARED.demux_no_video.store(true, Ordering::Release);

@@ -131,19 +131,12 @@ fn insecure_only() -> &'static str { nj_platform::i18n::msg::widgets_source_inse
 ///
 /// [`Location::Local`] is silent by the same rule that keeps a healthy state silent: it is what a
 /// server on your own network is expected to be, and annotating every group with it would be noise
-/// on the common panel. The other two each buy the user an explanation they cannot get anywhere
-/// else:
-///
-/// - **Relay** is the one this list exists to say. A relay connection is a ~2 Mbit/s tunnel the
-///   server transcodes down to fit (`plex::probe`'s rule 3), so a library that plays at DVD quality
-///   over a 200 Mbit link reads as a broken server unless something on screen says why.
-/// - **Remote** is quieter but the same shape: it explains a slower first frame and a transcode on
-///   a file that direct-plays at home.
+/// on the common panel. **Remote** explains a slower first frame and a transcode on a file that
+/// direct-plays at home.
 fn tier_word(t: Location) -> Option<&'static str> {
     match t {
         Location::Local => None,
         Location::Remote => Some(nj_platform::i18n::msg::widgets_source_remote()),
-        Location::Relay => Some(nj_platform::i18n::msg::widgets_source_relay()),
     }
 }
 
@@ -176,7 +169,7 @@ fn usable(g: &SrcGroup) -> bool {
 /// instead of the fact that the server is not answering.
 ///
 /// The TIER is only spoken for a group that is working. On a dead one it is at best stale and at
-/// worst misleading: "Not reachable · Relay · friend" reads as three problems where there is one,
+/// worst misleading: "Not reachable · Remote · friend" reads as three problems where there is one,
 /// and the tier that failed is not a fact about the server the user is being asked to look at.
 fn accessory(g: &SrcGroup) -> String {
     let (words, handle) = accessory_parts(g);
@@ -381,15 +374,13 @@ mod tests {
         assert_eq!(accessory(&group(SourceState::Reachable, None, "")), "");
     }
 
-    /// **Relay is the run this list exists to draw.** Local says nothing (it is what a server is
-    /// expected to be), Remote and Relay each explain something the user would otherwise read as a
-    /// broken server.
+    /// Local says nothing (it is what a server is expected to be); Remote explains something the
+    /// user would otherwise read as a broken server.
     #[test]
-    fn the_winning_tier_is_stated_for_relay_and_remote_and_never_for_local() {
+    fn the_winning_tier_is_stated_for_remote_and_never_for_local() {
         let a = |t| accessory(&group(SourceState::Reachable, Some(t), "friend"));
         assert_eq!(a(Location::Local), "friend");
         assert_eq!(a(Location::Remote), "Remote \u{b7} friend");
-        assert_eq!(a(Location::Relay), "Relay \u{b7} friend");
     }
 
     /// A tier is a fact about a connection that WORKS. On a dead source it is stale at best, and
@@ -399,7 +390,7 @@ mod tests {
         assert_eq!(
             accessory(&group(
                 SourceState::Unreachable,
-                Some(Location::Relay),
+                Some(Location::Remote),
                 "friend"
             )),
             "Not reachable \u{b7} friend"
@@ -451,7 +442,7 @@ mod tests {
             SrcGroup { name: "a-very-long-shared-server-machine-name".into(), handle: "a-long-plex-tv-handle-string".into(),
                 state: SourceState::Unauthorized, tier: None },
             SrcGroup { name: "home-nas".into(), handle: String::new(), state: SourceState::InsecureOnly, tier: None },
-            SrcGroup { name: "friends-server".into(), handle: "friend".into(), state: SourceState::Reachable, tier: Some(Location::Relay) },
+            SrcGroup { name: "friends-server".into(), handle: "friend".into(), state: SourceState::Reachable, tier: Some(Location::Remote) },
         ];
         let rows = vec![
             crate::browse::SrcRow { assorted: false, src: 0, section: 0, title: "Movies".into(), count_line: "185 films".into(),
@@ -510,7 +501,7 @@ mod tests {
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             for state in [SourceState::InsecureOnly, SourceState::Unreachable, SourceState::Unauthorized] {
-                for tier in [None, Some(Location::Relay)] {
+                for tier in [None, Some(Location::Remote)] {
                     for handle in ["", "a-long-plex-tv-handle-string"] {
                         let mut g = group(state, tier, handle);
                         g.name = name.into();

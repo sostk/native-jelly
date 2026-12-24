@@ -333,14 +333,10 @@ machine name (`nas-home`) only in the Sources list and the failure read-out.
   — it is the picker, and nothing else. The second level became its own route on 2026-09-05, when
   the switch stopped governing Home alone: *Favorite libraries*, which is also the
   only surface listing every GRANTED library, so a non-favourite has a way back. **As of phase 5b
-  (2026-09-07) that is no longer one mechanism for both entry points**: the screen itself moved off
+  (2026-09-07) it is an owned screen**: it itself moved off
   the `static mut` `ui::onboard` module onto an owned `Screen` impl, `screens::onboard`'s
-  `OnboardScreen`, mounted twice (spec §6.2) — first-run still arrives as its own page
-  (`AppArg::Onboard`, the route this paragraph describes), but reached from Settings it is now a
-  *page* of the Settings family (`SettingsPage::Favourites`) rather than a second value the app's
-  page alphabet takes, so the
-  once/sec heartbeat's `route=` field no longer reads `onboard` for the Settings-opened case — only
-  for the first-run one. A picker that could
+  `OnboardScreen`, a *page* of the Settings family (`SettingsPage::Favourites`) rather than a value
+  of the app's page alphabet, so the once/sec heartbeat reads `overlay=onboard`. A picker that could
   turn into an editor would let a library be un-favourited from inside the list of favourites and
   then vanish out of it under the cursor. **Browse** is a picker — one tick, OK closes, scoped to
   the FAVOURITES of the type being browsed. **On Home** is a toggle — the word `On`/`Off` at the
@@ -572,8 +568,7 @@ Step 1's registry now has its first real consumer, and deliverable A of the desi
   — one level, one tick, no words. The editor was its own route (*Favorite libraries*,
   `ui::onboard`) until phase 5b (2026-09-07); reached from Settings it is now a PAGE of the
   Settings family (`SettingsPage::Favourites`, hosting `screens::onboard`'s owned `OnboardScreen`)
-  rather than a second value the page alphabet takes — deliverable A above has the mechanism, and
-  first-run alone still arrives as `AppArg::Onboard`. Either way it remains the one surface listing
+  rather than a value of the page alphabet — deliverable A above has the mechanism. It is the one surface listing
   every GRANTED library, so a non-favourite has a way back. The pill strip itself now heads the
   Library's document rather than leading a toolbar. `TableView` gained the two things it was missing for it: a drawn `Section::accessory`
   (declared but never painted before) and `Section::dim`.
@@ -644,9 +639,10 @@ local edit; the two-server round trip itself needs a television and both servers
 
 ## 12. The Home selection, per PROFILE — deliverable F (2026-08-21)
 
-The canvas's first-run route was built in `ui/onboard.rs` (phase 5b, 2026-09-07, moved it to
-`screens/onboard.rs` as the owned `OnboardScreen` described in deliverable A above — the route
-itself, and everything below about what it shows and why, is unchanged), and building it settled
+The canvas's first-run route was built in `ui/onboard.rs`; phase 5b (2026-09-07) moved it to
+`screens/onboard.rs` as the owned `OnboardScreen` described in deliverable A above. Only the
+Settings page is left of it: the first-run route asked its question when a profile had more than
+one source, which one Jellyfin server never gives. Building it settled
 the question the canvas could not, because it was drawn before the owner ruled on it:
 
 > *"Servers are configured on a PC or phone. On the television we only CHOOSE from the available
@@ -677,7 +673,7 @@ it existed. That is also what makes the canvas's "a share arriving later does no
 screen" honest rather than merely quiet.
 
 The rules are `plex::pins` — pure, no store, host-graded: the HOUSEHOLD default, the recorded
-answer, the "more than one source, once per profile" gate, and a **never-empty floor** (a recorded
+answer and a **never-empty floor** (a recorded
 selection CAN be emptied without any toggle — pin only a friend's library, then lose the friend
 from the roster). Only the rows a viewer ANSWERED are recorded (`pins::answers`): a default
 nobody chose keeps re-deriving, which is what lets a Home roster landing after the first-run screen
@@ -700,13 +696,13 @@ writes for retry when the worker queue cannot admit them. `browse.rs` is the plu
 around them, and a selection PERSISTS: every flip was in-memory before 2026-08-21, so a selection
 made in the Sources panel was gone by the next boot and the default came back, which reads as the
 switch not working. Since 2026-09-04 the write
-is `browse::apply_pins`, once, when the Home editor's `Done`/`Start watching` commits its draft — a
+is `browse::apply_pins`, once, when the Home editor's `Done` commits its draft — a
 flip edits the in-memory draft and nothing is written until then (`toggle_pin`, the old per-press
 write, is a test-only fixture now).
 
 ### Where the implementation reinterprets the canvas
 
-Four places, all recorded so the next reader does not "fix" them back:
+Three places, all recorded so the next reader does not "fix" them back:
 
 1. **Per profile.** The canvas predates the ruling and says nothing about profiles. The owner wins.
 2. **Your own server's group header carries no accessory.** The canvas gives it `"This account"`;
@@ -720,10 +716,6 @@ Four places, all recorded so the next reader does not "fix" them back:
    answers a Plex Home managed profile `owned:false` about the family server, so read on ownership
    this exemption was satisfied by *every* managed and Guest profile in existence — which is how a
    genuine friend's share came up favourite on the family's Home beside the family's own.
-4. **Focus opens on *Start watching*.** The canvas says so twice in prose and draws it that way —
-   but a stale comment in its own `renderVals` claims focus opens on row index 2, "the first shared
-   library". The prose and the artwork agree with each other, so the comment is the odd one out.
-
 ### The screen, and how to look at it
 
 `screens/onboard.rs` (`ui/onboard.rs` before phase 5b, 2026-09-07) mounts `appkit::source_list` — the SAME row-model builder the Library toolbar's Sources
@@ -735,12 +727,6 @@ Its outer geometry is the shared `ui::route_screen::RouteLayout`: the same measu
 column, section-label anchor, content column and bottom action slot used by Settings, Privacy and
 Legal. The source picker therefore owns rows only; it no longer carries its own route top, list x
 or action coordinates.
-
-**`/tmp/nativejelly-firstrun` forces the route.** A screen asked once per profile is otherwise
-unreachable the moment you have answered it, and the two-source roster it needs comes from
-`/tmp/nativejelly-servers`, which marks the boot automated — and an automated boot is exempt from the
-question, exactly as it is from the who's-watching picker. Both halves are why looking at this
-screen headlessly needs a trigger of its own.
 
 One fix fell out of building it and applies to the Sources PANEL too: the counts and the machine
 names land without changing the section table's SHAPE, and both surfaces were keyed on
@@ -873,7 +859,7 @@ has to come from the ingest re-grading it — see "What is NOT fixed" below.
 The Library read-out, the Sources panel and
 Search draw the bare handle in their own sentence. The "Also available" rows
 carry it as `AltCopy::owner`, naming a row's source rather than captioning an item. And the
-first-run onboarding copy (`screens::onboard`'s `OnboardScreen::body_copy` method — a free function
+Favorite libraries copy (`screens::onboard`'s `OnboardScreen::body_copy` method — a free function
 of the same name, `ui::onboard::body_copy`, before phase 5b — "…has shared a library with you") lists the
 people from `browse::source_groups`, i.e. the same field one projection further out. Adding a screen
 means reading that field; it does not mean re-deciding this.

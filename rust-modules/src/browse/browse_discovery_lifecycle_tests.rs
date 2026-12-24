@@ -77,7 +77,7 @@ fn filling_a_source_name_refreshes_the_retained_directory() {
     directory.capture_from(&mut browse.state);
     let old = directory.clone();
     let generation = browse.state.source_list_gen();
-    crate::catalog::describe_server_name(sid, "Learned");
+    crate::catalog::describe_server(sid, "Learned", "", crate::catalog::GrantEvidence::ours());
     browse.sync_roster();
     assert_ne!(browse.state.source_list_gen(), generation);
     directory.capture_from(&mut browse.state);
@@ -91,8 +91,8 @@ fn filling_a_source_name_refreshes_the_retained_directory() {
         "a steady name does not republish"
     );
 }
-/// **A corrected credit reaches the Library panel.** `plex::servers::owner_credit` is the one
-/// rule, but this table is a per-source CACHE in front of it, and it used to fill the handle
+/// **A corrected credit reaches the Library panel.** `plex::ServerFacts::handle` holds
+/// the credit, but this table is a per-source CACHE in front of it, and it used to fill the handle
 /// only while its own copy was empty — so a source that had once been captioned could never
 /// lose or change that caption, whatever the registry later learned.
 ///
@@ -155,32 +155,6 @@ fn a_discovery_landing_from_before_a_same_slot_repoint_is_inert() {
         browse.state.sections().is_empty(),
         "old-origin rows must not enter the new lifecycle"
     );
-}
-#[test]
-fn endpoint_outcomes_follow_only_current_failed_discovery_through_both_pumps() {
-    let _g = nj_base::testlock::serial();
-    let (_cleanup, mut browse, sid, client) = registered_source();
-    with_refused_discovery_for_test(|| {
-        queue_discovery_for_owner_test(
-            &mut browse.state, &browse.adapter, client, client.token_gen(), false);
-        let requests = browse.discover_pump();
-        assert_eq!(requests.endpoints.iter().map(|r| r.sid).collect::<Vec<_>>(), [sid]);
-        assert!(
-            !crate::catalog::write_held_for_test(),
-            "intent returned after lifecycle lock release"
-        );
-        queue_discovery_for_owner_test(
-            &mut browse.state, &browse.adapter, client, client.token_gen(), false);
-        assert_eq!(browse.pump().endpoints.iter().count(), 1);
-        queue_discovery_for_owner_test(
-            &mut browse.state, &browse.adapter, client, client.token_gen(), true);
-        assert_eq!(browse.discover_pump().endpoints.iter().count(), 0);
-        let old_gen = client.token_gen();
-        client.set_token("new-synthetic");
-        queue_discovery_for_owner_test(
-            &mut browse.state, &browse.adapter, client, old_gen, false);
-        assert_eq!(browse.pump().endpoints.iter().count(), 0);
-    });
 }
 #[test]
 fn a_same_slot_repoint_rearms_section_discovery_without_erasing_known_rows() {

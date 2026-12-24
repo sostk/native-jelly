@@ -527,7 +527,7 @@ fn captured_dev_sources(servers: &[crate::dev::DevServer]) -> Vec<crate::catalog
     // being fetched from server B: the same catalog index opening a different film.
 pub(super) fn activate_server_owned(
     bridge: &mut super::bridge::Bridge,
-) -> crate::stores::EndpointRefreshSet {
+) {
     bridge.browse_run(crate::stores::browse::BrowseCmd::Reset);
     bridge.refresh_browse_directory();
     bridge.search_run(crate::stores::search::SearchCmd::Reset);
@@ -536,10 +536,9 @@ pub(super) fn activate_server_owned(
     bridge.collection_run(crate::stores::collection::CollectionCmd::Reset);
     bridge.viewstate_run(crate::stores::viewstate::ViewStateCmd::Reset);
     bridge.metadata_run(crate::stores::metadata::MetadataCmd::Reset);
-    let mut endpoints = bridge.hubs_run(crate::stores::hubs::HubsCmd::RefetchHubs).endpoints;
-    endpoints.merge(bridge.browse_discover_pump().endpoints);
+    bridge.hubs_run(crate::stores::hubs::HubsCmd::RefetchHubs);
+    bridge.browse_discover_pump();
     log("catalog: activation queued");
-    endpoints
 }
 
     // Install the PMS client (the read layer AND the playback path) as the CURRENT server,
@@ -557,7 +556,7 @@ pub(super) fn install_pms_owned(
     tier: Option<crate::catalog::probe::Location>,
     pin: Option<&crate::catalog::ResolvePin>,
     install: &crate::auth::owner::ReadyInstall,
-) -> crate::stores::EndpointRefreshSet {
+) {
     if let crate::auth::owner::ReadyInstall::PrimaryAndExtras(extras) = install {
         crate::auth::install_captured_registry(origin, address, token, tier, pin, extras, None);
     }
@@ -871,16 +870,6 @@ pub(crate) unsafe fn construct(
         crate::capture::init(); // dev live UI capture stream
     }
 
-    // Any dev trigger under /tmp marks the boot as automated (the harness token override,
-    // autoplay/detail captures, playback-path knobs): those runs need a deterministic Home,
-    // so the boot who's-watching picker is skipped. Pure diagnostics (the logs, the profiler,
-    // the anim overlay) don't count as automation.
-    // The scan itself, and the DIAG exemption list that decides what does NOT count as
-    // automation, live in `dev::any_trigger_present` — together with the `nativejelly-anim.log`
-    // bug that list was rewritten for. It is the one dev-trigger surface that names no file,
-    // so it is also the one a release build had to be taught about explicitly.
-    let automated_boot = || controlled || crate::dev::any_trigger_present();
-
     // Boot gate. Order matters:
     //  1. /tmp/nativejelly-login forces the QR login screen (to exercise the flow on demand).
     //  2. /tmp/nativejelly-token (the harness / headless runs) beats the stored session — automation
@@ -891,10 +880,6 @@ pub(crate) unsafe fn construct(
     //     opt-in, PIN included). Automated boots and a roster of one still skip the picker.
     //  4. Nothing → the QR sign-in flow (no credentials are compiled in — like a real client).
     // The destination itself is [`BootTo`], at module scope with the rest of the vocabulary.
-    //
-    // dev: /tmp/nativejelly-pickuser=<index> — force the boot picker even on an automated boot and
-    // auto-select that roster tile once it's up (headless exercise of the who's-watching flow).
-    let pick_user: Option<usize> = if controlled { None } else { crate::dev::scenarios::pickuser_index() };
     let mut session = match &initial {
         Some(initial) => initial.session.persisted.clone(),
         None => crate::catalog::session::load(),
@@ -902,13 +887,6 @@ pub(crate) unsafe fn construct(
     // The remembered server keys of the session this boot runs on, handed over before any request
     // can leave: a captured session was never READ through the cache that projects them.
     crate::catalog::session::project_server_keys(&session, false);
-    // dev: /tmp/nativejelly-tls-selftest — exercises the wrong-clock TLS fallback on both planes with
-    // no account (a no-op without the trigger; absent in shipping builds). Armed HERE, after the
-    // projection above, and not beside `global_init`: the projection replaces the key table
-    // wholesale, and the self-test's pin is filed under a machine no session holds, so a projection
-    // landing while round 1's first handshake is in flight would wipe it and the round be refused.
-    #[cfg(feature = "devtriggers")]
-    crate::dev::scenarios::tls_selftest::arm_at_boot();
     // dev: /tmp/nativejelly-toast=<text> — asks the TV's notification service for a system toast,
     // once plain and once as the app, and logs each full outcome (`toast-probe …`).
     #[cfg(feature = "devtriggers")]
@@ -1009,13 +987,6 @@ pub(crate) unsafe fn construct(
     crate::route::restore_episode_navigation(session.episode_navigation());
     // The subtitle tone rides the same file and the same moment: a preference, restored once.
     crate::player::restore_subtitle_tone(session.subtitle_tone());
-    crate::player::restore_audio_enhancements(session.audio_enhancements());
-    // dev: /tmp/nativejelly-audioenh=off|boost|loudness — force the PERSISTED enhancement
-    // preference right after it was restored from whatever the install actually has saved, so a
-    // harness case's starting preference never depends on what an earlier run's pick left behind.
-    // Unlike every other boot override on this page, this one calls the real persisting setter —
-    // see `dev::scenarios::arm_audio_enhancements`'s own doc for why.
-    if !controlled { crate::dev::scenarios::arm_audio_enhancements(); }
     let primary_binding = initial.as_ref().map(|initial| initial.primary_client);
     let activate_session = |bridge: &mut super::bridge::Bridge,
         pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
@@ -1058,9 +1029,8 @@ pub(crate) unsafe fn construct(
                 pages.emit(MachineId::Nav, Fx::App(AppFx::StoreWork(StoreWork::BrowseDiscovery)));
                 pages.frame_with(bridge, nj_machine::machine::Tick::default(), Vec::new(), Vec::new(), rec, false);
             } else {
-                let endpoints = install_pms_owned(bridge, &ready.origin, &ready.address,
+                install_pms_owned(bridge, &ready.origin, &ready.address,
                     &ready.token, ready.tier, ready.pin.as_ref(), &ready.install);
-                super::bridge::execute_endpoint_outcomes(pages, endpoints);
             }
             BootTo::Home
         } else { BootTo::Login }
@@ -1224,9 +1194,6 @@ pub(crate) unsafe fn construct(
     let consent_osc = !controlled && crate::dev::scenarios::consentosc_armed();
     let consent_osc_last = 0u32;
     let consent_osc_down = true;
-    let onboard_osc = !controlled && crate::dev::scenarios::onboardosc_armed();
-    let onboard_osc_last = 0u32;
-    let onboard_osc_right = true;
     // dev: /tmp/nativejelly-navosc — bounce the ROUTE on a timer, so the page cross-fade
     // (`ui::nav`) is FPS-gated like every other motion in the app. These are the only scenes
     // that change route, and therefore the only ones that sample a whole-screen cascade alpha
@@ -1355,24 +1322,7 @@ pub(crate) unsafe fn construct(
 
     // Initial route from the boot gate: Login when we have no usable creds, Profiles for the
     // boot who's-watching picker, else Home.
-    //
-    // …and Home is intercepted by the first-run question when this profile has never been
-    // asked it and the roster holds more than one source (`screens::onboard`). It belongs HERE as
-    // well as on the login path, because a single-Plex-Home-user account never meets the
-    // picker at all: the two paths into Home are the picker's `take_ready` and this gate, and
-    // a question asked on only one of them is a question half the accounts never see.
-    // `install_pms` above has already registered the stored roster, so "more than one source"
-    // has a real answer by this line. An AUTOMATED boot is exempt for the reason the picker is
-    // — a harness run must land on a deterministic Home.
-    //
-    // dev: `/tmp/nativejelly-firstrun` forces it — a screen that is by definition asked once is
-    // otherwise unreachable the moment you have answered it, and the two-source roster it
-    // needs comes from `/tmp/nativejelly-servers`, which marks the boot automated. Both halves
-    // are why looking at this screen headlessly requires a trigger of its own.
     bridge.refresh_browse_directory();
-    let ask_first_run = || !controlled && (crate::dev::scenarios::firstrun_armed()
-        || (!automated_boot()
-            && crate::stores::browse::onboard::asks(bridge.browse_directory())));
     // The sign-in's telemetry question is PRESENTED on the container tree, and the tree lives on
     // the `App` this function is still assembling — so this boot arm records that it owes the
     // question and `maybe_ask_consent` is called once the struct exists, a few dozen lines down.
@@ -1380,12 +1330,8 @@ pub(crate) unsafe fn construct(
     // the loop's first frame either way, and the route below is a page underneath it.
     let mut owes_consent_question = false;
     let route = match boot_to {
-        // **Both Home arms ask, and the shared call is the point.** This is the one boot that
-        // has no earlier hook — an install already signed in, either never asked or asked
-        // against an older policy — and the sign-in's question has to come before every
-        // per-profile step, the Home-sources wizard included. Asking only in the second arm
-        // (which is what shipped for an hour) meant a stored session that still owed the
-        // sources answer walked Onboard → Home and was never asked at all.
+        // The one boot that has no earlier hook — an install already signed in, either never asked
+        // or asked against an older policy.
         BootTo::Home => {
             owes_consent_question = true;
             // More than one Jellyfin user kept: ask who is watching, signed in as the last one
@@ -1395,12 +1341,6 @@ pub(crate) unsafe fn construct(
             if jf_stored.is_some() && kept > 1 && !session.auto_sign_in() {
                 log(&format!("boot: {kept} Jellyfin users kept — asking who's watching"));
                 AppArg::Profiles
-            } else if ask_first_run() {
-                log("boot: asking which sources feed Home");
-                // No `enter()`: the first-run editor is an OWNED screen, and naming the route is
-                // the whole of mounting it — `bridge`'s mounter builds `OnboardScreen::first_run`
-                // when the tree follows this route on the loop's first NAV COMMIT.
-                AppArg::Onboard
             } else {
                 AppArg::Home
             }
@@ -1513,7 +1453,6 @@ pub(crate) unsafe fn construct(
         refresh_hubs_at,
         refresh_detail_after_playback: None,
         library_poll: Default::default(),
-        plaintext_upgrade: Default::default(),
         ev,
         remote,
         win,
@@ -1539,7 +1478,6 @@ pub(crate) unsafe fn construct(
         scenarios: crate::dev::scenarios::Scenarios {
             #[cfg(feature = "devtriggers")]
             poster_gate: Default::default(),
-            pick_user,
             home_osc_last,
             hero_osc_last,
             home_fold_osc_last,
@@ -1560,8 +1498,6 @@ pub(crate) unsafe fn construct(
             account_osc_down,
             consent_osc_last,
             consent_osc_down,
-            onboard_osc_last,
-            onboard_osc_right,
             nav_osc_last,
             push_bench,
             modal_bench,
@@ -1617,7 +1553,6 @@ pub(crate) unsafe fn construct(
                 alert_boot,
                 account_osc,
                 consent_osc,
-                onboard_osc,
                 nav_osc,
                 nav_osc_rk,
                 nobudget,

@@ -27,7 +27,6 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
     match route {
         AppArg::Login => "login",
         AppArg::Profiles => "profiles",
-        AppArg::Onboard => "onboard",
         AppArg::Library => "library",
         AppArg::Content(ContentArg::Detail { .. }) => "detail",
         AppArg::Content(ContentArg::Person { .. }) => "person",
@@ -71,13 +70,12 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
 /// holds one and asks about it. Its two readers are this module's word derivation and
 /// `app::bridge`'s argument tests, which used to keep a second copy of the same list.
 #[cfg(test)]
-pub(crate) fn every_route() -> [AppArg; 13] {
+pub(crate) fn every_route() -> [AppArg; 12] {
     use crate::screens::registry::ContentArg;
     let sid = crate::catalog::ServerId::UNSET;
     [
         AppArg::Login,
         AppArg::Profiles,
-        AppArg::Onboard,
         AppArg::Home,
         AppArg::Library,
         AppArg::Content(ContentArg::Detail { sid, rk: String::new() }),
@@ -172,10 +170,8 @@ mod heartbeat_word_tests {
     /// one of these). They are the registry's own constants rather than string literals, so a
     /// screen renamed there renames the alphabet entry with it.
     ///
-    /// **`ONBOARD` is one screen wearing two hats** (§6.2 "Onboard ×2"): the SAME `Screen` impl is
-    /// mounted once as a page of the app's outer stack (first run, so `route=onboard`) and once as
-    /// a page of the family's INNER stack (`SettingsPage::Favourites`, so ` overlay=onboard`).
-    /// Before it had its own word, the settings-mounted instance answered `word::SETTINGS` and the
+    /// **`ONBOARD` is the Favourites editor** (`SettingsPage::Favourites`, ` overlay=onboard`).
+    /// Before it had its own word, it answered `word::SETTINGS` and the
     /// `fps:settings-home` scene printed a heartbeat BYTE-IDENTICAL to `settings-root` — the
     /// harness could not tell "opened the Home-sources editor" from "opened Settings and did
     /// nothing", so a trigger that silently failed to reach Favourites still produced a scene that
@@ -235,7 +231,7 @@ mod heartbeat_word_tests {
     /// It used to compare two hand-written arrays against two hand-written lists of routes and
     /// screen kinds — four transcriptions of two alphabets, each able to rot in the direction
     /// nothing fails on. What is left to assert is what a derivation cannot state about itself:
-    /// that the two alphabets are DISJOINT bar the one word that is deliberately in both, that
+    /// that the two alphabets are DISJOINT, that
     /// every word is a plausible heartbeat token, and that `overlay_word`'s one non-screen answer
     /// is the player's.
     #[test]
@@ -258,10 +254,9 @@ mod heartbeat_word_tests {
                 "{w:?} is not a heartbeat token"
             );
         }
-        // ONE word is in both alphabets, and it names one screen mounted on two stacks. Any other
-        // overlap is a route and a surface that would be indistinguishable in a `route=` field.
+        // An overlap would be a route and a surface that are indistinguishable in a `route=` field.
         let both: Vec<&str> = overlays.iter().copied().filter(|w| routes.contains(w)).collect();
-        assert_eq!(both, [crate::screens::registry::word::ONBOARD]);
+        assert!(both.is_empty(), "words in both alphabets: {both:?}");
         // …and the two menus that became surfaces in phase 10 are on the overlay side ONLY. Both
         // MOVED between the tables in the commits that deleted their routes, and each moved with
         // its `manifest.json` scene's re-key (`home-acct-glass`, `item-menu`); a word left behind

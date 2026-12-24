@@ -25,18 +25,6 @@ pub(crate) use crate::browse::view::{
     DirectorySnapshot, DirectoryView, ListingId, ListingSnapshot, ListingView, SectionView,
 };
 
-/// Owner-aware first-run gate shared by boot and login. The retained directory is the granted
-/// Browse publication for this Bridge.
-pub(crate) mod onboard {
-    pub(crate) fn asks(directory: super::DirectoryView<'_>) -> bool {
-        let session = crate::catalog::session::peek();
-        crate::catalog::pins::asks(
-            directory.sources().len(),
-            session.pins_for(&crate::catalog::session::current_profile_key()),
-        )
-    }
-}
-
 /// One frame's retained Browse publication. The directory is captured first because resolving
 /// profile pins may repoint the current section; listing and section hubs are captured only after
 /// that decision, so all three views describe one owner state.
@@ -452,15 +440,15 @@ pub(crate) enum LibraryWork {
     Retry,
 }
 
-impl<H: super::StoreEffectHost> Machine<H> for BrowseStore {
+impl<H: nj_machine::machine::Host> Machine<H> for BrowseStore {
     type Ev = StoreEv<BrowseCmd>;
-    fn step(&mut self, ev: &Self::Ev, _cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+    fn step(&mut self, ev: &Self::Ev, _cx: &Cx<'_, H>, _fx: &mut Effects<'_, H>) -> Handled {
         match ev {
             StoreEv::Cmd(c) => {
                 self.run(c.clone());
             }
             StoreEv::Pump { .. } => {
-                self.pump_with_gate(&nj_machine::landgate::Gate::default()).endpoints.emit(fx);
+                self.pump_with_gate(&nj_machine::landgate::Gate::default());
             }
         }
         Handled::Yes
@@ -597,13 +585,12 @@ mod contract_tests {
         stores.browse.borrow_mut().queue_discovery_for_test(
             client, client.token_gen(), false);
         let before_landing = stores.browse.borrow().gen();
-        let endpoints = stores.browse.borrow_mut().discover_pump();
-        assert_eq!(endpoints.endpoints.iter().map(|request| request.sid).collect::<Vec<_>>(), [sid]);
+        assert!(stores.browse.borrow_mut().discover_pump().changed);
         assert_eq!(stores.browse.borrow().gen(), before_landing + 1);
         assert_eq!(stores.browse.borrow().take_notice(), Some(before_landing + 1));
         assert_eq!(stores.browse.borrow().take_notice(), None,
             "one discovery landing owes one notice on the addressed Browse owner");
-        assert_eq!(stores.browse.borrow_mut().discover_pump().endpoints.iter().count(), 0,
+        assert!(!stores.browse.borrow_mut().discover_pump().changed,
             "the transferred adapter result is consumed exactly once");
         crate::catalog::reset_servers_for_test();
     }

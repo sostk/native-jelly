@@ -168,10 +168,10 @@ impl HubsStore {
         directory: crate::stores::browse::DirectoryView<'_>,
     ) -> super::StoreOutcome {
         let before = self.state.catalog_gen;
-        let endpoints = crate::catalog_fetch::tick_with_directory(&mut self.state, &self.adapter, dt, directory);
+        crate::catalog_fetch::tick_with_directory(&mut self.state, &self.adapter, dt, directory);
         let changed = self.state.catalog_gen != before;
         if changed { self.bump(); }
-        super::StoreOutcome { changed, endpoints }
+        super::StoreOutcome::changed(changed)
     }
 
     /// Test-only standalone shape for bootstrap fixtures with no Browse directory.

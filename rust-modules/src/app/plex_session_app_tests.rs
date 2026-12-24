@@ -1,6 +1,5 @@
 //! The tests of `plex::session` that need the application around it: the `Bridge` that lands the
-//! session cache on the frame thread, the dispatcher and the Login screen that read it every frame,
-//! and the player's audio-enhancement door onto the persisted record.
+//! session cache on the frame thread, and the dispatcher and the Login screen that read it every frame.
 //!
 //! They lived in `plex::session`'s own `cache_timing_tests` while that module could name the whole
 //! app; `plex` sits beneath `app`, `screens`, `player` and `ui` now, so each moved to the layer that
@@ -72,29 +71,4 @@ fn login_frames_never_wait_for_the_session_io_lock() {
         assert_eq!(session::reads_for_test(), 0, "login's Browse/Search captures may only peek");
     });
     session::drain_refresh_for_test();
-}
-
-/// Issue #266: the audio-DSP preference round-trips through the player's one write door
-/// (`player::set_audio_enhancements` -> retained worker job -> `session::set_audio_enhancements`)
-/// and comes back through the boot-time restore, merged into the record rather than replacing
-/// it. A record saved before the field existed loads as NONE.
-#[test]
-fn audio_enhancements_persist_and_restore() {
-    let _serial = nj_base::testlock::serial();
-    let _session = session::TempSession::new("audio-enhancements");
-    session::save(&signed_in());
-    assert_eq!(session::load().audio_enhancements(), crate::catalog::AudioEnhancements::NONE, "absent field = NONE");
-
-    let enh = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false };
-    crate::player::set_audio_enhancements(enh);
-    nj_base::storage_worker::drain_for_test();
-    let saved = session::load();
-    assert_eq!(saved.audio_enhancements(), enh);
-    assert_eq!(saved.client_id, signed_in().client_id, "merged, not replaced");
-
-    crate::player::restore_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
-    crate::player::restore_audio_enhancements(saved.audio_enhancements());
-    assert_eq!(crate::player::audio_enhancements(), enh, "boot restores what was saved");
-    assert!(!session::set_audio_enhancements(enh), "an unchanged preference is not rewritten");
-    crate::player::restore_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
 }

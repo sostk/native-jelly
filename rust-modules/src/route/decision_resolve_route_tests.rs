@@ -978,7 +978,7 @@ fn audio_change_invalidates_a_pending_original_recovery() {
     );
     request_user_route_intent(&ps, UserRouteIntent::RecoverOriginal(RecoveryCause::ManualOriginal));
 
-    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, can_normalize_loudness: false, immersive: false });
+    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, immersive: false });
 
     assert!(ps.auto_original.is_none());
     let action = claim_route_action().expect("the new audio track needs HLS retranscode");
@@ -1401,7 +1401,6 @@ fn a_retry_keeps_the_subtitle_offset_a_new_item_does_not() {
         audio_sid: 17,
         sub_sid: 23,
         sub_offset_ms: crate::player::subtitle_offset_ms(),
-        suppress_enhancement: false,
     };
     reset_track_selection(crate::catalog::ServerId::UNSET, "rk-no-memory", Some(retry));
     assert_eq!(
@@ -1463,7 +1462,6 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
             audio_sid: 17,
             sub_sid: 23,
             sub_offset_ms: 0,
-            suppress_enhancement: false,
         },
         "a rescue must not silently restore the server-default tracks",
     );
@@ -1490,7 +1488,7 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
 
 // ---- the QUALITY ceiling as a ROUTING policy --------------------------------------------
 //
-// These grade `flavors_allowed(link_policy(link), quality_policy(q, auto_original, …))`, which is
+// These grade `quality_policy(q, auto_original, …)`, which is
 // the expression `build_stream` itself evaluates — not a re-derivation of it. `build_stream`
 // is unreachable from the host (it needs a `Client` and a PMS), and the composition is the
 // half that can silently go wrong, so it is the half that is factored out and pinned.
@@ -1631,15 +1629,14 @@ fn encoder_cleanup_ledger_releases_only_on_exact_absence() {
 
 
 
-/// The preview's THIRD answer, which is the one the UI hangs a Plex Pass claim on.
+/// The preview's THIRD answer.
 ///
 /// While `Preview` had two values, everything that was not a direct play collapsed into
-/// `Converts` — and `detail::play_note` read that as "the server re-encodes the picture", which
+/// `Converts` — which the detail page words as "the server re-encodes the picture", which
 /// is false for the two cases below: `build_stream` answers both of them with
 /// `plan.remux = video_dp`, i.e. ask Plex to copy the codecs into MKV. So a 4K HDR HEVC file in
-/// a `.mov`, and any mkv whose only fault is an audio track that must be converted, drew
-/// "HDR → SDR · tone-mapping needs \[PLEX PASS\]" on a proven-Pass-less server while the picture
-/// arrived HDR10 intact. This grades the SPLIT; the truth table it feeds is `detail.rs`'s.
+/// a `.mov`, and any mkv whose only fault is an audio track that must be converted, read as a
+/// conversion while the picture arrived HDR10 intact. This grades the SPLIT.
 ///
 /// The device table is `Caps::assumed` here (nothing in the host suite calls `devcaps::probe`),
 /// so h264 at 3840×2160 clears the codec and resolution gates and the container/audio halves
@@ -1900,49 +1897,6 @@ fn a_subtitle_offset_survives_a_resume_of_the_same_item() {
     crate::catalog::reset_servers_for_test();
     crate::player::reset_subtitle();
     crate::player::set_subtitle_offset(0);
-}
-
-/// Issue #266: a START-FAILURE rescue of an enhanced playback resolves the retry WITHOUT the
-/// enhancement — an enhanced `start.mkv` that failed to open is the one failure a plain retry
-/// repeats verbatim. The in-flight contract-change re-resolve (`current_retry_context`) and a
-/// rescue of an UNenhanced playback keep the viewer's preference untouched.
-#[test]
-fn retry_after_start_failure_suppresses_enhancement() {
-    let mut ps = crate::route::PlaybackSession::IDLE;
-    let _g = fresh_registry(&mut ps);
-    let enh = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: true };
-    crate::player::restore_audio_enhancements(enh);
-    let sid = unregistered_sid();
-    let fresh_env = |ps: &PlaybackSession| {
-        ResolveEnv::snapshot(ps, crate::stores::metadata::MetadataStore::default().view(), sid, "rk-r")
-    };
-    assert_eq!(fresh_env(&ps).audio_enhancements, enh, "the snapshot carries the preference");
-
-    // The failed route was enhanced.
-    ps.cur_contract.audio = enh;
-    let rescue = rescue_retry_context(&ps, 5_000);
-    assert!(rescue.suppress_enhancement);
-    let mut env = fresh_env(&ps);
-    apply_retry_enhancement(&mut env, rescue);
-    assert_eq!(env.audio_enhancements, crate::catalog::AudioEnhancements::NONE);
-
-    // The contract-change re-resolve of the same playback does not suppress.
-    let inflight = current_retry_context(&ps, 5_000);
-    assert!(!inflight.suppress_enhancement);
-    let mut env = fresh_env(&ps);
-    apply_retry_enhancement(&mut env, inflight);
-    assert_eq!(env.audio_enhancements, enh);
-
-    // Nor does a rescue of a playback that carried no enhancement.
-    ps.cur_contract.audio = crate::catalog::AudioEnhancements::NONE;
-    let plain = rescue_retry_context(&ps, 5_000);
-    assert!(!plain.suppress_enhancement);
-    let mut env = fresh_env(&ps);
-    apply_retry_enhancement(&mut env, plain);
-    assert_eq!(env.audio_enhancements, enh, "the viewer's preference is never rewritten");
-    assert_eq!(crate::player::audio_enhancements(), enh, "suppression is per-resolve, not persisted");
-
-    crate::player::restore_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
 }
 
 /// Issue #72: 55 Sentry reports of `unspecified`, all with no delivery and no HTTP status — a

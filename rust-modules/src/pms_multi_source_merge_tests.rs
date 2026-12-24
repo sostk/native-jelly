@@ -886,7 +886,7 @@ fn the_budget_is_shared_so_neither_source_starves_the_other() {
 
 /// **A corrected credit re-stamps the shelves Home has ALREADY built**, with no fetch landing.
 ///
-/// This is the last hop of the "Shared by …" fix (`plex::servers::owner_credit`,
+/// This is the last hop of the "Shared by …" fix (`plex::ServerFacts::handle`,
 /// `docs/shared-servers.md` §13) and it needed two things that were both missing. The rows and
 /// the hero pool carry `Src::handle` as a COPY taken at merge time, and `sync_roster` re-merged
 /// only when a source had been dropped — so a re-graded credit sat in `Src::handle` and changed

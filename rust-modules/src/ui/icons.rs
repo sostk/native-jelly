@@ -116,8 +116,7 @@ pub enum Icon {
     Trailer,
     Info,
     /// Warning triangle — `info.svg`'s sibling (same 24 viewBox, 2.2 stroke, round caps/joins,
-    /// dot-and-bar inverted). From `Plex Pass Awareness.dc.html`: the facts row's HDR chip at
-    /// ~24px and the playback-failed read-out at 96px. Outline, not filled — a solid triangle
+    /// dot-and-bar inverted). The playback-failed read-out at 96px. Outline, not filled — a solid triangle
     /// reads as an error state where this marks a warning or a verdict already worded in text.
     Alert,
     User,

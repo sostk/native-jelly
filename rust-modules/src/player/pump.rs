@@ -905,10 +905,6 @@ fn run_claim_tail(
             retranscode_tail(ps, pa, action, pending_seek, user_target);
             true
         }
-        crate::route::ClaimTail::NativeAudio => {
-            native_audio_tail(ps, pa, action, pending_seek, user_target);
-            true
-        }
         crate::route::ClaimTail::Original(reload) => {
             original_tail(ps, pa, reload, user_target);
             true
@@ -1257,8 +1253,6 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             match action.intent.clone() {
                 crate::route::RouteIntent::User(intent) => match intent {
                     crate::route::UserRouteIntent::Retranscode => {
-                        // "Retranscode" means "reconcile at claim" (issue #266): the route PMS
-                        // half decides between the enhancement and today's rebuild.
                         let secs = user_target / 1_000_000_000;
                         match crate::route::execute_retranscode_claim(ps, &action, secs, pending_seek, user_target) {
                             crate::route::RetranscodeClaimDispatch::Sync(tail) => {
@@ -1279,7 +1273,6 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                         }
                     }
                     crate::route::UserRouteIntent::NativeAudioReload => {
-                        crate::route::honour_displaced_pick(ps, action.displaced_pick, "NativeAudioReload");
                         native_audio_tail(ps, pa, &action, pending_seek, user_target);
                         return;
                     }
@@ -1287,7 +1280,6 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                         if crate::route::is_transcoding(ps) {
                             let secs = user_target / 1_000_000_000;
                             if crate::route::transcode_seek(ps, secs).is_some() {
-                                crate::route::honour_displaced_pick(ps, action.displaced_pick, "AdaptiveReload");
                                 crate::route::finish_route_action(
                                     ps,
                                     &action,
@@ -1306,14 +1298,8 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                                 );
                                 return;
                             }
-                            // `is_transcoding(ps)` still holds here (this whole arm is inside that
-                            // branch), so `honour_displaced_pick` logs the same sentence and returns
-                            // right after without staging native audio — byte-identical to the
-                            // hand-written `if action.displaced_pick { log(...) }` this replaces.
-                            crate::route::honour_displaced_pick(ps, action.displaced_pick, "AdaptiveReload");
                             rejected_tail(ps, &action, "route transition: adaptive transcode reload was rejected");
                         } else {
-                            crate::route::honour_displaced_pick(ps, action.displaced_pick, "AdaptiveReload");
                             crate::route::finish_route_action(
                                 ps,
                                 &action,

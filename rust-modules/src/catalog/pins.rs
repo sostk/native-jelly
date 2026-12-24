@@ -144,19 +144,6 @@ pub(crate) fn resolve(libs: &[LibRef<'_>], rec: Option<&HomePins>) -> Vec<bool> 
     out
 }
 
-/// Does the first-run route have a question for this profile?
-///
-/// **Two conditions, and both are the design's.** More than one source, because a single-server
-/// install would meet a screen with one row and no decision in it — 90% of installs, and the
-/// rejected alternative the canvas names. And never twice: a first-run screen that comes back is
-/// not a first-run screen.
-///
-/// It counts SOURCES, not libraries: the question is whose shelves reach your Home, and a second
-/// library on your own server is not a second answer to it.
-pub(crate) fn asks(sources: usize, rec: Option<&HomePins>) -> bool {
-    sources > 1 && !rec.is_some_and(|r| r.asked)
-}
-
 /// **Which rows of the table are this profile's ANSWER, and which are still only a default.**
 ///
 /// One `Option` per library, for [`record`] to write down or leave alone:
@@ -544,37 +531,6 @@ mod tests {
     fn the_floor_does_not_second_guess_a_selection_that_works() {
         let rec = record("u-7", true, &roster(), &chosen(&[false, false, true]));
         assert_eq!(resolve(&roster(), Some(&rec)), vec![false, false, true]);
-    }
-
-    /// **The gate.** One source is not a question, and the same profile is never asked twice.
-    #[test]
-    fn the_route_appears_only_for_a_roster_with_more_than_one_source_and_only_once() {
-        let answered = HomePins {
-            user: "u-7".into(),
-            asked: true,
-            ..Default::default()
-        };
-        assert!(
-            !asks(1, None),
-            "a single-server install goes straight to Home"
-        );
-        assert!(
-            !asks(0, None),
-            "…and so does one that has not discovered anything"
-        );
-        assert!(asks(2, None), "two sources and nobody has been asked");
-        assert!(!asks(2, Some(&answered)), "asked once, never again");
-        assert!(
-            asks(3, None),
-            "a third source is still the same one question"
-        );
-        // An entry that exists but records no answer is still an entry — only `asked` decides.
-        let touched = HomePins {
-            user: "u-7".into(),
-            asked: false,
-            ..Default::default()
-        };
-        assert!(asks(2, Some(&touched)));
     }
 
     /// A library whose server nobody has named cannot be recorded — the key is the machine, and a

@@ -228,12 +228,10 @@ must be in place before the launch. Anything you want to do to a *running* app g
 the remote FIFO (`tv-session.sh key` / `click`).
 
 **Some exceptions are deliberate and read LIVE**: `nativejelly-failtest` (so a read-out variant
-can be swapped mid-playback), `nativejelly-testpat` (the same for the synthetic ground),
+can be swapped mid-playback), `nativejelly-testpat` (the same for the synthetic ground) and
 `nativejelly-gohome` (which leg of the root press to force — armed AFTER the screen you want has
 settled, because arming it before the launch also makes the boot count as automated and moves which
-screen you land on), and `nativejelly-signinfail` (`auth::scripted::signinfail_spec` is re-read on
-every sign-in code request and every poll, so *Try again* keeps failing the same way until the file
-is removed).
+screen you land on).
 
 **Two traps that cost real time:**
 

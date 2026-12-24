@@ -609,10 +609,7 @@ fn device_rows() -> Vec<Field> {
     // meaning yet: it answers "did the server ever reply", which IS the failure when nothing plays.
     v.push(Field::new(
         nj_platform::i18n::msg::browse_diagnostics_field_server(),
-        server_line(
-            &crate::catalog::serverinfo::version(),
-            crate::catalog::serverinfo::subscription(),
-        ),
+        server_line(&crate::catalog::serverinfo::version()),
     ));
     v
 }
@@ -694,15 +691,6 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     );
     if crate::route::stream_immersive(ps) {
         audio.push_str(" · Dolby Atmos");
-    }
-    // Issue #266: only when the server DEMONSTRABLY applied the DSP — `Unverified`/`Refused`/`Off`
-    // say nothing was provably added to this stream, so the row must not claim it.
-    let applied = crate::route::applied_audio_enhancements(ps);
-    if applied.boost_dialog {
-        audio.push_str(" · dialog boost");
-    }
-    if applied.normalize_loudness {
-        audio.push_str(" · loudness");
     }
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_audio(), audio).fault(d.load_a == 0 && d.load_v != 0));
 
@@ -846,14 +834,12 @@ fn connection_line(ps: &crate::route::PlaybackSession) -> String {
     let tier = match client.link() {
         Some(crate::catalog::probe::Location::Local) => "LAN",
         Some(crate::catalog::probe::Location::Remote) => nj_platform::i18n::msg::browse_diagnostics_remote(),
-        Some(crate::catalog::probe::Location::Relay) => nj_platform::i18n::msg::browse_diagnostics_relay(),
         None => nj_platform::i18n::msg::browse_diagnostics_unknown_link(),
     };
     format!(
         "{tier} · Jellyfin {}",
         server_line(
             &crate::catalog::serverinfo::version_of(sid),
-            crate::catalog::serverinfo::subscription_of(sid),
         )
     )
 }
@@ -870,13 +856,7 @@ fn route_line(ps: &crate::route::PlaybackSession, d: &crate::player::Diag) -> St
         (true, true) => nj_platform::i18n::msg::browse_diagnostics_remux(),
         (true, false) => nj_platform::i18n::msg::browse_diagnostics_transcode(),
     };
-    // Issue #266: the server's own verdict on the Plex Pass DSP ask, distinct from `transform`
-    // (which only says remux vs re-encode) — absent entirely while the enhancement is Off, so an
-    // ordinary playback's route line is unchanged.
-    match crate::route::cur_enhancement_label(ps) {
-        Some(word) => format!("{transport} · {transform} · enh={word}"),
-        None => format!("{transport} · {transform}"),
-    }
+    format!("{transport} · {transform}")
 }
 
 /// The video plane's whole state as one sentence, and whether it is a fault. Split out because the
@@ -1510,8 +1490,7 @@ fn chain(src: String, sent: String, payload: &str) -> String {
 }
 
 /// The Server row's value: the short release, or "not yet queried" while identity has not landed.
-/// Jellyfin has no Plex Pass tristate; the subscription argument is ignored so the row layout stays.
-fn server_line(version: &str, _sub: crate::catalog::serverinfo::Subscription) -> String {
+fn server_line(version: &str) -> String {
     if version.is_empty() {
         return nj_platform::i18n::msg::browse_diagnostics_not_queried().to_string();
     }
@@ -1520,7 +1499,7 @@ fn server_line(version: &str, _sub: crate::catalog::serverinfo::Subscription) ->
 
 /// The PMS release triplet ("1.43.3.10861-cd85035e7" → "1.43.3"). The build/hash carry no support
 /// signal the release does not, while the shorter stable form keeps the Connection row directly
-/// comparable and leaves its Pass verdict visible. The event log retains the full string.
+/// comparable. The event log retains the full string.
 fn short_version(version: &str) -> &str {
     let numeric = version.split('-').next().unwrap_or(version);
     match numeric.match_indices('.').nth(2) {
@@ -1877,94 +1856,6 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::{reset_player_control_for_test, EnhTestFixture};
-
-    /// `enhancement_test_session` registers a synthetic server AND a playback session; every
-    /// caller must undo both in the same order, and the five call sites below once repeated that
-    /// two-line teardown by hand. This wraps the pair as an RAII scope instead: `Deref` lets a
-    /// guard stand in for the `PlaybackSession` at every read site, and `Drop` runs the identical
-    /// teardown at the identical point — end of the owning block — that the manual calls did.
-    struct EnhTestSession {
-        ps: crate::route::PlaybackSession,
-    }
-
-    impl EnhTestSession {
-        fn new(fixture: EnhTestFixture) -> Self {
-            let (ps, _sid) = crate::route::enhancement_test_session(fixture);
-            Self { ps }
-        }
-    }
-
-    impl std::ops::Deref for EnhTestSession {
-        type Target = crate::route::PlaybackSession;
-        fn deref(&self) -> &Self::Target {
-            &self.ps
-        }
-    }
-
-    impl Drop for EnhTestSession {
-        fn drop(&mut self) {
-            reset_player_control_for_test(&self.ps);
-            crate::catalog::reset_servers_for_test();
-        }
-    }
-
-    /// Issue #266 PR 4: the Audio row's " · dialog boost"/" · loudness" suffix names what the
-    /// server DEMONSTRABLY did with the ask (`EnhancementOutcome::Applied`), never merely what the
-    /// viewer requested — `Unverified`/`Refused`/`Off` all say nothing was provably added, so the
-    /// suffix must be silent for every one of them.
-    #[test]
-    fn audio_row_suffix_only_when_applied() {
-        let _g = nj_base::testlock::serial();
-        let both = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: true };
-        for (applied, refused, expect_suffix) in [
-            (both, false, true),   // Applied: cur_enhancement derives Applied from `applied.any()`
-            (crate::catalog::AudioEnhancements::NONE, false, false), // Off: nothing asked
-            (both, true, false),   // Refused: asked, but the server did not honour it
-        ] {
-            let ps = EnhTestSession::new(EnhTestFixture { applied, refused, ..Default::default() });
-            let d = crate::player::Diag::default();
-            let audio_row = pipeline_rows(&ps, &d, (0, 0, 0), 0)
-                .into_iter()
-                .find(|f| f.key == nj_platform::i18n::msg::browse_diagnostics_field_audio())
-                .expect("an Audio row is always drawn");
-            let val = audio_row.val.unwrap_or_default();
-            assert_eq!(
-                val.contains("dialog boost") || val.contains("loudness"),
-                expect_suffix,
-                "applied={applied:?} refused={refused} -> {val:?}",
-            );
-        }
-    }
-
-    /// The route line's `enh=<word>` suffix mirrors the server's own verdict — absent entirely
-    /// while the enhancement is Off (an ordinary playback's route line is byte-for-byte
-    /// unchanged), and naming `refused`/`unverified` distinctly from `applied` otherwise.
-    #[test]
-    fn route_line_shows_refused_and_unverified() {
-        let _g = nj_base::testlock::serial();
-        let asked = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false };
-        let d = crate::player::Diag::default();
-
-        {
-            let ps = EnhTestSession::new(EnhTestFixture::default());
-            assert!(!route_line(&ps, &d).contains("enh="), "Off: no enh= at all");
-        }
-
-        {
-            let ps = EnhTestSession::new(EnhTestFixture { applied: asked, ..Default::default() });
-            assert!(route_line(&ps, &d).contains("enh=applied"));
-        }
-
-        {
-            let ps = EnhTestSession::new(EnhTestFixture {
-                applied: asked,
-                refused: true,
-                ..Default::default()
-            });
-            assert!(route_line(&ps, &d).contains("enh=refused"));
-        }
-    }
     use crate::ui::consts::{SCR_H, SCR_W};
 
     fn header_fixture(idle: bool, head: [String; 2]) -> Diagnostics {
@@ -3161,24 +3052,12 @@ mod tests {
         assert_eq!(chain(String::new(), String::new(), "—"), "— → —");
     }
 
-    /// The Server row's three arms (issue #22's blind spot made visible). A free server is a FACT
-    /// the row states plainly — the fault-tone assertion lives with the row builder test below —
-    /// and a server that never named its subscription must not be assigned one either way.
+    /// The Server row states the release, or that the server has not answered yet.
     #[test]
-    fn the_server_row_states_the_pass_tristate_without_guessing() {
-        use crate::catalog::serverinfo::Subscription as S;
-        assert_eq!(
-            server_line("1.43.3.10861-cd85035e7", S::Yes),
-            "1.43.3"
-        );
-        assert_eq!(
-            server_line("1.43.3.10861-cd85035e7", S::No),
-            "1.43.3"
-        );
-        // fetch never landed: version and subscription are stored together, so empty = unqueried
-        assert_eq!(server_line("", S::Unknown), "not yet queried");
-        // answered, but a PMS old enough not to carry the field: the release alone, no claim
-        assert_eq!(server_line("0.9.12.4", S::Unknown), "0.9.12");
+    fn the_server_row_states_the_release_or_not_queried() {
+        assert_eq!(server_line("1.43.3.10861-cd85035e7"), "1.43.3");
+        assert_eq!(server_line(""), "not yet queried");
+        assert_eq!(server_line("0.9.12.4"), "0.9.12");
     }
 
     /// The truncation exists for the elide (see [`short_version`]) and must survive whatever
@@ -3191,9 +3070,8 @@ mod tests {
         assert_eq!(short_version("1.43-beta.2.1"), "1.43");
     }
 
-    /// A free server reads as a fact, never a fault: the danger tint is reserved for rows that say
-    /// "something broke", and `no Plex Pass` is the server working exactly as sold. (The value
-    /// itself depends on the process-global store this test deliberately does not touch — the
+    /// The server row reads as a fact, never a fault: the danger tint is reserved for rows that say
+    /// "something broke". (The value itself depends on the process-global store this test deliberately does not touch — the
     /// tone is a property of the ROW, fixed at build time, so it is assertable regardless.)
     #[test]
     fn the_server_row_is_never_a_fault() {

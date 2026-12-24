@@ -23,7 +23,7 @@ impl Client {
     /// or answered with no name. The Sources list heads each server's group with it, which is the
     /// only place in the app a MACHINE is named.
     ///
-    /// Same endpoint `serverinfo`'s version/Plex-Pass probe uses, deliberately not folded into it:
+    /// Same endpoint `serverinfo`'s version probe uses, deliberately not folded into it:
     /// that one is a process-global fact about the CURRENT server refreshed on every session path,
     /// this is a per-server string a roster row needs once. Sharing the state would mean the last
     /// server discovered renamed the one you are signed in to.

@@ -11,9 +11,9 @@ Library/hubs/metadata reads (`library.rs`/`hubs.rs`/`models.rs`) and playback op
 `timeline.rs`) stay here as the facade; `route/` holds playback *state* (`decision.rs`) + policy
 (`plan.rs`), never a query string. Jellyfin endpoints belong in `jf/`.
 
-Historical notes below describe the PlxNative PMS + plex.tv client this module was renamed from.
-Treat them as design history for leftover types (`origin`, `grant`, `account`, `probe`) that may
-still compile; they are not the product boot path.
+Historical notes below describe the PlxNative PMS client this module was renamed from. The plex.tv
+sign-in, server discovery and profile switch are gone; Jellyfin installs one server
+(`app/jf_login.rs`, `app/boot.rs`).
 
 ## The guiding principle: direct-play first
 
@@ -37,7 +37,7 @@ credential-eligible server** now — which is why nothing outside `plex/` change
 `OnceLock<Client>` singleton became a table. `client_for(id)` is the multi-server addition;
 `register_origin(machine_id, &Origin, token, Option<&ResolvePin>, ConnectionFacts)` puts a server
 in the table. **`install(&Origin, token, Option<&ResolvePin>, ConnectionFacts)` is the SESSION
-path** (boot, QR login, profile switch) and retargets when the origin may carry a credential — it
+path** (boot, sign-in, switching user) and retargets when the origin may carry a credential — it
 grew the fourth parameter in #95 step 8: `ConnectionFacts{tier, ip}` is
 applied to the published `Client` INSIDE the same registration write that creates or re-points its
 slot, never as a separate post-hoc `set_link`/`set_connection` call a caller could forget or a
@@ -47,9 +47,8 @@ and the client's prior tier/IP survive; only a re-point (a genuinely fresh `Clie
 `Client::new` starts at `LINK_UNKNOWN`/`IP_UNKNOWN` regardless) or an explicit `Some` actually
 changes what's stored. `register_origin` takes `ConnectionFacts` directly rather than keeping a
 connection-less twin beside it; `register_captured_origin_with_connection` is the `pub(crate)` seam
-that carries it through the other registration paths (dev boot, `install_captured_registry`'s
-primary and extras, the endpoint/roster/candidate-activation handlers in `auth.rs`); every one of
-them derives the IP family from the candidate's own advertised `address`, never `Origin::host()` —
+that carries it through `auth::install_captured_registry` (the primary, and the dev trigger's
+extras); it derives the IP family from the candidate's own advertised `address`, never `Origin::host()` —
 a `plex.direct` origin's host is a certificate NAME `IpVersion::of_host` cannot parse as a literal,
 which is why that used to read `unknown` on almost every real boot (issue #95's R3(a)).
 
@@ -59,8 +58,7 @@ transport can read it; `plex/origin.rs` re-exports it and keeps `CredentialPolic
 plex.tv advertises a server's TLS origin as the `plex.direct` HOSTNAME (`Connection.uri`) while
 `Connection.address` stays the dotted quad behind it, and the certificate is issued for the name —
 so a control plane carrying only an address can never validate one, however much TLS is added
-underneath it. `probe::Candidate::origin()` is the one derivation, and `Candidate::address` survives
-only as what a log and the Sources panel SAY. Two invariants come with it: `Origin::host()` is
+underneath it. Two invariants come with it: `Origin::host()` is
 **always unbracketed** (it is the `getaddrinfo` node) while `Origin::authority()` **always**
 brackets a v6 literal (it is URL serialization) — confusing the two makes URL construction keep
 looking right while name resolution quietly stops working. `register(machine_id, host, port, token)`
@@ -76,10 +74,7 @@ available* store to the data layer beside the resolve that fills it.)
 **A `plex.direct` origin is dialled at the address plex.tv advertised beside it, with no DNS.**
 `origin::ResolvePin` (2026-09-05) is the offline-mode fix: the persisted origin for the household's
 own server is normally `https://192-168-0-10.<hash>.plex.direct:32400`, a name only Plex's public
-zone resolves, so a LAN whose uplink was down could not reach a server one hop away — and the
-plaintext twin `probe::candidates` documents as "the offline fallback" cannot carry a token in a
-store build (`http::credential_transport_allowed`; a consented `grant` needs a fresh plex.tv
-resource list, which an offline boot does not have). A pin is built ONLY when the dashed label
+zone resolves, so a LAN whose uplink was down could not reach a server one hop away. A pin is built ONLY when the dashed label
 encodes the stored `address` (v4 or the eight-group v6 spelling), so it is a pure function of the
 hostname; `register_origin`/`install` take it, the `Client` carries it for the control plane, and
 `net::resolve` holds an append-only table the media plane (`curlio`) consults by host and port.
@@ -87,39 +82,15 @@ TLS validation is untouched here: the name stays in the URL and in SNI. (The onl
 verification on the ordinary request path, issue #378's key mode below, is a separate and narrower rule about a wrong clock; a pin
 changes where an address comes from and nothing about what is trusted.) `/tmp/nativejelly-nowan` makes
 every unpinned name fail as a dead resolver would, which is how the case is reproduced on a desk.
-**Since issue #95 the DISCOVERY PROBE is pinned too, not only the winning `Client`.**
-`auth::race_batch` builds a `ResolvePin` for each `https://…plex.direct` candidate from the same
-`Candidate::address` this module already carries, and hands it down through `auth::get_identity` to
-`http::request_probe`'s (or `request_probe_learning_key`'s) TLS arm — the identical mechanism `register_origin`/`install` use, run one
-step earlier, at the DIAL that decides a winner rather than only after one is already decided. That
-is what turns a router's DNS-rebind protection (which answers every `*.plex.direct` name with
-NXDOMAIN, so the probe's own resolver never reaches the LAN candidate) from a permanent relay
-detour into an ordinary pinned LAN HTTPS winner; the plaintext twin's own probe is unaffected — a
-pin belongs to a TLS name, never to a literal — and a candidate whose dashed label does not encode
-its `address` simply gets no pin and resolves through DNS exactly as before.
 
-**The probe also learns each server's leaf public key (issue #380); issue #378's key mode reads it.** While
-online, over a connection libcurl verified in full (`Tls::Ca`, never the lab's pinned mode), an
-`/identity` answer that `auth::classify` accepts for the machine asked for makes
-`ProbeReply::grade_learning` record that machine's pin — `sha256//<base64>`, the exact
-`CURLOPT_PINNEDPUBLICKEY` string `spki::pin_from_pem` makes of the chain's index-0 certificate, read
-through `CURLINFO_CERTINFO` (`net::peer_leaf_pin`) only when the request opts in
-(`http::request_probe_learning_key`; the option makes libcurl decode the whole chain, so no ordinary
-request pays). **Only an origin that has a `ResolvePin` opts in** — `auth::get_identity` picks
-`request_probe_learning_key` when it holds a pin and plain `http::request_probe` otherwise, the one
-place the rule is spelled. The dashed `*.plex.direct` names are the only origins the offline fallback
-can ever apply to, and a custom server-access URL behind a proxy with its own certificate would
-otherwise rewrite the machine's single entry on every discovery. Plaintext, a failed verification,
-a mismatched `machineIdentifier`, an origin without a pin and a relay route (skipped as a
-conservative choice) learn nothing. It lives in `Session::server_key_pins`, one entry per
-`machineIdentifier`, session-level like `plaintext_consent` (NOT in `ServerRef`/`SourceRef`/
-`ProfileCreds`, which are cloned per profile), soft-parsed and skipped while empty.
+**A stored server's leaf public key is still read, and nothing learns a new one.** The Plex identity
+probe learned it (issue #380) and is gone; `Session::server_key_pins` keeps what an earlier build
+stored, one entry per `machineIdentifier`, soft-parsed and skipped while empty.
 **It is in the PUBLIC preferences, so sign-out forgets it by an explicit rule, not with the
 credentials:** `Mutation::ClearTenure` retains `public.preferences` whole except the keys in
 `storage::state::ACCOUNT_BOUND_PREFERENCES` (`server_key_pins`), so sign-out — and "Delete all
 local data", which runs it first — leaves the stored record with no learned key, and the next account to sign in opens with none
 (`migration_tests::helper_signout_forgets_the_learned_server_keys_and_the_next_account_inherits_none`).
-`session::learn_server_key` queues the write only when the pin changed.
 `Session::server_key_pin(machine_id)` is the accessor.
 
 **Key mode (issue #378): the remembered key stands in for the chain-and-date check.** The television
@@ -163,76 +134,14 @@ decisions also publish facts (`keypin::engaged`, `blocked_for(machine)`, `revisi
 asked per machine; a host's fact is its latest strict outcome, cleared by its success, a pin change
 or, for "no key", a later strict failure that is not about the date); the app shows none of them.
 
-**The who's-watching pick is seated from `Session::profiles` when plex.tv does not answer.** The
-first real outage (2026-09-06, `docs/measurements/offline-picker-red-tv-2026-09-06.log`) got past
-the pinned origin and then could seat nobody: every pick is a `POST /api/v2/home/users/{uuid}/switch`,
-and the one no-network shortcut (re-picking the active, PIN-free profile) did not cover a house
-whose active profile is the PIN-protected admin. So every ONLINE seating now writes a
-`ProfileCreds` record — user, primary, roster, and for a protected profile a `PinVerifier`
-(PBKDF2-HMAC-SHA-256 under a random salt, `nj_base::sha256`; never the PIN) — and
-`auth::switch_thread` reads `account::SwitchOutcome`: plex.tv's verdict (`Refused`) ends the
-switch as before, `Unreachable` falls through to `auth::offline_activation`, which seats a cached
-unprotected profile on the pick and a cached protected one on its PIN, and a profile this set has
-never seated online says so: "No internet connection. Pick this profile once while online, and it
-will work offline." (The QR screen carries the same sentence about signing in.) `account::plex_tv_recently_unreachable` (a 45 s
-memo the picker's own roster refresh usually fills) sends the pick to the cache FIRST so an
-outage does not cost a connect timeout per pick. Three simulator runs in `docs/measurements/
-offline-picker-sim-*-2026-09-06.log`, and `tests/run.py`'s `offline_pick_cached` on the set.
-
-**A candidate only becomes the LIVE origin if this build can put a token on it.** The probe race
-used to activate "the first usable answer immediately", and on a LAN the plaintext twin answers
-before the TLS handshake completes — so a store build re-pointed its live server to an origin it
-then refused (`security: refused plaintext server credentials`) for the ~100 ms until the https winner
-landed, and whatever was in flight (a hub fetch, the picker's first avatar) failed for good. Issue
-#95's fix is that eligibility is decided once, at synthesis, not asked again at activation:
-`probe::candidates` stamps each `Candidate::credential_eligible` from the `CredentialPolicy` the
-plan was built with, and only an eligible answer can become `first`/`best`/get activated — a
-verified plaintext answer in a store build does **not** count as reached and does not hold back the
-relay leg. If nothing eligible verifies, the result is `Reach::InsecureOnly` (plan §4's precedence:
-`At` > `InsecureOnly` > `Refused` > `No`), which becomes `Outcome::InsecureOnly` /
-`Discovery::InsecureOnly` / `SourceState::InsecureOnly` ("Not secure") — a fifth sentence, told
-apart from `Unreachable`, that **outranks a 401**. Before this it counted as reached, which was
-issue #95 itself.
-
 **"May a credential go to this origin" has ONE answer: `grant::credential_allowed`** (or
 `grant::allowed_under` where a pure function receives the policy). It is the build's
-`CredentialPolicy` OR a live `PlaintextGrant` for that exact origin (PLX-NATIVE-10). Whoever puts a
-particular SERVER's token on an origin — registry and endpoint admission — asks
-`grant::allowed_for(policy, machine_id, origin)`: a grant admits only the machine it was minted
-for. A remembered (cached) origin asks `grant::remembered_allowed`: the policy alone, never a
-grant. Nothing else
-asks `CredentialPolicy::may_carry_credential` or `Origin::is_tls` for a credential decision —
-`grep -rn may_carry_credential src/` finds only `grant.rs` (plus doc links). `probe::candidates`
-stamps the policy half at synthesis, and `auth::settle_plaintext` adds the grant half after the
-race. A Plex grant is minted only by discovery (a Jellyfin server's by `jf::plaintext`, after the person
-allowed it and the server's anonymous `/System/Info/Public` named it at that origin — `grant`'s
-*Jellyfin grants*), from a FRESH verdict `InsecureEvidence::
-plaintext_eligibility` calls eligible, when the person's recorded answer (`Session::
-plaintext_consent`, captured at the spawn site as `grant::PlaintextAsk`) allows it; it is bound to
-{identity generation, network generation, machine, exact numeric origin}, never persisted, dies on
-sign-in/sign-out, on every DID foreground (which queues each stranded server's endpoint
-re-discovery, requested by `grant::UpgradeRetry::due`), on a refusal (which also moves the consent generation
-a `PlaintextAsk` captured) and on a roster commit that does not install its (machine, origin) —
-a roster commit moves no generation — and a stored `SourceRef` naming a
-plaintext origin registers tokenless until discovery re-mints. Ending a grant re-grades the
-registry (`servers::regrade_credentials` blanks every client a grant was carrying, `ON_GRANT`);
-`grant::UpgradeRetry` re-discovers a granted server on the hub-retry backoff and the HTTPS
-registration retires the grant (`auth::retire_grant_on_https`).
-
-**Online primary selection also proves the token after it proves the machine.** `/identity` is
-deliberately unauthenticated, so a fresh identity winner is only a known endpoint. Before sign-in,
-rediscovery or a profile switch may select it as primary, auth sends `GET /library/sections`
-through that source's exact origin, resolve pin, transport policy and per-machine token. A valid
-empty sections container is success; 401/403, timeout, transport refusal and malformed JSON remain
-distinct evidence, and primary selection continues with the next eligible endpoint/server.
-Secondary servers keep the profile-specific grants plex.tv returned live and cached; their identity
-probes refresh endpoint and reachability facts without making every secondary browse before it can
-be registered. Direct identity candidates settle as one race, and a relay fallback receives its own
-local/remote probe opportunity. Authenticated fallback attempts share a separate 20-second budget,
-with each request still capped at 5 seconds for Local and 10 seconds for Remote/Relay. Only time
-inside those authenticated requests is deducted: identity probing (including later direct/cached
-or relay attempts) and inter-server pacing do not spend admission time. Offline cached-profile
-seating keeps its existing PIN/cache contract.
+`CredentialPolicy` OR a live `PlaintextGrant` for that exact origin. Whoever puts a particular
+SERVER's token on an origin asks `grant::allowed_for(policy, machine_id, origin)`. Nothing else asks `CredentialPolicy::may_carry_credential` or
+`Origin::is_tls` for a credential decision — `grep -rn may_carry_credential src/` finds only
+`grant.rs` (plus doc links). A grant is minted only by `jf::plaintext`, after the person allowed it
+and the server's anonymous `/System/Info/Public` named it at that origin (`grant`'s module doc). It is never persisted; ending one re-grades the registry (`servers::regrade_credentials`
+blanks every client a grant was carrying, `ON_GRANT`).
 
 Slots are keyed on `machineIdentifier` because that is the only identity that survives a server
 changing address — and a registration that has *learned* an id **adopts** an address-only slot
@@ -264,8 +173,7 @@ Three design choices carry the weight, and each is a prevented bug rather than a
 
 The whole shared-source feature rests on keeping these apart:
 
-- **granted** — plex.tv's answer. `/api/v2/resources` says this account may use this server and
-  hands over the `accessToken` that proves it. Not a setting of ours; it is the owner's decision.
+- **granted** — the server is registered with a credential of its own. Not a setting of ours.
 - **pinned** — the only thing the USER controls, it governs **every browsing surface**, and it is
   **per Plex Home PROFILE**. The user reads it as **Favorite libraries**; the identifier and the
   persisted `Session::home_pins` key keep their names on purpose (renaming the key would break
@@ -278,21 +186,16 @@ The whole shared-source feature rests on keeping these apart:
   removing results would invent a false negative for a film the user owns and can play. The
   unscoped list survives as `browse::all_source_rows`, which is the Favorite libraries editor's, and
   is the only way a non-favourite comes back. The rules are `pins.rs` (pure); the store is keyed by
-  the profile's `uuid`; the page that asks once is `AppArg::Onboard` (`Route::Onboard` before
-  restructure phase 12 (D1) retired `enum Route`), first-run *Favorite
-  libraries* — `ui::onboard` through phase 4, `screens::onboard`'s owned `OnboardScreen` since
-  phase 5b (2026-09-07); reached again later from Settings it is a page of that family rather than
-  this same route (`SettingsPage::Favourites` — the enum lives in `screens/family.rs`, not
-  `screens/settings.rs` — hosting the same screen type). Owner's ruling, 2026-08-21 — "it
+  the profile's `uuid`; the page that edits them is `screens::onboard`'s owned `OnboardScreen`, a
+  page of the Settings family (`SettingsPage::Favourites` — the enum lives in `screens/family.rs`, not
+  `screens/settings.rs`). Owner's ruling, 2026-08-21 — "it
   is separate for each profile" — and it hung off the whole `Session` (one per install) before that.
 - **reachable** — a fact about NOW: something answered at one of its addresses, *as the right
   machine*. It changes while nobody touches anything, and it is never a reason to forget the grant
   or the pin.
 
-Collapsing any two of them produces a specific wrong behaviour rather than a vague one. A `401` is
-the final answer only when no parallel direct or fallback relay candidate verifies the machine; at
-that point reading it as "unreachable" sends the user to the router when the fix is to refetch
-`/resources` or correct the access policy. An unreachable server read as un-granted drops the
+Collapsing any two of them produces a specific wrong behaviour rather than a vague one. A `401`
+read as "unreachable" sends the user to the router when the fix is to sign in again. An unreachable server read as un-granted drops the
 source out of the Sources list, so there is nothing left to retry.
 A pinned-but-dead source drawn as a shelf is a spinner that never ends — the design's answer is that
 a dead source is **absent** from Home and states itself in its own library section instead.
@@ -341,30 +244,16 @@ a dead source is **absent** from Home and states itself in its own library secti
   `a_be_ui_localizes_the_section_recently_added_hub_and_leaves_an_unknown_one_alone`); don't infer
   a different PMS-side fallback chain from one field report without a live server to verify it
   against.
-- **`Connection.local` does not mean what it looks like, and the cost is a probe deadline.** It means
-  "this address is RFC1918", NOT "you are on that LAN" — a share advertises the *owner's*
-  `172.20.x.x`. `publicAddressMatches` is the field that means the latter. For an unmatched
-  non-owned connection, `probe.rs` retains only an advertised HTTPS URI and suppresses plaintext:
-  TLS plus the `/identity` response can authenticate the answer, while plaintext could succeed
-  against a different machine at the same address on our LAN. That is also why a probe must
-  **verify `machineIdentifier` on the response** before accepting a connection, and why `probe.rs`
-  is pure (no socket, no clock): the rules are then gradeable on the dev Mac.
-- **A ceiling is answered by the transcode FLAVOR *first*, and only then by a parameter.** Plex's
-  relay is a ~2 Mbit/s tunnel, so `transcoder::link_policy` denies direct play *and* the container
-  remux over one — the remux is the half that is easy to miss, since it copies the codecs and
-  deliberately sends no cap, i.e. the same bytes at the same rate one layer down. **No relay
-  connection has ever been observed by this codebase**, so that policy is reasoned, not measured;
-  read its doc before touching it.
-  `TranscodeSpec` grew a `ceiling` field on 2026-08-23 and this bullet used to end "and must not
-  grow one" — which was right about a LINK ceiling and wrong as a general rule. A **user-chosen**
-  ceiling (`route::Quality`, the picker in the player's `…` menu, for LG checklist #43 CASE1) is a
-  different input with the identical mechanism: `route::quality_policy` returns the same two flags
-  `link_policy` does, `route::flavors_allowed` composes them so the stricter wins, and only once
-  direct play and the remux are BOTH denied does a rate reach the WIRE. Note the field itself rides
-  EVERY spec, remux included — `transcode_query` reads it on the re-encode branch alone, and the
-  remux branch's silence is an invariant a host test pins, not a `None` you can rely on. The rule that
-  survives unchanged is the ORDER: a number that is not preceded by a flavour refusal does nothing
-  at all, because the flavour it would have bound is the one with no encoder in it.
+- **A ceiling is answered by the transcode FLAVOR *first*, and only then by a parameter.** A
+  **user-chosen** ceiling (`route::Quality`, the picker in the player's `…` menu, for LG checklist
+  #43 CASE1) makes `route::quality_policy` deny direct play *and* the container remux — the remux is
+  the half that is easy to miss, since it copies the codecs and deliberately sends no cap, i.e. the
+  same bytes at the same rate one layer down — and only once both are denied does a rate reach the
+  WIRE. Note `TranscodeSpec`'s `ceiling` field itself rides EVERY spec, remux included —
+  `transcode_query` reads it on the re-encode branch alone, and the remux branch's silence is an
+  invariant a host test pins, not a `None` you can rely on. A number that is not preceded by a
+  flavour refusal does nothing at all, because the flavour it would have bound is the one with no
+  encoder in it.
 - **Capture the server at the SPAWN SITE**, the rule the multi-server work inherits from
   `route::ResolveEnv` — whose doc says why in general: a worker reads no `static mut`, because the
   main thread reassigns those under it. "Which server is current" is exactly such a value, and a
@@ -386,13 +275,12 @@ a dead source is **absent** from Home and states itself in its own library secti
   field goes through `de_i64`/`de_f64` (in `models.rs`) whose untagged enum accepts int **and** string
   **and** bool. Omitting a lenient adapter doesn't just drop one field — serde fails the **whole
   `MediaContainer`** parse → empty result. When you add a model field, use the lenient adapter.
-- **The session file has FOUR writers and exactly one door for changing part of it.** `session.rs`'s
+- **The session file has several writers and exactly one door for changing part of it.** `session.rs`'s
   `update(|s| …)` does the read-modify-write under the module's own lock and writes through a
-  sibling tmp + `rename`; `save` is a whole-file REPLACE for the two flows that own the entire file
-  (sign-in, profile switch). Reach for `update` for anything that touches one field — the roster,
+  sibling tmp + `rename`; `save` is a whole-file REPLACE that only tests use. Reach for `update` for anything that touches one field — the roster,
   the search terms — because the others are workers and the two failures are both silent: a lost
   update resumes the next boot as the wrong profile, and a torn `O_TRUNC` write is an unparseable
-  file, which is a QR code on the next boot rather than a stale roster. The lock (`IO`) is held
+  file, which is a sign-in on the next boot rather than a stale roster. The lock (`IO`) is held
   across the write's `sync_all`, so **nothing per-frame may take it directly** — but a per-frame
   reader may now call `session::peek()`, because `peek()` is backed by a live in-memory read
   cache, not a per-call file transaction.

@@ -152,9 +152,7 @@ pub struct Client {
     /// said yet" ([`LINK_UNKNOWN`]). A property of the SERVER, not of the request, which is why it
     /// lives beside its address rather than being recomputed at a call site.
     ///
-    /// It exists because one tier changes what playback may ask for: Plex's relay is a capped
-    /// tunnel, so a plan that streams the file's own bytes over it stalls. The policy that reads
-    /// this is [`super::transcoder::link_policy`] — this field is only the fact.
+    /// Auto quality reads it to choose between starting Original and measuring the link first.
     ///
     /// Interior-mutable and lock-free: written once per activation (a cold path), read once per
     /// playback resolve on a WORKER thread. `Relaxed` is enough because the value stands alone —
@@ -210,14 +208,12 @@ pub(crate) fn encode_link(l: Option<Location>) -> u8 {
         None => LINK_UNKNOWN,
         Some(Location::Local) => 1,
         Some(Location::Remote) => 2,
-        Some(Location::Relay) => 3,
     }
 }
 pub(crate) fn decode_link(c: u8) -> Option<Location> {
     match c {
         1 => Some(Location::Local),
         2 => Some(Location::Remote),
-        3 => Some(Location::Relay),
         _ => None,
     }
 }
@@ -311,24 +307,6 @@ impl Client {
         }
         self.token_gen.store(next_gen(), Relaxed);
     }
-    /// **Revoke a live token that `token` would replace**, when the caller cannot prove the two
-    /// speak for one identity: the live one is blanked, so the replacement lands across a
-    /// revocation edge and [`Client::grant_epoch`] moves exactly as for a profile switch. A blank
-    /// slot, or the same token again, is left alone. Returns whether it revoked.
-    pub(super) fn revoke_unless_same(&self, token: &str) -> bool {
-        let revoked = match self.token.write() {
-            Ok(mut g) if !g.is_empty() && g.as_str() != token => {
-                g.clear();
-                self.grant_epoch.store(next_gen(), Relaxed);
-                true
-            }
-            _ => false,
-        };
-        if revoked {
-            self.token_gen.store(next_gen(), Relaxed);
-        }
-        revoked
-    }
     /// The identity epoch of this server's credential — see the field. Unchanged by a live-to-live
     /// retoken; moved by every revocation and by the admission that follows one.
     pub(crate) fn grant_epoch(&self) -> u32 {
@@ -409,9 +387,7 @@ impl Client {
             self.ip_version.store(encode_ip(Some(ip)), Relaxed);
         }
     }
-    /// How this server is reached, `None` while nothing has said. Feed it to
-    /// [`super::transcoder::link_policy`] rather than matching on it at a call site — a relay is
-    /// not the only fact a tier could ever carry, and the policy is the one place that decides.
+    /// How this server is reached, `None` while nothing has said.
     pub fn link(&self) -> Option<Location> {
         decode_link(self.link.load(Relaxed))
     }
@@ -957,7 +933,7 @@ mod tests {
     /// `Location`/`IpVersion` value, plus `None`, must round-trip through its pair.
     #[test]
     fn link_and_ip_codes_round_trip_every_value() {
-        for l in [None, Some(Location::Local), Some(Location::Remote), Some(Location::Relay)] {
+        for l in [None, Some(Location::Local), Some(Location::Remote)] {
             assert_eq!(decode_link(encode_link(l)), l, "link {l:?} did not round-trip");
         }
         for ip in [None, Some(IpVersion::V4), Some(IpVersion::V6)] {
@@ -1086,10 +1062,7 @@ mod tests {
     }
 
     /// A fresh client knows nothing about how it is reached, and says so rather than guessing a
-    /// tier. That default is load-bearing: `transcoder::link_policy` reads `None` as "no
-    /// restriction", so every client built before an activation path exists plays exactly as it
-    /// did — and a client that IS told it is on a relay carries that fact to the resolve worker
-    /// without the worker having to ask a global which server is current.
+    /// tier.
     #[test]
     fn a_client_starts_with_no_known_link_and_remembers_the_one_it_is_told() {
         let c = a_client("mach-A", "tok-a");
@@ -1100,7 +1073,7 @@ mod tests {
             "nor has anything named an address family"
         );
 
-        for l in [Location::Local, Location::Remote, Location::Relay] {
+        for l in [Location::Local, Location::Remote] {
             c.set_link(l);
             assert_eq!(
                 c.link(),
@@ -1110,7 +1083,7 @@ mod tests {
         }
         c.set_connection(Location::Remote, Some(IpVersion::V4));
         assert_eq!(c.ip_version(), Some(IpVersion::V4));
-        c.set_connection(Location::Relay, Some(IpVersion::V6));
+        c.set_connection(Location::Local, Some(IpVersion::V6));
         assert_eq!(c.ip_version(), Some(IpVersion::V6));
         assert_eq!(IpVersion::of_host("192.0.2.1"), Some(IpVersion::V4));
         assert_eq!(IpVersion::of_host("2001:db8::1"), Some(IpVersion::V6));

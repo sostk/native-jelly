@@ -51,10 +51,6 @@ struct RetryContext {
     sub_sid: i64,
     sub_offset_ms: i64,
     direct_play_mode: DirectPlayMode,
-    /// Issue #266: resolve this retry WITHOUT the audio enhancement. Set only by a start-failure
-    /// rescue ([`retry_current_play`]) of a playback that was enhanced: an enhanced `start.mkv`
-    /// that failed to open is the one failure a plain retry would repeat verbatim.
-    suppress_enhancement: bool,
 }
 
 /// Everything the main thread needs to resolve and render the playback in progress, in one struct.
@@ -157,16 +153,15 @@ pub(crate) struct PlaybackSession {
     /// and retryable instead of falling back to an idle black frame.
     resolve_failed: Option<ResolveFailure>,
     /// This playback's encode shape — flavor, delivery, the no-copy switch, the fixed quality
-    /// ceiling and (issue #266) the Plex Pass audio DSP. A seek or retranscode rebuilds the
+    /// ceiling. A seek or retranscode rebuilds the
     /// identical start.mkv query from (`cur_rk`, `sess`, the `cur_*_sid` pair, this contract) via
     /// `plex::TranscodeSpec` — replaces the old stored offset-free TBASE query string.
     ///
     /// Was four separate fields (`cur_remux`, `cur_delivery`, `cur_no_video_copy`, `cur_ceiling`),
     /// each carried for the same reason: a seek ([`transcode_seek`]) and an audio switch
     /// ([`retranscode`]) rebuild the start.mkv query from scratch, and a rebuild that read the
-    /// LIVE selection instead of this stored shape would change the encode's resolution mid-film,
-    /// hand the server back a copy permission mid-playback, or drop the enhancement DSP on the
-    /// next seek. Folding the four into one `EncodeContract` is what
+    /// LIVE selection instead of this stored shape would change the encode's resolution mid-film
+    /// or hand the server back a copy permission mid-playback. Folding the four into one `EncodeContract` is what
     /// keeps that coupling a single write instead of four fields that could drift independently.
     ///
     /// **[`set_quality`] is the ONE writer that may move `ceiling` mid-film**, and that is the
@@ -175,11 +170,6 @@ pub(crate) struct PlaybackSession {
     /// the pump for a fresh transcode when the answer actually changed). Nothing measures a link
     /// or moves a rung on its own — the adaptive switch is not here.
     cur_contract: crate::catalog::EncodeContract,
-    /// What the last successful transcode decision actually did with the Plex Pass audio DSP
-    /// (issue #266) — distinct from `cur_contract.audio`, which is what the accepted decision
-    /// carried. Installed by `apply_plan` from `Plan::enhancement`; reset to `Off` by a new
-    /// request. See `route::decision::EnhancementOutcome`.
-    cur_enhancement: EnhancementOutcome,
     /// What the resolve measured the playing source at — `(kbps, w, h)`, `0` where nobody said.
     /// The input [`set_quality`] re-runs [`quality_policy`] on when a rung is picked mid-film, so
     /// that decision is made from the same numbers `build_stream` used rather than from a guess.
@@ -283,12 +273,6 @@ pub(crate) struct PlaybackSession {
     /// client-rendered on direct play (`player::request_subtitle`), and on a conversion however the
     /// negotiation delivered it ([`Self::cur_sub_delivery`]: drawn by the client, or burned).
     cur_sub_sid: i64,
-    /// Is [`Self::cur_sub_sid`] an external sidecar (`metadata::Stream::sidecar_renderable`) rather
-    /// than an embedded (in-container) track? Meaningless when `cur_sub_sid == 0`. Issue #266 I6:
-    /// this is what tells `route::decision::facts`'s [`super::plan::SubtitleEffect::Sidecar`]
-    /// (unaffected by the audio enhancement's remux) apart from
-    /// [`super::plan::SubtitleEffect::Embedded`] (needs a forced burn to survive one, M7).
-    cur_sub_sidecar: bool,
     /// How the playing CONVERSION delivers [`Self::cur_sub_sid`], as its negotiation answered
     /// (`MediaStream.DeliveryMethod`). `None` on direct play — the client draws the file's own
     /// track — and while no subtitle is on. It, not "is this a transcode", decides whether the
@@ -423,27 +407,6 @@ pub(crate) struct PlaybackSession {
     open_recovery: super::open_recovery::OpenRecovery,
 }
 
-/// What the server actually did with a requested Plex Pass audio enhancement (issue #266) — as
-/// opposed to `EncodeContract::audio`, which is what was ASKED for. Distinguishing "on and
-/// working" from "the server ignored it" matters because PMS 1.43.4 does both: measurement M2
-/// (`/tmp/plx266/measurements.md`) found an AC3 2.0 source where the params changed the decision
-/// (a real DSP transcode) beside an AAC 5.1 source where the audio was transcoded to AC3 either
-/// way, params or not — so "the decision shows a transcode" alone cannot tell the two apart.
-///
-/// Graded by `build_stream` (`classify_outcome`, or `Refused` from its fallback) and installed by
-/// `apply_plan` beside `cur_contract` — written only after a decision, never at the selection (I9).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(super) enum EnhancementOutcome {
-    #[default]
-    Off,
-    /// Remux, the audio decision was a transcode, and the source codec is in the profile's own
-    /// copy list — the params demonstrably did something.
-    Applied,
-    /// The server refused the params outright, or silently ignored them (audio came back `copy`
-    /// despite the ask) — an old or non-conforming PMS.
-    Refused,
-}
-
 impl PlaybackSession {
     /// Nothing playing: what the module holds before the first play, and the value the static is
     /// born as. Every String empty, every id 0 or `UNSET`, both HUD buffers NUL.
@@ -463,8 +426,7 @@ impl PlaybackSession {
         runtime_ns: 0,
         play_verdict: None,
         resolve_failed: None,
-        cur_contract: crate::catalog::EncodeContract::original(false, crate::catalog::AudioEnhancements::NONE),
-        cur_enhancement: EnhancementOutcome::Off,
+        cur_contract: crate::catalog::EncodeContract::original(false),
         cur_src: (0, 0, 0),
         cur_transport_kbps: 0,
         cur_source_decodable: true,
@@ -479,7 +441,6 @@ impl PlaybackSession {
         cur_sid: ServerId::UNSET,
         cur_audio: None,
         cur_sub_sid: 0,
-        cur_sub_sidecar: false,
         cur_sub_delivery: None,
         cur_sub_pref_lang: None,
         sess: String::new(),
@@ -561,7 +522,6 @@ impl PlaybackSession {
             play_verdict,
             resolve_failed,
             cur_contract,
-            cur_enhancement,
             cur_src,
             cur_transport_kbps,
             cur_source_decodable,
@@ -576,7 +536,6 @@ impl PlaybackSession {
             cur_sid,
             cur_audio,
             cur_sub_sid,
-            cur_sub_sidecar,
             cur_sub_delivery,
             cur_sub_pref_lang,
             sess,
@@ -622,7 +581,6 @@ impl PlaybackSession {
             play_verdict: play_verdict.clone(),
             resolve_failed: *resolve_failed,
             cur_contract: *cur_contract,
-            cur_enhancement: *cur_enhancement,
             cur_src: *cur_src,
             cur_transport_kbps: *cur_transport_kbps,
             cur_source_decodable: *cur_source_decodable,
@@ -637,7 +595,6 @@ impl PlaybackSession {
             cur_sid: *cur_sid,
             cur_audio: cur_audio.clone(),
             cur_sub_sid: *cur_sub_sid,
-            cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_delivery: cur_sub_delivery.clone(),
             cur_sub_pref_lang: cur_sub_pref_lang.clone(),
             sess: sess.clone(),
@@ -778,10 +735,6 @@ pub(crate) enum RecoveryCause {
     Automatic,
     /// The viewer picked Original: the DESIRED quality must still say so at claim time.
     ManualOriginal,
-    /// Issue #266: the enhanced remux is no longer wanted (toggle off, subtitle on, a track the
-    /// enhancement cannot carry) and the candidate direct-plays. The route stays Original-family,
-    /// so either applied Auto or Original may take it, and an Auto playback keeps its watchdog.
-    EnhancementReleased,
 }
 
 impl RecoveryCause {
@@ -790,7 +743,6 @@ impl RecoveryCause {
         match self {
             RecoveryCause::Automatic => "auto",
             RecoveryCause::ManualOriginal => "quality",
-            RecoveryCause::EnhancementReleased => "enhancement",
         }
     }
 
@@ -799,12 +751,12 @@ impl RecoveryCause {
     /// on this exact identity on its own worker thread before it ever proposes the recovery
     /// (`probe_original_while_hls_cancellable`), so a second admission on the main thread would
     /// only add up to its own budget (`PART_ADMISSION_BUDGET`) of UI/feed block for a question
-    /// already answered. `ManualOriginal` and `EnhancementReleased` fire from something the viewer
-    /// just did, with no prior sample of this Part, so they still need to ask.
+    /// already answered. `ManualOriginal` fires from something the viewer
+    /// just did, with no prior sample of this Part, so it still needs to ask.
     fn needs_part_admission(self) -> bool {
         match self {
             RecoveryCause::Automatic => false,
-            RecoveryCause::ManualOriginal | RecoveryCause::EnhancementReleased => true,
+            RecoveryCause::ManualOriginal => true,
         }
     }
 }
@@ -845,10 +797,6 @@ pub(crate) struct ClaimedRouteAction {
     serial: u64,
     pub(crate) ticket: WorkerTicket,
     pub(crate) intent: RouteIntent,
-    /// Issue #266: a track pick's own reload was DISPLACED by an enhancement reconcile queued in
-    /// its place (`PlayerControl::displaced_pick`). Taken with the user intent it rode, so a
-    /// claim that cannot honour the enhancement still owes the pick its legacy reload.
-    pub(crate) displaced_pick: bool,
     /// Set only for a claim whose PMS half was dispatched to a worker
     /// ([`execute_retranscode_claim`]'s `Pending` arm). Captures the revision/quality/projection
     /// this exact claim was built from, so a second edit that queues mid-flight (which DOES
@@ -947,12 +895,10 @@ struct AppliedRouteProjection {
     url: String,
     tsession: String,
     contract: crate::catalog::EncodeContract,
-    enhancement: EnhancementOutcome,
     auto_original_watched: bool,
     auto_original: Option<AutoOriginalCandidate>,
     audio: Option<CarriedAudio>,
     subtitle_sid: i64,
-    subtitle_sidecar: bool,
     subtitle_delivery: Option<crate::catalog::SubtitleDelivery>,
     stream_vcodec: String,
     stream_acodec: String,
@@ -968,12 +914,10 @@ fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
         url: s.url.clone(),
         tsession: s.tsession.clone(),
         contract: s.cur_contract,
-        enhancement: s.cur_enhancement,
         auto_original_watched: s.cur_auto_original_watched,
         auto_original: s.auto_original.clone(),
         audio: s.cur_audio.clone(),
         subtitle_sid: s.cur_sub_sid,
-        subtitle_sidecar: s.cur_sub_sidecar,
         subtitle_delivery: s.cur_sub_delivery.clone(),
         stream_vcodec: s.stream_vcodec.clone(),
         stream_acodec: s.stream_acodec.clone(),
@@ -989,12 +933,10 @@ fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteP
         s.url = projection.url.clone();
         s.tsession = projection.tsession.clone();
         s.cur_contract = projection.contract;
-        s.cur_enhancement = projection.enhancement;
         s.cur_auto_original_watched = projection.auto_original_watched;
         s.auto_original = projection.auto_original.clone();
         s.cur_audio = projection.audio.clone();
         s.cur_sub_sid = projection.subtitle_sid;
-        s.cur_sub_sidecar = projection.subtitle_sidecar;
         s.cur_sub_delivery = projection.subtitle_delivery.clone();
         s.stream_vcodec = projection.stream_vcodec.clone();
         s.stream_acodec = projection.stream_acodec.clone();
@@ -1143,10 +1085,6 @@ pub(super) struct PlayerControl {
     applied_projection: Option<AppliedRouteProjection>,
     next_action: u64,
     pending_user: Option<UserRouteIntent>,
-    /// Issue #266: the pending user intent stands in for a track pick's reload (see
-    /// [`reconcile_enhancement`]). Lives and dies with `pending_user`: cleared at every site that
-    /// clears it, taken with it at claim, so it can never outlive the pick it describes.
-    displaced_pick: bool,
     pending_auto: Option<AutomaticRouteIntent>,
     /// Latest requested playhead which has not yet crossed a real media discontinuity.
     pending_seek_ns: Option<i64>,
@@ -1187,7 +1125,6 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     applied_projection: None,
     next_action: 0,
     pending_user: None,
-    displaced_pick: false,
     pending_auto: None,
     pending_seek_ns: None,
     phase: ControlPhase::Stable,
@@ -1360,7 +1297,6 @@ fn begin_playback_request() -> bool {
     control.desired_revision = next_generation(control.desired_revision);
     control.desired_quality = quality();
     control.pending_user = None;
-    control.displaced_pick = false;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     if let Some(fallback) = fallback {
@@ -1511,15 +1447,7 @@ pub(crate) fn publish_automatic_route_intent(
 /// an Original trial. Multiple user changes coalesce to the newest desired contract; their durable
 /// fields already live in `Session`, so one later rebuild applies the whole projection.
 pub(crate) fn request_user_route_intent(ps: &PlaybackSession, intent: UserRouteIntent) {
-    queue_user_route_intent(ps, intent, false);
-}
-
-/// [`request_user_route_intent`], optionally marking that the queued intent stands in for a
-/// track pick's own reload (issue #266's `displaced_pick`). One lock for both writes, so a claim
-/// can never take the intent without the marker that explains it.
-fn queue_user_route_intent(ps: &PlaybackSession, intent: UserRouteIntent, displaced_pick: bool) {
     let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-    control.displaced_pick |= displaced_pick;
     // Setters already crossed an early boundary before publishing their projection. Queueing the
     // resulting route action is a second, independently reachable boundary: callers such as the
     // automatic-recovery UI can request an action directly, and both paths must fence old tickets.
@@ -1577,7 +1505,6 @@ pub(crate) fn cancel_user_route_intent(intent: UserRouteIntent) {
     let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     if control.pending_user == Some(intent) {
         control.pending_user = None;
-        control.displaced_pick = false;
     }
 }
 
@@ -1588,9 +1515,7 @@ pub(crate) fn claim_route_action() -> Option<ClaimedRouteAction> {
     if control.phase != ControlPhase::Stable {
         return None;
     }
-    let mut displaced_pick = false;
     let intent = if let Some(user) = control.pending_user.take() {
-        displaced_pick = std::mem::take(&mut control.displaced_pick);
         RouteIntent::User(user)
     } else {
         let automatic = control.pending_auto.take()?;
@@ -1607,7 +1532,6 @@ pub(crate) fn claim_route_action() -> Option<ClaimedRouteAction> {
         serial,
         ticket,
         intent,
-        displaced_pick,
         claim_snapshot: None,
     })
 }
@@ -2087,7 +2011,6 @@ pub(crate) fn begin_engine_teardown(for_reload: bool) {
     if !for_reload {
         control.desired_revision = next_generation(control.desired_revision);
         control.pending_user = None;
-        control.displaced_pick = false;
         control.pending_seek_ns = None;
         control.phase = ControlPhase::Stopping;
         control.timeline = None;
@@ -2196,7 +2119,6 @@ pub(crate) fn reset_player_control_for_test(ps: &PlaybackSession) {
     // Physical attempts are process-monotonic. The result queue outlives an Engine reset, so
     // reusing an id here would make a late completion an ABA match for the next fixture/session.
     control.pending_user = None;
-    control.displaced_pick = false;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.phase = ControlPhase::Stable;
@@ -2992,7 +2914,6 @@ impl HlsAbrControl {
                 delivery: crate::catalog::TranscodeDelivery::FixedHls {
                     seconds_per_segment: self.seconds_per_segment,
                 },
-                audio: crate::catalog::AudioEnhancements::NONE,
             },
             &self.caps,
         );
@@ -3626,61 +3547,14 @@ pub(crate) fn recover_auto_to_original(ps: &mut PlaybackSession, offset_secs: i6
     recover_auto_to_original_for(ps, &expected, offset_secs, cause)
 }
 
-/// Which Original route a recovery restores (issue #266).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecoveryFlavour {
-    Direct,
-    /// A codec-preserving remux carrying these enhancement params (`NONE` for a plain remux).
-    Remux(crate::catalog::AudioEnhancements),
-}
-
-/// The enhancement a recovery to `candidate` should carry: the offer is evaluated against the
-/// family of the route being BUILT (`candidate.direct ? Direct : Remux`), never the live one —
-/// during an HLS recovery the live contract still says `FixedHls` (family `Other`, never offered)
-/// and is only overwritten once the replacement is published.
-fn recovery_route(ps: &PlaybackSession, candidate: &AutoOriginalCandidate) -> Option<EnhancementRoute> {
-    // `pass`/`subtitle_effect`/`refused` are the live session's own facts, identical to `facts(ps)`;
-    // only `base`/`carried` differ, because this candidate is not yet `ps.auto_original`/`cur_audio`.
-    let facts = EnhancementFacts {
-        base: Some(candidate),
-        carried: candidate.audio.as_ref(),
-        ..facts(ps)
-    };
-    let family = if candidate.direct {
-        RouteFamily::Direct
-    } else {
-        RouteFamily::Remux
-    };
-    enhancement_route(&facts, family)
-}
-
-fn recovery_want(ps: &PlaybackSession, candidate: &AutoOriginalCandidate) -> crate::catalog::AudioEnhancements {
-    desired_audio(crate::player::audio_enhancements(), recovery_route(ps, candidate).is_some())
-}
-
-/// **Pure: Direct only when the candidate direct-plays AND no enhancement is wanted.** An enhanced
-/// Original is a remux by definition (M1), so a wanted enhancement turns a direct candidate into
-/// the codec-preserving remux carrying the params — the same shape the resolve would have built.
-pub(super) fn recovery_flavour(
-    candidate: &AutoOriginalCandidate,
-    want: crate::catalog::AudioEnhancements,
-) -> RecoveryFlavour {
-    if candidate.direct && !want.any() {
-        RecoveryFlavour::Direct
-    } else {
-        RecoveryFlavour::Remux(want)
-    }
-}
-
 pub(crate) fn recover_auto_to_original_for(
     ps: &mut PlaybackSession,
     expected: &WorkerTicket,
     offset_secs: i64,
     cause: RecoveryCause,
 ) -> Option<AutoOriginalReload> {
-    // Frame-thread PMS I/O, out of scope for this change (see `execute_retranscode_claim`'s doc,
-    // and its own `ClaimPrimary::ReleaseToDirect` arm which reaches this same function): a Part
-    // GET admission probe (`admit_original_part`/`admit_or_plain_remux`) runs synchronously here,
+    // Frame-thread PMS I/O, out of scope for this change (see `execute_retranscode_claim`'s doc): a
+    // Part GET admission probe (`admit_original_part`/`admit_or_plain_remux`) runs synchronously here,
     // whether this call came from the user claim path, the automatic ABR watchdog, or a plain
     // seek. This guard is per-call, not per-caller, so it covers all three without duplicating it
     // at each call site.
@@ -3698,23 +3572,13 @@ pub(crate) fn recover_auto_to_original_for(
     let contract_allows = match cause {
         RecoveryCause::Automatic => applied_quality() == Quality::Auto,
         RecoveryCause::ManualOriginal => desired_quality() == Quality::Original,
-        RecoveryCause::EnhancementReleased => {
-            matches!(applied_quality(), Quality::Auto | Quality::Original)
-        }
     };
     if !contract_allows || !is_transcoding(ps) {
         return None;
     }
-    // The Auto watchdog keeps watching an Original it put there itself, and an enhancement
-    // release inside an Auto playback — the viewer changed the audio, not the quality policy.
-    let watched = automatic
-        || (cause == RecoveryCause::EnhancementReleased && applied_quality() == Quality::Auto);
+    // The Auto watchdog keeps watching an Original it put there itself.
+    let watched = automatic;
     let candidate = ps.auto_original.clone()?;
-    let route = recovery_route(ps, &candidate);
-    let force_burn_for = |audio: crate::catalog::AudioEnhancements| {
-        audio.any() && matches!(route, Some(EnhancementRoute::Burn))
-    };
-    let flavour = recovery_flavour(&candidate, recovery_want(ps, &candidate));
     // The worker may have committed several HLS encoders since the main-thread plan was installed.
     // Snapshot the physical route before replacing it, otherwise the rollback pairs the newest
     // encoder id with the bootstrap URL/rung and reopens different media at a different position.
@@ -3737,67 +3601,20 @@ pub(crate) fn recover_auto_to_original_for(
     // identity. One the server refuses is reached as its codec-copy remux instead — the shape the
     // resolve builds whenever the server will not direct-play — rather than opened, failed and
     // rolled back to the route being left (see [`admit_original_part`]).
-    let flavour = match flavour {
-        RecoveryFlavour::Direct => match admit_or_plain_remux(ps, &candidate, expected, cause) {
-            AdmitOrPlainRemux::Admitted => RecoveryFlavour::Direct,
-            AdmitOrPlainRemux::PlainRemux => {
-                RecoveryFlavour::Remux(crate::catalog::AudioEnhancements::NONE)
+    if candidate.direct {
+        match admit_or_plain_remux(ps, &candidate, expected, cause) {
+            AdmitOrPlainRemux::Admitted => {
+                return recover_original_direct(ps, &candidate, expected, rollback, watched, cause);
             }
-        },
-        remux => remux,
-    };
-    let RecoveryFlavour::Remux(audio) = flavour else {
-        return recover_original_direct(
-            ps,
-            &candidate,
-            expected,
-            rollback,
-            watched,
-            cause,
-            EnhancementOutcome::Off,
-        );
-    };
+            AdmitOrPlainRemux::PlainRemux => {}
+        }
+    }
     // `/decision` only registers the replacement. Just like a raw Part open, it does not prove
     // that Starfish can read and decode the resulting MKV. Publish the remux without stopping the
     // old HLS encoder, then put both exact identities in PendingOriginal; decoded frames retire
     // HLS, while a failed open restores its client-side route snapshot and retires this unproven
     // remux. Only the next HLS response establishes PMS-side cursor continuity.
-    let replacement = match prepare_original_remux(
-        ps,
-        &candidate,
-        expected,
-        offset_secs,
-        watched,
-        audio,
-        force_burn_for(audio),
-        false,
-    )? {
-        OriginalRemux::Prepared(replacement, _outcome) => replacement,
-        // The server will not apply the params and the candidate direct-plays: the plain
-        // Original IS that direct play, exactly as the resolve's own fallback returns to it —
-        // when the server will serve its Part; otherwise the plain remux of the same Original.
-        OriginalRemux::RefusedToDirect => match admit_or_plain_remux(ps, &candidate, expected, cause) {
-            AdmitOrPlainRemux::Admitted => {
-                return recover_original_direct(
-                    ps,
-                    &candidate,
-                    expected,
-                    rollback,
-                    watched,
-                    cause,
-                    EnhancementOutcome::Refused,
-                );
-            }
-            AdmitOrPlainRemux::PlainRemux => {
-                let none = crate::catalog::AudioEnhancements::NONE;
-                match prepare_original_remux(ps, &candidate, expected, offset_secs, watched, none, false, true)?
-                {
-                    OriginalRemux::Prepared(replacement, _outcome) => replacement,
-                    OriginalRemux::RefusedToDirect => return None,
-                }
-            }
-        },
-    };
+    let replacement = prepare_original_remux(ps, &candidate, expected, offset_secs, watched)?;
     rollback.replacement_encoder = replacement;
     set_pending_original(ps, rollback, automatic);
     crate::player::clear_original_failure();
@@ -3805,9 +3622,6 @@ pub(crate) fn recover_auto_to_original_for(
         RecoveryCause::Automatic => "auto: recovered Original remux; HLS encoder held pending frames",
         RecoveryCause::ManualOriginal => {
             "quality: Original restored remux; HLS encoder held pending frames"
-        }
-        RecoveryCause::EnhancementReleased => {
-            "enhancement: released to Original remux; previous encoder held pending frames"
         }
     });
     crate::player::report::note_delivery_requested_for(
@@ -3834,18 +3648,15 @@ const PART_ADMISSION_BUDGET: std::time::Duration = std::time::Duration::from_mil
 
 /// **Ask the server for the Original's Part on the exact identity the trial would open it on,
 /// before the trial is started.** A recovery used to publish the raw Part as an unproven trial
-/// and let the demuxer find out: PR 4's device run (PMS 1.43.4, issue #266) released an enhanced
-/// remux to its direct play, the Part came back **503**, and the rollback restored the enhanced
-/// route — the only route `PendingOriginal` holds — under a preference, a menu and a log line that
-/// all said the enhancement was off. A manual Original and an enhancement release did not ask at
-/// all. Automatic still does not ask here: the Auto watchdog already sampled this exact Part on
-/// the same identity on its own worker thread before proposing the recovery
+/// and let the demuxer find out: on one device run the Part came back **503** and the rollback
+/// restored the route being left. A manual Original did not ask at all. Automatic still does not
+/// ask here: the Auto watchdog already sampled this exact Part on the same identity on its own worker thread before proposing the recovery
 /// (`probe_original_while_hls_cancellable`), so a second main-thread admission would only add its
 /// own budget as UI/feed block for a cause that already has its answer (`RecoveryCause::
 /// needs_part_admission`).
 ///
 /// What PMS keys that 503 on did not reproduce from a host against the same server with the
-/// same identity (every Part GET after an enhanced remux decision, with the encoder held,
+/// same identity (every Part GET after a remux decision, with the encoder held,
 /// stopped physically, stopped with `closeResourceSession=1`, or abandoned, answered 200/206), so
 /// this reads the answer rather than predicting it. **It does not re-register an MDE first:**
 /// measured on that server, an MDE `/decision` on a session with a live encoder ends that encoder
@@ -3897,7 +3708,7 @@ fn admit_original_part(
 }
 
 /// [`admit_or_plain_remux`]'s answer: either the Part is admitted and the caller's own plan
-/// stands, or it is not and the caller falls back to the plain (unenhanced) remux — the same
+/// stands, or it is not and the caller falls back to the plain remux — the same
 /// shape the resolve itself builds whenever the server will not serve the Part.
 enum AdmitOrPlainRemux {
     Admitted,
@@ -3905,9 +3716,7 @@ enum AdmitOrPlainRemux {
 }
 
 /// Ask the server whether it will serve the Original's Part, and log the shared refusal sentence
-/// once for both call sites that reach a direct trial only to find it will not
-/// ([`recover_auto_to_original_for`]'s initial `RecoveryFlavour::Direct` arm, and its retry after
-/// [`prepare_original_remux`] itself reports `RefusedToDirect`).
+/// when it will not.
 fn admit_or_plain_remux(
     ps: &PlaybackSession,
     candidate: &AutoOriginalCandidate,
@@ -3926,10 +3735,7 @@ fn admit_or_plain_remux(
     }
 }
 
-/// The direct-play half of an Original recovery (the candidate's raw Part). `outcome` is the
-/// [`EnhancementOutcome`] this direct play settles on: `Off` when no enhancement was in play,
-/// `Refused` when an enhanced remux was asked for first and the server would not apply it, so the
-/// offer stays withdrawn for this playback (the resolve's and the preflight's `Refused`).
+/// The direct-play half of an Original recovery (the candidate's raw Part).
 fn recover_original_direct(
     ps: &mut PlaybackSession,
     candidate: &AutoOriginalCandidate,
@@ -3937,7 +3743,6 @@ fn recover_original_direct(
     rollback: PendingOriginal,
     watched: bool,
     cause: RecoveryCause,
-    outcome: EnhancementOutcome,
 ) -> Option<AutoOriginalReload> {
     let automatic = cause == RecoveryCause::Automatic;
     let expected_encoder = expected.encoder();
@@ -3961,8 +3766,7 @@ fn recover_original_direct(
     { let s = &mut *ps; {
         s.url = source_url;
         s.tsession.clear();
-        s.cur_contract = crate::catalog::EncodeContract::original(false, crate::catalog::AudioEnhancements::NONE);
-        s.cur_enhancement = outcome;
+        s.cur_contract = crate::catalog::EncodeContract::original(false);
         s.cur_auto_original_watched = watched;
         s.cur_audio = candidate.audio.clone();
         s.stream_vcodec = candidate.vcodec.clone();
@@ -3992,9 +3796,6 @@ fn recover_original_direct(
         }
         RecoveryCause::ManualOriginal => {
             "quality: Original restored direct play; HLS encoder held pending frames"
-        }
-        RecoveryCause::EnhancementReleased => {
-            "enhancement: released to Original direct play; remux encoder held pending frames"
         }
     });
     crate::player::report::note_delivery_requested_for(
@@ -4060,17 +3861,12 @@ struct PendingOriginal {
     /// proven; a terminal failure drops them rather than leaking them into a later trial.
     deferred_quality: Option<Quality>,
     deferred_audio: Option<CarriedAudio>,
-    /// Issue #266: the enhancement preference changed while this trial owned the route. The
-    /// reconcile it asked for runs against whichever route the trial settles on — the candidate
-    /// or its rollback — never against the unproven half-state in between.
-    deferred_reconcile: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct DeferredOriginalEffects {
     quality: Option<Quality>,
     audio: Option<CarriedAudio>,
-    reconcile: bool,
 }
 
 impl DeferredOriginalEffects {
@@ -4078,12 +3874,11 @@ impl DeferredOriginalEffects {
         Self {
             quality: pending.deferred_quality.take(),
             audio: pending.deferred_audio.take(),
-            reconcile: std::mem::take(&mut pending.deferred_reconcile),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.quality.is_none() && self.audio.is_none() && !self.reconcile
+        self.quality.is_none() && self.audio.is_none()
     }
 }
 
@@ -4113,7 +3908,6 @@ fn snapshot_route(ps: &PlaybackSession, encoder: String, offset_secs: i64) -> Pe
         charge_visible_switch_on_commit: false,
         deferred_quality: None,
         deferred_audio: None,
-        deferred_reconcile: false,
     }
 }
 
@@ -4269,11 +4063,9 @@ pub(crate) fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<Ori
     // `subtitle_sid`/`auto_original` are not part of what a rollback undoes (see the doc comment
     // on `PendingOriginal::previous`): put back whatever the trial left there.
     let kept_subtitle_sid = ps.cur_sub_sid;
-    let kept_subtitle_sidecar = ps.cur_sub_sidecar;
     let kept_auto_original = ps.auto_original.clone();
     install_route_projection(ps, &pending.previous);
     ps.cur_sub_sid = kept_subtitle_sid;
-    ps.cur_sub_sidecar = kept_subtitle_sidecar;
     ps.auto_original = kept_auto_original;
     if let Some(rung) = restored_hls {
         install_active_hls(&pending.encoder, &pending.previous.url, rung);
@@ -4552,12 +4344,10 @@ fn adopt_subtitle_delivery(ps: &mut PlaybackSession) {
         Some(crate::catalog::SubtitleDelivery::Embedded) => {
             crate::player::sidecar::deselect();
             crate::player::request_subtitle(0);
-            ps.cur_sub_sidecar = false;
         }
         Some(crate::catalog::SubtitleDelivery::External { path, codec }) => {
             crate::player::request_subtitle(-1);
             crate::player::sidecar::select(cur_sid(ps), ps.cur_sub_sid, path, codec);
-            ps.cur_sub_sidecar = true;
         }
         Some(crate::catalog::SubtitleDelivery::Burned) | None => crate::player::request_subtitle(-1),
     }
@@ -4589,9 +4379,7 @@ pub(crate) fn cur_sid(ps: &PlaybackSession) -> ServerId {
 ///
 /// In production [`PlaybackSession::cur_sid`] has exactly one writer — `apply_plan` — and a `Plan` cannot
 /// be built outside this module, so a suite elsewhere that needs "this is playing from the share"
-/// sets it through here rather than widening `Plan` for a test. `player::playing_subscription` is
-/// the reader that needs it: the failure read-out's Plex Pass claim is about the server the failing
-/// item came from, and there is no other way to say which that is. It returns the previous value
+/// sets it through here rather than widening `Plan` for a test. It returns the previous value
 /// because it began life as a swap of a crate global; since phase 9 the session is the caller's own
 /// value, so putting it back is the caller's convenience rather than an obligation to other tests.
 #[cfg(test)]
@@ -4949,29 +4737,6 @@ pub(crate) fn set_stream_declaration_for_test(
 /// and only one of them can explain a decode problem.
 pub(crate) fn is_remux(ps: &PlaybackSession) -> bool {
     ps.cur_contract.remux
-}
-/// The Plex Pass DSP the live route was ASKED for (issue #266) — `cur_contract.audio`, gated to
-/// what the server DEMONSTRABLY applied: `NONE` unless `cur_enhancement` is `Applied`
-/// (`Refused`/`Off` say nothing was provably added to this stream, so a caller
-/// quoting the params must not claim them). Read by the diagnostics Audio row's suffix, which used
-/// to read the unfiltered ask and gate it on `cur_enhancement_label(ps) == Some("applied")` itself.
-pub(crate) fn applied_audio_enhancements(ps: &PlaybackSession) -> crate::catalog::AudioEnhancements {
-    if ps.cur_enhancement == EnhancementOutcome::Applied {
-        ps.cur_contract.audio
-    } else {
-        crate::catalog::AudioEnhancements::NONE
-    }
-}
-/// **Narrow diagnostics accessor** — deliberately not `pub(crate) fn cur_enhancement`, which would
-/// widen [`EnhancementOutcome`] itself past `pub(super)` for one read-only caller. `None` for
-/// `Off` (nothing to report); otherwise the wire word `app::diagnostics::route_line` appends as
-/// `enh=<word>`.
-pub(crate) fn cur_enhancement_label(ps: &PlaybackSession) -> Option<&'static str> {
-    match ps.cur_enhancement {
-        EnhancementOutcome::Off => None,
-        EnhancementOutcome::Applied => Some("applied"),
-        EnhancementOutcome::Refused => Some("refused"),
-    }
 }
 /// Did this playback forbid the server a video stream COPY? Read by the seek and audio-switch
 /// rebuilds so the constraint survives them — see [`PlaybackSession::cur_contract`].
@@ -5530,7 +5295,7 @@ use nj_base::cbuf::set as set_c; // shared fixed-C-buffer write (the session's H
 /// whatsoever. `plex::params`' own doc argued this out for a LINK ceiling long before there was a
 /// user-chosen one, and the argument transfers unchanged.
 ///
-/// So a rung is spent the way [`crate::catalog::link_policy`] spends the relay tier: **deny the two
+/// So a rung **denies the two
 /// flavors that ship the file at its own rate, leaving the one flavor whose whole point is that
 /// the server picks the rate** ([`quality_policy`]). Only then does the rung's number reach the
 /// wire, as [`crate::catalog::Ceiling`] on the re-encode query.
@@ -6243,16 +6008,6 @@ pub(super) fn resolve_playqueue(
 }
 
 impl ResolveEnv {
-    /// Mark this resolve as a hero preview. A preview is direct play or nothing
-    /// (`preview::accepts_direct_play`) and an enhancement is a remux by definition, so a preview
-    /// never asks for one — without this, a Plex Pass viewer's opt-in would turn every trailer
-    /// preview into a refused remux.
-    pub(super) fn set_preview(&mut self, preview: bool) {
-        self.preview = preview;
-        if preview {
-            self.audio_enhancements = crate::catalog::AudioEnhancements::NONE;
-        }
-    }
 
     /// MAIN THREAD ONLY.
     /// `sid` arrives BY VALUE from the caller, which is the whole point: the item being played
@@ -6281,7 +6036,6 @@ impl ResolveEnv {
             queue_order: None,
             preview: false,
             start_ns: 0,
-            audio_enhancements: crate::player::audio_enhancements(),
             caps: crate::catalog::capabilities::start_caps(),
             #[cfg(test)]
             dv_capability: None,
@@ -6341,14 +6095,9 @@ fn playback_preview_with_capability(
     // promise "Direct Play" for a source the rung is about to send to an encoder, which is the
     // exact mismatch this preview's doc says it exists to avoid. `d.bitrate`/`width`/`height` are
     // `Media[0]`'s, i.e. the same numbers `ResolveEnv` hands the resolve.
-    let location = crate::catalog::client_for(d.sid).and_then(|client| client.link());
     // A detail page has not downloaded the file yet, so it reports what can preserve the source,
-    // not a fictitious failed bandwidth result. Remote Auto is measured at Play. Relay remains a
-    // conversion because its independent link policy refuses both original-rate flavors.
-    let policy = direct_play_policy(mode, flavors_allowed(
-        crate::catalog::link_policy(location),
-        quality_policy(quality(), true, d.bitrate, d.width, d.height),
-    ));
+    // not a fictitious failed bandwidth result. Remote Auto is measured at Play.
+    let policy = direct_play_policy(mode, quality_policy(quality(), true, d.bitrate, d.width, d.height));
     Some(match p {
         Preview::DirectPlay if !policy.direct_play && policy.remux && mode == DirectPlayMode::Disabled => Preview::Remux,
         Preview::DirectPlay if !policy.direct_play => Preview::Converts,
@@ -6669,9 +6418,6 @@ fn request_play_inner(
         }
         s.cur_audio = None;
         s.cur_sub_sid = 0;
-        s.cur_sub_sidecar = false;
-        // The outgoing item's enhancement outcome is not this one's; the landing installs its own.
-        s.cur_enhancement = EnhancementOutcome::Off;
         // Retire the OUTGOING item's queue before its successor resolves: this names the episode
         // after the one that WAS playing, and leaving it up would offer the Up Next control a
         // stale "next" for the whole resolve window — including, when the user just started that
@@ -6706,9 +6452,8 @@ fn request_play_inner(
     env.start_ns = resume_ns;
     env.omit_queue_continuous = crate::metadata::context_omits_queue_continuous(ctx);
     env.queue_order = request.order.clone();
-    env.set_preview(request.preview);
+    env.preview = request.preview;
     if let Some(retry) = retry {
-        apply_retry_enhancement(&mut env, retry);
         // `request_play` resets the live selection because that is correct for a new item.  A
         // retry is the SAME item: override the fresh defaults with the selection captured before
         // that reset so a rescue does not silently turn subtitles/audio back to server default.
@@ -6925,25 +6670,6 @@ fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
         sub_sid: cur_sub_sid(ps),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         direct_play_mode: ps.direct_play_mode,
-        suppress_enhancement: false,
-    }
-}
-
-/// The context a START-FAILURE rescue resolves under: [`current_retry_context`], plus the
-/// enhancement suppressed when the failed route carried one. Kept apart from the in-flight
-/// contract-change re-resolve (which also builds a `RetryContext`), because that one is not a
-/// failure and must keep the viewer's enhancement.
-fn rescue_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
-    RetryContext {
-        suppress_enhancement: ps.cur_contract.audio.any(),
-        ..current_retry_context(ps, resume_ns)
-    }
-}
-
-/// Apply a retry's enhancement decision to the resolve environment it is about to hand the worker.
-fn apply_retry_enhancement(env: &mut ResolveEnv, retry: RetryContext) {
-    if retry.suppress_enhancement {
-        env.audio_enhancements = crate::catalog::AudioEnhancements::NONE;
     }
 }
 
@@ -6967,10 +6693,10 @@ pub(crate) fn retry_current_play(
     request_play_inner(ps, meta, request, retry.resume_ns, Some(retry), None, true)
 }
 
-/// [`rescue_retry_context`] with the failed attempt's Direct Play mode optionally replaced — the
+/// [`current_retry_context`] with the failed attempt's Direct Play mode optionally replaced — the
 /// one place a retry can resolve under a different mode than the attempt it repeats.
 fn retry_context_with(ps: &PlaybackSession, resume_ns: i64, direct_play: Option<DirectPlayMode>) -> RetryContext {
-    let mut retry = rescue_retry_context(ps, resume_ns);
+    let mut retry = current_retry_context(ps, resume_ns);
     if let Some(mode) = direct_play {
         retry.direct_play_mode = mode;
     }
@@ -7352,10 +7078,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // makes that true without a second clear anyone can forget.
             play_verdict: plan.verdict,
             resolve_failed,
-            // The APPLIED enhancement (I9): `contract.audio` is what the server's decision accepted
-            // (a refused ask was rebuilt with `NONE`), and `enhancement` grades it.
             cur_contract: plan.contract,
-            cur_enhancement: plan.enhancement,
             cur_src: plan.src_measure,
             cur_transport_kbps: plan.transport_kbps,
             cur_source_decodable: plan.source_decodable,
@@ -7382,7 +7105,6 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             cur_sub_sid: plan.sub_sid,
             // Negative = an external sidecar the client draws itself (`sub_render_ordinal`'s own
             // convention); `None` (Off) never sets `sub_sid` either, so this reads `false` for it.
-            cur_sub_sidecar: plan.sub_render_ordinal.is_some_and(|ord| ord < 0),
             cur_sub_delivery: plan.sub_delivery,
             cur_sub_pref_lang: plan.sub_pref_lang,
             sess: plan.sess,
@@ -7465,36 +7187,16 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
     start
 }
 
-/// What [`prepare_original_remux`] published (`None` from it = the recovery failed and the held
-/// route is untouched).
-enum OriginalRemux {
-    /// The remux replacement's encoder session, registered and published, with the
-    /// [`EnhancementOutcome`] it was graded and already written to `ps.cur_enhancement` — the
-    /// caller does not need to (and must not) grade it again.
-    Prepared(String, EnhancementOutcome),
-    /// The server would not apply the enhancement and the candidate direct-plays: nothing was
-    /// published, and the plain Original is the direct play the caller now installs as `Refused`.
-    RefusedToDirect,
-}
-
 /// Register and publish a codec-preserving Original remux without retiring `expected_hls`.
-/// `PendingOriginal` owns the two-session commit/rollback after this returns. `audio` is the
-/// recovery's own [`recovery_flavour`] (issue #266): `NONE` for the plain remux, else the params
-/// the enhanced Original carries. `known_refused` is set by the caller when this exact playback
-/// already had an enhancement refused earlier in the same recovery attempt (the direct-play retry
-/// that reaches here with `audio` forced to `NONE`) — the plain remux this call now prepares
-/// carries no params of its own to refuse, but it exists only because the server would not honour
-/// the ask, so it must still grade `Refused` rather than `Off`.
+/// `PendingOriginal` owns the two-session commit/rollback after this returns. Returns the remux's
+/// encoder session, or `None` when the recovery failed and the held route is untouched.
 fn prepare_original_remux(
     ps: &mut PlaybackSession,
     candidate: &AutoOriginalCandidate,
     expected: &WorkerTicket,
     offset_secs: i64,
     watched: bool,
-    audio: crate::catalog::AudioEnhancements,
-    force_burn: bool,
-    known_refused: bool,
-) -> Option<OriginalRemux> {
+) -> Option<String> {
     let c = cur_client(ps)?;
     let rk = cur_rk(ps);
     let expected_hls = expected.encoder();
@@ -7513,18 +7215,7 @@ fn prepare_original_remux(
     let replacement = next_encoder_session(namespace);
     let subtitle = cur_sub_sid(ps);
     let candidate_audio_sid = candidate.audio.as_ref().map_or(0, |a| a.sid);
-    // Jellyfin has no audio DSP: an enhanced ask is refused before it is sent, and the
-    // candidate's plain Original is still the route this recovery exists to reach.
-    let enhancement_refused = audio.any();
-    if enhancement_refused {
-        note_enhancement_refused(" in Original recovery; fell back", audio);
-        if candidate.direct {
-            return Some(OriginalRemux::RefusedToDirect);
-        }
-    }
-    let _ = force_burn;
-    let audio = crate::catalog::AudioEnhancements::NONE;
-    let contract = enhanced_remux_contract(audio, false);
+    let contract = crate::catalog::EncodeContract::original(true);
     let caps = attempt_caps(ps);
     let spec = transcode_spec(
         &rk,
@@ -7553,11 +7244,6 @@ fn prepare_original_remux(
     let output_dv = super::plan::copied_video_dv(&negotiated.video, ps.src_dovi, ps.src_dv_decision);
     let output_fps = super::plan::copied_video_fps(&negotiated.video, ps.src_fps);
     let subtitle = negotiated.subtitle.clone();
-    let enhancement = if enhancement_refused || known_refused {
-        EnhancementOutcome::Refused
-    } else {
-        EnhancementOutcome::Off
-    };
     let url = negotiated.url;
     if replace_active_encoder_for(expected, &replacement).is_none() {
         let _ = c.transcode_stop(&replacement);
@@ -7567,7 +7253,6 @@ fn prepare_original_remux(
         s.url = url;
         s.tsession = replacement.clone();
         s.cur_contract = contract;
-        s.cur_enhancement = enhancement;
         s.cur_auto_original_watched = watched;
         s.cur_audio = candidate.audio.clone();
         s.stream_vcodec = output_codecs.0.clone();
@@ -7582,7 +7267,7 @@ fn prepare_original_remux(
         "playbackinfo output: v={} a={}",
         output_codecs.0, output_codecs.1
     ));
-    Some(OriginalRemux::Prepared(replacement, enhancement))
+    Some(replacement)
 }
 
 /// Re-transcode the current item (the session's `cur_rk`) at `offset_secs`, carrying the CURRENT
@@ -7617,60 +7302,13 @@ fn plain_rebuild_precheck(ps: &mut PlaybackSession, expected: &WorkerTicket) -> 
 }
 
 /// The contract a plain rebuild of the current route asks for: today's delivery, ceiling and
-/// video-copy rule with `remux: false`, and the enhancement run through the one offer predicate
-/// (a re-encode is family `Other`, so NONE) — a pick mid-play never keeps params the offer no
-/// longer covers.
-///
-/// **One exception keeps an ENHANCED remux a remux.** A pick that leaves the offer standing
-/// (another capable track the candidate can carry) makes [`enhancement_step`] `NotInvolved`
-/// because the params already match, and its legacy reload lands here; rebuilding that as a
-/// re-encode would silently drop the enhancement the viewer still has switched on.
+/// video-copy rule with `remux: false`.
 fn retranscode_contract(ps: &PlaybackSession) -> crate::catalog::EncodeContract {
-    // A ceiling means a fixed rung was picked, and an enhanced remux is uncapped by definition:
-    // keeping it would erase the cap the picker shows (I5).
-    let route = enhancement_route(&facts(ps), enhancement_family(ps));
-    let keep_enhanced = route.is_some()
-        && ps.cur_contract.ceiling.is_none()
-        && ps.cur_contract.audio.any()
-        && want_live(ps).any();
-    if keep_enhanced {
-        return enhanced_remux_contract(want_live(ps), matches!(route, Some(EnhancementRoute::Burn)));
-    }
     crate::catalog::EncodeContract {
         remux: false,
         delivery: cur_delivery(ps),
         no_video_copy: is_no_video_copy(ps),
         ceiling: cur_ceiling(ps),
-        audio: desired_audio(
-            crate::player::audio_enhancements(),
-            enhancements_offered(&facts(ps), RouteFamily::Other),
-        ),
-    }
-}
-
-/// Log the harness-readable pair every enhancement-graded decision produces, shared by
-/// `retranscode_as` (the live reconcile path) and `route::plan`'s cold-start branch — the two
-/// places that classify a fresh `/decision` body and must therefore agree on the exact wording.
-/// `output_codecs` is `None` when no decision body was available to read a codec pair from (the
-/// `decision output:` line is then skipped, matching the caller having nothing to report); the
-/// `enhancement: applied ..` line is printed only when `outcome` is [`EnhancementOutcome::Applied`]
-/// — a harness-readable statement of what actually took effect, distinct from the ask, so an
-/// on-device case grading a live toggle (or a cold-start Burn) has one line to key on instead of
-/// inferring the outcome from the codec/URL lines above.
-pub(super) fn log_enhancement_outcome(
-    output_codecs: Option<(&str, &str)>,
-    outcome: EnhancementOutcome,
-    audio: crate::catalog::AudioEnhancements,
-) {
-    if let Some((v, a)) = output_codecs {
-        crate::player::log(&format!("decision output: v={v} a={a}"));
-    }
-    if matches!(outcome, EnhancementOutcome::Applied) {
-        crate::player::log(&format!(
-            "enhancement: applied boost={} loudness={}",
-            i32::from(audio.boost_dialog),
-            i32::from(audio.normalize_loudness),
-        ));
     }
 }
 
@@ -7711,7 +7349,6 @@ struct AppliedRetranscode {
     /// (`plan::copied_video_fps`).
     fps: f64,
     contract: crate::catalog::EncodeContract,
-    enhancement: EnhancementOutcome,
     /// How the rebuilt conversion delivers the selected subtitle.
     subtitle: Option<crate::catalog::SubtitleDelivery>,
     /// Returned by `replace_active_encoder_for`/`replace_active_hls_for` at the moment this
@@ -7751,15 +7388,7 @@ fn try_retranscode(
     if !is_worker_ticket_current(&inputs.expected) {
         return RetranscodeWorkerOutcome::Refused;
     }
-    let crate::catalog::EncodeContract {
-        delivery, ceiling, audio, ..
-    } = contract;
-    // A live enhancement toggle is a rejected action on Jellyfin (no audio DSP): the current
-    // stream is retained and the menu shows what plays.
-    if audio.any() {
-        note_enhancement_refused("; current stream retained", audio);
-        return RetranscodeWorkerOutcome::Refused;
-    }
+    let crate::catalog::EncodeContract { delivery, ceiling, .. } = contract;
     let qsess = next_encoder_session(&inputs.namespace);
     let sp = transcode_spec(
         &inputs.rk,
@@ -7811,7 +7440,6 @@ fn try_retranscode(
         .filter(|old| !old.is_empty() && *old != qsess)
         .map(str::to_owned)
         .unwrap_or_default();
-    let enhancement = EnhancementOutcome::Off;
     // NEVER log the URL. The negotiated URL ends in `ApiKey=…`, and this line is reached
     // by an ordinary audio-track switch — so the app's own support channel ("send us
     // /tmp/nativejelly-events.log") was asking users to paste a live PMS credential into a public
@@ -7830,7 +7458,6 @@ fn try_retranscode(
         dv_decision,
         fps,
         contract,
-        enhancement,
         subtitle,
         ticket: replacement_ticket,
         client: inputs.client,
@@ -7881,7 +7508,6 @@ fn prepare_retranscode_inputs(
 /// replaced.
 fn apply_retranscode_outcome_to_projection(p: &mut AppliedRouteProjection, applied: &AppliedRetranscode) {
     p.contract = applied.contract;
-    p.enhancement = applied.enhancement;
     p.tsession = applied.qsess.clone();
     p.url = applied.url.clone();
     p.stream_vcodec = applied.vcodec.clone();
@@ -7893,10 +7519,8 @@ fn apply_retranscode_outcome_to_projection(p: &mut AppliedRouteProjection, appli
     p.subtitle_delivery = applied.subtitle.clone();
 }
 
-/// Install a successful attempt's session projection. Publishes `cur_contract` and
-/// `cur_enhancement` only after PMS accepted it — the applied enhancement is never written at the
-/// selection (I9) — same rule `retranscode_as` always followed, now shared by the sync and worker
-/// paths.
+/// Install a successful attempt's session projection: published only after PMS accepted it, shared
+/// by the sync and worker paths.
 fn install_retranscode_outcome(ps: &mut PlaybackSession, applied: &AppliedRetranscode) {
     let mut projection = route_projection(ps);
     apply_retranscode_outcome_to_projection(&mut projection, applied);
@@ -7904,13 +7528,8 @@ fn install_retranscode_outcome(ps: &mut PlaybackSession, applied: &AppliedRetran
     adopt_subtitle_delivery(ps);
     let s = &*ps;
     // Logged HERE, where the outcome actually becomes the session's, and not in the worker: a
-    // landing that goes stale before the drain must not print "enhancement: applied" for a route
-    // that never took effect.
-    log_enhancement_outcome(
-        Some((s.stream_vcodec.as_str(), s.stream_acodec.as_str())),
-        applied.enhancement,
-        applied.contract.audio,
-    );
+    // landing that goes stale before the drain must not log a route that never took effect.
+    crate::player::log(&format!("decision output: v={} a={}", s.stream_vcodec, s.stream_acodec));
 }
 
 /// Frame-thread PMS I/O which has not moved to a worker yet: the automatic ABR watchdog's encoder
@@ -7923,8 +7542,8 @@ fn pending_split_block() -> nj_base::task::AllowBlocking {
     )
 }
 
-/// Rebuild the current item under `contract` (issue #266: the whole encode shape, enhancement
-/// included). **Still synchronous** — used by the automatic ABR watchdog
+/// Rebuild the current item under `contract` (the whole encode shape). **Still synchronous** — used
+/// by the automatic ABR watchdog
 /// (`fallback_auto_to_hls_for`/`install_auto_hls`) and `retranscode_for`'s other sync callers,
 /// which this change does not move off the frame thread (see `execute_retranscode_claim`'s doc for
 /// what did move, and the follow-up this leaves).
@@ -8015,7 +7634,6 @@ pub(crate) fn convert_refused_audio(
         delivery: crate::catalog::TranscodeDelivery::ProgressiveMkv,
         no_video_copy: is_no_video_copy(ps),
         ceiling: cur_ceiling(ps),
-        audio: crate::catalog::AudioEnhancements::NONE,
     };
     let expected = worker_ticket();
     let outcome = match prepare_retranscode_inputs(ps, &expected, offset_secs) {
@@ -8075,7 +7693,6 @@ pub(crate) fn encode_refused_video(ps: &mut PlaybackSession, offset_secs: i64) -
         delivery: crate::catalog::TranscodeDelivery::ProgressiveMkv,
         no_video_copy: true,
         ceiling: Some(refused_video_ceiling(cur_ceiling(ps))),
-        audio: crate::catalog::AudioEnhancements::NONE,
     };
     let expected = worker_ticket();
     let outcome = match prepare_retranscode_inputs(ps, &expected, offset_secs) {
@@ -8103,16 +7720,6 @@ pub(crate) fn encode_refused_video(ps: &mut PlaybackSession, offset_secs: i64) -
     }
 }
 
-// ---- issue #266: the live audio-enhancement state machine ------------------------------------
-//
-// The enhancement decorates the Original route: turning it on makes a Direct/Remux playback an
-// enhanced remux, turning it off (or losing the offer — a subtitle, a track the server cannot
-// analyse) returns it to the frozen `AutoOriginalCandidate`. Every mid-play change funnels through
-// ONE reconcile which only ever queues `UserRouteIntent::Retranscode`; the claim then asks
-// `enhancement_step` what "Retranscode" means NOW. Deciding at claim rather than at the click is
-// what lets several quick picks and toggles coalesce into the route their final state describes,
-// with the merge table left exactly as it was.
-
 /// The family of the route playing NOW (see [`RouteFamily`]). Mid-play code and the menu pass
 /// this; the resolve and recovery pass the family of the route they are building instead.
 pub(super) fn live_family(ps: &PlaybackSession) -> RouteFamily {
@@ -8127,268 +7734,6 @@ pub(super) fn live_family(ps: &PlaybackSession) -> RouteFamily {
     }
 }
 
-/// The offer's inputs, read from the live session alone — no metadata store: the carried track's
-/// capability was frozen into `cur_audio` when it was picked, and the candidate carries its own
-/// DV facts.
-pub(super) fn facts(ps: &PlaybackSession) -> EnhancementFacts<'_> {
-    EnhancementFacts {
-        pass: crate::catalog::serverinfo::subscription_of(cur_sid(ps)),
-        base: ps.auto_original.as_ref(),
-        carried: ps.cur_audio.as_ref(),
-        subtitle_effect: subtitle_effect_of(ps),
-        refused: ps.cur_enhancement == EnhancementOutcome::Refused,
-    }
-}
-
-/// What the picked subtitle does to the route: nothing, a sidecar the client draws itself, or an
-/// embedded track the server would have to burn to keep. Two session fields, read in place.
-fn subtitle_effect_of(ps: &PlaybackSession) -> SubtitleEffect {
-    match ps.cur_sub_sid {
-        0 => SubtitleEffect::None,
-        _ if ps.cur_sub_sidecar => SubtitleEffect::Sidecar,
-        _ => SubtitleEffect::Embedded,
-    }
-}
-
-/// The subtitle effect the Audio tab's NOTE reads (M7) — the same fact
-/// [`menu_enhancement_availability`] folded into its `Offered`/`Disabled` answer, exposed
-/// separately because the note's WORDING needs to tell "no subtitle" apart from "an unaffected
-/// sidecar" even though both share the same [`EnhancementRoute::Remux`].
-pub(crate) fn live_subtitle_effect(ps: &PlaybackSession) -> SubtitleEffect {
-    subtitle_effect_of(ps)
-}
-
-/// **Is the live route itself an applied Burn (M7)?** A Burn forces `remux: false` to get PMS to
-/// actually re-encode the video (burning text into pixels is not a codec copy), which is exactly
-/// the same contract shape as an ordinary `Other`-family re-encode picked for some unrelated
-/// reason (a fixed rung, HLS, a relay). The two are told apart by `cur_enhancement`: only the
-/// enhancement's own claim sets it to `Applied` while asking for a video-copying,
-/// no-ceiling, progressive-MKV re-encode with a non-empty `audio`.
-pub(crate) fn live_is_own_burn(ps: &PlaybackSession) -> bool {
-    ps.cur_enhancement == EnhancementOutcome::Applied
-        && ps.cur_contract.audio.any()
-        && ps.cur_contract == enhanced_remux_contract(ps.cur_contract.audio, true)
-}
-
-/// **The family the enhancement's own bookkeeping should read the live route as.** Identical to
-/// [`live_family`] except a live Burn — which is wire-shaped `Other` (`remux: false`) — reads as
-/// `Remux`, because it IS the enhancement's own route. Every predicate that asks "is the
-/// enhancement's route still standing" must use this, not `live_family`, or an active Burn would
-/// appear "not offered" the instant it took effect and get silently released back to the plain
-/// candidate. Call sites that are about something else entirely (a track pick's own native/
-/// transcode split, an unrelated legacy reload) keep using `live_family`: a Burn genuinely needs
-/// re-encode-shaped handling there.
-fn enhancement_family(ps: &PlaybackSession) -> RouteFamily {
-    if live_is_own_burn(ps) {
-        RouteFamily::Remux
-    } else {
-        live_family(ps)
-    }
-}
-
-/// What the viewer's preference asks of the live route: an Original-family route (Direct or
-/// Remux) is judged as the remux an enhancement would make it; anything else is never offered.
-/// Under a fixed rung nothing is: the enhanced route is an uncapped remux, so wanting it there
-/// would override the bitrate cap the viewer picked (I5) — the quality refresh already queued
-/// rebuilds that route as a capped re-encode without the params.
-fn want_live(ps: &PlaybackSession) -> crate::catalog::AudioEnhancements {
-    if !enhancement_quality() {
-        return crate::catalog::AudioEnhancements::NONE;
-    }
-    desired_audio(crate::player::audio_enhancements(), audio_enhancements_offered_live(ps))
-}
-
-/// The [`EnhancementRoute`] a live `Retranscode` would ask for right now — `None` when the
-/// enhancement is not offered at all. `want_live`/`audio_enhancements_offered_live` collapse this
-/// to a bool for the menu's toggle; `enhancement_step` needs the flavour too, since a subtitle
-/// change can flip Remux↔Burn without changing the boost/loudness preference at all.
-fn want_route_live(ps: &PlaybackSession) -> Option<EnhancementRoute> {
-    if !enhancement_quality() {
-        return None;
-    }
-    enhancement_route(&facts(ps), enhancement_family(ps))
-}
-
-/// Whether the quality preference admits an Original-family route at all — Auto (which may run
-/// Original) or Original itself. A fixed rung is a bitrate cap, and the enhanced route is not.
-fn enhancement_quality() -> bool {
-    matches!(quality(), Quality::Auto | Quality::Original)
-}
-
-/// The shape an enhanced Original takes: a codec-preserving progressive-MKV remux, video copied,
-/// no ceiling — or, when `force_burn` (M7's [`EnhancementRoute::Burn`]), the same delivery with
-/// `remux: false` so PMS actually re-encodes the video and burns the requested subtitle into it
-/// (a codec copy cannot alter pixels). `no_video_copy` stays `false` in both cases: I7 keeps a
-/// declared-DV source (the one `no_video_copy` reason) out of the offer entirely before this is
-/// ever reached.
-fn enhanced_remux_contract(
-    audio: crate::catalog::AudioEnhancements,
-    force_burn: bool,
-) -> crate::catalog::EncodeContract {
-    crate::catalog::EncodeContract {
-        remux: !force_burn,
-        delivery: crate::catalog::TranscodeDelivery::ProgressiveMkv,
-        no_video_copy: false,
-        ceiling: None,
-        audio,
-    }
-}
-
-/// What a claimed `Retranscode` must do about the enhancement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnhancementStep {
-    /// The enhancement has nothing to change: today's rebuild (or the displaced pick's own
-    /// legacy reload) runs.
-    NotInvolved,
-    /// Rebuild as this remux — on with new params, or a remux candidate's plain remux.
-    Remux(crate::catalog::EncodeContract),
-    /// The enhancement is no longer wanted and the candidate direct-plays: return to it.
-    ReleaseToDirect,
-}
-
-/// **Pure over session state.** See the table in the plan's §3: a wanted enhancement that differs
-/// from the applied one (in preference OR in route flavour — M7's Remux↔Burn) builds the enhanced
-/// remux; an applied one no longer wanted returns to the candidate (direct, or its plain remux);
-/// everything else — including no candidate at all — is not the enhancement's business.
-pub(crate) fn enhancement_step(ps: &PlaybackSession) -> EnhancementStep {
-    // Under a fixed rung the rebuild is the quality refresh's own (a capped re-encode, which
-    // drops the params by family); a release to the uncapped candidate would erase that cap.
-    if !enhancement_quality() {
-        return EnhancementStep::NotInvolved;
-    }
-    let want_route = want_route_live(ps);
-    let want = desired_audio(crate::player::audio_enhancements(), want_route.is_some());
-    let applied = ps.cur_contract.audio;
-    let want_burn = matches!(want_route, Some(EnhancementRoute::Burn));
-    let applied_burn = live_is_own_burn(ps);
-    // A subtitle change while enhanced can leave the boost/loudness preference untouched and still
-    // need a rebuild: turning off a burned subtitle must drop the route from Burn back to a plain
-    // enhanced remux (M7), which `want == applied` alone would miss.
-    if want.any() && (want != applied || want_burn != applied_burn) {
-        return EnhancementStep::Remux(enhanced_remux_contract(want, want_burn));
-    }
-    if applied.any() && !want.any() {
-        return match ps.auto_original.as_ref() {
-            Some(candidate) if candidate.direct => EnhancementStep::ReleaseToDirect,
-            Some(_) => EnhancementStep::Remux(enhanced_remux_contract(
-                crate::catalog::AudioEnhancements::NONE,
-                false,
-            )),
-            None => EnhancementStep::NotInvolved,
-        };
-    }
-    EnhancementStep::NotInvolved
-}
-
-/// **Bring the route in line with the enhancement preference.** Returns `true` when it queued the
-/// `Retranscode` that will do so — the caller then skips its own legacy reload, and
-/// `legacy_reloads` records that it did (`displaced_pick`), so a claim that cannot honour the
-/// enhancement still performs the pick's own reload. A pending Original trial owns the route:
-/// the reconcile is deferred to whichever route that trial settles on.
-pub(crate) fn reconcile_enhancement(ps: &PlaybackSession, legacy_reloads: bool) -> bool {
-    {
-        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = control.pending_original.as_mut() {
-            pending.deferred_reconcile = true;
-            return false;
-        }
-    }
-    if enhancement_step(ps) == EnhancementStep::NotInvolved {
-        return false;
-    }
-    queue_user_route_intent(ps, UserRouteIntent::Retranscode, legacy_reloads);
-    true
-}
-
-/// What the legacy commit branch would do NOW for the current selection — the reload a displaced
-/// pick is owed. Mirrors `commit_audio_selection`'s own native/transcode split.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LegacyAction {
-    Native { ordinal: i32, codec: String },
-    Retranscode,
-}
-
-pub(crate) fn legacy_action(ps: &PlaybackSession) -> LegacyAction {
-    match (live_family(ps), ps.cur_audio.as_ref()) {
-        (RouteFamily::Direct, Some(a)) if audio_track_direct_plays(ps, &a.codec, a.channels) => {
-            LegacyAction::Native {
-                ordinal: a.ordinal,
-                codec: a.codec.clone(),
-            }
-        }
-        (RouteFamily::Direct, None) => {
-            // Unreachable: a displaced pick always installed `cur_audio` first. Should it ever
-            // happen, a rebuild carrying the server default is the reload that cannot mis-feed.
-            debug_assert!(false, "enhancement: legacy_action Direct+None");
-            crate::player::log("enhancement: legacy_action Direct+None");
-            LegacyAction::Retranscode
-        }
-        _ => LegacyAction::Retranscode,
-    }
-}
-
-/// The first thing a claimed `Retranscode` tries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimPrimary {
-    ReleaseToDirect,
-    Remux(crate::catalog::EncodeContract),
-    /// The displaced pick's own legacy reload ([`legacy_action`]).
-    Legacy,
-    /// Today's rebuild, exactly: [`retranscode_for`].
-    Retranscode,
-}
-
-/// What a claim does when its primary effect is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimFallback {
-    /// Run the displaced pick's legacy reload inside the same claimed action.
-    Legacy,
-    /// Settle as rejected; the current stream is retained.
-    Reject,
-}
-
-impl ClaimFallback {
-    /// What a failed claim owes: the displaced pick's legacy reload when there is one to honour,
-    /// otherwise a plain rejection.
-    fn owed(displaced_pick: bool) -> Self {
-        if displaced_pick {
-            Self::Legacy
-        } else {
-            Self::Reject
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Dispatch {
-    pub(crate) primary: ClaimPrimary,
-    pub(crate) on_failure: ClaimFallback,
-}
-
-/// **Pure: the claim-time dispatch table** for a `Retranscode` (plan §6.1). Kept separate from the
-/// effects so every cell is unit-testable without PMS or an Engine.
-pub(crate) fn claim_dispatch(step: EnhancementStep, displaced_pick: bool) -> Dispatch {
-    let owed = ClaimFallback::owed(displaced_pick);
-    match step {
-        EnhancementStep::ReleaseToDirect => Dispatch {
-            primary: ClaimPrimary::ReleaseToDirect,
-            on_failure: owed,
-        },
-        EnhancementStep::Remux(contract) => Dispatch {
-            primary: ClaimPrimary::Remux(contract),
-            on_failure: owed,
-        },
-        EnhancementStep::NotInvolved if displaced_pick => Dispatch {
-            primary: ClaimPrimary::Legacy,
-            on_failure: ClaimFallback::Reject,
-        },
-        EnhancementStep::NotInvolved => Dispatch {
-            primary: ClaimPrimary::Retranscode,
-            on_failure: ClaimFallback::Reject,
-        },
-    }
-}
-
 /// The physical half the pump performs after a claim's PMS half has run. The PMS half (this
 /// module) never calls `finish_route_action` for a tail that reloads; the pump's tail does, once,
 /// with the reload it is about to start.
@@ -8396,67 +7741,20 @@ pub(crate) fn claim_dispatch(step: EnhancementStep, displaced_pick: bool) -> Dis
 pub(crate) enum ClaimTail {
     /// A transcode route was prepared: reload onto `url`.
     Retranscode,
-    /// A native direct-play audio switch was staged (`desired_audio_idx`, payload codec).
-    NativeAudio,
     /// An Original trial was staged; its own PendingOriginal owns commit/rollback.
     Original(AutoOriginalReload),
     /// Refused: settle Rejected with this log line.
     Rejected(&'static str),
 }
 
-/// Run the legacy reload a displaced pick is owed, inside the still-claimed action. No new intent
-/// is queued, so the user contract is not advanced mid-claim.
-fn run_legacy(ps: &mut PlaybackSession, expected: &WorkerTicket, offset_secs: i64) -> Option<ClaimTail> {
-    match legacy_action(ps) {
-        LegacyAction::Native { ordinal, codec } => {
-            crate::player::stage_native_audio(ps, ordinal, &codec);
-            Some(ClaimTail::NativeAudio)
-        }
-        LegacyAction::Retranscode => {
-            retranscode_for(ps, expected, offset_secs).map(|_| ClaimTail::Retranscode)
-        }
-    }
-}
-
 const RETRANSCODE_REJECTED: &str =
     "route transition: user retranscode was rejected; current stream retained";
-const ENHANCEMENT_REJECTED: &str = "enhancement change rejected; current stream retained";
-const LEGACY_REJECTED: &str =
-    "enhancement: displaced pick's own reload was rejected; current stream retained";
 const RETRANSCODE_WORKER_PANICKED: &str =
     "route transition: retranscode worker panicked; current stream retained";
-
-fn claim_fallback(
-    ps: &mut PlaybackSession,
-    expected: &WorkerTicket,
-    offset_secs: i64,
-    fallback: ClaimFallback,
-    reject: &'static str,
-) -> ClaimTail {
-    match fallback {
-        ClaimFallback::Legacy => {
-            run_legacy(ps, expected, offset_secs).unwrap_or(ClaimTail::Rejected(LEGACY_REJECTED))
-        }
-        ClaimFallback::Reject => ClaimTail::Rejected(reject),
-    }
-}
-
-/// What a claimed `Retranscode` need to build if it fails and owes the displaced pick's own
-/// reload, computed on the main thread (the worker never touches `PlaybackSession`) alongside the
-/// primary attempt so the worker can run the whole "try, then maybe fall back" sequence without a
-/// second main-thread round trip.
-enum RetranscodeFallback {
-    RejectWith(&'static str),
-    /// No PMS I/O — `run_legacy`'s own `LegacyAction::Native`. Staged on the main thread once the
-    /// worker lands, since `stage_native_audio` writes `PlaybackSession`.
-    Native { ordinal: i32, codec: String },
-    Retranscode(crate::catalog::EncodeContract),
-}
 
 /// The worker's verdict, applied to `PlaybackSession` by [`take_ready_retranscode_claim`].
 enum RetranscodeClaimResult {
     Retranscode(AppliedRetranscode),
-    NativeAudio { ordinal: i32, codec: String },
     Rejected(&'static str),
 }
 
@@ -8497,25 +7795,14 @@ fn take_claim_landing() -> Option<RetranscodeClaimLanding> {
     slot.take()
 }
 
-/// The worker body: try the primary attempt, and on refusal run whichever fallback the claim owes
-/// — all off the frame thread, all before anything reaches [`RETRANSCODE_CLAIM_SLOT`].
+/// The worker body, off the frame thread, before anything reaches [`RETRANSCODE_CLAIM_SLOT`].
 fn run_retranscode_claim_worker(
     inputs: &RetranscodeClaimInputs,
-    primary_contract: crate::catalog::EncodeContract,
-    fallback: RetranscodeFallback,
+    contract: crate::catalog::EncodeContract,
 ) -> RetranscodeClaimResult {
-    if let RetranscodeWorkerOutcome::Applied(applied) = try_retranscode(inputs, primary_contract) {
-        return RetranscodeClaimResult::Retranscode(applied);
-    }
-    match fallback {
-        RetranscodeFallback::RejectWith(reason) => RetranscodeClaimResult::Rejected(reason),
-        RetranscodeFallback::Native { ordinal, codec } => {
-            RetranscodeClaimResult::NativeAudio { ordinal, codec }
-        }
-        RetranscodeFallback::Retranscode(contract) => match try_retranscode(inputs, contract) {
-            RetranscodeWorkerOutcome::Applied(applied) => RetranscodeClaimResult::Retranscode(applied),
-            RetranscodeWorkerOutcome::Refused => RetranscodeClaimResult::Rejected(LEGACY_REJECTED),
-        },
+    match try_retranscode(inputs, contract) {
+        RetranscodeWorkerOutcome::Applied(applied) => RetranscodeClaimResult::Retranscode(applied),
+        RetranscodeWorkerOutcome::Refused => RetranscodeClaimResult::Rejected(RETRANSCODE_REJECTED),
     }
 }
 
@@ -8569,8 +7856,7 @@ fn spawn_retranscode_claim(
     pending_seek: i64,
     user_target: i64,
     inputs: RetranscodeClaimInputs,
-    primary_contract: crate::catalog::EncodeContract,
-    fallback: RetranscodeFallback,
+    contract: crate::catalog::EncodeContract,
 ) -> bool {
     #[cfg(test)]
     if take_fault(Fault::SpawnRefusal) {
@@ -8585,7 +7871,7 @@ fn spawn_retranscode_claim(
             if take_fault(Fault::WorkerPanic) {
                 panic!("forced retranscode worker panic (test)");
             }
-            run_retranscode_claim_worker(&inputs, primary_contract, fallback)
+            run_retranscode_claim_worker(&inputs, contract)
         }))
         .unwrap_or(RetranscodeClaimResult::Rejected(RETRANSCODE_WORKER_PANICKED));
         post_claim_landing(RetranscodeClaimLanding { action, pending_seek, user_target, result });
@@ -8715,13 +8001,6 @@ pub(crate) fn take_ready_retranscode_claim(
                 ClaimTail::Rejected(RETRANSCODE_REJECTED)
             }
         }
-        RetranscodeClaimResult::NativeAudio { ordinal, codec } => {
-            // `stage_native_audio` moves `ps.stream_acodec`; it touches no other projection field
-            // (the desired audio index and cues live outside it).
-            advance_claim_snapshot(&mut landing.action, |p| p.stream_acodec = codec.clone());
-            crate::player::stage_native_audio(ps, ordinal, &codec);
-            ClaimTail::NativeAudio
-        }
         RetranscodeClaimResult::Rejected(reason) => ClaimTail::Rejected(reason),
     };
     Some((landing.action, tail, landing.pending_seek, landing.user_target))
@@ -8738,14 +8017,12 @@ pub(crate) enum RetranscodeClaimDispatch {
     Pending,
 }
 
-/// PMS half of a claimed user `Retranscode` ("reconcile at claim").
+/// PMS half of a claimed user `Retranscode`.
 ///
-/// **The freeze this exists to fix:** a live track pick, an enhancement toggle or a quality change
-/// used to run `put_selection` (a synchronous PUT) and then `/decision` (a synchronous GET, up to
-/// 15 s on stable, aborted at ~2 s by the dev threadcheck watchdog) right here, on the frame
-/// thread — so the whole app froze while PMS was slow. Only the arms that reach PMS
-/// (`ClaimPrimary::Remux`/`Retranscode`, and Legacy's own `LegacyAction::Retranscode` fallback) are
-/// moved to a worker; `ClaimPrimary::ReleaseToDirect` (`recover_auto_to_original_for`) and the
+/// **The freeze this exists to fix:** a live track pick or a quality change used to run
+/// `put_selection` (a synchronous PUT) and then `/decision` (a synchronous GET, up to 15 s on
+/// stable, aborted at ~2 s by the dev threadcheck watchdog) right here, on the frame thread — so the
+/// whole app froze while PMS was slow. It runs on a worker; `recover_auto_to_original_for` and the
 /// automatic ABR watchdog's own `retranscode_as` call (`fallback_auto_to_hls_for`/
 /// `install_auto_hls`) still block the frame thread and are marked `allow_blocking` — a deliberate,
 /// out-of-scope-for-this-change exception, not a fresh regression.
@@ -8756,55 +8033,12 @@ pub(crate) fn execute_retranscode_claim(
     pending_seek: i64,
     user_target: i64,
 ) -> RetranscodeClaimDispatch {
-    let dispatch = claim_dispatch(enhancement_step(ps), action.displaced_pick);
     let expected = action.ticket.clone();
-    let primary_contract = match dispatch.primary {
-        ClaimPrimary::ReleaseToDirect => {
-            // `recover_auto_to_original_for` and `claim_fallback`'s `retranscode_as` both carry
-            // their own `allow_blocking` guard, so this arm needs none of its own.
-            let tail = recover_auto_to_original_for(ps, &expected, offset_secs, RecoveryCause::EnhancementReleased)
-                .map(ClaimTail::Original)
-                .unwrap_or_else(|| claim_fallback(ps, &expected, offset_secs, dispatch.on_failure, ENHANCEMENT_REJECTED));
-            return RetranscodeClaimDispatch::Sync(tail);
-        }
-        ClaimPrimary::Legacy => match legacy_action(ps) {
-            LegacyAction::Native { ordinal, codec } => {
-                crate::player::stage_native_audio(ps, ordinal, &codec);
-                return RetranscodeClaimDispatch::Sync(ClaimTail::NativeAudio);
-            }
-            LegacyAction::Retranscode => match plain_rebuild_precheck(ps, &expected) {
-                Some(contract) => contract,
-                None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED)),
-            },
-        },
-        ClaimPrimary::Remux(contract) => contract,
-        ClaimPrimary::Retranscode => match plain_rebuild_precheck(ps, &expected) {
-            Some(contract) => contract,
-            None => return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED)),
-        },
-    };
-    let primary_reject = match dispatch.primary {
-        ClaimPrimary::Remux(_) => ENHANCEMENT_REJECTED,
-        // A Legacy primary is the displaced pick's own reload, not the enhancement's and not
-        // today's plain rebuild — its refusal keeps the label that names what it actually was.
-        ClaimPrimary::Legacy => LEGACY_REJECTED,
-        ClaimPrimary::Retranscode | ClaimPrimary::ReleaseToDirect => RETRANSCODE_REJECTED,
-    };
-    // The fallback owed on refusal, precomputed the same way: `legacy_action`/the plain-rebuild
-    // contract are pure reads of `ps` as it stands right now — the worker never gets another
-    // chance to read it.
-    let fallback = match dispatch.on_failure {
-        ClaimFallback::Reject => RetranscodeFallback::RejectWith(primary_reject),
-        ClaimFallback::Legacy => match legacy_action(ps) {
-            LegacyAction::Native { ordinal, codec } => RetranscodeFallback::Native { ordinal, codec },
-            LegacyAction::Retranscode => match plain_rebuild_precheck(ps, &expected) {
-                Some(contract) => RetranscodeFallback::Retranscode(contract),
-                None => RetranscodeFallback::RejectWith(LEGACY_REJECTED),
-            },
-        },
+    let Some(contract) = plain_rebuild_precheck(ps, &expected) else {
+        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED));
     };
     let Some(inputs) = prepare_retranscode_inputs(ps, &expected, offset_secs) else {
-        return RetranscodeClaimDispatch::Sync(claim_fallback(ps, &expected, offset_secs, dispatch.on_failure, primary_reject));
+        return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED));
     };
     // Capture what this exact claim was built from before handing it to a worker: a second edit
     // that queues while the worker runs advances `desired_revision`/`desired_quality`/`ps` right
@@ -8816,19 +8050,18 @@ pub(crate) fn execute_retranscode_claim(
     };
     let mut worker_action = action.clone();
     worker_action.claim_snapshot = Some(Box::new(ClaimSnapshot { revision, quality, projection: route_projection(ps) }));
-    if spawn_retranscode_claim(worker_action, pending_seek, user_target, inputs, primary_contract, fallback) {
+    if spawn_retranscode_claim(worker_action, pending_seek, user_target, inputs, contract) {
         RetranscodeClaimDispatch::Pending
     } else {
         // The OS refused the thread: settle exactly like a synchronous rejection. `run_claim_tail`'s
         // `Rejected` arm calls `finish_route_action`, which returns `ControlPhase` to `Stable` —
         // there is no stuck `Applying` the way an unspawned resolve needed `settle_failed_resolve_spawn`
         // to unstick, because `claim_route_action` already reserved this exact serial for us.
-        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(primary_reject))
+        RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(RETRANSCODE_REJECTED))
     }
 }
 
-/// PMS half of a claimed user `RecoverOriginal`. A displaced pick merged under it (the merge table
-/// lets RecoverOriginal absorb a queued Retranscode) is still owed its reload if Original fails.
+/// PMS half of a claimed user `RecoverOriginal`.
 pub(crate) fn execute_recover_original_claim(
     ps: &mut PlaybackSession,
     action: &ClaimedRouteAction,
@@ -8837,204 +8070,25 @@ pub(crate) fn execute_recover_original_claim(
 ) -> ClaimTail {
     match recover_auto_to_original_for(ps, &action.ticket, offset_secs, cause) {
         Some(reload) => ClaimTail::Original(reload),
-        None => claim_fallback(
-            ps,
-            &action.ticket,
-            offset_secs,
-            ClaimFallback::owed(action.displaced_pick),
+        None => ClaimTail::Rejected(
             "route transition: manual Original was rejected; current stream retained",
         ),
     }
 }
 
-/// C38: a `NativeAudioReload`/`AdaptiveReload` claim that took a displaced pick's marker (the
-/// merge table let it replace the Retranscode that carried it). On a direct route the reload
-/// feeds `desired_audio_idx`, which a displaced pick never wrote — store the picked track before
-/// reloading. Every other case already rebuilds from `cur_audio`/`cur_sub_sid`.
-pub(crate) fn honour_displaced_pick(ps: &mut PlaybackSession, displaced_pick: bool, arm: &str) {
-    if !displaced_pick {
-        return;
-    }
-    crate::player::log(&format!("enhancement: displaced pick on {arm}"));
-    if is_transcoding(ps) {
-        return;
-    }
-    let desired = crate::player::SHARED
-        .desired_audio_idx
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if let Some(a) = ps.cur_audio.clone() {
-        if a.ordinal != desired {
-            crate::player::stage_native_audio(ps, a.ordinal, &a.codec);
-        }
-    }
-    debug_assert!(
-        ps.cur_audio.as_ref().is_none_or(|a| a.ordinal
-            == crate::player::SHARED.desired_audio_idx.load(std::sync::atomic::Ordering::Relaxed)),
-        "the displaced pick is honoured before a direct reload",
-    );
-}
-
-/// **Menu display truth.** While a user action is queued or in flight the rows show what the
-/// preference is asking of the live route; once settled they show what the server APPLIED. A
-/// claim-time rejection therefore shows what actually plays, and pressing the row again retries.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn displayed_audio_enhancements(ps: &PlaybackSession) -> crate::catalog::AudioEnhancements {
-    let in_flight = {
-        let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-        control.pending_user.is_some() || control.phase != ControlPhase::Stable
-    };
-    if in_flight {
-        want_live(ps)
-    } else {
-        ps.cur_contract.audio
-    }
-}
-
-/// **The Audio tab's one question, answered once.** `Hidden` only for the one case that stays
-/// silent (no Plex Pass); every other reason the toggle cannot run right now comes back as
-/// `Disabled(reason)` so the row stays visible with a plain-language note (owner direction,
-/// 2026-09-29 — supersedes the earlier I1/I2 "absent, never greyed" reading of the enhancement
-/// row itself; I1/I2's Plex-Pass gate is the one part of that reading that stands). Uses
-/// [`enhancement_family`], not `live_family`, so an already-applied Burn reads as its own route
-/// rather than as an unrelated `Other`-family re-encode.
-pub(crate) fn menu_enhancement_availability(ps: &PlaybackSession) -> EnhancementAvailability {
-    enhancement_availability(&facts(ps), enhancement_family(ps))
-}
-
-/// Are the rows offered at all — the toggle itself actionable? `true` only for
-/// [`EnhancementAvailability::Offered`]; both `Hidden` and `Disabled` answer `false` here, since
-/// callers that need to draw a `Disabled` row with its reason use [`menu_enhancement_availability`]
-/// directly instead.
-pub(crate) fn audio_enhancements_offered_live(ps: &PlaybackSession) -> bool {
-    matches!(menu_enhancement_availability(ps), EnhancementAvailability::Offered(_))
-}
-
-/// **Test-only session builder for the Audio tab's enhancement rows (issue #266 PR 4).** Every
-/// `PlaybackSession` field is private to this module by design (see `PlaybackSession::IDLE`'s own
-/// doc), so `appkit::track_menu`'s tests — which live outside `route` and see only this module's
-/// `pub(crate)` surface — cannot build one field-by-field the way this module's own tests do.
-/// This is the one door: it drives every input `audio_enhancements_offered_live`/
-/// `displayed_audio_enhancements` read (I1-I7), registers a throwaway server carrying the given
-/// Plex Pass tristate, and returns the session plus that server's id so the caller can
-/// `crate::catalog::reset_servers_for_test()` when done. Caller holds `nj_base::testlock::serial()`.
+/// **Test-only session builder for the track menu's tests**, which live outside `route` and cannot
+/// build a [`PlaybackSession`] field by field. `remux` is `None` on direct play, else whether the
+/// progressive conversion is a remux; `sub_sid` is the subtitle that is on (0 = Off). Caller holds
+/// `nj_base::testlock::serial()` and resets the registry when done.
 #[cfg(test)]
-pub(crate) struct EnhTestFixture {
-    pub(crate) pass: crate::catalog::serverinfo::Subscription,
-    /// `None` = still direct-playing (Direct family). `Some(true)` = a progressive-MKV remux
-    /// (Remux family — a plain Original remux, or an already-applied enhancement). `Some(false)`
-    /// = any other transcode shape (Other family — HLS, a fixed rung, a relay: I5 excludes all of
-    /// them identically, so one shape stands for the group).
-    pub(crate) remux: Option<bool>,
-    /// `auto_original` present at all — `false` reproduces I5's forced-direct-play/fixed-rung/
-    /// relay/non-Original-MDE exclusion, which is exactly "no candidate was ever computed".
-    pub(crate) base_present: bool,
-    /// The base route's own Dolby Vision declaration (I7).
-    pub(crate) dv_declared: bool,
-    /// The base route's own [`crate::metadata::Dovi::base_layer_unusable`] (Profile 5 / P7 with an
-    /// enhancement layer) — a source the offer must refuse regardless of `dv_declared`, since a
-    /// declaration only ever accompanies a USABLE base layer.
-    pub(crate) dv_base_unusable: bool,
-    /// `None` = server default audio, facts unknown (fails closed). `Some(capable)` = a known
-    /// carried track with or without `canNormalizeLoudness`.
-    pub(crate) carried_capable: Option<bool>,
-    /// What is on screen (M7/I6): none, an external sidecar the client draws itself, or an
-    /// embedded track the server would have to burn to keep — the same [`SubtitleEffect`]
-    /// `facts(ps)` reads off `cur_sub_sid`/`cur_sub_sidecar`.
-    pub(crate) subtitle_effect: SubtitleEffect,
-    /// This playback's server already refused or ignored the params once.
-    pub(crate) refused: bool,
-    /// The contract's own `audio` — what the live route has actually applied.
-    pub(crate) applied: crate::catalog::AudioEnhancements,
-    /// The applied route is a Burn (M7) — `cur_contract.remux` is `false` even though this is the
-    /// enhancement's OWN route, exactly as [`live_is_own_burn`] reads it. Ignored unless `applied`
-    /// carries a preference and `remux` is `Some(true)` (a Burn is still `ProgressiveMkv`).
-    pub(crate) applied_burn: bool,
-    /// Force `displayed_audio_enhancements`'s in-flight branch (a user edit queued, not yet
-    /// settled), so it reads `want_live` instead of `cur_contract.audio`.
-    pub(crate) in_flight: bool,
-}
-
-#[cfg(test)]
-impl Default for EnhTestFixture {
-    fn default() -> Self {
-        Self {
-            pass: crate::catalog::serverinfo::Subscription::Yes,
-            remux: Some(true),
-            base_present: true,
-            dv_declared: false,
-            dv_base_unusable: false,
-            carried_capable: Some(true),
-            subtitle_effect: SubtitleEffect::None,
-            refused: false,
-            applied: crate::catalog::AudioEnhancements::NONE,
-            applied_burn: false,
-            in_flight: false,
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, ServerId) {
-    let sid = crate::catalog::register_for_test("enh-menu-test", "127.0.0.1", 1, "token", "enh-menu-client");
-    crate::catalog::serverinfo::store_for_test(sid, route.pass, "1.43.4");
-
+pub(crate) fn track_menu_test_session(remux: Option<bool>, sub_sid: i64) -> PlaybackSession {
     let mut ps = PlaybackSession::IDLE;
-    ps.cur_sid = sid;
-    ps.cur_sub_sid = if route.subtitle_effect == SubtitleEffect::None { 0 } else { 999 };
-    ps.cur_sub_sidecar = route.subtitle_effect == SubtitleEffect::Sidecar;
-    ps.cur_enhancement = if route.refused {
-        EnhancementOutcome::Refused
-    } else if route.applied.any() {
-        EnhancementOutcome::Applied
-    } else {
-        EnhancementOutcome::Off
-    };
-    ps.cur_contract = crate::catalog::EncodeContract {
-        remux: matches!(route.remux, Some(true)) && !(route.applied_burn && route.applied.any()),
-        delivery: crate::catalog::TranscodeDelivery::ProgressiveMkv,
-        no_video_copy: false,
-        ceiling: None,
-        audio: route.applied,
-    };
-    ps.tsession = if route.remux.is_some() { "enh-menu-test-session".to_owned() } else { String::new() };
-    ps.cur_audio = route.carried_capable.map(|capable| CarriedAudio {
-        sid: 501,
-        ordinal: 1,
-        codec: "ac3".into(),
-        channels: 2,
-        can_normalize_loudness: capable,
-        immersive: false,
-    });
-    ps.auto_original = route.base_present.then(|| AutoOriginalCandidate {
-        direct: route.remux.is_none(),
-        dovi: if route.dv_base_unusable {
-            crate::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..crate::metadata::Dovi::NONE }
-        } else {
-            crate::metadata::Dovi::NONE
-        },
-        dv_decision: if route.dv_declared {
-            crate::metadata::DvDecision {
-                capability: nj_platform::devcaps::dv::DvCapability::Supported,
-                presentation: crate::metadata::DvPresentation::Declare(crate::metadata::DolbyHdrInfo {
-                    profile_id: 8,
-                    track_type: "single",
-                    encryption_type: "clear",
-                }),
-            }
-        } else {
-            crate::metadata::DvDecision::NONE
-        },
-        audio: ps.cur_audio.clone(),
-        ..test_support::test_original_candidate(None)
-    });
-
-    if route.in_flight {
-        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-        control.pending_user = Some(UserRouteIntent::Retranscode);
-        control.phase = ControlPhase::StagingUser(control.next_action);
-    }
-
-    (ps, sid)
+    ps.cur_sid = crate::catalog::register_for_test("track-menu-test", "127.0.0.1", 1, "token", "track-menu-client");
+    ps.cur_sub_sid = sub_sid;
+    ps.cur_contract = crate::catalog::EncodeContract::original(remux == Some(true));
+    ps.tsession = if remux.is_some() { "track-menu-test-session".to_owned() } else { String::new() };
+    ps.cur_audio = Some(CarriedAudio { sid: 501, ordinal: 1, codec: "ac3".into(), channels: 2, immersive: false });
+    ps
 }
 
 // ---- selection commits: playback POLICY for the in-player track menu. The menu only reports
@@ -9081,8 +8135,8 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
                 ps.auto_original = None;
             }
         }
-        // Issue #266: on the Original family the candidate is also the way back from an enhanced
-        // remux, so it follows the pick instead (see `AutoOriginalCandidate::retarget_audio`).
+        // On the Original family the candidate follows the pick instead (see
+        // `AutoOriginalCandidate::retarget_audio`).
         RouteFamily::Direct | RouteFamily::Remux => {
             if let Some(candidate) = ps.auto_original.as_mut() {
                 if !candidate.retarget_audio(&audio, direct_plays) {
@@ -9095,12 +8149,6 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
     let native = family == RouteFamily::Direct && direct_plays;
     let (ordinal, codec) = (audio.ordinal, audio.codec.clone());
     { let s = &mut *ps; s.cur_audio = Some(audio) };
-    // The new track may change what the enhancement offer says (capability, candidate). If the
-    // route must change for that, the reconcile's Retranscode REPLACES this pick's own reload and
-    // is marked as owing it, so a refused enhancement still switches the track.
-    if reconcile_enhancement(ps, true) {
-        return;
-    }
     if native {
         crate::player::request_audio_track(ps, ordinal, &codec);
     } else {
@@ -9117,9 +8165,6 @@ pub(crate) fn apply_deferred_original_effects(ps: &mut PlaybackSession, mut effe
     }
     if let Some(audio) = effects.audio.take() {
         commit_audio_selection(ps, audio);
-    }
-    if effects.reconcile {
-        reconcile_enhancement(ps, false);
     }
 }
 
@@ -9159,8 +8204,7 @@ pub(crate) fn commit_subtitle_selection(
                 }
             }
         }
-        // Issue #266: the candidate follows the pick (see `retarget_subtitle`), so releasing an
-        // enhanced remux shows the subtitle the viewer just chose, client-rendered.
+        // The candidate follows the pick (see `retarget_subtitle`).
         RouteFamily::Direct | RouteFamily::Remux => {
             let pick = (stream_id != 0).then_some(sub_idx);
             if let Some(candidate) = ps.auto_original.as_mut() {
@@ -9178,21 +8222,11 @@ pub(crate) fn commit_subtitle_selection(
     }
     crate::player::request_subtitle(sub_idx);
     set_subtitle(ps, stream_id);
-    // `sub_idx` is `metadata::sub_render_ordinal`'s own convention: negative for an external
-    // sidecar (and for Off, where `stream_id == 0` disambiguates), non-negative for an embedded
-    // track. Issue #266 I6 reads this back through `facts` to tell a sidecar (unaffected by the
-    // audio enhancement) apart from an embedded pick (needs a forced burn, M7).
-    ps.cur_sub_sidecar = stream_id != 0 && sub_idx < 0;
     if !transcoding {
         // This is an immediate client-rendered change: unlike a burn/audio rebuild it is already
         // part of the applied stream contract. Publish projection + reporter tracks as one reducer
         // event so a later rejected action cannot restore the pre-subtitle snapshot.
         commit_in_place_route_projection(ps, false);
-    }
-    // A subtitle turns the enhancement's offer off (I6) and Off may turn it back on. On direct
-    // play a subtitle never reloads, so there is no pick of its own to displace.
-    if reconcile_enhancement(ps, transcoding) {
-        return;
     }
     if transcoding {
         crate::player::request_transcode_refresh(ps); // retranscode PUTs the selection itself

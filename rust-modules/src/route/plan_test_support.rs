@@ -21,10 +21,7 @@ pub(super) fn allowed(
     src: (i64, i64, i64),
 ) -> crate::catalog::LinkPolicy {
     let auto_original = q == Quality::Auto && link == Some(crate::catalog::probe::Location::Local);
-    flavors_allowed(
-        crate::catalog::link_policy(link),
-        quality_policy(q, auto_original, src.0, src.1, src.2),
-    )
+    quality_policy(q, auto_original, src.0, src.1, src.2)
 }
 
 

@@ -51,9 +51,7 @@ Nothing recorded against it may be committed as a fixture — the harness's alph
 refuse it, correctly.
 
 Every mode also answers the four plex.tv calls of the QR sign-in (`/api/v2/pins`, the poll, the
-QR image, and `/api/v2/user`) with a fixed demo code, for an app booted with
-`nativejelly-plextv=http://127.0.0.1:<port>`: the sign-in screen can then be driven and captured
-without touching plex.tv. The poll stays pending unless `--authorize-after N` (implied, N=2, by
+QR image, and `/api/v2/user`) with a fixed demo code; the app no longer makes them. The poll stays pending unless `--authorize-after N` (implied, N=2, by
 `--plaintext-only-lan`) links the code on the Nth poll with a synthetic account token, so a
 sign-in completes end to end without any real account.
 `GET`/`PUT /api/v2/user/profile` also reads and edits an in-memory synthetic profile;
@@ -1519,7 +1517,7 @@ class MockPms:
         if write_path and not (method in ("GET", "HEAD") and p.startswith("/library/parts/")):
             self.note_write(method, path, body)
 
-        # plex.tv's QR sign-in, for `nativejelly-plextv` (see the module doc). Pending — the state
+        # plex.tv's QR sign-in (see the module doc). Pending — the state
         # the sign-in screen is captured in — unless `--authorize-after N` links it on the Nth poll.
         if p == "/api/v2/pins" and method == "POST":
             return j({"id": DEMO_PIN_ID, "code": DEMO_PIN_CODE, "expiresIn": 1800, "authToken": None,

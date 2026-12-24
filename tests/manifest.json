@@ -432,20 +432,6 @@
       "_ceiling_note": "bench_missed_max=0 is the frame budget itself: a frame is a visible drop once its present interval spans 1.5 refreshes (25 ms), and none is tolerated. worst_ms is reported, not graded: Top->Swap includes the vsync wait, so a 19 ms worst frame (p50 of the settled cycles) is not a drop, while the former bench_worst_ms=20.0 failed it. MEASURED 2026-09-28 on the television, panel off: 28 missed refreshes in the first 17 cycles before the held-page text prewarm and idle font warming (cycle 1 alone: 7, an 82 ms cold Detail capture frame); 12 in 8 of 100 cycles after (cycle 1: 4). The rest are single frames whose own CPU work is 1-2 ms and which wait 22-39 ms in their first framebuffer command during a held-image phase — GPU/compositor backlog, attributed in docs/backdrop-blur-profiling.md, unfixed, and left failing on purpose rather than hidden by a tolerance."
     },
     {
-      "name": "onboard-sources",
-      "tier": "ui",
-      "route": "onboard",
-      "loop_floor": 50,
-      "fps_floor": 50,
-      "run_secs": 18,
-      "warmup_s": 5,
-      "triggers": {
-        "nativejelly-firstrun": true,
-        "nativejelly-onboardosc": true
-      },
-      "comment": "The source picker as the first-run route, using every source the test identity can reach. onboardosc moves the real focus between the bottom action and source list and keeps the present gate continuously awake; both loop and presented frames must remain at or above 50/s. A configured second server may be injected with --shared-server for a heavier local run, but the baseline gate must not disappear when that private fixture is absent."
-    },
-    {
       "name": "consent-crash",
       "tier": "ui",
       "route": "home",
@@ -977,40 +963,6 @@
         "offline": true
       },
       "_note": "`offline_play` with the primary moved onto the server's IPv6 `plex.direct` origin: the harness reads that connection (uri + address) off plex.tv and writes it as a nativejelly-servers entry with the same machineIdentifier and a `pin`, which RE-POINTS slot 0 rather than adding a source. On the dev set's libcurl 7.53.1 the resolve entry is the bare v6 literal (brackets arrived in 7.57.0), so this is the run that proves that syntax on the television; the media stream is TLS over v6. Skips with a reason when plex.tv advertises no local IPv6 connection for the server."
-    },
-    {
-      "name": "offline_pick_cached",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline: pick a household profile on the who's-watching screen with plex.tv unreachable, then play",
-      "covers": [
-        "offline",
-        "profiles",
-        "stored-session",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "prime_online": [
-        1,
-        2
-      ],
-      "triggers": {
-        "pickuser": "1"
-      },
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "offline_pick": true
-      },
-      "_note": "The 2026-09-06 outage: with the uplink down the picker could seat nobody, because every pick went to plex.tv's /switch. Now a profile this television has seated online before is seated from the credentials that seating cached (`Session::profiles`; a PIN-protected one on its PIN, checked against a local verifier). `prime_online` seats roster tile 1 and then tile 2 with the link up, so tile 1 is CACHED but NOT ACTIVE (the active profile needs no network — an older shortcut this case must not grade); `pickuser=1` then picks tile 1 with the link cut. Tiles 1 and 2 must be UNPROTECTED profiles — the harness cannot type a PIN it does not know; the protected case is proven on the simulator (`docs/measurements/offline-picker-sim-green-2026-09-06.log`) and by hand. Graded: the pick was seated offline (`offline_pick`), plex.tv was refused and the primary's hubs landed (`offline`), and a film played over the LAN. `expect.offline` is deliberately absent: its positive half wants the primary's hubs, and the play trigger enters the player the moment the seating lands, before Home has fetched a shelf; the offline-seat line is itself the proof plex.tv did not answer."
     },
     {
       "name": "auto_hls_pin_and_back",
@@ -1924,135 +1876,6 @@
         "no_playing_error": true,
         "require_video_bound": true
       }
-    },
-    {
-      "name": "audio_enhancement_normalize",
-      "item": "episode_h264_aac",
-      "kind": "episode",
-      "title": "episode · h264/aac · 1080p · no subtitle — live Normalize Loudness toggle (issue #266) turns a direct play into an enhanced remux",
-      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29): the Guest identity PMS pre-selects an SRT subtitle on that item (`server-selected subtitle: sid=2698 render_idx=2`), and the enhancement rows are withheld by design whenever a subtitle is shown (M4: text subs are not carried into the enhanced progressive MKV; see route/plan.rs's `subtitle_shown` gate on `enhancements_offered`) — so the rows never appeared and the case direct-played without ever exercising the toggle. episode_h264_aac has no subtitle selected for Guest, so the rows are offered. The Audio tab's row layout (track_menu.rs's audio_form) appends the two Plex Pass DSP rows AFTER the audio tracks: `which` names the row, and run.py writes it as a NAMED nativejelly-menupick target (`0,loudness`/`0,boost`), resolved against the panel's own TrackRow identities (TrackMenuState::row_for_audio_target) rather than a row number derived from this item's track count. audio_enhancements_boot is omitted (defaults to \"off\"), so this case starts direct-playing exactly like dp_h264_aac_episode. op_audio_enhancement grades what the toggle produced, never a literal codec: the `decision output:` audio at/before `enhancement: applied` must equal the post-toggle Load's declared audio (PMS answers this item's AAC source with a=aac, and the payload follows /decision's OUTPUT), the video codec must match the pre-toggle `load: v=`/`ff: v=` (a copy, not a re-encode), the post-toggle stream must be start.mkv, and no `ff: open_input failed` may follow (the direct-play demuxer the reload tears down logs `ff: aborted during open_input`).",
-      "covers": [
-        "audio-enhancement-normalize",
-        "enhancement-applied",
-        "enhancement-remux-not-reencode"
-      ],
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement",
-          "which": "normalize_loudness"
-        }
-      ],
-      "expect": {
-        "decision": "directplay",
-        "codec": "h264",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
-    },
-    {
-      "name": "audio_enhancement_normalize_reset",
-      "item": "episode_h264_aac",
-      "kind": "episode",
-      "title": "episode · h264/aac · 1080p · no subtitle — boots with Normalize Loudness forced ON, then releases it back to Original (issue #266)",
-      "comment": "Retargeted off movie_h264_ac3_1080p (PR4 device run, 2026-09-29) for the same reason as audio_enhancement_normalize above: Guest has a server-selected SRT subtitle on that item, and a shown subtitle withholds the enhancement rows by design, so the case never reached the toggle it exists to exercise. episode_h264_aac has no subtitle selected for Guest. Boost Dialog / Normalize Loudness is a PERSISTED preference (plex/session.rs's Session::audio_enhancements), not an in-memory-only override like nativejelly-quality — so a harness that ever turns it on must guarantee every later case starts clean regardless of whether its own pick lands. `audio_enhancements_boot: \"loudness\"` forces the preference ON at boot through dev::scenarios::arm_audio_enhancements (the SAME persisting player::set_audio_enhancements call a real pick makes), which also proves the cold-start path: route/plan.rs's cold-start audio branch turns an otherwise direct-playable candidate into an enhanced remux before the first frame, hence expect.decision here is \"transcode\". Picking the SAME derived row again (`settle: \"released\"` selects the release grader) TOGGLES the preference back to NONE through the ordinary commit path — not a second boot trigger — so it re-persists as OFF for real and this case is its own cleanup: no second op, no dependency on run order. Releases straight back to Direct Play since this item's candidate direct-plays (route/decision.rs's EnhancementStep::ReleaseToDirect), and op_audio_enhancement_release grades where it LANDED: `released to Original direct play`, the next stream line is the /library/parts/ Part, no later start.mkv/start.m3u8 stream line (a failed trial rolls back to the enhanced remux) and no status=503 stream line (PR4's first device run met exactly that refusal; the Part is now admitted before the trial, and a refused one becomes the plain remux, which this case fails). The picked row is still the named `loudness` target (this item carries 2 audio tracks, but the trigger names the row rather than deriving a number from that count) — never hardcoded. **Known gap (device, TV, live PMS 1.43.4, Guest, 2026-09-29):** admitting the Part before the trial did not close this case — with the enhanced start.mkv actually playing first (timelines posted on this same session id), the admission's own Part GET still meets HTTP 503, so the release still lands on the plain codec-copy Original remux, not Direct Play; `enhancement: server refused the Original Part (HTTP 503); restoring Original as a remux` is the honest, expected line, and op_audio_enhancement_release fails the case on it exactly as designed — the grader is not weakened, and this stays XFAIL until the server side of the 503 is understood or worked around. Host probes as Guest against the same server and Part identity could not reproduce it (every Part GET came back 200/206, with the remux encoder live, stopped, or abandoned, same session id, identical header keys) — the difference a host cannot create is the posted timelines, so the leading untested hypothesis is that PMS refuses a raw Part on a session it has already seen post `state=playing` timelines (a `session lacking permission to direct play` style refusal), which is untestable from a host because timelines are real watch-history writes.",
-      "covers": [
-        "audio-enhancement-cleanup",
-        "audio-enhancement-cold-start-remux"
-      ],
-      "run_secs": 50,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement",
-          "which": "normalize_loudness",
-          "settle": "released"
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "expect": {
-        "decision": "transcode",
-        "codec": "h264",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": "device, TV, live PMS 1.43.4, Guest, 2026-09-29: releasing the enhancement after the enhanced start.mkv has actually played (timelines posted on this session id) meets a 503 on admit_original_part's own Part GET, so the release lands on the plain codec-copy Original remux instead of Direct Play; host probes as Guest could not reproduce the 503 on the same server/identity, and the leading untested hypothesis is that PMS refuses a raw Part on a session that has posted state=playing timelines, which a host cannot exercise because timelines are watch-history writes."
-    },
-    {
-      "name": "audio_enhancement_burns_server_selected_subtitle",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "movie · h264/ac3 · 1080p · server-selected subtitle — the enhancement burns it in from the first frame instead of withholding the offer (issue #266 M7)",
-      "comment": "Formerly `audio_enhancement_withheld_under_subtitle`, retargeted by M7's 'do it the Plex way' decision: Guest's PMS pre-selects an EMBEDDED subtitle on movie_h264_ac3_1080p (`server-selected subtitle: sid=2698 render_idx=2` — render_idx is non-negative, i.e. an in-container demuxer ordinal per `route/plan.rs`'s `subtitle_effect_of`, not an external sidecar), so this is exactly the shape the old I6 gate used to withhold the enhancement over. `route::plan::enhancement_availability` no longer answers Hidden or Disabled for an embedded subtitle — it answers `Offered(EnhancementRoute::Burn)` — so `audio_enhancements_boot: \"loudness\"` forcing the PERSISTED preference ON at boot (`dev::scenarios::arm_audio_enhancements`, reset back to \"off\" by the same per-case `nativejelly-audioenh` trigger run.py writes for every case, so this case needs no cleanup op of its own) now produces a Burn before the first frame rather than a refusal: one `enhancement: applied boost=0 loudness=1` line, and a stream carrying `subtitleStreamID=2698&subtitles=burn` instead of the ordinary `start.mkv` remux. There is still no menu row to pick — the route decides this at cold start, same as before — so the only operation is `play`, and `op_audio_enhancement_burn` grades the boot log and the resulting stream directly. **This is the one case in this file that actually exercises the M7 burn path against the public synthetic fixture** (`movie_h264_ac3_1080p` already ships 4 embedded SRT tracks in `tests/fixtures/make_fixtures.py`); the newer `audio_enhancement_burns_embedded_subtitle` case below covers the live-pick reconcile instead, but is not runnable yet for want of a subtitle track on its own item. `expect.codec` is `hevc`, not the source's own `h264`: a Burn is a real re-encode (`transcoder.rs`'s cap fields, never `directStreamAudio=1`), and PMS's transcode target list is `hevc,h264` — HEVC first — so the output the demuxer actually opens is HEVC on any server that can encode it. `a_codec` checks one literal string, not a list, so this names the common case rather than accepting either.",
-      "covers": [
-        "audio-enhancement-subtitle-gate",
-        "audio-enhancement-burn"
-      ],
-      "run_secs": 60,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "audio_enhancement_burn"
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "setup": {
-        "seed_subtitle": {
-          "track": 0
-        }
-      },
-      "setup_comment": "The case reads a SERVER-selected subtitle, and subtitle_text_srt plays the same part, so the precondition is established here rather than inherited from run order: after the per-case reset, run.py PUTs the first subtitle stream (resolved from live metadata) as the harness identity.",
-      "expect": {
-        "decision": "transcode",
-        "codec": "hevc",
-        "min_timeline_climb_s": 8,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
-    },
-    {
-      "name": "audio_enhancement_burns_embedded_subtitle",
-      "item": "episode_hevc_4k_hdr10_eac3",
-      "kind": "episode",
-      "title": "episode · hevc 4K HDR10 / e-ac3 · embedded subtitle picked mid-play — the enhancement burns it in instead of dropping it (issue #266 M7)",
-      "comment": "The device-level proof of M7's whole point, the opposite of audio_enhancement_withheld_under_subtitle: boots with Normalize Loudness forced ON (`audio_enhancements_boot: \"loudness\"`) against a candidate with no subtitle yet, so the cold-start route is the ordinary enhanced remux and the FIRST `enhancement: applied boost=0 loudness=1` line is logged before the first frame — proving the preference alone is not blocked. The live `subtitle` op then picks an embedded (in-container) text track, which `route::plan::enhancement_availability` now answers `Offered(EnhancementRoute::Burn)` for (never Hidden, never a silent drop): `route::decision::reconcile_enhancement` asks the server for a forced re-encode carrying subtitleStreamID=<id>&subtitles=burn alongside the SAME DSP params, which op_audio_enhancement_burn grades as a SECOND `enhancement: applied .. loudness=1` line plus a post-pick stream that is the explicit burn shape (subtitleStreamID + subtitles=burn), not the enhancement's ordinary start.mkv remux, and no client-rendered sub cue afterward (the subtitle is baked into the picture, not drawn twice). **Not runnable against the public synthetic fixture alone**: `episode_hevc_4k_hdr10_eac3` in `tests/fixtures/make_fixtures.py` still carries no embedded subtitle track, so the picked track depends on a contributor's private `tests/manifest.local.json` mapping this shape to a real library item that has one; that mapping exists and this case has run against it.",
-      "covers": [
-        "audio-enhancement-burn",
-        "audio-enhancement-subtitle-reroute"
-      ],
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        },
-        {
-          "op": "subtitle",
-          "tab": 1,
-          "track": 0,
-          "burn": true
-        }
-      ],
-      "audio_enhancements_boot": "loudness",
-      "expect": {
-        "decision": "transcode",
-        "codec": "hevc",
-        "min_video_width": 3000,
-        "min_timeline_climb_s": 10,
-        "no_playing_error": true,
-        "require_video_bound": true
-      },
-      "known_gap": false
     },
     {
       "name": "subtitle_text_srt",

@@ -122,6 +122,12 @@ to `(3, 7893151725731026146)`). They were captured afresh on the Linux simulator
 `tools/nativejelly-rec rerecord`, anchors preserved. `tests/replay_fixtures.py` replays all three in both
 modes with 0 differences. Nothing was hand-edited.
 
+**Sign-in shape migration (24 December 2026):** the plex.tv sign-in, the profile switch and the first-run
+Favourites page left the recorded state (`state_fp` `6228953114585231676` to `2502011153707262513`), so
+all three anchors were captured afresh in the same way. Flow 12 also holds the focus that a title's page
+now restores: Back from the person page lands on the cast member it was opened from, where a recording
+taken before the collection shelf (#163) went to Play and differs in one focus resolution.
+
 **Earlier migration:** Home, Settings, and Flow 12 Filmography anchors are accepted
 controlled-replay coverage. Flow 12 has typed initial state, exact synchronous admissions,
 recorded content results, and denied resource execution. This bounded support does not imply

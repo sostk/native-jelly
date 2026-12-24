@@ -499,26 +499,18 @@ fn activate_commits_the_bare_rows_directly() {
     );
 }
 
-/// `resolve_menupick_row` is the `/tmp/nativejelly-menupick` trigger's own parser: a plain number
-/// always wins (the original "row N" contract, on either tab); a name is only ever tried on the
-/// Audio tab, and an unrecognized one — or a name asked of the Subtitles tab, which has no such
-/// map — resolves to nothing, which `menupick_arm` turns into its "unknown target" log rather than
-/// a commit.
+/// `resolve_menupick_row` is the `/tmp/nativejelly-menupick` trigger's own parser: a plain number is
+/// a row, on either tab, and any other name resolves to nothing, which `menupick_arm` turns into its
+/// "unknown target" log rather than a commit.
 #[test]
-fn resolve_menupick_row_parses_a_number_or_an_audio_tab_name() {
+fn resolve_menupick_row_parses_a_number_only() {
     let ps = crate::route::PlaybackSession::IDLE;
-    let audio_page =
-        PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Tracks { tab: 0 });
-    assert_eq!(audio_page.resolve_menupick_row("3"), Some(3), "a plain row number always resolves");
-    // no enhancement offered on an idle session with no playing item: the names resolve to nothing
-    assert_eq!(audio_page.resolve_menupick_row("boost"), None);
-    assert_eq!(audio_page.resolve_menupick_row("loudness"), None);
-    assert_eq!(audio_page.resolve_menupick_row("not-a-thing"), None);
-
-    let sub_page =
-        PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Tracks { tab: 1 });
-    assert_eq!(sub_page.resolve_menupick_row("2"), Some(2), "a plain row number still resolves on Subtitles");
-    assert_eq!(sub_page.resolve_menupick_row("boost"), None, "names are an Audio-tab-only contract");
+    for tab in [0, 1] {
+        let page =
+            PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Tracks { tab });
+        assert_eq!(page.resolve_menupick_row("3"), Some(3));
+        assert_eq!(page.resolve_menupick_row("not-a-thing"), None);
+    }
 }
 
 /// Focus `id` on the Subtitles panel the way the engine would (a `FocusMoved`), then press OK on it

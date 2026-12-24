@@ -40,7 +40,7 @@ SCENES = ROOT / "tests" / "screenshots" / "scenes.json"
 CATALOG = ROOT / "tests" / "demo_library" / "catalog.json"
 RUST = ROOT / "rust-modules" / "src"
 # Armed by tools/screenshots.py on every scene, not by the manifest.
-DRIVER_TRIGGERS = {"token", "plextv", "stillclock"}
+DRIVER_TRIGGERS = {"token", "stillclock"}
 
 HAVE_CACHE = (mock_pms.demo_cache_dir() / "derived").is_dir() and shutil.which("ffmpeg") and shutil.which("ffprobe")
 
@@ -359,7 +359,7 @@ class Qr(unittest.TestCase):
 
 
 class PlexTvStandIn(unittest.TestCase):
-    """`nativejelly-plextv` points the sign-in at the mock: the pin never links."""
+    """The mock's own plex.tv pin calls: the pin never links."""
 
     def setUp(self):
         self.pms = mock_pms.MockPms(mock_pms.Library())

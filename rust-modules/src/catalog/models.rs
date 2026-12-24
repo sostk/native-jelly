@@ -93,17 +93,6 @@ pub struct MediaContainer {
     /// `?includeMeta=1` on a section listing — the server-driven Sort/Filter menus.
     #[serde(rename = "Meta", default)]
     pub meta: Option<Meta>,
-    /// `GET /` (the server root) only: does the server's OWNER hold a Plex Pass? Bool on PMS 1.43
-    /// (probed live 2026-08-10), and lenient like every flag here because PMS string-encodes
-    /// freely. `Option`, not a defaulted 0: a server old enough not to say must stay UNKNOWN —
-    /// defaulting would read as "no Plex Pass", a confident wrong answer on the field issue #22
-    /// (docs/plex-pass-audit.md) exists to get right. Consumed by `serverinfo.rs` only.
-    #[serde(
-        rename = "myPlexSubscription",
-        default,
-        deserialize_with = "de_opt_i64"
-    )]
-    pub my_plex_subscription: Option<i64>,
     /// `GET /` only: the PMS build string ("1.43.3.10861-cd85035e7"). Diagnostics
     /// (`serverinfo.rs`); every other endpoint simply omits it.
     #[serde(default)]
@@ -643,15 +632,6 @@ pub struct Stream {
     pub is_default: i64,
     #[serde(default, deserialize_with = "de_i64")]
     pub selected: i64,
-    /// Audio stream only: PMS 1.43.4+ with Plex Pass says this track's loudness was analyzed and
-    /// the server can honor `normalizeLoudness=1` (and, paired with it, `boostDialog=1`) on the
-    /// universal transcoder for it (issue #266). `de_bool` because it arrives as `"1"` on some
-    /// endpoints and a real JSON bool on others; `default` because an old PMS or a video/subtitle
-    /// stream never sends the key at all, and absent must mean false, never "unknown but assume
-    /// yes" — offering the enhancement on a track the server can't actually normalize is exactly
-    /// the failure mode I2/I5 exist to prevent.
-    #[serde(rename = "canNormalizeLoudness", default, deserialize_with = "de_bool")]
-    pub can_normalize_loudness: bool,
 }
 
 /// A tag row — `Genre[]`, `Country[]`, `Role[]`, `Director[]`, `Writer[]`. The three PEOPLE
@@ -928,31 +908,6 @@ where
     Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
-/// Lenient bool: a JSON bool, the `1`/`0` (or `"1"`/`"0"`) forms Plex also uses, or null → false.
-///
-/// The PMS DTOs above keep their 0/1 flags as `i64` and test `!= 0`, because those fields are read
-/// once, near the wire. This adapter exists for the plex.tv **connection-policy** flags
-/// (`account.rs`'s `httpsRequired`/`publicAddressMatches`/`local`/`relay`/`IPv6`), which are read in
-/// boolean position by `probe.rs` on every candidate: folding the encodings here once beats
-/// spelling `!= 0` at every branch of a policy that has to stay readable to be trusted. Leniency
-/// itself is not optional — plex.tv sends these as real JSON bools today, and a strict `bool` that
-/// meets a `"1"` fails the WHOLE resources parse, which is a silent sign-in failure.
-pub(super) fn de_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum BoolIntStr {
-        B(bool),
-        I(i64),
-        S(String),
-    }
-    Ok(match Option::<BoolIntStr>::deserialize(d)? {
-        Some(BoolIntStr::B(b)) => b,
-        Some(BoolIntStr::I(n)) => n != 0,
-        Some(BoolIntStr::S(s)) => matches!(s.trim(), "1" | "true" | "True"),
-        None => false,
-    })
-}
-
 /// Lenient Option<i64>: like `de_i64` but preserves "field absent/null" as None (the decision
 /// verdict codes are logged as `Some(code)`/`None`, mirroring the old find_num scan).
 fn de_opt_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
@@ -961,9 +916,8 @@ fn de_opt_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::
     enum IntStrBool {
         I(i64),
         S(String),
-        // `myPlexSubscription` on the root envelope is a JSON BOOL on PMS 1.43. A missing arm
-        // here fails the untagged enum → the WHOLE MediaContainer parse (`de_i64` learned the
-        // same lesson) — which on `GET /` reads as "server info unavailable" forever.
+        // A missing arm here fails the untagged enum → the WHOLE MediaContainer parse (`de_i64`
+        // learned the same lesson).
         B(bool),
     }
     Ok(match Option::<IntStrBool>::deserialize(d)? {
@@ -1492,27 +1446,5 @@ mod tests {
             .expect("parse")
             .media_container;
         assert!(mc.hub.is_empty());
-    }
-
-    /// `canNormalizeLoudness` (issue #266) arrives as a real bool, as the string PMS also uses for
-    /// its other flags, and — on an old server or a non-audio stream — not at all. Absent must
-    /// parse to `false`, never fail the whole part like a strict field would.
-    #[test]
-    fn stream_parses_can_normalize_loudness_forms() {
-        for (raw, want) in [
-            (r#"{"streamType":2,"canNormalizeLoudness":"1"}"#, true),
-            (r#"{"streamType":2,"canNormalizeLoudness":1}"#, true),
-            (r#"{"streamType":2,"canNormalizeLoudness":true}"#, true),
-            (r#"{"streamType":2}"#, false),
-            (r#"{"streamType":2,"canNormalizeLoudness":"0"}"#, false),
-        ] {
-            let part: super::MediaPart =
-                serde_json::from_slice(format!(r#"{{"Stream":[{raw}]}}"#).as_bytes())
-                    .expect("parse");
-            assert_eq!(
-                part.stream[0].can_normalize_loudness, want,
-                "input {raw}"
-            );
-        }
     }
 }

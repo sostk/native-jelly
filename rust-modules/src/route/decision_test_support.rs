@@ -65,7 +65,6 @@ pub(super) fn test_original_candidate(subtitle_ordinal: Option<i32>) -> AutoOrig
             ordinal: 1,
             codec: "eac3".into(),
             channels: 6,
-            can_normalize_loudness: false,
             immersive: true,
         }),
         subtitle_ordinal,
@@ -108,9 +107,6 @@ pub(super) fn fresh_registry(ps: &mut PlaybackSession) -> nj_base::testlock::Ser
     reset_session(ps);
     restore_quality(Quality::Original);
     restore_direct_play_mode(DirectPlayMode::Auto);
-    // Issue #266: `ResolveEnv::snapshot` reads the enhancement preference from a global, so a
-    // test that set it must not leak an enhanced resolve into the next one.
-    crate::player::restore_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
     crate::player::reset_route_requests_for_test(ps);
     crate::catalog::reset_servers_for_test();
     crate::player::clear_original_failure();

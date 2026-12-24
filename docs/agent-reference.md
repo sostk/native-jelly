@@ -876,21 +876,9 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   2026-09-05 (`docs/measurements/offline-wan-cut-tv-2026-09-05.log`). **The release build
   cannot be a harness case** — `run.py` refuses a release binary and its key injection needs
   the dev-only FIFO — so the store configuration is proven by hand: `make RELEASE=1
-  FLAVOR=debug deploy`, `tools/tv-session.sh wan off 900`, launch, pick the profile with the
-  physical remote, browse, play, then read `tv-session.sh log 'resolves|hubs: source|curl rc'`
-  and `wan on`. **Done 2026-09-06 by the owner, with the router's uplink really down — and it
-  FAILED at the picker**: the origin was pinned and the roster restored, but every profile pick
-  went to plex.tv's `/switch` and timed out (`docs/measurements/offline-picker-red-tv-2026-09-06.log`;
-  the active profile is the PIN-protected admin, which the one no-network shortcut excluded).
-  The fix caches each profile's credentials at its ONLINE seating (`Session::profiles`, a PIN as
-  and seats from that when the catalog server does not answer — `catalog/CLAUDE.md` has the
-  mechanism, `offline_pick_cached` is the harness case (its `prime_online` step seats the tile
-  once with the link up, so the cache is the case's own doing), and the PIN half is proven on
-  the simulator (`offline-picker-sim-green-2026-09-06.log`) because the harness cannot type a
-  PIN it does not know. The by-hand release-build proof is owed AGAIN for the fixed build: it
-  was deployed to the debug install the same day and awaits the owner's next real cut. The
-  router-side alternative (Keenetic's per-client "No Internet access" policy) is manual and was
-  not needed.
+  FLAVOR=debug deploy`, `tools/tv-session.sh wan off 900`, launch, browse, play, then read
+  `tv-session.sh log 'resolves|hubs: source|curl rc'` and `wan on`. The router-side alternative
+  (Keenetic's per-client "No Internet access" policy) is manual and was not needed.
 - `tools/sockprobe.c` — standalone ARM diagnostic (`make sockprobe`, scp, run, delete) for socket
   semantics **the host suite cannot answer**: `cargo test` runs on Darwin, the app on Linux, and
   they disagree. Measured 2026-07-28: on this kernel `shutdown(2)` **does** abort a `connect(2)`
@@ -1897,9 +1885,8 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   shaped to survive a phone photograph in an issue thread. Live-read, so arming it mid-playback
   swaps the frame at once; `stream`, `connection`, and `tv` exercise the runtime media-source,
   interrupted-transfer, and native-pipeline reasons; `jail` forces the missing-`/dev/rtkmem`
-  read-out regardless of the real device probe, since most dev machines are not an affected SoC;
-  pair `audio` with
-  `/tmp/nativejelly-nopass` for the PLEX PASS capsule line. Every arm but `jail` feeds the real
+  read-out regardless of the real device probe, since most dev machines are not an affected SoC.
+  Every arm but `jail` feeds the real
   `player::error_shape` (`jail` is the one `ErrorShape` `error_shape` never produces, so it calls
   the sibling `jail_error_shape` directly instead), and forces the STATE only at
   `appkit::player_hud::busy` — never at `player::state()`, which the pump acts on),
@@ -2014,7 +2001,6 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   not move the boot screen out from under the very session it was armed to watch.
   `/tmp/nativejelly-token` beats the stored session entirely — so headless runs always land on a
   deterministic Home.
-  `/tmp/nativejelly-pickuser=<index>` forces the picker anyway and auto-picks that roster tile.
 - **`/tmp/nativejelly-consent` is the same escape hatch for the CONSENT question**, and it exists
   because that screen is suppressed BY the presence of any trigger — so without an override it is
   the one screen in the app that cannot be reached headlessly at all: arming anything to reach it

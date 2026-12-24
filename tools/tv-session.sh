@@ -721,9 +721,8 @@ cmd_up() {
   case "$screen" in
     home)      want_route=home ;;
     # The picker is what an ORDINARY boot shows: it needs the stored session and NO
-    # automation. An injected token suppresses it (token beats session), and
-    # nativejelly-pickuser forces it only to auto-pick a tile and move straight on — so
-    # neither reaches it. Hence: no token, no triggers.
+    # automation. An injected token suppresses it (token beats session). Hence: no token, no
+    # triggers.
     # The session is PER-INSTALL (paths::session_candidates names auth.json for the app id,
     # and the legacy in-app-dir entry is offered only to the shipped install), so this screen
     # is reachable on the flavour that signed itself in and lands on QR on the other. That is

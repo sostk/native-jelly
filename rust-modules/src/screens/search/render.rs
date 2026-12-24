@@ -778,8 +778,8 @@ mod tests {
     }
     /// A managed/Guest profile's own household server: plex.tv sends it `owned: false` (the
     /// account does not own it) but it is the viewer's own family server, not a stranger's share —
-    /// `is_household` (`plex/servers.rs:272`) is true and `owner_credit` deliberately returns no
-    /// handle for it (`plex/servers.rs:253-280`'s doc table). It must take the same branch `own`
+    /// `is_household` (`plex/servers.rs:272`) is true and it carries no
+    /// handle. It must take the same branch `own`
     /// does: named when it has a name, "your server" when it does not.
     fn household(name: &str) -> ScopeSource {
         ScopeSource {

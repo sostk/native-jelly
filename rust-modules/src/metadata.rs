@@ -817,19 +817,8 @@ pub(crate) struct Stream {
     /// it names a DIFFERENT stream, and never as a reason to transcode. Read its doc before using
     /// this flag anywhere else.
     pub(crate) selected: bool,
-    /// Audio track only: PMS 1.43.4+ with Plex Pass says the server can honor
-    /// `boostDialog=1`/`normalizeLoudness=1` for this track on the transcoder (issue #266). Same
-    /// round-trip concern as `language_tag`: a `Detail` recorded before this field existed carries
-    /// no key for it, so `skip_serializing_if` keeps a false value off the wire and `default`
-    /// reads the recording back as false — never a confident "capable" for a fixture that never
-    /// said so.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) can_normalize_loudness: bool,
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 
 impl Stream {
     /// Can the CLIENT draw this sidecar on direct play? Only a TEXT format: `player::sidecar`
@@ -1233,10 +1222,10 @@ fn mark_skipped(state: &mut MetadataState, m: Marker) {
 }
 
 /// The last stretch of an episode counts as its credits when the server never said where the
-/// credits are. Credits DETECTION is a Plex Pass feature: on a server without one, no item ever
+/// credits are. On a server that does not detect them, no item ever
 /// carries a credits marker, so the Up Next tile — armed exclusively off that marker — could
 /// never appear, and binge-watching ended every episode by dropping the user back to the detail
-/// page (found by the Plex Pass dependency audit after issue #22). Synthesizing the segment
+/// page (found after issue #22). Synthesizing the segment
 /// reuses the entire existing chain — tile, countdown, cancel latch, HUD hold — instead of
 /// growing a parallel EOS path. It exists only to feed that tile, so `player_hud::slot` asks for
 /// it only under the Up Next countdown preference; the segment counts as `final`.
@@ -1530,15 +1519,9 @@ pub(crate) struct Detail {
     /// place its profile, bit depth, chroma and per-stream bitrate live. `None` for a show
     /// container that never got an episode backfill, and for an audio-only part.
     pub(crate) video: Option<Stream>,
-    /// the video stream is HDR (PQ/HLG transfer or Dolby Vision) — with [`Self::hdr`] true AND
-    /// the item facing a real RE-ENCODE (`route::Preview::Converts`, **not** merely "not
-    /// direct-playable": a container-only remux copies the picture and keeps HDR10 intact) AND the
-    /// server known Pass-less, the facts row warns that the transcode will be HDR→SDR without
-    /// tone-mapping (a Plex Pass server feature; see docs/plex-pass-audit.md). Any weaker
-    /// combination shows nothing.
+    /// the video stream is HDR (PQ/HLG transfer or Dolby Vision).
     pub(crate) hdr: bool,
-    /// The video stream's Dolby Vision layering. [`Self::hdr`] answers "should the facts row warn
-    /// about tone mapping"; this answers the harder one the PLAY path needs — whether the base
+    /// The video stream's Dolby Vision layering. This answers the harder one the PLAY path needs — whether the base
     /// layer alone is a correct picture, i.e. whether direct play is honest for this file. Read by
     /// [`crate::route::playback_preview_of`] so the page's "how this plays" answer agrees with
     /// what Play will actually do.
@@ -2286,7 +2269,6 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
             key: s.key.clone(),
             // the server's current pick for this part (a track chosen on another client)
             selected: s.selected != 0,
-            can_normalize_loudness: s.can_normalize_loudness,
         };
         match s.stream_type {
             1 => {
@@ -2347,39 +2329,6 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
     }
 }
 
-#[cfg(test)]
-mod convert_streams_tests {
-    use super::*;
-
-    /// `canNormalizeLoudness` (issue #266) must survive the wire-DTO → app-model copy, both ways:
-    /// a capable audio track stays capable, and an incapable one (or the video track, which never
-    /// carries the flag) stays false rather than inheriting some other stream's value.
-    #[test]
-    fn convert_streams_carries_loudness_capability() {
-        let wire = [
-            crate::catalog::Stream {
-                stream_type: 2,
-                can_normalize_loudness: true,
-                ..Default::default()
-            },
-            crate::catalog::Stream {
-                stream_type: 2,
-                can_normalize_loudness: false,
-                ..Default::default()
-            },
-            crate::catalog::Stream {
-                stream_type: 1,
-                can_normalize_loudness: false,
-                ..Default::default()
-            },
-        ];
-        let s = convert_streams(&wire);
-        assert_eq!(s.audio.len(), 2);
-        assert!(s.audio[0].can_normalize_loudness);
-        assert!(!s.audio[1].can_normalize_loudness);
-        assert!(!s.video.expect("video track").can_normalize_loudness);
-    }
-}
 
 /// parse an item's Media[0].Part[0].Stream[] into d.audio / d.subs (the About footer), plus that
 /// same version's technical fields (resolution/size/bitrate — the hero's media badge). Both ride
@@ -2633,11 +2582,7 @@ pub(crate) fn audio_ordinal(audio: &[Stream], i: usize) -> i32 {
 
 /// The external subtitle the SERVER already has selected for this part and that this client can
 /// draw itself — the one `player::sidecar::restore_server_selection` switches on at a direct-play
-/// landing. ONE definition, because two readers must agree on it: the restore that turns it on,
-/// and `route::subtitle_effect_of`, which the Plex Pass audio enhancement (issue #266 I6) reads to
-/// tell an unaffected sidecar apart from an embedded subtitle a remux would drop (M4/M7). A route
-/// that treated this sidecar as embedded would force a burn (or drop it outright) for a subtitle
-/// the client already draws for itself, unaffected by any remux.
+/// landing.
 pub(crate) fn server_selected_sidecar(item: &PlayingItem) -> Option<&Stream> {
     item.subs.iter().find(|s| s.selected && s.sidecar_renderable())
 }
@@ -3823,7 +3768,7 @@ pub(crate) struct AltCopy {
     /// Libraries are what a person browses; the machine name (`nas-home`) belongs to the Sources
     /// list and to a failure read-out, and appears nowhere else in the product.
     pub(crate) library: String,
-    /// **The CREDIT for that server** — `plex::servers::owner_credit`'s answer, the same one the
+    /// **The CREDIT for that server** — `plex::ServerFacts::handle`, the same one the
     /// shelf headings and the Sources list draw, and NOT the raw `sourceTitle` it used to be.
     /// `Some(handle)` for a person outside this household; `None` when there is nobody to credit,
     /// which is our own server, the household's own server whichever Plex Home profile is watching,
@@ -4638,7 +4583,7 @@ mod marker_tests {
         assert!(marker_at(&[], 1234).is_none());
     }
 
-    /// The Plex-Pass-free tail: a server without credits detection ships no markers, so the last
+    /// The tail: a server without credits detection ships no markers, so the last
     /// [`TAIL_WINDOW_MS`] of an episode stands in as the credits segment (final, ending at the
     /// duration) — the geometry Up Next arms from. Short items never grow one: a 60s clip
     /// offering "next" for half its runtime is worse than no offer.

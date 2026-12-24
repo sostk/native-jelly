@@ -623,7 +623,7 @@ fn store_work_is_addressed_and_idle_polling_does_not_invent_a_change() {
 }
 
 #[test]
-fn onboard_frame_lands_owned_discovery_before_capturing_its_directory() {
+fn a_frame_lands_owned_discovery_before_capturing_its_directory() {
     let _guard = nj_base::testlock::serial();
     crate::catalog::reset_servers_for_test();
     let sid = crate::catalog::register_for_test(
@@ -636,10 +636,10 @@ fn onboard_frame_lands_owned_discovery_before_capturing_its_directory() {
 
     assert!(rig.browse_directory().sources().is_empty(),
         "the queued result has not been published before the frame");
-    frame(&mut d, &mut rig, AppArg::Onboard, tick(0), vec![]);
+    frame(&mut d, &mut rig, AppArg::Library, tick(0), vec![]);
 
     assert_eq!(rig.browse_directory().sources().len(), 1,
-        "the pre-capture owner pump publishes discovery to Onboard in the same tick");
+        "the pre-capture owner pump publishes discovery in the same tick");
     assert_eq!(rig.browse_directory().sources()[0].0, sid);
     assert_eq!(rig.browse_directory().discovery(), crate::browse::SecFetch::Ready);
     crate::catalog::reset_servers_for_test();

@@ -757,11 +757,9 @@ mod tests {
         assert_eq!(timestamp("-1:00:00,000"), None);
     }
 
-    /// Issue #266 I6: the route withholds the audio enhancement exactly when this restore would
-    /// put a sidecar on screen, so the two must read ONE predicate
-    /// (`metadata::server_selected_sidecar`). Graded against every shape the predicate splits on:
-    /// a drawable selected sidecar is restored and is the shared answer; an unselected one, a
-    /// keyless one, a bitmap one and a selected EMBEDDED track are all nothing to both.
+    /// The landing restore puts a sidecar on screen exactly when `metadata::server_selected_sidecar`
+    /// names one. Graded against every shape the predicate splits on: a drawable selected sidecar is
+    /// restored; an unselected one, a keyless one, a bitmap one and a selected EMBEDDED track are not.
     #[test]
     fn restore_uses_shared_server_selected_sidecar() {
         let _guard = nj_base::testlock::serial();

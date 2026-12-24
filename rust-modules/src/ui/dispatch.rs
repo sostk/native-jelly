@@ -136,8 +136,6 @@ where
 pub const MAX_STEPS_PRE: u32 = 192;
 /// Reserved for the post-commit drain (§3.3 step 7); never consumable by step 6.
 pub const MAX_STEPS_POST: u32 = 64;
-/// The coarse round counter, diagnostics only.
-pub const MAX_ROUNDS: u32 = 4;
 /// A debug build asserts when `carried` grows for this many consecutive frames.
 pub const CARRY_GROWTH_FRAMES: u8 = 8;
 

@@ -127,7 +127,7 @@ impl CapacityEstimate {
     /// * **A bootstrap source probe seeding steady-state HLS.** Different request, different PMS
     ///   work, same link — evidence, but not an interchangeable measurement (see
     ///   [`bootstrap`]).
-    /// * **A path change.** Local to Remote, Remote to Relay, a different server address: the
+    /// * **A path change.** Local to Remote, a different server address: the
     ///   measurements were honest about a route that is no longer the one in use.
     /// * **A long pause.** A rate measured before a ten-minute pause describes a network that has
     ///   had ten minutes to change.

@@ -953,7 +953,7 @@ mod tests {
 
     /// #95 step 8, item 4: `requested` snapshots the attempt's `(link, ip)` once; a re-point that
     /// lands mid-attempt (a fresh `Client` published over the same slot, e.g. the roster refresh
-    /// path re-racing a working relay to LAN) must not relabel events already in flight for THIS
+    /// path re-pointing a working remote address to LAN) must not relabel events already in flight for THIS
     /// attempt. A live `client_for(server)` read at emit time would have.
     #[test]
     fn requested_snapshots_the_connection_and_a_mid_attempt_repoint_does_not_change_it() {
@@ -978,7 +978,7 @@ mod tests {
         // finally reaching the LAN candidate — publishes a fresh `Client` with its own tier/ip.
         let o2 = crate::catalog::Origin::http("10.0.0.20", 32400);
         let repoint = crate::catalog::ConnectionFacts::new(
-            Some(crate::catalog::probe::Location::Relay),
+            Some(crate::catalog::probe::Location::Remote),
             Some(crate::catalog::IpVersion::V6),
         );
         let repointed = crate::catalog::register_pinned_with_client_id(
@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(repointed, sid, "re-pointed in place — same slot id");
         assert_eq!(
             crate::catalog::client_for(sid).unwrap().link(),
-            Some(crate::catalog::probe::Location::Relay),
+            Some(crate::catalog::probe::Location::Remote),
             "the live client really did change"
         );
         assert_eq!(
@@ -1023,7 +1023,7 @@ mod tests {
 
     /// Finding: `starts_rebuffer` read every `Playing -> Buffering` edge as a stall, and a claim's
     /// presentation hold (`claim_hold`) makes `state()` answer Buffering on purpose — so each held
-    /// track pick, enhancement toggle or quality change counted as a rebuffer in the quality
+    /// track pick or quality change counted as a rebuffer in the quality
     /// telemetry a viewer never experienced as one.
     #[test]
     fn a_claim_hold_is_not_a_rebuffer() {

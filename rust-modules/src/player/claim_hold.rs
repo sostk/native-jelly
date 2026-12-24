@@ -1,6 +1,6 @@
 //! **Presentation hold while a claimed retranscode's PMS half is in flight.**
 //!
-//! A track pick, an enhancement toggle or a quality change is reconciled on a worker
+//! A track pick or a quality change is reconciled on a worker
 //! (`route::execute_retranscode_claim`), which takes 1-15 s for its `/decision` round trip while
 //! the current stream keeps PLAYING. The landing then reloads at the offset the claim captured, and
 //! PMS encoded from that offset, so the viewer watched the seconds of the flight a second time.

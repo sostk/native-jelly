@@ -383,10 +383,13 @@ fn hubs_land_and_tick_keep_the_frame_directory_policy() {
             &AppMsg::Store(StoreCmd::Hubs(crate::stores::hubs::HubsCmd::RefetchHubs)),
             &parts, &mut fx), Handled::Yes);
         drop(fx);
-        assert_eq!(effects.iter().map(|effect| match &effect.fx {
-            Fx::App(AppFx::Session(crate::auth::SessionCmd::RequestEndpoint { sid })) => *sid,
-            _ => panic!("Hubs recovery was not preserved as a Session effect"),
-        }).collect::<Vec<_>>(), [own],
+        assert!(effects.is_empty());
+        let admitted = |rig: &Bridge| -> Vec<u64> {
+            serde_json::to_value(crate::catalog_fetch::initial::Initial::capture(
+                rig.stores.hubs.state(), &rig.stores.hubs.adapter_for_test())).unwrap()["sources"]
+                .as_array().unwrap().iter().map(|source| source["sid"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(admitted(&rig), [u64::from(own.raw())],
             "the command must use the retained directory before landing or ticking");
         effects.clear();
         let _ = rig.stores.take_notices();
@@ -403,9 +406,9 @@ fn hubs_land_and_tick_keep_the_frame_directory_policy() {
         assert_eq!(generation, generation_before_landing + 1);
         assert_eq!(rig.stores.take_notices(), [(StoreId::Hubs, generation)],
             "one changed landing owes exactly one Hubs notice");
-        let sources_after_land = rig.stores.hubs.run_with_directory(
+        let _ = rig.stores.hubs.run_with_directory(
             crate::stores::hubs::HubsCmd::Retry, directory.view());
-        assert_eq!(sources_after_land.endpoints.iter().map(|request| request.sid).collect::<Vec<_>>(), [own],
+        assert_eq!(admitted(&rig), [u64::from(own.raw())],
             "landing must keep the retained frame directory");
 
         let _ = rig.stores.hubs.run_with_directory(

@@ -1,6 +1,5 @@
 //! The **profile menu** — a registered `Style::Sheet` surface on the shared `ModalStack`, opened
-//! from the top-left profile chip. Switch Plex Home profile ("Change profile" → who's-watching),
-//! "Sign out", "Sign in", Settings, and — in a lab build — "Send diagnostics". Signed in to
+//! from the top-left profile chip. "Sign out", "Sign in", Settings, and — in a lab build — "Send diagnostics". Signed in to
 //! Jellyfin it is that user's menu instead: headed "name · server", with *Switch user* (when
 //! someone else is kept on this television), *Add user* and *Sign out of name*. Until the session
 //! settles (the storage helper has not answered) it is a note that the account is still loading,
@@ -36,7 +35,7 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 
 use crate::catalog::session::Account;
-use crate::screens::registry::{AppFx, AppLike, AuthLike, LoopReq};
+use crate::screens::registry::{AppFx, AppLike, LoopReq};
 use crate::ui::form::{Activation, Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{
@@ -53,7 +52,6 @@ use crate::ui::Rect;
 /// What the highlighted row does on OK.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Action {
-    ChangeProfile,
     SignIn,
     SignOut,
     /// **Settings** — the reachable owner of Home sources, Privacy, Legal notices and About
@@ -81,7 +79,6 @@ pub(crate) enum Action {
 impl FormId for Action {
     fn key(&self) -> RowKey {
         RowKey(match self {
-            Action::ChangeProfile => 1,
             Action::SignIn => 2,
             Action::SignOut => 3,
             Action::Settings => 4,
@@ -112,9 +109,6 @@ struct AccountInputs {
     /// The account's own name (a managed profile or the roster owner), if it has one.
     name: Option<String>,
     signed_in: bool,
-    /// *Change profile* is on offer: plex.tv can serve a roster and the Session has not refused this
-    /// identity one (`switch_refused`, [`crate::auth::owner::SessionSnapshot::switch_refused`]).
-    can_switch: bool,
     /// The lab-only *Send diagnostics* row ([`nj_platform::labcfg::menu_row_enabled`], compile-time `false`
     /// outside lab builds).
     lab: bool,
@@ -147,20 +141,12 @@ impl JfAccount {
 }
 
 impl AccountInputs {
-    /// Signed out, the only truthful action is signing in; offering "Change profile" there
-    /// dead-ends in an empty who's-watching screen. Signed in, "Sign in" is a lie, so it is never
-    /// offered — "Change profile" is, whenever plex.tv can serve a roster.
-    ///
-    /// `switch_refused` is the Session's published verdict that it CANNOT for the identity in use:
-    /// plex.tv refused this identity a roster with nothing cached, or the session is a dev-token
-    /// one. The row is hidden then, the same way a server-only session's is — it would open #132's
-    /// read-out and nothing else. No verdict (never asked, plex.tv unreachable) keeps the row,
-    /// because the row is what asks.
-    fn of(acc: &Account, switch_refused: bool, jellyfin: Option<JfAccount>) -> Self {
+    /// Signed out, the only truthful action is signing in; signed in, "Sign in" is a lie, so it is
+    /// never offered.
+    fn of(acc: &Account, jellyfin: Option<JfAccount>) -> Self {
         Self {
             name: acc.name.clone(),
             signed_in: acc.signed_in || jellyfin.is_some(),
-            can_switch: acc.can_switch && !switch_refused,
             lab: nj_platform::labcfg::menu_row_enabled(),
             jellyfin,
         }
@@ -193,7 +179,6 @@ pub(crate) fn chip_label(acc: &Account) -> String {
 
 fn label(a: Action) -> &'static str {
     match a {
-        Action::ChangeProfile => nj_platform::i18n::msg::settings_account_change_profile(),
         Action::SignIn => nj_platform::i18n::msg::settings_account_sign_in(),
         Action::SignOut => nj_platform::i18n::msg::settings_account_sign_out(),
         Action::Settings => nj_platform::i18n::msg::settings_account_settings(),
@@ -222,7 +207,6 @@ fn account_form(inputs: &AccountInputs) -> (String, Form<Action, Action, Infalli
     let mut sec = FormSection::from_head(head);
     let signed_in = inputs.signed_in;
     let rows = [
-        (Action::ChangeProfile, signed_in && inputs.can_switch),
         (Action::SignIn, !signed_in),
         (Action::SignOut, signed_in),
         (Action::Settings, true),
@@ -272,12 +256,12 @@ fn pending_form() -> (String, Form<Action, Action, Infallible>) {
 
 /// One action's row. Rows that leave for another screen carry the drill-in chevron ("Sign out"
 /// acts in place); rows whose action ends something in place are destructive and so never where
-/// the menu's focus starts ([`crate::ui::table::TableView::opening_row`]): with *Change profile*
-/// hidden *Sign out* is the FIRST row, and a stray OK on a freshly opened menu must not sign
+/// the menu's focus starts ([`crate::ui::table::TableView::opening_row`]): with nobody else
+/// kept *Sign out* can be the FIRST row, and a stray OK on a freshly opened menu must not sign
 /// anyone out.
 fn action_row(a: Action) -> Row {
     Row::new(label(a))
-        .chevron(matches!(a, Action::ChangeProfile | Action::SignIn | Action::Settings | Action::SwitchUser | Action::AddUser))
+        .chevron(matches!(a, Action::SignIn | Action::Settings | Action::SwitchUser | Action::AddUser))
         .destructive(matches!(a, Action::SignOut))
 }
 
@@ -313,9 +297,6 @@ pub(crate) struct AccountMenuScreen {
     /// Rebuild on visible session landings as well as the initial mount. Focus keys name
     /// actions, not row positions, so a landing cannot turn an armed Settings press into Sign out.
     session_watch: crate::catalog::session::VisibleSessionWatch,
-    /// The Session's published switch verdict the rows were built on
-    /// ([`crate::auth::owner::SessionSnapshot::switch_refused`]) — a change rebuilds them.
-    switch_refused: bool,
     built: bool,
     /// [`pending_form`] is up while the session has not settled.
     pending: bool,
@@ -330,13 +311,12 @@ impl AccountMenuScreen {
             built: false,
             pending: false,
             session_watch: Default::default(),
-            switch_refused: false,
         }
     }
 
     /// Capture a settled session without blocking storage. Until one settles the menu is
     /// [`pending_form`], and `built` stays false so the next Tick tries again.
-    fn build(&mut self, switch_refused: bool) {
+    fn build(&mut self) {
         if self.built {
             return;
         }
@@ -355,8 +335,7 @@ impl AccountMenuScreen {
         let keep = self.form.selected_id().copied();
         let cur = crate::catalog::session::current();
         let acc = sess.account(cur.as_ref());
-        self.switch_refused = switch_refused;
-        let (header, form) = account_form(&AccountInputs::of(&acc, switch_refused, JfAccount::live()));
+        let (header, form) = account_form(&AccountInputs::of(&acc, JfAccount::live()));
         self.header = header;
         // small one-word action list — BODY labels, not menu-size HEADLINE bold
         self.form.table.compact = true;
@@ -386,7 +365,6 @@ impl AccountMenuScreen {
         // reaches `crate::lab`. None of them is expressible as a `Fx::Nav`, which is why they are
         // requests rather than effects a screen performs itself (§2.1, §14).
         let req = act.map(|act| match act {
-            Action::ChangeProfile => LoopReq::AccountChangeProfile,
             Action::SignIn => LoopReq::AccountSignIn,
             Action::SignOut => LoopReq::AccountSignOut,
             Action::Settings => LoopReq::AccountSettings,
@@ -406,18 +384,17 @@ impl AccountMenuScreen {
     }
 }
 
-impl<H: AuthLike> Machine<H> for AccountMenuScreen {
+impl<H: AppLike> Machine<H> for AccountMenuScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
-        let switch_refused = H::auth(cx).0.switch_refused;
         match ev {
-            ScreenEvent::Mount => self.build(switch_refused),
+            ScreenEvent::Mount => self.build(),
             ScreenEvent::Tick(tick) => {
-                if self.session_watch.changed() || switch_refused != self.switch_refused {
+                if self.session_watch.changed() {
                     self.built = false;
                 }
                 if !self.built {
-                    self.build(switch_refused);
+                    self.build();
                     if self.built { fx.invalidate(nj_machine::present::Provenance::Landing(nj_machine::machine::MachineId::Session)); }
                 }
                 self.form.table.sel = cx
@@ -509,7 +486,7 @@ impl<H: AppLike> Focusable<H> for AccountMenuScreen {
     }
 }
 
-impl<H: AuthLike> Screen<H> for AccountMenuScreen {
+impl<H: AppLike> Screen<H> for AccountMenuScreen {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -599,47 +576,28 @@ mod tests {
         t.set(form, None);
         (0..t.table.n_rows() as usize).filter_map(|i| t.id_at(i).copied()).collect()
     }
-    fn rows_of(acc: &Account, switch_refused: bool) -> Vec<Action> {
-        ids(account_form(&AccountInputs::of(acc, switch_refused, None)).1)
+    fn rows_of(acc: &Account) -> Vec<Action> {
+        ids(account_form(&AccountInputs::of(acc, None)).1)
     }
     fn menu_rows(menu: &AccountMenuScreen) -> Vec<Action> {
         (0..menu.form.table.n_rows() as usize).filter_map(|i| menu.form.id_at(i).copied()).collect()
     }
 
-    /// A host whose only view is the Session publication — the one fact the menu reads off it.
+    /// The least a host can be: the menu reads nothing off its views.
     struct MenuHost;
     impl nj_machine::machine::Host for MenuHost {
         type Arg = super::super::family::SettingsPage;
         type Fx = AppFx;
         type Msg = crate::screens::registry::AppMsg;
         type Elem = u32;
-        type Views<'a> = crate::auth::SessionRead<'a>;
+        type Views<'a> = ();
         type Init = super::super::family::NoInit;
         type Memory = ();
     }
-    impl AuthLike for MenuHost {
-        fn auth<'a>(cx: &Cx<'a, Self>) -> crate::auth::SessionRead<'a> {
-            cx.views
-        }
-    }
-
-    fn published(switch_refused: bool) -> crate::auth::owner::SessionSnapshot {
-        crate::auth::owner::SessionSnapshot {
-            flow_epoch: 0, phase: crate::auth::Phase::Ready, qr_generation: 0,
-            code: std::sync::Arc::from(""), png: std::sync::Arc::from(Vec::<u8>::new()),
-            code_replaced: false, users: std::sync::Arc::from(Vec::new()),
-            error: std::sync::Arc::from(""), pin_denied: false, profile: None,
-            scope: crate::auth::owner::ProfileScope(0), delete_leftovers: 0,
-            persistence_warning: None, incident: None, link_trouble: false,
-            discovery_retry: None, plaintext: None, account: None,
-            switch_refused, readout_back_resumes: false,
-        }
-    }
-
-    fn tick(menu: &mut AccountMenuScreen, read: &crate::auth::owner::SessionSnapshot) {
+    fn tick(menu: &mut AccountMenuScreen) {
         use nj_machine::machine::{InputOwner, MachineId, Tick};
         let cx = Cx::<MenuHost> {
-            views: read.read(),
+            views: (),
             tick: Tick::default(), measure: &crate::ui::fixture::FixtureMeasure,
             press: Default::default(), focus: Default::default(),
             owner: InputOwner::Entry(EntryId(0)),
@@ -650,60 +608,24 @@ mod tests {
         menu.step(&ScreenEvent::Tick(Tick::default()), &cx, &mut fx);
     }
 
-    /// #132's dead end, not led into: once the Session KNOWS switching is unavailable for the
-    /// identity in use (plex.tv refused its roster with nothing cached, or a dev-token session),
-    /// *Change profile* is not offered — hidden, the idiom this menu already uses for a server-only
-    /// session. No verdict keeps the row: it is what asks plex.tv again. A verdict landing while
-    /// the menu is open rebuilds it.
+    /// **A menu never opens with its focus on a destructive action.** With *Sign out* as the first
+    /// row the menu seated its focus there, so one stray OK signed the user out (seen on the TV).
+    /// The opening row skips destructive rows.
     #[test]
-    fn a_known_switch_refusal_hides_change_profile_and_no_verdict_keeps_it() {
-        let s = local(Session { account_token: "acct".into(), ..Default::default() });
-        let acc = s.account(None);
-        assert_eq!(rows_of(&acc, true).iter().map(|a| label(*a)).collect::<Vec<_>>(),
-            vec!["Sign out", "Settings"]);
-        assert_eq!(rows_of(&acc, false)[0], Action::ChangeProfile);
-
-        let _serial = nj_base::testlock::serial();
-        let _session = crate::catalog::session::TempSession::new("account-menu-verdict");
-        crate::catalog::session::save(&s);
-        let mut menu = AccountMenuScreen::new(EntryId(0));
-        tick(&mut menu, &published(false));
-        assert!(menu_rows(&menu).contains(&Action::ChangeProfile), "rig: switching is offered");
-        tick(&mut menu, &published(true));
-        assert!(!menu_rows(&menu).contains(&Action::ChangeProfile),
-            "a verdict landing under an open menu takes the row away");
-        assert!(menu_rows(&menu).contains(&Action::SignOut));
-    }
-
-    /// **A menu never opens with its focus on a destructive action.** #237 hid *Change profile*
-    /// on a refused roster, which left *Sign out* as the first row — and the menu seats its focus on
-    /// the first row, so one stray OK signed the user out (seen on the TV). The opening row skips
-    /// destructive rows; so does the fallback when the focused row is taken away under an open
-    /// menu (the verdict landing while *Change profile* is focused).
-    #[test]
-    fn a_refused_roster_never_opens_the_menu_on_sign_out() {
+    fn the_menu_never_opens_on_sign_out() {
         let _serial = nj_base::testlock::serial();
         let _session = crate::catalog::session::TempSession::new("account-menu-safe-open");
         crate::catalog::session::save(&local(Session { account_token: "acct".into(),
             ..Default::default() }));
 
         let mut menu = AccountMenuScreen::new(EntryId(0));
-        tick(&mut menu, &published(true));
-        assert!(!menu_rows(&menu).contains(&Action::ChangeProfile), "rig: the roster was refused");
+        tick(&mut menu);
         assert_eq!(menu_rows(&menu)[0], Action::SignOut, "rig: Sign out is the first row");
         assert_ne!(menu.form.selected_id(), Some(&Action::SignOut),
             "the menu opened focused on Sign out");
         assert_eq!(menu.form.selected_id(), Some(&Action::Settings));
         assert_eq!(menu.form.opening_key(), Some(Action::Settings.key()),
             "the focus fallback lands on Sign out");
-
-        // The verdict landing under an open menu whose focus sits on Change profile.
-        let mut menu = AccountMenuScreen::new(EntryId(0));
-        tick(&mut menu, &published(false));
-        assert_eq!(menu.form.selected_id(), Some(&Action::ChangeProfile), "rig");
-        tick(&mut menu, &published(true));
-        assert_eq!(menu.form.selected_id(), Some(&Action::Settings),
-            "a removed row's focus fell onto Sign out");
     }
 
     /// **#51: storage that has not answered is not an empty menu.** While the session authority is
@@ -719,13 +641,13 @@ mod tests {
         assert!(crate::catalog::session::peek_settled().is_none(), "rig: the session is unsettled");
 
         let mut menu = AccountMenuScreen::new(EntryId(0));
-        tick(&mut menu, &published(false));
+        tick(&mut menu);
         assert_eq!(menu_rows(&menu), vec![Action::Settings], "Settings stays reachable");
         assert_eq!(menu.form.selected_id(), Some(&Action::Settings));
         assert!(menu.form.table.n_rows() > 1, "the note explaining the wait is drawn above Settings");
 
         crate::catalog::session::save(&local(Session { account_token: "acct".into(), ..Default::default() }));
-        tick(&mut menu, &published(false));
+        tick(&mut menu);
         assert!(menu_rows(&menu).contains(&Action::SignOut), "storage answering builds the real menu");
     }
 
@@ -752,28 +674,28 @@ mod tests {
             ..Default::default() }];
         crate::catalog::session::install_transient_for_test(true);
         let mut menu = AccountMenuScreen::new(EntryId(0));
-        menu.build(false);
+        menu.build();
         assert!(!menu_rows(&menu).contains(&Action::SignOut));
         crate::catalog::session::save(&saved);
-        tick(&mut menu, &published(false));
+        tick(&mut menu);
         assert!(menu_rows(&menu).contains(&Action::SignOut));
         assert!(!menu_rows(&menu).contains(&Action::SignIn));
         assert_eq!(menu.header, "Synthetic owner");
     }
 
     #[test]
-    fn session_refresh_preserves_action_identity_when_rows_move() {
+    fn session_refresh_preserves_action_identity_when_rows_change() {
         let _serial = nj_base::testlock::serial();
         let _session = crate::catalog::session::TempSession::new("account-action-identity");
         let mut menu = AccountMenuScreen::new(EntryId(0));
-        menu.build(false);
+        menu.build();
         let settings_key = Action::Settings.focus_key();
         assert_eq!(menu.form.index_of_key(RowKey(settings_key)), Some(1));
         crate::catalog::session::save(&local(Session { client_id: "synthetic-client".into(),
             account_token: "synthetic-token".into(), ..Default::default() }));
         menu.built = false;
-        menu.build(false);
-        assert_eq!(menu.form.index_of_key(RowKey(settings_key)), Some(2));
+        menu.build();
+        assert_eq!(menu.form.index_of_key(RowKey(settings_key)), Some(1));
         assert_eq!(menu.form.index_of_key(RowKey(Action::SignIn.focus_key())), None,
             "an old Sign in key cannot become the new Sign out action");
     }
@@ -790,7 +712,7 @@ mod tests {
     }
     fn menu(s: &Session, active: Option<&UserRef>) -> (String, Vec<&'static str>) {
         let acc = s.account(active);
-        let rows = rows_of(&acc, false);
+        let rows = rows_of(&acc);
         (
             acc.name.unwrap_or_else(|| nj_platform::i18n::msg::settings_account_title().to_string()),
             rows.iter().map(|a| label(*a)).collect(),
@@ -818,7 +740,7 @@ mod tests {
         });
         let (name, rows) = menu(&s, Some(&UserRef::default()));
         assert_eq!(name, "Gleb");
-        assert_eq!(rows, vec!["Change profile", "Sign out", "Settings"]);
+        assert_eq!(rows, vec!["Sign out", "Settings"]);
     }
 
     /// A picked managed profile names the header even though the roster also could.
@@ -835,7 +757,7 @@ mod tests {
         };
         let (name, rows) = menu(&s, Some(&active));
         assert_eq!(name, "Kid");
-        assert_eq!(rows, vec!["Change profile", "Sign out", "Settings"]);
+        assert_eq!(rows, vec!["Sign out", "Settings"]);
     }
 
     /// The roster hop looks for a NAMED entry, admin first: an admin tile that happens to carry an
@@ -851,25 +773,21 @@ mod tests {
         assert_eq!(menu(&s, Some(&UserRef::default())).0, "Kid");
     }
 
-    /// An empty roster is UNKNOWN, not "no profiles" (a failed fetch persists an empty vec), so the
-    /// row that re-fetches it stays — hiding it would strand a Plex Home created later.
+    /// An empty roster is UNKNOWN, not "nobody" (a failed fetch persists an empty vec).
     #[test]
-    fn unknown_roster_keeps_the_switch_row_and_says_account() {
+    fn an_unknown_roster_says_account() {
         let s = local(Session {
             account_token: "acct".into(),
             ..Default::default()
         });
         let (name, rows) = menu(&s, Some(&UserRef::default()));
         assert_eq!(name, "Account");
-        assert_eq!(rows, vec!["Change profile", "Sign out", "Settings"]);
+        assert_eq!(rows, vec!["Sign out", "Settings"]);
     }
 
-    /// A server-only session (no plex.tv token) is still signed IN — it is streaming — but cannot
-    /// switch profiles, because the roster and per-user tokens both come from plex.tv. Only a
-    /// legacy/hand-written auth.json reaches this today (`login_thread` stores the account token
-    /// before discovery), which is exactly why it is pinned rather than assumed away.
+    /// A server-only session (no account token) is still signed IN — it is streaming.
     #[test]
-    fn server_only_session_can_sign_out_but_not_switch() {
+    fn a_server_only_session_can_sign_out() {
         let s = local(Session {
             user: UserRef {
                 title: "Gleb".into(),
@@ -926,7 +844,7 @@ mod tests {
             "chip and header, one name"
         );
         assert!(
-            !rows_of(&acc, false).contains(&Action::SignIn),
+            !rows_of(&acc).contains(&Action::SignIn),
             "…and the menu never offered Sign in"
         );
 
@@ -944,7 +862,7 @@ mod tests {
         // for.
         let out = Session::default().account(None);
         assert_eq!(chip_label(&out), label(Action::SignIn));
-        assert_eq!(rows_of(&out, false)[0], Action::SignIn);
+        assert_eq!(rows_of(&out)[0], Action::SignIn);
     }
 
     /// Settings is about the SOFTWARE rather than the account and is offered in every state.
@@ -963,7 +881,7 @@ mod tests {
             }),
             local(Session::default()),
         ] {
-            let rows = rows_of(&s.account(None), false);
+            let rows = rows_of(&s.account(None));
             assert!(
                 rows.contains(&Action::Settings),
                 "no Settings row in {rows:?}"
@@ -981,7 +899,7 @@ mod tests {
             }),
             local(Session::default()),
         ] {
-            let rows = rows_of(&s.account(None), false);
+            let rows = rows_of(&s.account(None));
             assert!(
                 rows.iter().any(|a| label(*a) == "Settings"),
                 "no Settings row in {rows:?}"
@@ -993,12 +911,12 @@ mod tests {
     /// does not hold (a stale Sign in after signing in) activates nothing but the dismissal.
     #[test]
     fn each_account_state_offers_its_rows_in_order() {
-        assert_eq!(rows_of(&Session::default().account(None), false),
+        assert_eq!(rows_of(&Session::default().account(None)),
             [Action::SignIn, Action::Settings]);
         let s = local(Session { account_token: "acct".into(), ..Default::default() });
-        assert_eq!(rows_of(&s.account(None), false),
-            [Action::ChangeProfile, Action::SignOut, Action::Settings]);
-        assert_eq!(rows_of(&local(Session::default()).account(None), false),
+        assert_eq!(rows_of(&s.account(None)),
+            [Action::SignOut, Action::Settings]);
+        assert_eq!(rows_of(&local(Session::default()).account(None)),
             [Action::SignOut, Action::Settings]);
     }
 
@@ -1008,7 +926,7 @@ mod tests {
     fn a_reordered_menu_resolves_every_key_to_the_same_action() {
         let table = |reverse: bool| {
             let mut sec = FormSection::new("");
-            let mut rows = vec![Action::ChangeProfile, Action::SignOut, Action::Settings];
+            let mut rows = vec![Action::SignIn, Action::SignOut, Action::Settings];
             if reverse { rows.reverse(); }
             for a in rows { sec = sec.item(a, RowKind::Button, a, action_row(a)); }
             let mut t = FormTable::<Action, Action, Infallible>::new(crate::screens::registry::BAND);
@@ -1016,7 +934,7 @@ mod tests {
             t
         };
         let (fwd, rev) = (table(false), table(true));
-        for a in [Action::ChangeProfile, Action::SignOut, Action::Settings] {
+        for a in [Action::SignIn, Action::SignOut, Action::Settings] {
             let act = |t: &FormTable<Action, Action, Infallible>| {
                 match t.activate(t.index_of_key(a.key()).unwrap()) {
                     Some(Activation::Action(x)) => x,
@@ -1026,9 +944,9 @@ mod tests {
             assert_eq!(act(&fwd), a);
             assert_eq!(act(&rev), a);
         }
-        assert_ne!(fwd.index_of_key(Action::ChangeProfile.key()), rev.index_of_key(Action::ChangeProfile.key()),
+        assert_ne!(fwd.index_of_key(Action::SignIn.key()), rev.index_of_key(Action::SignIn.key()),
             "rig: the two forms really differ in order");
-        assert_eq!(fwd.opening_key(), Some(Action::ChangeProfile.key()));
+        assert_eq!(fwd.opening_key(), Some(Action::SignIn.key()));
         assert_eq!(rev.opening_key(), Some(Action::Settings.key()),
             "a reversed menu still never opens on the destructive row");
     }
@@ -1039,7 +957,7 @@ mod tests {
 
     /// Signed in to Jellyfin the menu is that user's: headed "name · server", *Switch user* only
     /// when someone else is kept to switch to, *Add user*, then *Sign out of name* (never where focus
-    /// opens), Settings. Plex's *Change profile* and *Sign in* are never offered.
+    /// opens), Settings. *Sign in* is never offered.
     #[test]
     fn a_jellyfin_user_gets_their_own_menu() {
         let (header, form) = jellyfin_form(&jf(true), false);
@@ -1058,9 +976,9 @@ mod tests {
         assert_eq!(t.opening_key(), Some(Action::SwitchUser.key()));
 
         let acc = Session::default().account(None);
-        let inputs = AccountInputs::of(&acc, false, Some(jf(true)));
+        let inputs = AccountInputs::of(&acc, Some(jf(true)));
         assert!(inputs.signed_in, "a Jellyfin user is signed in whatever the Plex session says");
-        assert!(!ids(account_form(&inputs).1).contains(&Action::ChangeProfile));
+        assert!(!ids(account_form(&inputs).1).contains(&Action::SignIn));
     }
 
     /// The Jellyfin rows ask the loop for the multi-user moves.
@@ -1096,7 +1014,7 @@ mod tests {
                 // the two account states between them offer every row the menu can (the lab-only
                 // diagnostics row included), so every label is judged
                 let (_, form) = account_form(&AccountInputs {
-                    name: name.map(str::to_string), signed_in, can_switch: true, lab: true, jellyfin: None,
+                    name: name.map(str::to_string), signed_in, lab: true, jellyfin: None,
                 });
                 let mut form_table = FormTable::<Action, Action, Infallible>::new(crate::screens::registry::BAND);
                 form_table.table.compact = true;

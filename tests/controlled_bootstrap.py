@@ -91,7 +91,7 @@ def main():
             'install_id': 'UnrelatedSyntheticInstall', 'errors_id': 'UnrelatedSyntheticErrors',
         }))
         for name, value in [('settings', 'root'), ('consent', 'product'), ('token', 'UnrelatedSyntheticToken'),
-                            ('firstrun', ''), ('playbackquality', 'auto'),
+                            ('playbackquality', 'auto'),
                             ('ffprobe', 'http://203.0.113.10:9')]:
             (root / ('nativejelly-' + name)).write_text(value)
 
@@ -268,7 +268,7 @@ def main():
             'old-schema': lambda m, r: m.__setitem__('schema', 1),
             'wrong-features': lambda m, r: m.__setitem__('features', []),
             'unsupported-blobs': lambda m, r: m.__setitem__('blobs', True),
-            'unsupported-authority': lambda m, r: m['init']['data']['session'].__setitem__('authority', {'Account': {'extras': []}}),
+            'unsupported-authority': lambda m, r: m['init']['data']['session'].__setitem__('authority', 'Account'),
             'missing-state-grade': lambda m, r: r.__setitem__(slice(None), [row for row in r if not (row['t'] == 'st' and row['f'] == 0)]),
             'changed-hidden-init': lambda m, r: m['init']['data']['consent'].__setitem__('usage', True),
             'wrong-binding': lambda m, r: next(row for row in r if row['t'] == 'async')['payload'].__setitem__('client', 77),

@@ -29,10 +29,6 @@ impl TestBrowse {
         outcome
     }
 
-    pub(super) fn discover_pump(&mut self) -> crate::stores::StoreOutcome {
-        self.state.discover_pump_owned(&self.adapter)
-    }
-
     pub(super) fn sync_roster(&mut self) {
         if self.state.sync_roster_owned().retire_adapter {
             self.adapter = Arc::new(BrowseAdapter::default());
@@ -113,13 +109,6 @@ impl TestBrowse {
         self.state.cur_state().map_or(SecFetch::Loading, |state| state.fetch)
     }
 
-    pub(super) fn first_run_asks(&self) -> bool {
-        let session = crate::catalog::session::peek();
-        crate::catalog::pins::asks(
-            self.state.sources.len(),
-            session.pins_for(&crate::catalog::session::current_profile_key()),
-        )
-    }
 }
 pub(super) struct RegisteredCleanup;
 impl Drop for RegisteredCleanup {
@@ -398,7 +387,7 @@ pub(super) const ADMIN_ID: i64 = 4_242;
 ///
 /// `owned:false`, because that is what plex.tv answers such a profile about the family machine;
 /// the admin's `ownerId`, which is the signal `is_household` actually decides on; `home:true`
-/// beside it; and no credit, because a household server is credited to nobody (`owner_credit`).
+/// beside it; and no credit, because a household server is credited to nobody.
 /// All three evidence fields are stated, because a fixture that sets only one of them is
 /// describing a grant that cannot occur.
 pub(super) fn a_household_source(name: &str) -> BrowseSource {

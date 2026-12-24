@@ -383,7 +383,7 @@ fn the_headless_stand_in_shows_the_case_the_ordering_rule_turns_on() {
 }
 
 /// **A corrected credit re-stamps rows already on an OPEN page**, which is the sixth and last
-/// surface that draws the "Shared by …" decision (`plex::servers::owner_credit`,
+/// surface that draws the "Shared by …" decision (`plex::ServerFacts::handle`,
 /// `docs/shared-servers.md` §13).
 ///
 /// `AltCopy::owner` is a COPY of the registry's credit, taken when the cross-source resolve

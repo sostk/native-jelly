@@ -93,7 +93,6 @@ static PRIVACY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| [
     nj_platform::i18n::msg::settings_legal_privacy_plaintext_body(),
     nj_platform::i18n::msg::settings_legal_privacy_crashes(),
     nj_platform::i18n::msg::settings_legal_privacy_crashes_body(),
-    nj_platform::i18n::msg::settings_legal_privacy_signin_body(),
     nj_platform::i18n::msg::settings_legal_privacy_analytics(),
     nj_platform::i18n::msg::settings_legal_privacy_analytics_body(),
     nj_platform::i18n::msg::settings_legal_privacy_excluded(),
@@ -583,7 +582,7 @@ mod tests {
     ///   reinstall. "Uninstall removes everything" would have been false.
     /// * A Jellyfin sign-in keeps an access token and never the password (`jf::store::Stored`).
     /// * Signing out of Jellyfin (`app/jf_login.rs::sign_out`) erases that sign-in and nothing
-    ///   else: it does not run the session erase that `auth::forget_account` performs, so the
+    ///   else, so the
     ///   reporting answers and both identifiers survive it. The policy used to promise
     ///   "signing out removes them with it"; make sign-out erase them before restoring that claim.
     ///
@@ -619,8 +618,7 @@ mod tests {
             );
         }
         // The two identifier names the Settings rows use are the names the policy uses.
-        assert!(p.contains("Settings shows it as your Crash report ID"));
-        assert!(p.contains("Settings shows that identifier as your Analytics ID"));
+        assert!(p.contains("quote your Crash report ID or Analytics ID from Settings"));
         // …and the policy says what a Jellyfin sign-out leaves behind.
         assert!(p.contains("Signing out does not currently remove anything else"));
         assert!(!p.contains("signing out removes them with it"));

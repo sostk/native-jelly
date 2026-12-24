@@ -160,18 +160,18 @@ fn registry_probe_state_and_tier_seed_and_update_the_browse_source() {
 
     crate::catalog::client_for(sid)
         .unwrap()
-        .set_link(crate::catalog::probe::Location::Relay);
+        .set_link(crate::catalog::probe::Location::Local);
     crate::catalog::publish_probe_result(sid, crate::catalog::probe::Outcome::Reachable);
     browse.sync_roster();
     assert_eq!(browse.state.sources()[0].state, SourceState::Reachable);
-    assert_eq!(browse.state.sources()[0].tier, Some(crate::catalog::probe::Location::Relay));
+    assert_eq!(browse.state.sources()[0].tier, Some(crate::catalog::probe::Location::Local));
 
     crate::catalog::publish_probe_result(sid, crate::catalog::probe::Outcome::Unreachable);
     browse.sync_roster();
     assert_eq!(browse.state.sources()[0].state, SourceState::Unreachable);
     assert_eq!(
         browse.state.sources()[0].tier,
-        Some(crate::catalog::probe::Location::Relay),
+        Some(crate::catalog::probe::Location::Local),
         "offline does not erase the last route"
     );
 }

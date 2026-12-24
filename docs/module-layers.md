@@ -723,8 +723,8 @@ the recipe and Splits 1 to 3:
   repeats 12 times"). Check for this whenever a layer owns a `dynlib!` table the layers above call.
 - **`--report`'s 10 items were again not the whole surface.** It does not see a `pub use` of a
   `cfg(test)` module's items (`net::{mint_cert, spawn_dual_protocol, spawn_observed, TestCert,
-  TestCaGuard, curl_ready, ...}`, which `curlio`'s tests, `auth_discovery_tests` and the
-  `tls-selftest` dev trigger's tests use), an associated function called through a type
+  TestCaGuard, curl_ready, ...}`, which `curlio`'s tests
+  use), an associated function called through a type
   (`ResolvePin::for_test`, from `http`'s and `curlio`'s tests), or behaviour: `request_result`
   honours `test_ca_bundle` only `cfg(test)`, which is what lets a loopback HTTPS server be
   trusted, so the bypass is `cfg(any(test, feature = "test-support"))` along with the module. The

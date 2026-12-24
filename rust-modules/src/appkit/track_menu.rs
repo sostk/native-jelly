@@ -24,7 +24,7 @@
 //! declared once with its semantic [`TrackRow`] identity, a stable [`RowKey`] (a family base plus
 //! the track's index in the playing item's list, which is fixed for the item's lifetime, never the
 //! list position), its kind and its [`Row`]. The focus layer's element is the row's key, so a row
-//! added above another (a subtitle offered mid-play, the enhancement pair returning) moves no key,
+//! added above another (a subtitle offered mid-play) moves no key,
 //! and a rebuild restores the viewer's row by id.
 //!
 //! **Timing** is a single value row that reads out the current offset (no chevron: it is a
@@ -34,10 +34,7 @@
 //! `appkit::timing_capsule`) in its place. The row is dim and inert while subtitles are Off (OK there
 //! neither opens the capsule nor closes the panel), and Timing together with Style is omitted
 //! while the playing conversion burns the subtitle into the picture (`route::client_renders_subtitle`),
-//! where no client-side offset or style can reach; a conversion that delivers it softly keeps both. When the live route is instead this app's OWN Plex Pass audio-enhancement
-//! Burn (M7), both stay visible — dim, with a one-line reason (`Row::note`) — so the viewer who
-//! turned Boost dialog / Normalize loudness on sees why the control is locked rather than finding
-//! it simply gone.
+//! where no client-side offset or style can reach; a conversion that delivers it softly keeps both.
 //!
 //! **Style is a drill-in, and the Subtitles tab is a page stack** (`docs/player-submenus.md`). The
 //! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose Size, Position and Color rows
@@ -58,10 +55,10 @@
 //! persist-only write second); Color by `player::set_subtitle_tone`.
 //!
 //! **A sub-page never outlives the root it was built on.** The root's [`SubSig`] — subs
-//! fingerprint, active index, renderer kind, transcoding, own-burn and enhancement route — is
+//! fingerprint, active index, renderer kind and whether the route burns it — is
 //! stored when the root is built and compared on every live poll; a mismatch refreshes the root in
 //! place, and a sub-page in place too — it pops straight to the root only when its availability no
-//! longer holds (the renderer, or whether Style is shown / locked). The replay canon
+//! longer holds (the renderer, or whether Style is shown). The replay canon
 //! ([`TrackMenuState::canon`]) carries the tab, the page path with each return key, and the
 //! selected key.
 //!
@@ -96,21 +93,14 @@ use std::os::raw::c_int;
 
 
 /// **What a focusable row of either tab IS** — the identity the [`FormTable`] resolves a press, a
-/// focus move and a rebuild's landing by, never a position. The Audio tab's track rows, the two Plex
-/// Pass DSP toggles and the Subtitles tab's rows (root, Style page and pickers) share one alphabet
-/// so one [`FormTable`] serves every page. The non-selectable footnotes under the DSP pair and under
-/// Style are inert slots ([`FormSection::note`]) and have no identity at all.
+/// focus move and a rebuild's landing by, never a position. The Audio tab's track rows and the
+/// Subtitles tab's rows (root, Style page and pickers) share one alphabet so one [`FormTable`]
+/// serves every page. The non-selectable footnotes under Style are inert slots ([`FormSection::note`]) and have no identity at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackRow {
     /// An Audio-tab track row — the index into the playing item's audio list
     /// ([`crate::metadata::PlayingItem::audio`]).
     Audio(usize),
-    /// The Boost dialog toggle row (issue #266) — present whenever [`TrackMenuState::enhance_shown`]
-    /// is `Some` (offered) OR [`TrackMenuState::enhance_disabled`] is (dim, with a reason),
-    /// immediately after the last [`Self::Audio`].
-    Boost,
-    /// The Normalize loudness toggle row (issue #266), immediately after [`Self::Boost`].
-    Loudness,
     /// The Subtitles tab's Off row.
     SubOff,
     DownloadSubtitles,
@@ -239,7 +229,7 @@ impl TrackPage {
 
 /// The hand-assigned focus key of each row: a family base per kind of row plus the track's own
 /// index, all far below the band. None of these is a position, so a menu whose rows reorder (a
-/// track list that sorts differently, the DSP pair appearing) moves no key. Free families for the
+/// track list that sorts differently) moves no key. Free families for the
 /// language pages: `0x0008_0000` the Other languages drill-in, `0x0009_0000 +` the slot a language
 /// holds on that page.
 impl FormId for TrackRow {
@@ -248,8 +238,6 @@ impl FormId for TrackRow {
         let rung = |f: StyleField, i: usize| 0x0007_0000 + f.ordinal() * 0x100 + (i as u32).min(0xFF);
         RowKey(match *self {
             TrackRow::Audio(i) => 0x0001_0000 + i as u32,
-            TrackRow::Boost => 0x0002_0000,
-            TrackRow::Loudness => 0x0002_0001,
             TrackRow::SubOff => 0x0003_0000,
             TrackRow::Sub(i) => 0x0004_0000 + i as u32,
             TrackRow::Timing => 0x0005_0000,
@@ -267,15 +255,6 @@ impl FormId for TrackRow {
 /// Nav row opens.
 type TrackForm = Form<TrackRow, (), TrackPage>;
 type TrackTable = FormTable<TrackRow, (), TrackPage>;
-
-/// [`TrackMenuState::enh_state`]'s answer: the Audio tab's Boost/Loudness offer as displayed, the
-/// route it rides, the reason it is disabled, and the live subtitle effect its note names.
-type EnhState = (
-    Option<crate::catalog::AudioEnhancements>,
-    Option<crate::route::EnhancementRoute>,
-    Option<crate::route::DisabledReason>,
-    crate::route::SubtitleEffect,
-);
 
 /// **A tab root's natural panel rect** — the layout of `table` as the panel would hug it. Each
 /// tab hugs its own rows (shared menu rule); the right edge is fixed, so switching tabs moves only
@@ -334,9 +313,8 @@ impl SubRenderer {
 
 /// **What the Subtitles root's rows and locks were built from** — the rebuild signature. A live
 /// poll compares it to the current answers and rebuilds when any input changed: the subs list
-/// (stream ids and whether each is offered on this route), the active index, the renderer kind,
-/// whether the route burns the subtitle, and the enhancement route and subtitle effect (what the Style
-/// lock and Timing's omission read).
+/// (stream ids and whether each is offered on this route), the active index, the renderer kind
+/// and whether the route burns the subtitle (what Style's and Timing's omission read).
 #[derive(Clone, Debug, PartialEq)]
 struct SubSig {
     subs: Vec<(i64, bool)>,
@@ -346,18 +324,14 @@ struct SubSig {
     /// — the server-side gate Style and Timing are omitted by. Not "is transcoding": a conversion
     /// that delivers the subtitle softly leaves it the client's to style.
     burned: bool,
-    own_burn: bool,
-    enhancement: Option<crate::route::EnhancementRoute>,
-    effect: crate::route::SubtitleEffect,
 }
 
 impl SubSig {
     /// What a pushed Style page's availability was built from: the renderer (Size / Position reach
-    /// only text), whether the app's own burn locks Style, and whether an ordinary server burn
-    /// omits it (`burned && !own_burn`, the gate [`TrackMenuState::layout`] shows Style by).
-    /// A page is popped when this changes and refreshed in place otherwise.
-    fn page_availability(&self) -> (SubRenderer, bool, bool) {
-        (self.renderer, self.own_burn, self.burned && !self.own_burn)
+    /// only text), and whether a server burn omits it (the gate [`TrackMenuState::layout`] shows
+    /// Style by). A page is popped when this changes and refreshed in place otherwise.
+    fn page_availability(&self) -> (SubRenderer, bool) {
+        (self.renderer, self.burned)
     }
 }
 
@@ -414,38 +388,6 @@ pub(crate) struct TrackMenuState {
     /// `metadata::lang_key`, never by literal string equality). Owned rather than borrowed, so
     /// a rebuild (tab switch) needs nothing from the caller beyond `ps`/`meta`.
     yours: Vec<String>,
-    /// The Audio tab's Plex Pass DSP toggle rows (issue #266) — `None` when they are not offered
-    /// at all (Hidden or Disabled), else what they currently read out: "desired while pending,
-    /// applied otherwise" (`route::displayed_audio_enhancements`), same reasoning as
-    /// [`Self::offset_ms`]/[`Self::tone`] — a run of toggle presses inside one open counts from
-    /// what THIS panel last drew, and [`Self::rebuild`] is the only writer, on every (re)build of
-    /// the Audio tab (`new`/`focus_tab`).
-    enhance_shown: Option<crate::catalog::AudioEnhancements>,
-    /// The route [`Self::enhance_shown`] would take, kept alongside it (`Some` iff `enhance_shown`
-    /// is `Some`) — the Audio tab's consequence note (M7: a burned subtitle, a dropped Dolby Vision
-    /// declaration) reads the flavour, not just whether the toggle is on.
-    enhance_route: Option<crate::route::EnhancementRoute>,
-    /// Why the toggle is drawn dim with a reason instead of offered — `Some` only when the owner's
-    /// "hidden stays ONLY for no Plex Pass" direction (2026-09-29) applies a plain-language reason
-    /// instead of the older silent absence (I1/I2 now covers the Plex-Pass gate alone).
-    /// `None` together with [`Self::enhance_shown`]'s `None` means the rows are HIDDEN entirely.
-    enhance_disabled: Option<crate::route::DisabledReason>,
-    /// What is on screen right now (M7) — read alongside [`Self::enhance_route`] purely for the
-    /// Audio tab's consequence NOTE, which needs to tell "no subtitle" apart from "an unaffected
-    /// sidecar" even though [`enhancement_availability`](crate::route::EnhancementAvailability)
-    /// folds both into the same [`crate::route::EnhancementRoute::Remux`].
-    enhance_subtitle_effect: crate::route::SubtitleEffect,
-    /// The Audio tab's focused row identity, banked across a live rows-VANISH: the enhancement
-    /// offer can drop for a poll or two on a route change this menu never asked for (a subtitle
-    /// switched on mid-play, a momentary refusal) and return before the viewer presses anything.
-    /// [`Self::rebuild_audio`] stashes the focused [`TrackRow::Boost`]/[`TrackRow::Loudness`]
-    /// here the moment those rows are about to disappear, and restores it — in preference to
-    /// reading `table.sel` back — the moment they reappear. Reading `table.sel` at that point
-    /// instead would be wrong: while the rows are gone `table.sel` sits on whatever the fallback
-    /// (or the ENGINE's own raw index clamp while the row count was smaller — see
-    /// [`TrackMenuPart::reconcile`]) landed on, which names an unrelated track once the enhancement
-    /// rows are back. `None` once consumed, or when nothing needs remembering.
-    sticky_audio_target: Option<TrackRow>,
     /// The card's resize and the page slide ([`crate::ui::panel_motion`]): the layout target is
     /// cached there, the top/left edges spring to it, and a push or pop slides the two pages.
     motion: PanelMotion,
@@ -468,12 +410,6 @@ pub(crate) enum TrackCommit {
     /// The frozen `CarriedAudio` snapshot for the picked row (issue #266), built via
     /// `CarriedAudio::from_stream` from the exact `metadata::Stream` the row was drawn from.
     Audio(crate::route::CarriedAudio),
-    /// The Audio tab's Boost dialog / Normalize loudness toggle rows (issue #266): the full
-    /// preference after the flip, so the loop's `player::request_audio_enhancement` has both
-    /// bits regardless of which row was pressed. Built from [`TrackMenuState::enhance_shown`],
-    /// never re-derived from `ps` here — the panel owns its own rows, not the playback (see this
-    /// enum's own doc).
-    AudioEnhancement(crate::catalog::AudioEnhancements),
     /// `sidecar_key` is `Some` when the pick is an EXTERNAL text subtitle the client can draw
     /// on direct play (`metadata::Stream::sidecar_renderable`): it has no demuxer ordinal
     /// (`render_ordinal` is -1), so the loop hands it to `player::sidecar` beside the unchanged
@@ -518,7 +454,7 @@ pub(crate) enum TrackOk {
     OpenTiming,
     OpenDownloads,
     /// OK does nothing and must not close the panel either: the dim Timing row while subtitles are
-    /// Off, a locked Timing / Style row, a disabled Size / Position row, and a re-pick of the
+    /// Off, a disabled Size / Position row, and a re-pick of the
     /// rung that is already checked.
     Inert,
 }
@@ -561,11 +497,6 @@ impl TrackMenuState {
             other: Vec::new(),
             root_tracks: Vec::new(),
             yours,
-            enhance_shown: None,
-            enhance_route: None,
-            enhance_disabled: None,
-            enhance_subtitle_effect: crate::route::SubtitleEffect::None,
-            sticky_audio_target: None,
             motion: PanelMotion::new(),
             background_owner: None,
         };
@@ -606,12 +537,6 @@ impl TrackMenuState {
     #[cfg(test)]
     pub(crate) fn page_path(&self) -> Vec<TrackPage> {
         self.pages.iter().map(|s| s.page).collect()
-    }
-
-    /// Was the Subtitles root last built under the app's own live burn (what locks Timing and Style)?
-    #[cfg(test)]
-    pub(crate) fn own_burn_built(&self) -> bool {
-        self.sub_sig.as_ref().is_some_and(|sig| sig.own_burn)
     }
 
     /// The highlighted row's id (`None` on a note or an empty list).
@@ -717,30 +642,18 @@ impl TrackMenuState {
         self.active_sub = sub;
     }
 
-    /// The Subtitles tab's half of the live poll `Self::update` runs every tick, mirroring the
-    /// Audio tab's own `enh_state` poll just above it. Issue #309's field report: a subtitle pick
-    /// that reroutes the play to (or away from) the enhancement's own Burn lands `active_sub`
-    /// at once (`Self::on_ok`'s own optimistic write), but `sub_style_locked` can only become true
-    /// once the Burn's `/decision` round trip actually answers (`route::decision::retranscode_as`,
-    /// a real network call) — seconds later. A panel that stays open across that window (the
-    /// diagnostic `screens::player::overlay::pick_track_row` trigger deliberately does, "so a
-    /// capture can show the picked track") was built and never touched again, so its drawn
-    /// checkmark and its Style/Timing dim state both kept whatever `Self::layout` baked at open,
-    /// disagreeing with the route by the time a capture actually looked at it. `rebuild`'s own
-    /// subtitle arm always re-homes the cursor onto the checked row — correct for an open or a tab
-    /// switch, wrong for a background poll that must not steal focus from wherever the viewer's
-    /// cursor actually is (the exact focus-desync class `refresh_audio`'s doc names)
-    /// — so this refreshes the form, which restores the current row by [`TrackRow`] in the
-    /// freshly built list instead of snapping to the active track, the same fix `refresh_audio` applies for the Audio
-    /// tab's own poll.
+    /// The Subtitles tab's live poll, run by `Self::update` every tick: a pick that reroutes the
+    /// play lands `active_sub` at once (`Self::on_ok`'s own optimistic write), but how the
+    /// conversion delivers the subtitle is only known once its negotiation answers, seconds later,
+    /// and a panel can stay open across that window. It must not steal focus from wherever the
+    /// viewer's cursor is, so it refreshes the form, which restores the current row by [`TrackRow`].
     ///
     /// **It rebuilds on a [`SubSig`] change**, not on the two values it once compared: the subs
-    /// list, the active index, the renderer kind, whether the route burns it, and the enhancement route and
-    /// subtitle effect. On the root that is a refresh in place. ON A SUB-PAGE the page is refreshed in
+    /// list, the active index, the renderer kind and whether the route burns it. On the root that is a refresh in place. ON A SUB-PAGE the page is refreshed in
     /// place too (focus kept by id) and popped to the root only when its availability no longer
-    /// holds ([`SubSig::page_availability`]: the renderer, or whether Style is shown / locked), so a
-    /// Style page never outlives the renderer or the lock its Size and Position rows were built for
-    /// while a track list or enhancement change it does not read leaves it alone.
+    /// holds ([`SubSig::page_availability`]: the renderer, or whether Style is shown), so a
+    /// Style page never outlives the renderer its Size and Position rows were built for
+    /// while a track list change it does not read leaves it alone.
     fn poll_subtitle_state(&mut self, ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
         let live_sub = Self::derive_active_sub(ps, meta);
         let sig = self.sub_sig_for(ps, meta, live_sub);
@@ -806,15 +719,11 @@ impl TrackMenuState {
         let renderer = item
             .and_then(|t| t.subs.get(usize::try_from(active).ok()?))
             .map_or(SubRenderer::Text, |s| SubRenderer::of_codec(&s.codec));
-        let (_, enhancement, _, effect) = Self::enh_state(ps);
         SubSig {
             subs,
             active,
             renderer,
             burned: !crate::route::client_renders_subtitle(ps),
-            own_burn: crate::route::live_is_own_burn(ps),
-            enhancement,
-            effect,
         }
     }
 
@@ -874,22 +783,6 @@ impl TrackMenuState {
         }
     }
 
-    /// Resolve a NAMED Audio-tab target (`"boost"`/`"loudness"`) to its absolute table row, for
-    /// the `/tmp/nativejelly-menupick` trigger's named form — an alternative to a row number hand-
-    /// derived from the item's track count, which is exactly the issue #266 PR4 bug: this harness
-    /// once hardcoded the Normalize Loudness row from a WRONG assumed track count. Reading it back
-    /// through the form, the same identities [`Self::on_ok`] dispatches on, means the name
-    /// is correct however many tracks the item actually has. `None` when `name` is unrecognized,
-    /// or recognized but not currently built (the DSP toggle rows are not offered right now).
-    pub(crate) fn row_for_audio_target(&self, name: &str) -> Option<c_int> {
-        let target = match name {
-            "boost" => TrackRow::Boost,
-            "loudness" => TrackRow::Loudness,
-            _ => return None,
-        };
-        self.form.index_of(&target).map(|i| i as c_int)
-    }
-
     /// Resolve a NAMED Subtitles-tab target to a TRACK, for the `/tmp/nativejelly-menupick` trigger:
     /// `"track:N"` is the N-th (0-based) track in PAGE ORDER — the root's track rows first, then the
     /// Other languages page A-Z with a multi-track language expanded into its own ranked page —
@@ -916,44 +809,15 @@ impl TrackMenuState {
 
     /// commit the focused row as the active track for its tab — dismissing the panel afterward is
     /// the container's job now, not this method's; the answer says whether it should. The row is
-    /// read back by its [`TrackRow`] (never by position), and a row the form declared DISABLED (the
-    /// dim Timing/Style under a live burn, a Size/Position row the renderer cannot reach) is inert
+    /// read back by its [`TrackRow`] (never by position), and a row the form declared DISABLED (a
+    /// Size/Position row the renderer cannot reach) is inert
     /// at the form layer.
     pub(crate) fn on_ok(&mut self, meta: metadata::MetadataView<'_>) -> TrackOk {
         let tab = self.tab;
         let sel = self.form.table.sel;
         let focused = self.form.selected_id().copied();
         if tab == 0 {
-            // The two Plex Pass DSP rows (issue #266), after the audio tracks — see
-            // `Self::audio_form`, which declares them beside the tracks, so a track pick below is
-            // never mistaken for one of these by position arithmetic.
             return match focused {
-                // A `Disabled` pair is drawn dim, reading Off, and OK on it is a no-op — same
-                // "focusable but inert" shape `TrackRow::Timing` already uses while subtitles are
-                // Off. (The footnote under the pair is an inert slot: no key, never focused.)
-                Some(TrackRow::Boost | TrackRow::Loudness) if self.enhance_disabled.is_some() => {
-                    TrackOk::Inert
-                }
-                target @ (Some(TrackRow::Boost) | Some(TrackRow::Loudness)) => {
-                    let mut a = self.enhance_shown.unwrap_or(crate::catalog::AudioEnhancements::NONE);
-                    if target == Some(TrackRow::Boost) {
-                        a.boost_dialog = !a.boost_dialog;
-                    } else {
-                        a.normalize_loudness = !a.normalize_loudness;
-                    }
-                    self.enhance_shown = Some(a);
-                    if let Some(row) = self.form.table.row_mut(sel) {
-                        row.toggle = Some(if target == Some(TrackRow::Boost) {
-                            a.boost_dialog
-                        } else {
-                            a.normalize_loudness
-                        });
-                    }
-                    crate::diag::event(crate::diag::schema::DiagEvent::FeatureUsed {
-                        feature: crate::diag::schema::Feature::AudioEnhancement,
-                    });
-                    TrackOk::Commit { commit: TrackCommit::AudioEnhancement(a), keep_open: true }
-                }
                 Some(TrackRow::Audio(i)) => {
                     let pick = i as c_int;
                     let changed = self.active_audio != pick;
@@ -1304,54 +1168,8 @@ impl TrackMenuState {
         }
     }
 
-    /// The plain-language reason a `Disabled` pair is drawn dim (owner direction, 2026-09-29): every
-    /// gate but "no Plex Pass" now says why instead of vanishing.
-    fn enh_reason_text(reason: crate::route::DisabledReason) -> String {
-        use crate::route::DisabledReason;
-        match reason {
-            DisabledReason::NotAnalyzed => nj_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed(),
-            DisabledReason::DolbyVisionUnusable => nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable(),
-            DisabledReason::DolbyVisionSubtitle => nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle(),
-            DisabledReason::NotOriginalQuality => nj_platform::i18n::msg::widgets_tracks_enh_reason_quality(),
-            DisabledReason::ServerRefused => nj_platform::i18n::msg::widgets_tracks_enh_reason_refused(),
-        }
-        .to_string()
-    }
-
-    /// The plain-language consequence note an `Offered` pair carries (M7) — `None` for the
-    /// ordinary case (no subtitle on screen), since there is nothing to say.
-    fn enh_note_text(
-        route: crate::route::EnhancementRoute,
-        subtitle_effect: crate::route::SubtitleEffect,
-    ) -> Option<String> {
-        use crate::route::{EnhancementRoute, SubtitleEffect};
-        match route {
-            EnhancementRoute::Burn => Some(nj_platform::i18n::msg::widgets_tracks_enh_note_burn().to_string()),
-            EnhancementRoute::Remux if subtitle_effect == SubtitleEffect::Sidecar => {
-                Some(nj_platform::i18n::msg::widgets_tracks_enh_note_sidecar().to_string())
-            }
-            EnhancementRoute::Remux => None,
-        }
-    }
-
-    /// The Audio tab as a form: the track list, plus — whenever [`Self::enhance_shown`] is `Some`
-    /// OR [`Self::enhance_disabled`] is `Some` (every gate but no Plex Pass is now a visible
-    /// reason, owner direction 2026-09-29) — a second, headerless section carrying the two Plex
-    /// Pass DSP toggles (enabled, or dim with their reason), the same "own section, no header"
-    /// idiom the Subtitles tab's Timing/Style pair uses, plus an optional non-selectable note (an
-    /// inert slot: it takes a layout row and has no identity). Mirrors [`Self::layout`] for the
-    /// Subtitles tab.
+    /// The Audio tab as a form: the track list. Mirrors [`Self::layout`] for the Subtitles tab.
     fn audio_form(&self, meta: metadata::MetadataView<'_>) -> TrackForm {
-        self.audio_form_for(
-            meta,
-            (self.enhance_shown, self.enhance_route, self.enhance_disabled, self.enhance_subtitle_effect),
-        )
-    }
-
-    /// [`Self::audio_form`] against an explicit enhancement answer ([`Self::enh_state`]'s shape),
-    /// so the Audio root can be built while the menu shows Subtitles and has not stored one.
-    fn audio_form_for(&self, meta: metadata::MetadataView<'_>, enh: EnhState) -> TrackForm {
-        let (enhance_shown, enhance_route, enhance_disabled, enhance_subtitle_effect) = enh;
         let mut sec = FormSection::new(nj_platform::i18n::msg::widgets_tracks_audio());
         let d = match tracks(meta) {
             Some(t) => t,
@@ -1391,48 +1209,7 @@ impl TrackMenuState {
             }
             sec = sec.item(TrackRow::Audio(i), RowKind::Choice, (), row);
         }
-        let mut form = Form::new().section(sec);
-        if let Some(shown) = enhance_shown {
-            let mut enh = FormSection::new("")
-                .item(
-                    TrackRow::Boost,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(nj_platform::i18n::msg::widgets_tracks_boost_dialog()).toggle(shown.boost_dialog),
-                )
-                .item(
-                    TrackRow::Loudness,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(nj_platform::i18n::msg::widgets_tracks_normalize_loudness()).toggle(shown.normalize_loudness),
-                );
-            if let Some(route) = enhance_route {
-                if let Some(note) = Self::enh_note_text(route, enhance_subtitle_effect) {
-                    enh = enh.note(note);
-                }
-            }
-            form = form.section(enh);
-        } else if let Some(reason) = enhance_disabled {
-            // Every gate but "no Plex Pass" is now a visible reason (owner direction, 2026-09-29):
-            // the rows stay in the list, dim and reading Off, with a one-line non-selectable
-            // footnote naming why. "No Plex Pass" is the ONE absence that stays a silent gap (I1/I2).
-            let enh = FormSection::new("")
-                .item(
-                    TrackRow::Boost,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(nj_platform::i18n::msg::widgets_tracks_boost_dialog()).toggle(false).dim(true),
-                )
-                .item(
-                    TrackRow::Loudness,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(nj_platform::i18n::msg::widgets_tracks_normalize_loudness()).toggle(false).dim(true),
-                )
-                .note(Self::enh_reason_text(reason));
-            form = form.section(enh);
-        }
-        form
+        Form::new().section(sec)
     }
 
     /// Build the Subtitles root's form from the CURRENT state — the one place the model
@@ -1440,10 +1217,6 @@ impl TrackMenuState {
     /// what was drawn. Also stores the [`SubSig`] and renderer the root is built from, for the
     /// poll and the Style page's locks.
     fn layout(&mut self, ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackForm {
-        // M7 follow-up: while the live route is actually burning a subtitle in, Timing and Style
-        // stay drawn (dim, with a reason) instead of being omitted the way an ordinary
-        // server burn omits both — a viewer who turned the enhancement on must still
-        // see why the control they had is gone, not just find it missing.
         let sig = self.sub_sig_for(ps, meta, self.active_sub);
         self.renderer = sig.renderer;
         self.sub_sig = Some(sig);
@@ -1464,10 +1237,9 @@ impl TrackMenuState {
     /// The Subtitles root's form and the model it was built from, storing nothing: [`Self::layout`]
     /// keeps what it needs from the model, [`Self::warm_other_tab`] only draws the form.
     fn sub_root_form(&self, ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> (TrackForm, SubModel) {
-        let locked = crate::route::live_is_own_burn(ps);
-        let show_timing = crate::route::client_renders_subtitle(ps) || locked;
+        let show_timing = crate::route::client_renders_subtitle(ps);
         let model = self.sub_model(ps, meta, show_timing);
-        let mut form = table_form(&model, self.active_sub, self.offset_ms, locked);
+        let mut form = table_form(&model, self.active_sub, self.offset_ms);
         if tracks(meta).and_then(|t| crate::jf::convert::media_source_id(&t.part)).is_some() {
             form = form.section(FormSection::new("").item(
                 TrackRow::DownloadSubtitles, RowKind::Button, (), Row::new(nj_platform::i18n::msg::jellyfin_subtitles_title()),
@@ -1486,38 +1258,9 @@ impl TrackMenuState {
         sub_layout::sub_sections(subs, &offered, &names, &self.yours, show_timing)
     }
 
-    /// The [`TrackRow::Boost`]/[`TrackRow::Loudness`] pair's three inputs, read fresh
-    /// off the live route in one place — [`Self::rebuild`] and [`Self::update`] both need exactly
-    /// this triple, and computing it once here keeps them from independently re-deriving it (and
-    /// risking disagreement).
-    fn enh_state(ps: &crate::route::PlaybackSession) -> EnhState {
-        let subtitle_effect = crate::route::live_subtitle_effect(ps);
-        // Jellyfin has no Plex Pass DSP. Product builds omit the Boost/Loudness rows; host tests
-        // still exercise the original offer/disabled matrix so the layout code stays covered.
-        #[cfg(not(test))]
-        {
-            return (None, None, None, subtitle_effect);
-        }
-        #[cfg(test)]
-        {
-            use crate::route::EnhancementAvailability;
-            match crate::route::menu_enhancement_availability(ps) {
-                EnhancementAvailability::Hidden => (None, None, None, subtitle_effect),
-                EnhancementAvailability::Offered(route) => (
-                    Some(crate::route::displayed_audio_enhancements(ps)),
-                    Some(route),
-                    None,
-                    subtitle_effect,
-                ),
-                EnhancementAvailability::Disabled(reason) => (None, None, Some(reason), subtitle_effect),
-            }
-        }
-    }
-
     fn rebuild(&mut self, ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>, tab: c_int, slide: bool) {
         if tab == 0 {
-            let (shown, route, disabled, subtitle_effect) = Self::enh_state(ps);
-            self.rebuild_audio(shown, route, disabled, subtitle_effect, meta, slide);
+            self.rebuild_audio(meta, slide);
         } else {
             let form = self.layout(ps, meta);
             let keep = self.active_sub_id();
@@ -1534,53 +1277,12 @@ impl TrackMenuState {
         self.motion.cancel_slide();
     }
 
-    /// The Audio tab's half of [`Self::rebuild`], taking the offer/displayed answer rather than
-    /// recomputing it — `update`'s per-frame poll already has it fresh, and handing it here keeps
-    /// [`Self::enh_state`] to exactly one call per rebuild instead of two.
-    ///
-    /// **Preserves the focused row by its [`TrackRow`] identity** rather than always
-    /// snapping to the checked track — the fix for a reported focus desync: `update`'s live poll
-    /// calls this every time the route's enhancement answer changes (the server settling an
-    /// optimistic Boost/Loudness flip, or a mid-play route change), and that used to re-home
-    /// the table's cursor (and the drawn pill) onto the active-audio row unconditionally. The
-    /// ENGINE's own cursor only ever moves in response to a `FocusMoved`
-    /// (`screens::player::overlay::PlayerOverlayScreen::step`'s write via [`Self::focus_key`]), and
-    /// a poll-driven rebuild fires no such event — so the highlight jumped to the checked language
-    /// row while the engine's focus stayed on the toggle row the viewer was actually on, and the
-    /// next UP/DOWN/OK acted on a row nothing showed as selected. Looking the previous row up by
-    /// its [`TrackRow`] and reusing its NEW position keeps the table's cursor exactly where the
-    /// engine still thinks it is whenever that row still exists (the common case: toggling a
-    /// bit does not remove or reorder rows). A tab switch/open always reaches here too, but the
-    /// form then holds the OTHER tab's rows (or none), so the lookup misses and the fallback
-    /// below — landing on the checked track — is exactly the existing open/switch behaviour.
-    fn rebuild_audio(
-        &mut self,
-        enhance_shown: Option<crate::catalog::AudioEnhancements>,
-        enhance_route: Option<crate::route::EnhancementRoute>,
-        enhance_disabled: Option<crate::route::DisabledReason>,
-        enhance_subtitle_effect: crate::route::SubtitleEffect,
-        meta: metadata::MetadataView<'_>,
-        slide: bool,
-    ) {
+    /// The Audio tab's half of [`Self::rebuild`]: it lands on the checked track, or on the row the
+    /// cursor was on when that row is still there.
+    fn rebuild_audio(&mut self, meta: metadata::MetadataView<'_>, slide: bool) {
         let prev_target = self.form.selected_id().copied();
-        // The offer is about to VANISH (Some -> None): bank the toggle row identity before the
-        // rebuild drops it, so a later return restores it instead of reading the table's cursor
-        // back — see `Self::sticky_audio_target`'s own doc for why that would be wrong.
-        if self.enhance_shown.is_some() && enhance_shown.is_none() {
-            if let Some(t @ (TrackRow::Boost | TrackRow::Loudness)) = prev_target {
-                self.sticky_audio_target = Some(t);
-            }
-        }
-        self.enhance_shown = enhance_shown;
-        self.enhance_route = enhance_route;
-        self.enhance_disabled = enhance_disabled;
-        self.enhance_subtitle_effect = enhance_subtitle_effect;
         let form = self.audio_form(meta);
-        // The offer is back: prefer the banked identity over `prev_target` (which names whatever
-        // row the cursor happened to sit on while the rows were gone) whenever it still exists.
-        let restored = if enhance_shown.is_some() { self.sticky_audio_target.take() } else { None };
-        let keep = restored
-            .or(prev_target)
+        let keep = prev_target
             .filter(|t| form.contains(t))
             .unwrap_or(TrackRow::Audio(self.active_audio().max(0) as usize));
         if slide {
@@ -1611,14 +1313,7 @@ impl TrackMenuState {
         self.motion.transitioning()
     }
 
-    /// `ps`/`meta` are read only for the Audio tab, and only to notice a LIVE change: a request
-    /// this menu itself fired settles asynchronously (the server's `EnhancementOutcome`, or a
-    /// mid-play route change moving the family in or out of `Remux`), and the two rows must
-    /// track that the moment it lands rather than freeze at whatever `on_ok`/`rebuild` last drew
-    /// — otherwise a refusal leaves a row reading "On" for a preference the route already gave up
-    /// on. `rebuild`'s own recomputation of `enhance_shown` is the single source of truth here
-    /// too, so this only ever asks "did that answer change since last frame", never rebuilds it a
-    /// second, divergent way.
+    /// `ps`/`meta` are read only to notice a LIVE change to what the Subtitles tab lists.
     pub(crate) fn update(
         &mut self,
         dt: f32,
@@ -1626,16 +1321,7 @@ impl TrackMenuState {
         ps: &crate::route::PlaybackSession,
         meta: metadata::MetadataView<'_>,
     ) {
-        if self.tab == 0 {
-            let (shown, route, disabled, subtitle_effect) = Self::enh_state(ps);
-            if shown != self.enhance_shown
-                || route != self.enhance_route
-                || disabled != self.enhance_disabled
-                || subtitle_effect != self.enhance_subtitle_effect
-            {
-                self.rebuild_audio(shown, route, disabled, subtitle_effect, meta, false);
-            }
-        } else {
+        if self.tab != 0 {
             self.poll_subtitle_state(ps, meta);
             self.poll_fonts();
         }
@@ -1689,7 +1375,7 @@ impl TrackMenuState {
             let form = if self.tab == 0 {
                 self.sub_root_form(ps, meta).0
             } else {
-                self.audio_form_for(meta, Self::enh_state(ps))
+                self.audio_form(meta)
             };
             let mut other = TrackTable::new(BAND_BASE);
             other.table.min_panel_w = theme::layout::PLAYER_MENU_MIN_W;
@@ -1774,9 +1460,7 @@ where
     }
     fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
         // Trust the panel's OWN cursor (`table.sel`), not `want`. The cursor is where
-        // `rebuild`/`rebuild_audio` already decided focus belongs — including a live poll rebuild
-        // that drops and later restores the enhancement rows (issue #266's follow-up,
-        // `Self::sticky_audio_target`) — so it is the identity-aware answer; `want` may name a row
+        // `rebuild`/`rebuild_audio` already decided focus belongs, so it is the identity-aware answer; `want` may name a row
         // of the OTHER tab (a tab switch replaces the whole form) or one that has left, and there is
         // no neighbour of a key to slide to. The cursor's row is reported by its KEY.
         let _ = want;
@@ -2026,14 +1710,7 @@ fn in_lang_label(t: &SubTrack) -> String {
 /// no chevron); Style and Other languages are Nav rows, the drill-ins to [`TrackPage::Style`] and
 /// [`TrackPage::OtherLanguages`] (the latter reads out the language count, or — when the active
 /// track lives behind it — a check and that track's language).
-///
-/// `locked` (M7 follow-up): while the live route is actually burning a subtitle into the picture,
-/// Timing and Style do nothing — the text is already in the pixels — so they are DISABLED (dim,
-/// focusable so the viewer can read why, inert under OK and RIGHT at the form layer) and one
-/// non-selectable [`FormSection::note`] naming why follows Style, the same "visible, dim, plain
-/// reason" idiom the Audio tab's own Boost dialog / Normalize loudness rows use when THEY are
-/// disabled.
-fn table_form(model: &SubModel, active_sub: c_int, offset_ms: i64, locked: bool) -> TrackForm {
+fn table_form(model: &SubModel, active_sub: c_int, offset_ms: i64) -> TrackForm {
     use nj_platform::i18n::msg;
     let active_other =
         model.other.iter().find(|o| o.tracks.iter().any(|t| active_sub >= 0 && t.i == active_sub as usize));
@@ -2069,24 +1746,13 @@ fn table_form(model: &SubModel, active_sub: c_int, offset_ms: i64, locked: bool)
                         Row::new(msg::widgets_tracks_other_languages()).value(value).checked(checked),
                     )
                 }
-                SubRow::Timing => out
-                    .item(
-                        id,
-                        RowKind::Button,
-                        (),
-                        Row::new(msg::widgets_tracks_timing()).value(format_offset(offset_ms)).dim(active_sub < 0),
-                    )
-                    .disabled(locked),
-                SubRow::Style => {
-                    let out = out
-                        .item(id, RowKind::Nav(TrackPage::Style), (), Row::new(msg::widgets_tracks_style()))
-                        .disabled(locked);
-                    if locked {
-                        out.note(msg::widgets_tracks_style_locked_note())
-                    } else {
-                        out
-                    }
-                }
+                SubRow::Timing => out.item(
+                    id,
+                    RowKind::Button,
+                    (),
+                    Row::new(msg::widgets_tracks_timing()).value(format_offset(offset_ms)).dim(active_sub < 0),
+                ),
+                SubRow::Style => out.item(id, RowKind::Nav(TrackPage::Style), (), Row::new(msg::widgets_tracks_style())),
             }
         });
         form.section(out)
@@ -2133,13 +1799,13 @@ mod tests {
         let yours: Vec<String> = yours.iter().map(|y| y.to_string()).collect();
         let model = sub_layout::sub_sections(subs, offered, names, &yours, show_timing);
         let mut built = FormTable::new(crate::ui::table_screen::BAND_BASE);
-        built.set(table_form(&model, active_sub, offset_ms, false), None);
+        built.set(table_form(&model, active_sub, offset_ms), None);
         let ids = (0..built.table.n_rows() as usize).map(|i| built.id_at(i).copied()).collect();
         (std::mem::take(&mut built.table.sections), ids)
     }
 
     /// A store with `subs` installed as the playing item's subtitle list. `pub(super)`:
-    /// `enhancement_menu_tests` below reuses it for the Subtitles tab under a live Burn (M7).
+    /// the other test modules reuse it.
     pub(super) fn store_with(subs: Vec<metadata::Stream>) -> crate::stores::metadata::MetadataStore {
         let mut store = crate::stores::metadata::MetadataStore::default();
         assert!(store.run(crate::stores::metadata::MetadataCmd::InstallPlaying(Some(
@@ -2149,8 +1815,8 @@ mod tests {
     }
 
     /// A store with `audio` installed as the playing item's audio list — the audio-tab
-    /// counterpart to [`store_with`]. `pub(super)`: `enhancement_menu_tests` below builds the
-    /// same fixture shape for the Audio tab's DSP toggle rows (issue #266 PR 4).
+    /// counterpart to [`store_with`]. `pub(super)`: the other test modules
+    /// reuse it.
     pub(super) fn store_with_audio(audio: Vec<metadata::Stream>) -> crate::stores::metadata::MetadataStore {
         let mut store = crate::stores::metadata::MetadataStore::default();
         let mut item = metadata::PlayingItem::with_subs(Vec::new());
@@ -2495,7 +2161,7 @@ mod tests {
         assert_eq!(menu.sub_track_for_target("track:0"), Some(0));
         assert_eq!(menu.sub_track_for_target("track:1"), Some(1));
         assert_eq!(menu.sub_track_for_target("track:2"), None, "past the last track");
-        assert_eq!(menu.sub_track_for_target("boost"), None);
+        assert_eq!(menu.sub_track_for_target("Style"), None);
         assert_eq!(menu.sub_track_for_target("track:x"), None);
     }
 
@@ -2680,7 +2346,6 @@ mod tests {
                 codec: "eac3".into(),
                 channels: 8,
                 profile: "dolby digital plus + dolby atmos".into(),
-                can_normalize_loudness: true,
                 ..Default::default()
             },
         ]);
@@ -2697,7 +2362,6 @@ mod tests {
                     ordinal: 1,
                     codec: "eac3".into(),
                     channels: 8,
-                    can_normalize_loudness: true,
                     immersive: true,
                 }),
                 keep_open: false,
@@ -2723,11 +2387,11 @@ mod tests {
         assert_eq!(menu.on_ok(store.view()), TrackOk::Dismiss);
     }
 
-    /// [`TrackRow`]'s Audio-tab identities, with no enhancement offered: one [`TrackRow::Audio`]
+    /// [`TrackRow`]'s Audio-tab identities: one [`TrackRow::Audio`]
     /// per audio track, in the same order they were drawn, and nothing else — varying the track
     /// count to prove the map tracks the list rather than assuming a fixed length.
     #[test]
-    fn audio_targets_map_one_row_per_track_with_no_enhancement() {
+    fn audio_targets_map_one_row_per_track() {
         for n in [0usize, 1, 3] {
             let ps = crate::route::PlaybackSession::IDLE;
             let audio = (0..n)
@@ -2748,21 +2412,15 @@ mod tests {
     }
 }
 
-/// Issue #266 PR 4: the Audio tab's Boost dialog / Normalize loudness toggle rows. The offer/
-/// refusal gating (I1-I7) is graded once, pure, over `route::plan::enhancements_offered` by PR
-/// 2/3's own suites; these tests instead pin the MENU's own contract on top of that predicate:
-/// the rows are ABSENT (never greyed — I1/I2) exactly when the live route does not offer them,
-/// PRESENT with the right labels/toggle-state when it does, and a press flips the right bit and
-/// keeps the panel open.
+/// The two tab roots: their strings warmed ahead of the draw, and the live poll.
 #[cfg(test)]
-mod enhancement_menu_tests {
+mod root_tab_tests {
     use super::*;
     use super::tests::store_with_audio;
-    use crate::route::{enhancement_test_session, reset_player_control_for_test, EnhTestFixture};
+    use crate::route::{reset_player_control_for_test, track_menu_test_session};
 
     /// One playing audio track — enough for `tracks(meta)` to be `Some` so `build_audio` does not
-    /// take its "no playing item" early return. The enhancement offer itself is driven entirely by
-    /// the `PlaybackSession` (`EnhTestFixture`), never by this store.
+    /// take its "no playing item" early return.
     fn one_track_store() -> crate::stores::metadata::MetadataStore {
         store_with_audio(vec![crate::metadata::Stream {
             id: 501,
@@ -2774,10 +2432,10 @@ mod enhancement_menu_tests {
         }])
     }
 
-    /// Build the Audio tab against `route`. Caller holds `testlock::serial()` — `EnhTestFixture`
-    /// touches the process-global server registry and (when `in_flight`) `PLAYER_CONTROL`.
-    fn audio_tab(route: EnhTestFixture) -> (TrackMenuState, crate::route::PlaybackSession) {
-        let (ps, _sid) = enhancement_test_session(route);
+    /// Build the Audio tab on a remux. Caller holds `testlock::serial()`: the session registers a
+    /// server in the process-global registry.
+    fn audio_tab() -> (TrackMenuState, crate::route::PlaybackSession) {
+        let ps = track_menu_test_session(Some(true), 0);
         let store = one_track_store();
         let menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
         (menu, ps)
@@ -2796,7 +2454,7 @@ mod enhancement_menu_tests {
         use crate::ui::rec::{Measurements, TableMeasure};
         let _g = nj_base::testlock::serial();
         nj_gfx::text::reset_prewarm_for_test();
-        let (mut menu, ps) = audio_tab(EnhTestFixture::default());
+        let (mut menu, ps) = audio_tab();
         let store = one_track_store();
         let replay = Measurements::Replay(TableMeasure::new(std::collections::HashMap::new()));
         menu.warm_other_tab(&ps, store.view(), &replay);
@@ -2814,7 +2472,7 @@ mod enhancement_menu_tests {
         use crate::ui::fixture::FixtureMeasure as M;
         let _g = nj_base::testlock::serial();
         nj_gfx::text::reset_prewarm_for_test();
-        let (mut old, ps) = audio_tab(EnhTestFixture::default());
+        let (mut old, ps) = audio_tab();
         let store = one_track_store();
         old.warm_other_tab(&ps, store.view(), &M);
         assert!(nj_gfx::text::background_prewarm_pending(), "premise: the old menu parked a warm");
@@ -2830,349 +2488,9 @@ mod enhancement_menu_tests {
 
     // ---- absent: I1-I7 ---------------------------------------------------------------------
 
-    #[test]
-    fn enh_rows_absent_no_pass() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) =
-            audio_tab(EnhTestFixture { pass: crate::catalog::serverinfo::Subscription::No, ..Default::default() });
-        assert_eq!(menu.enhance_shown, None);
-        assert_eq!(menu.form.table.sections.len(), 1, "track list only — no second section at all");
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_absent_unknown_subscription() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            pass: crate::catalog::serverinfo::Subscription::Unknown,
-            ..Default::default()
-        });
-        assert_eq!(menu.enhance_shown, None);
-        teardown(&ps);
-    }
-
-    /// M7: a known-but-not-yet-analyzed (or definitively incapable) carried track reads the same to
-    /// a viewer either way — Disabled(NotAnalyzed), not Hidden (owner direction, 2026-09-29).
-    #[test]
-    fn enh_rows_disabled_incapable_track() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { carried_capable: Some(false), ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotAnalyzed));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed());
-        teardown(&ps);
-    }
-
-    /// M7: a usable-base-layer Dolby Vision source is offered the plain remux, with no
-    /// Dolby-Vision-off note: whether the copied remux keeps DV is settled by the server's answer
-    /// (`route::plan::copied_video_dv`), and a copy keeps it.
-    #[test]
-    fn enh_rows_offered_dv_is_plain_remux() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { dv_declared: true, ..Default::default() });
-        assert_eq!(menu.enhance_route, Some(crate::route::EnhancementRoute::Remux));
-        assert!(menu.enhance_shown.is_some());
-        let last = menu.form.table.sections[1].rows.last().unwrap();
-        assert_ne!(last.label, nj_platform::i18n::msg::widgets_tracks_enh_note_burn());
-        assert_ne!(last.label, nj_platform::i18n::msg::widgets_tracks_enh_note_sidecar());
-        teardown(&ps);
-    }
-
-    /// P5 (or P7 with an enhancement layer): no copy of the base layer is ever correct, so there is
-    /// nothing the enhancement's remux could decorate — Disabled, not Hidden (owner direction,
-    /// 2026-09-29).
-    #[test]
-    fn enh_rows_disabled_dv_unusable_base() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { dv_base_unusable: true, ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::DolbyVisionUnusable));
-        assert_eq!(menu.enhance_shown, None);
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable());
-        teardown(&ps);
-    }
-
-    /// A declared DV source with an embedded subtitle on screen: PMS measured copying the video
-    /// regardless of a burn request and silently dropping the subtitle — Disabled, telling the
-    /// viewer to turn subtitles off to use it.
-    #[test]
-    fn enh_rows_disabled_dv_with_embedded_subtitle() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            dv_declared: true,
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            ..Default::default()
-        });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::DolbyVisionSubtitle));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle());
-        teardown(&ps);
-    }
-
-    /// M7: an embedded subtitle no longer withdraws the offer (I6) — it routes to a forced re-
-    /// encode that burns it in, and the toggle stays enabled with a plain-language note.
-    #[test]
-    fn enh_rows_offered_embedded_subtitle_burns() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            ..Default::default()
-        });
-        assert_eq!(menu.enhance_route, Some(crate::route::EnhancementRoute::Burn));
-        assert!(menu.enhance_shown.is_some());
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_note_burn());
-        teardown(&ps);
-    }
-
-    /// An external (sidecar) subtitle the client draws itself is unaffected by the enhancement —
-    /// still an ordinary remux, with a reassuring note.
-    #[test]
-    fn enh_rows_offered_sidecar_subtitle_unaffected() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Sidecar,
-            ..Default::default()
-        });
-        assert_eq!(menu.enhance_route, Some(crate::route::EnhancementRoute::Remux));
-        assert!(menu.enhance_shown.is_some());
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_note_sidecar());
-        teardown(&ps);
-    }
-
-    /// I5 excludes every non-Direct/Remux shape identically (HLS, a fixed rung, a relay); one
-    /// `Other`-family route stands for the group, since the predicate cannot tell them apart. M7:
-    /// visible-and-dim, not hidden — "only at Original quality" is a plain reason.
-    #[test]
-    fn enh_rows_disabled_hls() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { remux: Some(false), ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotOriginalQuality));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_reason_quality());
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_disabled_reencode_rung() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { remux: Some(false), ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotOriginalQuality));
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_disabled_relay() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { remux: Some(false), ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotOriginalQuality));
-        teardown(&ps);
-    }
-
-    /// A forced direct play (or a fixed rung/relay/non-Original MDE) never computes an
-    /// `auto_original` candidate at all — `base_present: false` reproduces exactly that.
-    #[test]
-    fn enh_rows_disabled_forced() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { base_present: false, ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotOriginalQuality));
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_disabled_refused() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { refused: true, ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::ServerRefused));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, nj_platform::i18n::msg::widgets_tracks_enh_reason_refused());
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_disabled_server_default_audio() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { carried_capable: None, ..Default::default() });
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::NotAnalyzed));
-        teardown(&ps);
-    }
-
     // ---- present -----------------------------------------------------------------------------
 
-    #[test]
-    fn enh_rows_present_pass_capable_direct() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { remux: None, ..Default::default() });
-        assert!(menu.enhance_shown.is_some());
-        assert_eq!(menu.form.table.sections.len(), 2, "track list + the headerless enhancement section");
-        let enh = &menu.form.table.sections[1];
-        assert_eq!(enh.header, "");
-        assert_eq!(enh.rows.len(), 2);
-        assert_eq!(enh.rows[0].label, nj_platform::i18n::msg::widgets_tracks_boost_dialog());
-        assert_eq!(enh.rows[1].label, nj_platform::i18n::msg::widgets_tracks_normalize_loudness());
-        teardown(&ps);
-    }
-
-    /// `TrackMenuState::row_for_audio_target` is the `/tmp/nativejelly-menupick` named-target
-    /// resolver: `"boost"`/`"loudness"` map to the two toggle rows AFTER the one track, and any
-    /// other name is `None` rather than a guess — the same "unknown name, no commit" contract
-    /// `menupick_arm` logs on.
-    #[test]
-    fn row_for_audio_target_resolves_boost_and_loudness_when_shown() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture { remux: None, ..Default::default() });
-        assert_eq!(menu.row_for_audio_target("boost"), Some(1), "row 0 is the one track");
-        assert_eq!(menu.row_for_audio_target("loudness"), Some(2));
-        assert_eq!(menu.row_for_audio_target("normalize_loudness"), None, "the old op-name spelling is not a row name");
-        assert_eq!(menu.row_for_audio_target("bogus"), None);
-        teardown(&ps);
-    }
-
-    /// Without an offer, the DSP rows are not built at all, so their names resolve to nothing —
-    /// never to a stale row from a previous build.
-    #[test]
-    fn row_for_audio_target_none_without_enhancement_rows() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) =
-            audio_tab(EnhTestFixture { pass: crate::catalog::serverinfo::Subscription::No, ..Default::default() });
-        assert_eq!(menu.row_for_audio_target("boost"), None);
-        assert_eq!(menu.row_for_audio_target("loudness"), None);
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_rows_present_pass_capable_enhanced_remux() {
-        let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            remux: Some(true),
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            ..Default::default()
-        });
-        assert!(menu.enhance_shown.is_some());
-        let enh = &menu.form.table.sections[1];
-        assert_eq!(enh.rows[0].toggle, Some(true));
-        assert_eq!(enh.rows[1].toggle, Some(false));
-        teardown(&ps);
-    }
-
     // ---- row indices / toggling ---------------------------------------------------------------
-
-    #[test]
-    fn enh_rows_follow_audio_rows_indices_stable() {
-        let _g = nj_base::testlock::serial();
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture::default());
-        let store = store_with_audio(vec![
-            crate::metadata::Stream {
-                id: 501,
-                index: 0,
-                codec: "ac3".into(),
-                channels: 2,
-                default: true,
-                ..Default::default()
-            },
-            crate::metadata::Stream { id: 502, index: 1, codec: "aac".into(), channels: 2, ..Default::default() },
-        ]);
-        let menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
-        assert_eq!(menu.form.table.sections[0].rows.len(), 2, "both tracks in the track section");
-        let enh = &menu.form.table.sections[1];
-        assert_eq!(enh.rows.len(), 2, "the toggle rows sit in their own section, right after the tracks");
-        assert_eq!(
-            menu.ids(),
-            vec![TrackRow::Audio(0), TrackRow::Audio(1), TrackRow::Boost, TrackRow::Loudness],
-            "the row map names both tracks, then Boost, then Loudness, in drawn order"
-        );
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_ok_toggles_and_keeps_open() {
-        let _g = nj_base::testlock::serial();
-        let (mut menu, ps) = audio_tab(EnhTestFixture::default());
-        let store = one_track_store();
-        menu.focus_row(1); // row 0 = the one audio track; row 1 = Boost dialog
-        let outcome = menu.on_ok(store.view());
-        assert_eq!(
-            outcome,
-            TrackOk::Commit {
-                commit: TrackCommit::AudioEnhancement(crate::catalog::AudioEnhancements {
-                    boost_dialog: true,
-                    normalize_loudness: false,
-                }),
-                keep_open: true,
-            }
-        );
-        assert_eq!(menu.form.table.sections[1].rows[0].toggle, Some(true));
-
-        // a second press on the SAME row flips it back, and the panel is still open to take it
-        let outcome = menu.on_ok(store.view());
-        assert_eq!(
-            outcome,
-            TrackOk::Commit {
-                commit: TrackCommit::AudioEnhancement(crate::catalog::AudioEnhancements::NONE),
-                keep_open: true,
-            }
-        );
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_row_shows_desired_while_pending_applied_otherwise() {
-        let _g = nj_base::testlock::serial();
-        // Settled (no user edit queued): the row reads what the contract actually APPLIED.
-        let (menu, ps) = audio_tab(EnhTestFixture {
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-            ..Default::default()
-        });
-        assert_eq!(
-            menu.enhance_shown,
-            Some(crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true }),
-        );
-        teardown(&ps);
-        drop(_g);
-
-        // In flight (a user edit queued, not yet settled): the row reads the DESIRED preference.
-        let _g = nj_base::testlock::serial();
-        let desired = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: true };
-        crate::player::set_audio_enhancements(desired);
-        let (menu, ps) = audio_tab(EnhTestFixture { in_flight: true, ..Default::default() });
-        assert_eq!(menu.enhance_shown, Some(desired));
-        crate::player::set_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
-        teardown(&ps);
-    }
-
-    #[test]
-    fn enh_row_stops_reading_on_once_a_live_refusal_settles() {
-        let _g = nj_base::testlock::serial();
-        // Opens reading Normalize Loudness ON — the same shape `on_ok`'s own optimistic
-        // `self.enhance_shown = Some(a)` leaves a freshly-picked row in, before the server has
-        // answered.
-        let (mut menu, ps_ok) = audio_tab(EnhTestFixture {
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-            ..Default::default()
-        });
-        assert_eq!(menu.form.table.sections[1].rows[1].toggle, Some(true));
-
-        // The SAME playback settles as Refused (I5 excludes it from the offer entirely) — a LIVE
-        // change this menu never caused, delivered exactly the way `PlayerOverlayScreen`'s Tick
-        // handler feeds it: a fresh `&PlaybackSession` from the host every frame, not a rebuild
-        // the panel triggers itself.
-        let (ps_refused, _sid2) = enhancement_test_session(EnhTestFixture { refused: true, ..Default::default() });
-        let store = one_track_store();
-        menu.update(0.0, &crate::ui::fixture::FixtureMeasure, &ps_refused, store.view());
-        assert_eq!(
-            menu.enhance_shown, None,
-            "a settled refusal must drop the optimistic On reading, not leave a row reading On"
-        );
-        // M7: the refusal is now a plain-language `Disabled` reason, not a vanished section — the
-        // rows stay, dim, reading Off, with a one-line note naming why.
-        assert_eq!(menu.enhance_disabled, Some(crate::route::DisabledReason::ServerRefused));
-        assert_eq!(menu.form.table.sections.len(), 2, "the headerless DSP section stays, dim, with its reason");
-        assert_eq!(menu.form.table.sections[1].rows[1].toggle, Some(false));
-        assert!(menu.form.table.sections[1].rows[1].dim);
-
-        teardown(&ps_ok);
-    }
 
     /// **A rebuilt page's strings are rasterised in `update`, ahead of the draw.** On the player
     /// route the draw's first framebuffer command waits ~15 ms for a free back buffer, so text a
@@ -3185,7 +2503,7 @@ mod enhancement_menu_tests {
     fn update_rasterises_the_live_pages_text_before_the_draw() {
         use crate::ui::fixture::FixtureMeasure as M;
         let _g = nj_base::testlock::serial();
-        let (mut menu, ps) = audio_tab(EnhTestFixture::default());
+        let (mut menu, ps) = audio_tab();
         let store = one_track_store();
         nj_gfx::text::reset_prewarm_for_test();
         // a held modal's leftover must not eat the drain's budget
@@ -3233,7 +2551,7 @@ mod enhancement_menu_tests {
     fn warm_open_makes_the_root_strings_resident_without_an_update() {
         use crate::ui::fixture::FixtureMeasure as M;
         let _g = nj_base::testlock::serial();
-        let (menu, ps) = audio_tab(EnhTestFixture::default());
+        let (menu, ps) = audio_tab();
         nj_gfx::text::reset_prewarm_for_test();
         menu.warm_open(&M);
         assert!(nj_gfx::text::prewarm_pending(), "warm_open queued the root page's strings");
@@ -3275,7 +2593,7 @@ mod enhancement_menu_tests {
     fn an_idle_menu_warms_the_other_tabs_strings_before_a_switch() {
         use crate::ui::fixture::FixtureMeasure as M;
         let _g = nj_base::testlock::serial();
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture::default());
+        let ps = track_menu_test_session(Some(true), 0);
         let mut store = crate::stores::metadata::MetadataStore::default();
         let sub = |id: i64, index: i64, lang: &str, code: &str| metadata::Stream {
             id,
@@ -3333,7 +2651,7 @@ mod enhancement_menu_tests {
     fn a_live_walk_that_interrupts_the_other_tabs_warm_requeues_it() {
         use crate::ui::fixture::FixtureMeasure as M;
         let _g = nj_base::testlock::serial();
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture::default());
+        let ps = track_menu_test_session(Some(true), 0);
         let mut store = crate::stores::metadata::MetadataStore::default();
         let sub = |id: i64, index: i64, lang: &str, code: &str| metadata::Stream {
             id,
@@ -3409,248 +2727,9 @@ mod enhancement_menu_tests {
         teardown(&ps);
     }
 
-    /// **A note that appears in a rebuild is sized on that same `update`.** A note's line count
-    /// depends on the panel width, so it is resolved against the measure `update` now carries;
-    /// before, the count a rebuild left was read by the panel height until the NEXT draw measured
-    /// it, so a wrapped note's panel was one frame short.
-    #[test]
-    fn a_note_added_by_a_live_rebuild_sizes_the_panel_on_the_same_update() {
-        use crate::ui::fixture::FixtureMeasure as M;
-        let _g = nj_base::testlock::serial();
-        let (mut menu, ps_ok) = audio_tab(EnhTestFixture {
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-            ..Default::default()
-        });
-        assert!(!menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()), "premise: no note yet");
-        let (ps_refused, _sid) = enhancement_test_session(EnhTestFixture { refused: true, ..Default::default() });
-        let store = one_track_store();
-        menu.update(0.0, &M, &ps_refused, store.view());
-        // no draw, no panel_rect in between: read the table as `update` left it
-        let after_update = menu.form.table.measured_height();
-        let pw = menu.form.table.menu_panel_width(&M);
-        menu.form.table.fit_notes(pw, &M);
-        let note = menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).find(|r| r.is_note()).expect("the refusal note");
-        assert!(note.note_lines.get() >= 2, "premise: the note wraps at {pw}");
-        assert_eq!(after_update, menu.form.table.measured_height(), "update left the note at a stale line count");
-        teardown(&ps_ok);
-    }
-
-    /// **The reported bug.** A viewer holds the Audio tab open with the Boost dialog row FOCUSED
-    /// (not necessarily checked — a toggle row is never the checked track) and presses OK; the
-    /// server settles the request asynchronously, and the next frame's live poll
-    /// (`TrackMenuState::update`) sees the answer change and rebuilds. Before the fix,
-    /// `rebuild_audio` always re-homed `table.sel` onto the checked audio track, so the drawn
-    /// highlight jumped there while the ENGINE's own focus — which only moves on an actual
-    /// `FocusMoved`, never fired by this poll — stayed on the toggle row: the visual cursor and the
-    /// row the next OK/UP/DOWN actually acts on disagreed. `focus_key` here stands in for the
-    /// engine's write-back exactly as `screens::player::overlay::PlayerOverlayScreen::step` performs
-    /// it on a real `FocusMoved`, so `menu.sel()` staying put after `update` is the proof the
-    /// engine's remembered element and the drawn cursor still name the same row.
-    #[test]
-    fn live_update_preserves_focus_on_the_toggled_row_not_the_checked_track() {
-        let _g = nj_base::testlock::serial();
-        let (mut menu, ps_before) = audio_tab(EnhTestFixture {
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: false },
-            ..Default::default()
-        });
-        // Row 0 is the one audio track (checked/active); row 1 is Boost dialog. Move the ENGINE's
-        // focus there the way a real UP press's `FocusMoved` write-back does.
-        assert_eq!(menu.ids()[1], TrackRow::Boost, "fixture shape: row 1 is Boost");
-        assert!(menu.focus_id(TrackRow::Boost));
-
-        // The SAME playback settles Boost dialog ON — a LIVE change this menu did not itself
-        // request (mirrors the server's async `EnhancementOutcome` landing), delivered the way
-        // `update` is fed every frame: a fresh `&PlaybackSession`, not a rebuild the panel triggers.
-        let (ps_after, _sid2) = enhancement_test_session(EnhTestFixture {
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            ..Default::default()
-        });
-        let store = one_track_store();
-        menu.update(0.0, &crate::ui::fixture::FixtureMeasure, &ps_after, store.view());
-
-        assert_eq!(
-            menu.sel(),
-            1,
-            "the toggle row stays focused across a live poll rebuild, not snapped to the checked track"
-        );
-        assert_eq!(
-            menu.form.selected_id().copied(),
-            Some(TrackRow::Boost),
-            "and the row at that position is still, logically, the same Boost row"
-        );
-
-        teardown(&ps_before);
-    }
-
-    /// **The follow-up gap the previous fix left open.** The offer can VANISH entirely for a poll
-    /// or two and return before the viewer acts. M7 narrowed what can cause that: a subtitle
-    /// appearing no longer withdraws the offer at all (it routes to Burn or Remux instead, still
-    /// drawn); the ONE thing that still flips the rows fully absent is the Plex Pass fact itself
-    /// (I1/I2), which is what this fixture now simulates. While the rows are gone, `table.sel`
-    /// falls back to the checked track (there is no Boost/Loudness row left to preserve identity
-    /// against), and the ENGINE's own reconcile can independently clamp its stale remembered key
-    /// into the smaller row count and write a DIFFERENT row back via `focus_key` — exactly the way
-    /// `PlayerOverlayScreen::step`'s `FocusMoved` arm does on a real device. Simulating that clamp
-    /// here (rather than the checked-track fallback) proves the fix reads back the identity that
-    /// was banked before the vanish, not whatever `table.sel` happens to hold once the rows return.
-    #[test]
-    fn a_rows_vanish_and_return_restores_focus_on_the_toggle_row_not_wherever_the_clamp_landed() {
-        let _g = nj_base::testlock::serial();
-        let two_tracks = || {
-            store_with_audio(vec![
-                crate::metadata::Stream {
-                    id: 501,
-                    index: 0,
-                    codec: "ac3".into(),
-                    channels: 2,
-                    default: true,
-                    ..Default::default()
-                },
-                crate::metadata::Stream { id: 502, index: 1, codec: "aac".into(), channels: 2, ..Default::default() },
-            ])
-        };
-        let (ps_before, _sid_before) = enhancement_test_session(EnhTestFixture::default());
-        let store = two_tracks();
-        let mut menu = TrackMenuState::new(&ps_before, store.view(), 0, Vec::new());
-        assert_eq!(
-            menu.ids(),
-            vec![TrackRow::Audio(0), TrackRow::Audio(1), TrackRow::Boost, TrackRow::Loudness],
-            "fixture shape: two tracks, then Boost, then Loudness"
-        );
-        // The engine's focus lands on Boost, the way a real UP/DOWN's `FocusMoved` write-back does.
-        assert!(menu.focus_id(TrackRow::Boost));
-
-        // The offer vanishes for a frame — under M7 only a Plex Pass flip does that (I1/I2); every
-        // other gate that used to hide the rows is now a visible `Disabled` reason instead.
-        let (ps_hidden, _sid_hidden) = enhancement_test_session(EnhTestFixture {
-            pass: crate::catalog::serverinfo::Subscription::No,
-            ..Default::default()
-        });
-        let store_hidden = two_tracks();
-        menu.update(0.0, &crate::ui::fixture::FixtureMeasure, &ps_hidden, store_hidden.view());
-        assert_eq!(menu.enhance_shown, None, "fixture shape: no Plex Pass withdraws the offer entirely (I1/I2)");
-
-        // The ENGINE's own reconcile runs the same frame right after this poll (§7.3 step 6): its
-        // stale remembered index (2, Boost) is now out of range for the 2-row table and clamps to
-        // the last row — Track(1), not the checked Track(0) the fallback above chose. Simulate that
-        // write-back exactly as `live_update_preserves_focus_on_the_toggled_row_not_the_checked_track`
-        // simulates a real `FocusMoved` via `focus_key`.
-        assert!(menu.focus_id(TrackRow::Audio(1)));
-
-        // The offer returns (the subtitle switched off again) — the same live poll this menu never
-        // triggered itself.
-        let (ps_shown, _sid_shown) = enhancement_test_session(EnhTestFixture::default());
-        let store_shown = two_tracks();
-        menu.update(0.0, &crate::ui::fixture::FixtureMeasure, &ps_shown, store_shown.view());
-
-        assert!(menu.enhance_shown.is_some(), "fixture shape: the offer is back");
-        assert_eq!(
-            menu.form.selected_id().copied(),
-            Some(TrackRow::Boost),
-            "a rows-vanish-and-return round trip must restore focus to the row the viewer was \
-             actually on, not wherever the vanished frame's engine-side clamp happened to land"
-        );
-
-        teardown(&ps_before);
-    }
-
-    // ---- locale + width gates ------------------------------------------------------------------
-
-    /// **No row label ever leaks a "Plex Pass" mention**, in any shipped locale — the rows are
-    /// ordinary audio settings; the gate that hid them from everyone else is never named in
-    /// prose the viewer who HAS them ever reads.
-    #[test]
-    fn enh_locale_values_never_mention_plex_pass() {
-        use nj_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
-        for language in SHIPPED {
-            let _guard = language_on_this_thread_for_test(language);
-            for value in [
-                nj_platform::i18n::msg::widgets_tracks_boost_dialog(),
-                nj_platform::i18n::msg::widgets_tracks_normalize_loudness(),
-            ] {
-                let lower = value.to_lowercase();
-                assert!(!lower.contains("plex pass"), "{language:?}: {value:?} names the gate");
-            }
-        }
-    }
-
-    /// **No new M7 note or reason string ever uses the engineering jargon it exists to translate
-    /// away from** ("remux", "transcode", "burn", "re-encode", "sidecar", "analyzed audio stream",
-    /// "base layer", "HDR10") — in any shipped locale. These strings are read by a viewer who has
-    /// never heard the word "remux" and should not need to.
-    #[test]
-    fn enh_notes_and_reasons_never_use_jargon() {
-        use nj_platform::i18n::language_on_this_thread_for_test;
-        const BANNED: &[&str] = &[
-            "remux",
-            "transcode",
-            "burn",
-            "re-encode",
-            "reencode",
-            "sidecar",
-            "analyzed audio stream",
-            "base layer",
-            "hdr10",
-        ];
-        for language in nj_platform::i18n::SHIPPED {
-            let _guard = language_on_this_thread_for_test(language);
-            for (name, value) in [
-                ("enh_note_sidecar", nj_platform::i18n::msg::widgets_tracks_enh_note_sidecar()),
-                ("enh_note_burn", nj_platform::i18n::msg::widgets_tracks_enh_note_burn()),
-                ("enh_reason_not_analyzed", nj_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed()),
-                ("enh_reason_dv_unusable", nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable()),
-                ("enh_reason_dv_subtitle", nj_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle()),
-                ("enh_reason_quality", nj_platform::i18n::msg::widgets_tracks_enh_reason_quality()),
-                ("enh_reason_refused", nj_platform::i18n::msg::widgets_tracks_enh_reason_refused()),
-                ("style_locked_note", nj_platform::i18n::msg::widgets_tracks_style_locked_note()),
-            ] {
-                let lower = value.to_lowercase();
-                for word in BANNED {
-                    assert!(
-                        !lower.contains(word),
-                        "{language:?}/{name}: {value:?} uses the banned engineering term {word:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// **Every enhancement row fits the Audio panel in every shipped language**, same discipline
-    /// as `every_subtitles_row_fits_the_panel_in_every_language` above over the Subtitles panel.
-    ///
-    /// `locales/be/widgets.json`'s `normalize_loudness` reads "Нармалізацыя гуку" ("normalization
-    /// of sound") rather than the more literal "Нармалізацыя гучнасці" ("normalization of
-    /// loudness") on purpose: the literal phrase was chosen against when the Audio panel was a fixed
-    /// 560px with a 369px column, where it measured 378px (9px over) and "гуку" measured under.
-    /// This test now grades every row at the shared menu cap (`MENU_MAX_W`) and at the width the
-    /// hugged popover actually gets. Re-check with this test before changing the Belarusian
-    /// string back; do not assume either phrase's width from the source text alone.
-    #[test]
-    fn enh_rows_fit_menu_cap_es_be() {
-        use nj_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
-        let mut out = Vec::new();
-        for language in SHIPPED {
-            let _g = nj_base::testlock::serial();
-            let _guard = language_on_this_thread_for_test(language);
-            let (menu, ps) = audio_tab(EnhTestFixture {
-                applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: true },
-                ..Default::default()
-            });
-            out.extend(menu.form.table.menu_cap_failure(&nj_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu.form.table.app_fit_failures(crate::ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
-            teardown(&ps);
-        }
-        crate::ui::table::assert_no_fit_failures(&out);
-    }
-
-    // ---- M7 follow-up: the Subtitles tab under a live Burn ------------------------------------
-
-    /// Build the Subtitles tab against `route`, with one embedded subtitle track whose PMS id
-    /// (999) matches `enhancement_test_session`'s own `cur_sub_sid` for a non-`None`
-    /// `subtitle_effect` — the Subtitles-tab counterpart of [`audio_tab`].
-    fn subtitles_tab(route: EnhTestFixture) -> (TrackMenuState, crate::route::PlaybackSession) {
-        let (ps, _sid) = enhancement_test_session(route);
+    /// Build the Subtitles tab with one embedded track (id 999), playing `sub_sid`.
+    fn subtitles_tab(remux: Option<bool>, sub_sid: i64) -> (TrackMenuState, crate::route::PlaybackSession) {
+        let ps = track_menu_test_session(remux, sub_sid);
         let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
         let menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".into()]);
         (menu, ps)
@@ -3660,154 +2739,31 @@ mod enhancement_menu_tests {
         menu.form.table.sections.iter().flat_map(|s| &s.rows).collect()
     }
 
-    /// **The failing case this fix closes**: while the audio enhancement is actually burning the
-    /// on-screen (embedded) subtitle into the picture, the Subtitles tab's Timing and Style rows
-    /// must stay VISIBLE (not omitted the way an ordinary transcode omits Timing), drawn dim, with
-    /// one plain-language note — the text is already in the video, and neither control can reach
-    /// it. The track-selection rows (Off, the embedded track itself) are unaffected.
+    /// On a direct play the client draws the subtitle, so Timing is live.
     #[test]
-    fn subtitles_tab_dims_timing_and_color_under_live_burn() {
+    fn subtitles_tab_timing_stays_live_on_direct_play() {
         let _g = nj_base::testlock::serial();
-        let (menu, ps) = subtitles_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            applied_burn: true,
-            ..Default::default()
-        });
-        assert!(menu.own_burn_built(), "the live route is burning this subtitle in");
-
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
-        let rows = flat_rows(&menu);
-        assert!(rows[timing_i].dim, "Timing is dim under a live burn");
-        assert!(rows[style_i].dim, "Style is dim under a live burn");
-
-        let note_i = style_i + 1;
-        assert_eq!(menu.form.id_at(note_i), None, "a note is an inert slot with no id");
-        assert_eq!(rows[note_i].label, nj_platform::i18n::msg::widgets_tracks_style_locked_note());
-        assert!(rows[note_i].sep, "a note row is non-selectable");
-
-        // The track rows themselves stay live: Off, and the embedded subtitle, neither dim.
-        let off_i = menu.form.index_of(&TrackRow::SubOff).expect("Off row present");
-        assert!(!rows[off_i].dim);
-        let sub_i = menu.form.index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
-        assert!(!rows[sub_i].dim);
-
-        teardown(&ps);
-    }
-
-    /// Offered-but-not-applied (the enhancement toggle is off, or the offer is merely available)
-    /// must NOT lock the rows — only an actually-applied Burn does.
-    #[test]
-    fn subtitles_tab_timing_and_color_stay_live_when_not_applied() {
-        let _g = nj_base::testlock::serial();
-        // `remux: None` (Direct family) so this is not itself "a transcode" — isolates the case
-        // from `timing_is_omitted_under_transcode_and_dim_while_subtitles_are_off`'s own coverage
-        // of an ordinary (non-enhancement) transcode omitting Timing outright.
-        let (menu, ps) = subtitles_tab(EnhTestFixture {
-            remux: None,
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            ..Default::default()
-        });
-        assert!(!menu.own_burn_built());
+        let (menu, ps) = subtitles_tab(None, 999);
         let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
         assert!(!flat_rows(&menu)[timing_i].dim);
         assert!(!menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()));
         teardown(&ps);
     }
 
-    /// OK on the dimmed Timing/Style rows is a no-op (`TrackOk::Inert`), the same "focusable but
-    /// inert" contract `TrackRow::Timing` already had while subtitles are Off — it must not open
-    /// the Timing capsule or push Style while the server owns the picture.
+    /// A TV screenshot taken ~14s after a subtitle pick showed the Subtitles menu still open with the
+    /// checkmark on "Off": a panel left open across the route change never rebuilt its checked row
+    /// until `Self::update`'s per-tick poll.
     #[test]
-    fn subtitles_ok_on_locked_timing_and_color_is_inert() {
+    fn subtitles_tab_poll_catches_a_pick_that_lands_after_the_panel_opened() {
         let _g = nj_base::testlock::serial();
-        let (mut menu, ps) = subtitles_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            applied_burn: true,
-            ..Default::default()
-        });
-        let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
-
-        let timing_i = menu.form.index_of(&TrackRow::Timing).unwrap();
-        menu.focus_row(timing_i as c_int);
-        assert_eq!(menu.on_ok(store.view()), TrackOk::Inert);
-
-        let style_i = menu.form.index_of(&TrackRow::Style).unwrap();
-        menu.focus_row(style_i as c_int);
-        assert_eq!(menu.on_ok(store.view()), TrackOk::Inert);
-        assert!(menu.page_path().is_empty(), "a locked Style row opens no page");
-
-        teardown(&ps);
-    }
-
-    /// Turning the subtitle Off while a Burn is live is still a live pick, not inert — the panel
-    /// must keep re-routing normally; only Timing/Style are locked.
-    #[test]
-    fn subtitles_off_stays_live_under_a_burn() {
-        let _g = nj_base::testlock::serial();
-        let (mut menu, ps) = subtitles_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            applied_burn: true,
-            ..Default::default()
-        });
-        let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
-        let off_i = menu.form.index_of(&TrackRow::SubOff).unwrap();
-        menu.focus_row(off_i as c_int);
-        match menu.on_ok(store.view()) {
-            TrackOk::Commit { commit: TrackCommit::Subtitle { render_ordinal, stream_id, .. }, keep_open } => {
-                assert_eq!(render_ordinal, -1);
-                assert_eq!(stream_id, 0);
-                assert!(!keep_open);
-            }
-            other => panic!("expected a live Subtitle commit, got {other:?}"),
-        }
-        teardown(&ps);
-    }
-
-    /// **PR #309 field report**: a TV screenshot taken ~14s after a subtitle pick showed the
-    /// Subtitles menu still open — "Full" (the embedded track) focused, but the checkmark still on
-    /// "Off" and Color not dimmed. The pick's own optimistic write (`Self::on_ok`) lands
-    /// `active_sub` at once, but the Burn it triggers is a real `/decision` network round trip
-    /// (`route::decision::retranscode_as`) that only lands `live_is_own_burn` seconds later — the
-    /// gap between the pick and the screenshot. A panel built before that round trip landed, and
-    /// left open across it the way the diagnostic `screens::player::overlay::pick_track_row`
-    /// trigger deliberately does ("the trigger exists to leave the chosen track's panel on screen
-    /// for a capture"), never rebuilt its checked row or its lock — until `Self::update`'s new
-    /// per-tick poll (mirroring the Audio tab's own live poll just above it) started catching it.
-    #[test]
-    fn subtitles_tab_poll_catches_a_burn_that_lands_after_the_panel_opened() {
-        let _g = nj_base::testlock::serial();
-        // Opened before the pick: subtitle Off, no burn yet — the same cold-start shape
-        // `subtitle_first_pick_while_plain_enhanced_remux_burns_it` (route/decision_audio_
-        // enhancement_tests.rs) drives before its own live pick.
-        let (mut menu, _ps_before) = subtitles_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::None,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-            applied_burn: false,
-            ..Default::default()
-        });
+        let (mut menu, _ps_before) = subtitles_tab(None, 0);
         assert_eq!(menu.active_sub, -1, "off is checked before the pick");
-        assert!(!menu.own_burn_built(), "not a burn yet");
 
-        // Seconds later: the SAME session's route has actually landed the Burn (a fresh
-        // `PlaybackSession` standing in for the live one having moved on while this menu instance
-        // sat untouched — `ps` is process-external state the menu never owns a copy of).
-        let (ps_after, _sid) = enhancement_test_session(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
-            applied_burn: true,
-            ..Default::default()
-        });
+        let ps_after = track_menu_test_session(None, 999);
         let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
         menu.update(0.016, &crate::ui::fixture::FixtureMeasure, &ps_after, store.view());
 
         assert_eq!(menu.active_sub, 0, "the embedded track must read checked once the route shows it");
-        assert!(menu.own_burn_built(), "Color/Timing must lock once the live route is really a Burn");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
-        assert!(flat_rows(&menu)[style_i].dim, "Style must actually redraw dim, not just flag it internally");
         let off_i = menu.form.index_of(&TrackRow::SubOff).expect("Off row present");
         assert!(!flat_rows(&menu)[off_i].checked, "Off must no longer read checked");
         let sub_i = menu.form.index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
@@ -3816,55 +2772,6 @@ mod enhancement_menu_tests {
         teardown(&ps_after);
     }
 
-    /// The locked note fits the Subtitles panel in every shipped language, same discipline as
-    /// `enh_rows_fit_menu_cap_es_be` over the Audio panel.
-    #[test]
-    fn subtitles_locked_note_fits_menu_cap_es_be() {
-        use nj_platform::i18n::language_on_this_thread_for_test;
-        let mut out = Vec::new();
-        for language in nj_platform::i18n::SHIPPED {
-            let _g = nj_base::testlock::serial();
-            let _guard = language_on_this_thread_for_test(language);
-            let (menu, ps) = subtitles_tab(EnhTestFixture {
-                subtitle_effect: crate::route::SubtitleEffect::Embedded,
-                applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-                applied_burn: true,
-                ..Default::default()
-            });
-            out.extend(menu.form.table.menu_cap_failure(&nj_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu.form.table.app_fit_failures(crate::ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
-            teardown(&ps);
-        }
-        crate::ui::table::assert_no_fit_failures(&out);
-    }
-
-    /// **The Spanish locked-style note WRAPS instead of running off the panel**: the fit gate now
-    /// judges the note row, and its row is as tall as its wrapped lines.
-    #[test]
-    fn spanish_locked_note_wraps_within_the_subtitles_panel() {
-        use nj_machine::machine::Measure;
-        use nj_base::fontcov::advances::ShippedMeasure;
-        use crate::ui::fit::HEADROOM;
-        use nj_platform::i18n::{language_on_this_thread_for_test, Preference};
-        let _g = nj_base::testlock::serial();
-        let _guard = language_on_this_thread_for_test(Preference::Es);
-        let (menu, ps) = subtitles_tab(EnhTestFixture {
-            subtitle_effect: crate::route::SubtitleEffect::Embedded,
-            applied: crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false },
-            applied_burn: true,
-            ..Default::default()
-        });
-        let note = nj_platform::i18n::msg::widgets_tracks_style_locked_note();
-        let line = ShippedMeasure.width_str(&note, crate::ui::theme::size::CAPTION, false);
-        let before = menu.form.table.measured_height();
-        let pw = menu.form.table.menu_panel_width(&ShippedMeasure);
-        let issues = menu.form.table.fit_report(pw, &ShippedMeasure, HEADROOM);
-        assert!(issues.iter().all(|i| i.origin != crate::ui::table::Origin::App), "{issues:?}");
-        assert!(line > pw, "the premise: one line of it is wider than the panel");
-        assert!(menu.form.table.measured_height() > before, "the panel grows by the wrapped note's extra lines");
-        teardown(&ps);
-    }
 }
 
 #[cfg(test)]
@@ -3927,11 +2834,6 @@ mod focus_tests {
             other: Vec::new(),
             root_tracks: Vec::new(),
             yours: Vec::new(),
-            enhance_shown: None,
-            enhance_route: None,
-            enhance_disabled: None,
-            enhance_subtitle_effect: crate::route::SubtitleEffect::None,
-            sticky_audio_target: None,
             motion: PanelMotion::new(),
             background_owner: None,
         }
@@ -4048,10 +2950,7 @@ mod focus_tests {
         });
     }
 
-    /// **The follow-up gap.** A row count that shrinks and grows back (the Audio tab's enhancement
-    /// rows vanishing under a live poll rebuild, then returning) can leave the ENGINE's own
-    /// remembered focus index stale relative to `table.sel`: `TrackMenuState::rebuild_audio`
-    /// restores `table.sel` onto the toggle row's new position (`sticky_audio_target`), but the
+    /// A rebuild can move `table.sel` while the ENGINE still remembers its own focus index, and the
     /// engine has no way to learn that unless `reconcile` actually reports it. Before the fix,
     /// `reconcile` answered `settle(want)` — clamping the ENGINE's own possibly-stale index — which
     /// only differs from `want` when that raw index is now literally out of range, so a mere
@@ -4062,8 +2961,7 @@ mod focus_tests {
     fn reconcile_reports_the_panels_own_cursor_not_a_clamp_of_the_engines_stale_index() {
         let e = EntryId(5);
         let mut st = three_row_menu();
-        // The panel's own rebuild has already moved `table.sel` to row 2 (e.g. `sticky_audio_target`
-        // restoring focus onto the toggle row once the enhancement rows came back).
+        // The panel's own rebuild has already moved `table.sel` to row 2.
         st.form.table.sel = 2;
         let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
         with_cx(e, |cx| {
@@ -4100,8 +2998,6 @@ mod localized_offset_tests {
 mod keyed_form_tests {
     use super::tests::{store_with, store_with_audio, stream};
     use super::*;
-    use crate::ui::form::RowKeys;
-    use crate::route::{enhancement_test_session, reset_player_control_for_test, EnhTestFixture};
 
     fn audio(id: i64, index: i64, default: bool) -> metadata::Stream {
         metadata::Stream { id, index, codec: "aac".into(), channels: 2, default, ..Default::default() }
@@ -4113,7 +3009,7 @@ mod keyed_form_tests {
 
     #[test]
     fn keys_are_distinct_across_both_tabs_and_below_the_ceiling() {
-        let mut ids = vec![TrackRow::SubOff, TrackRow::Timing, TrackRow::Style, TrackRow::Boost, TrackRow::Loudness];
+        let mut ids = vec![TrackRow::SubOff, TrackRow::Timing, TrackRow::Style];
         for field in StyleField::ALL {
             ids.push(TrackRow::OpenField(field));
             let rungs = if field == StyleField::Font { 256 } else { field.rungs() };
@@ -4125,33 +3021,6 @@ mod keyed_form_tests {
             assert!(*a < BAND_BASE);
             assert!(!keys[n + 1..].contains(a), "duplicate key {a:#x}");
         }
-    }
-
-    /// **A live refresh that inserts the enhancement rows leaves focus on the same audio track**,
-    /// found by id, with no pending reseat (the engine's key still names the landed row).
-    #[test]
-    fn a_live_refresh_inserting_the_enhancement_rows_keeps_focus_on_the_same_audio_track() {
-        let _g = nj_base::testlock::serial();
-        let store = store_with_audio(vec![audio(501, 0, true), audio(502, 1, false)]);
-        let (ps_hidden, _s1) = enhancement_test_session(EnhTestFixture {
-            pass: crate::catalog::serverinfo::Subscription::No,
-            ..Default::default()
-        });
-        let mut menu = TrackMenuState::new(&ps_hidden, store.view(), 0, Vec::new());
-        assert_eq!(menu.ids(), vec![TrackRow::Audio(0), TrackRow::Audio(1)]);
-        menu.focus_key(TrackRow::Audio(1).key().0);
-        let before = key_of(&menu, TrackRow::Audio(1));
-
-        let (ps_offered, _s2) = enhancement_test_session(EnhTestFixture::default());
-        menu.update(0.0, &crate::ui::fixture::FixtureMeasure, &ps_offered, store.view());
-
-        assert!(menu.enhance_shown.is_some(), "premise: the pair was inserted");
-        assert_eq!(menu.ids().len(), 4, "two tracks + Boost + Loudness");
-        assert_eq!(menu.selected_id(), Some(TrackRow::Audio(1)));
-        assert_eq!(key_of(&menu, TrackRow::Audio(1)), before, "the track's key did not move");
-        assert_eq!(RowKeys::reseat(&menu.form), None, "the engine's key still names the landed row");
-        reset_player_control_for_test(&ps_hidden);
-        crate::catalog::reset_servers_for_test();
     }
 
     /// **Adding a subtitle track to the offered list moves no other row's key**, even though the
@@ -4241,23 +3110,16 @@ mod keyed_form_tests {
 mod style_page_tests {
     use super::tests::{store_with, stream};
     use super::*;
-    use crate::route::{enhancement_test_session, reset_player_control_for_test, EnhTestFixture, SubtitleEffect};
+    use crate::route::{reset_player_control_for_test, track_menu_test_session};
 
     fn teardown(ps: &crate::route::PlaybackSession) {
         reset_player_control_for_test(ps);
         crate::catalog::reset_servers_for_test();
     }
 
-    /// A direct-play route with the subtitle `codec` active (or none when `effect` is `None`).
-    fn open_with(
-        codec: &str,
-        effect: SubtitleEffect,
-    ) -> (TrackMenuState, crate::route::PlaybackSession, crate::stores::metadata::MetadataStore) {
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture {
-            remux: None,
-            subtitle_effect: effect,
-            ..Default::default()
-        });
+    /// A direct-play route with the subtitle `codec` active.
+    fn open_with(codec: &str) -> (TrackMenuState, crate::route::PlaybackSession, crate::stores::metadata::MetadataStore) {
+        let ps = track_menu_test_session(None, 999);
         let mut s = stream(999, 0, "English", "eng", "");
         s.codec = codec.into();
         let store = store_with(vec![s]);
@@ -4266,7 +3128,7 @@ mod style_page_tests {
     }
 
     fn open_text() -> (TrackMenuState, crate::route::PlaybackSession, crate::stores::metadata::MetadataStore) {
-        open_with("srt", SubtitleEffect::Sidecar)
+        open_with("srt")
     }
 
     fn focus_id(menu: &mut TrackMenuState, id: TrackRow) {
@@ -4330,11 +3192,7 @@ mod style_page_tests {
     #[test]
     fn pop_restores_the_scroll_the_root_was_left_at() {
         let _g = nj_base::testlock::serial();
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture {
-            remux: None,
-            subtitle_effect: SubtitleEffect::Sidecar,
-            ..Default::default()
-        });
+        let ps = track_menu_test_session(None, 999);
         let subs: Vec<_> = (0..40).map(|i| stream(999 + i, i, "English", "eng", &format!("Track {i}"))).collect();
         let store = store_with(subs);
         let mut menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".to_string()]);
@@ -4430,7 +3288,7 @@ mod style_page_tests {
             ("pgs", SubRenderer::Image, Some(nj_platform::i18n::msg::widgets_tracks_style_image_note())),
             ("ass", SubRenderer::Styled, Some(nj_platform::i18n::msg::widgets_tracks_style_styled_note())),
         ] {
-            let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
+            let (mut menu, ps, store) = open_with(codec);
             assert_eq!(menu.renderer, renderer, "{codec}");
             focus_id(&mut menu, TrackRow::Style);
             assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated, "{codec}: Style itself is live");
@@ -4461,14 +3319,13 @@ mod style_page_tests {
         }
     }
 
-    /// Style is dimmed with the locked note only for the actual own burn, and follows Timing's
-    /// availability: an ordinary transcode omits both, an own burn keeps both drawn and dim.
+    /// Style follows Timing's availability: a transcode that burns the subtitle omits both.
     #[test]
     fn style_follows_timings_availability() {
         let _g = nj_base::testlock::serial();
         let has = |menu: &TrackMenuState, id| menu.form.index_of(&id).is_some();
-        // an ordinary transcode that is not the own burn: neither row
-        let (ps, _) = enhancement_test_session(EnhTestFixture { remux: Some(false), ..Default::default() });
+        // a transcode: neither row
+        let ps = track_menu_test_session(Some(false), 0);
         let store = store_with(vec![stream(999, 0, "English", "eng", "")]);
         let menu = TrackMenuState::new(&ps, store.view(), 1, Vec::new());
         assert!(!has(&menu, TrackRow::Timing) && !has(&menu, TrackRow::Style));
@@ -4487,7 +3344,7 @@ mod style_page_tests {
     #[test]
     fn a_rebuild_signature_mismatch_on_a_sub_page_pops_to_the_root() {
         let _g = nj_base::testlock::serial();
-        let (mut menu, ps, store) = open_with("srt", SubtitleEffect::Sidecar);
+        let (mut menu, ps, store) = open_with("srt");
         focus_id(&mut menu, TrackRow::Style);
         menu.on_ok(store.view());
         menu.update(0.016, &crate::ui::fixture::FixtureMeasure, &ps, store.view());
@@ -4532,7 +3389,7 @@ mod style_page_tests {
     }
 
     /// **Only an availability change pops a sub-page.** A subs fingerprint change (a track offered
-    /// mid-play) or an enhancement-route change that leaves the renderer and the Style gate alone
+    /// mid-play) that leaves the renderer and the Style gate alone
     /// refreshes the open Size picker in place: same page, same focused row, new signature stored.
     #[test]
     fn a_signature_change_that_keeps_the_pages_availability_refreshes_in_place() {
@@ -4556,25 +3413,6 @@ mod style_page_tests {
         assert_eq!(menu.selected_id(), Some(focused), "on the row the viewer was on");
         teardown(&ps);
 
-        // the enhancement's subtitle effect moves (an embedded track is now the one on screen), still no own burn
-        let (mut menu, ps, store) = open_text();
-        focus_id(&mut menu, TrackRow::Style);
-        menu.on_ok(store.view());
-        focus_id(&mut menu, TrackRow::OpenField(StyleField::Size));
-        menu.on_ok(store.view());
-        focus_id(&mut menu, focused);
-        let before = menu.sub_sig.clone();
-        teardown(&ps);
-        let (ps2, _sid) = enhancement_test_session(EnhTestFixture {
-            remux: None,
-            subtitle_effect: SubtitleEffect::Embedded,
-            ..Default::default()
-        });
-        menu.update(0.016, &crate::ui::fixture::FixtureMeasure, &ps2, store.view());
-        assert_ne!(menu.sub_sig, before, "the enhancement route is part of the signature");
-        assert_eq!(menu.page_path(), picker, "the picker stays");
-        assert_eq!(menu.selected_id(), Some(focused));
-        teardown(&ps2);
     }
 
     /// **Every Style surface fits the panel in every shipped language**: the Subtitles root with
@@ -4588,7 +3426,7 @@ mod style_page_tests {
             let _g = nj_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             for codec in ["srt", "pgs", "ass"] {
-                let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
+                let (mut menu, ps, store) = open_with(codec);
                 let mut judge = |menu: &TrackMenuState| {
                     out.extend(menu.form.table.menu_cap_failure(&nj_base::fontcov::advances::ShippedMeasure, language.tag()));
                     out.extend(menu.form.table.app_fit_failures(crate::ui::table::MENU_MAX_W, language.tag()));
@@ -4619,7 +3457,7 @@ mod style_page_tests {
             let _g = nj_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             for codec in ["pgs", "ass"] {
-                let (mut menu, ps, _store) = open_with(codec, SubtitleEffect::Sidecar);
+                let (mut menu, ps, _store) = open_with(codec);
                 menu.push(TrackPage::Style);
                 let w = menu.form.table.menu_panel_width(&measure);
                 assert!(w >= theme::layout::PLAYER_MENU_MIN_W, "{language:?}: the page is not a sliver ({w})");
@@ -5015,11 +3853,10 @@ mod language_page_tests {
     /// The same landing on the live poll's fallback, when the viewer's own row left the root.
     #[test]
     fn the_poll_fallback_lands_on_other_languages_when_the_active_track_is_behind_it() {
-        use crate::route::{enhancement_test_session, EnhTestFixture, SubtitleEffect};
         let _g = nj_base::testlock::serial();
         let _ = crate::player::sidecar::reset();
         // cur_sub_sid is 999: no such stream yet
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture { subtitle_effect: SubtitleEffect::Embedded, ..Default::default() });
+        let ps = crate::route::track_menu_test_session(Some(true), 999);
         let yours = vec!["eng".into(), "spa".into(), "fra".into()];
         let store = store_with(vec![
             stream(10, 0, "English", "eng", ""),

@@ -401,7 +401,7 @@ fn controlled_hubs_replays_refusal_retry_and_success() {
                     .map(|effect| effect["payload"].clone()).collect();
             }
             let command = (frame == 0).then_some(crate::stores::hubs::HubsCmd::RefetchHubs);
-            let outcome = io.hubs_with(&mut hubs, command, 0.05, &mut |request| {
+            io.hubs_with(&mut hubs, command, 0.05, &mut |request| {
                 assert!(!replay, "no live executor during replay");
                 attempts += 1;
                 if attempts == 1 { return false; }
@@ -416,7 +416,7 @@ fn controlled_hubs_replays_refusal_retry_and_success() {
                     let result = crate::catalog_fetch::record::decode(wire.clone(), |id|
                         (id == client.instance_gen()).then_some(client)).unwrap();
                     let adapter = hubs.adapter();
-                    assert!(crate::catalog_fetch::land(hubs.state_mut(), &adapter, &result).endpoints.iter().next().is_none());
+                    crate::catalog_fetch::land(hubs.state_mut(), &adapter, &result);
                 }
             }
             let adapter = hubs.adapter_for_test();
@@ -432,7 +432,6 @@ fn controlled_hubs_replays_refusal_retry_and_success() {
                 writer.flush_frame().unwrap();
                 transcript.push(requests); states.push(state);
             }
-            if frame == 0 { assert_eq!(outcome.endpoints.iter().count(),1); }
         }
         assert_eq!(attempts,if replay {0} else {2});
         assert!(completion.is_some(),"backoff must recover with an admitted result");
@@ -518,12 +517,7 @@ fn controlled_discovery_replays_refusal_retry_and_success_with_exact_identity() 
                         (id == client.instance_gen()).then_some(client)
                     })
                     .unwrap();
-                assert!(stores.browse.borrow_mut()
-                    .apply_discovery(&result, &io.preferences)
-                    .endpoints
-                    .iter()
-                    .next()
-                    .is_none());
+                stores.browse.borrow_mut().apply_discovery(&result, &io.preferences);
             }
             let requests: std::collections::VecDeque<_> =
                 std::mem::take(&mut io.requests).into();

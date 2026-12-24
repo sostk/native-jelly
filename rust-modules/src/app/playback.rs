@@ -514,10 +514,9 @@ pub(crate) fn commit_track(
     use crate::appkit::track_menu::TrackCommit;
     match commit {
         TrackCommit::Audio(audio) => crate::route::commit_audio_selection(ps, audio),
-        TrackCommit::AudioEnhancement(a) => crate::player::request_audio_enhancement(ps, a),
         TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec } => {
             // What the client can draw itself — an embedded ordinal or an external sidecar — is
-            // what an Original route (issue #266's candidate) can carry without a burn.
+            // what an Original route can carry without a burn.
             let client_renderable = render_ordinal >= 0 || sidecar_key.is_some();
             crate::route::commit_subtitle_selection(ps, render_ordinal, stream_id, client_renderable);
             // An EXTERNAL pick has no demuxer ordinal (`render_ordinal` is -1, so the embedded
