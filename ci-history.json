@@ -1,4 +1,4 @@
-{"updated":"2026-12-24T23:02:47Z",
+{"updated":"2026-12-24T23:16:27Z",
 "ci":[
 {"id":38030063075,"at":"2026-10-10T06:11:19Z","sha":"98480e53b","title":"Merge pull request #13 from sostk/fix/profiles-first-paint","pr":null,"jobs":{"host unit tests (hostsim)":250,"host unit tests (default features)":306,"host lint + type-checks":197,"host python/shell/C gates":340,"cross-build (armv7) + artifact assertions":238,"host checks (NOT a device gate)":4}},
 {"id":38044108563,"at":"2026-10-10T10:12:39Z","sha":"3c0ebcf63","title":"Merge pull request #15 from sostk/ci/sentry-project-native-jelly","pr":null,"jobs":{"host unit tests (default features)":320,"host unit tests (hostsim)":215,"host python/shell/C gates":338,"cross-build (armv7) + artifact assertions":243,"host lint + type-checks":143,"host checks (NOT a device gate)":3}},
@@ -134,5 +134,6 @@
 {"id":51213532392,"at":"2026-12-23T00:57:47Z","sha":"a98d2babe","title":"livetv: number entry works over a playing channel, and its badge clears the tab bar","pr":null,"jobs":{"Windows launcher syntax":17,"macOS simulator build + launch":576,"Linux simulator build + launch":543}},
 {"id":51225746503,"at":"2026-12-23T02:12:26Z","sha":"79a4ad600","title":"tests: do not assume the storage worker has not run yet","pr":130,"jobs":{"Windows launcher syntax":16,"macOS simulator build + launch":464,"Linux simulator build + launch":523}},
 {"id":51236539788,"at":"2026-12-23T03:19:42Z","sha":"670a1863f","title":"player: keep the Skip Intro / Skip Credits pill over bare video","pr":124,"jobs":{"Linux simulator build + launch":538,"macOS simulator build + launch":570,"Windows launcher syntax":17}},
-{"id":51249243442,"at":"2026-12-23T04:42:20Z","sha":"abc424f69","title":"catalog: remove code that nothing calls any more","pr":140,"jobs":{"Windows launcher syntax":15,"Linux simulator build + launch":542,"macOS simulator build + launch":577}}
+{"id":51249243442,"at":"2026-12-23T04:42:20Z","sha":"abc424f69","title":"catalog: remove code that nothing calls any more","pr":140,"jobs":{"Windows launcher syntax":15,"Linux simulator build + launch":542,"macOS simulator build + launch":577}},
+{"id":51682196236,"at":"2026-12-24T22:56:58Z","sha":"ca2bc4402","title":"item menu: a page answers a hold itself, and the Favourites tab does","pr":186,"jobs":{"Windows launcher syntax":17,"Linux simulator build + launch":451,"macOS simulator build + launch":552}}
 ]}
