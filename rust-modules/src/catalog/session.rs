@@ -667,11 +667,17 @@ pub struct Session {
     /// at the default like [`Session::skip_interval`].
     #[serde(default, deserialize_with = "de_soft_dts_passthrough", skip_serializing_if = "is_default_dts_passthrough")]
     pub(crate) dts_passthrough: DtsPassthrough,
-    /// **Dolby TrueHD to a receiver unconverted** (MAT over HBR). `None` until the owner sets it,
-    /// and then it follows [`Session::dts_passthrough`]: before the two were split (issue #50) one
-    /// setting covered both formats, so an install that turned it on keeps TrueHD on too.
+    /// **Dolby TrueHD to a receiver unconverted**, the earlier setting the TrueHD row migrates
+    /// from; read, no longer written. `None` when it was never set, and then it follows the DTS
+    /// setting's `On`: before the two were split (issue #50) one setting covered both formats, so an
+    /// install that turned it on keeps TrueHD on too.
     #[serde(default, deserialize_with = "de_soft_truehd_passthrough", skip_serializing_if = "Option::is_none")]
     pub(crate) truehd_passthrough: Option<DtsPassthrough>,
+    /// **Settings → Audio output**, one route per format ([`AudioOutputs`]). Supersedes
+    /// `dts_passthrough` / `truehd_passthrough`, which are only read to migrate a row the owner has
+    /// not set since.
+    #[serde(default, deserialize_with = "de_soft_audio_output", skip_serializing_if = "AudioOutputs::is_unset")]
+    pub(crate) audio_output: AudioOutputs,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
     pub(crate) episode_navigation: EpisodeNavigation,
     /// **Device-wide ambient memory**: the last hero `UltraBlurColors` envelope Home actually
@@ -816,6 +822,8 @@ struct CanonicalSessionPreferences {
     dts_passthrough: DtsPassthrough,
     #[serde(default, deserialize_with = "de_soft_truehd_passthrough", skip_serializing_if = "Option::is_none")]
     truehd_passthrough: Option<DtsPassthrough>,
+    #[serde(default, deserialize_with = "de_soft_audio_output", skip_serializing_if = "AudioOutputs::is_unset")]
+    audio_output: AudioOutputs,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
     episode_navigation: EpisodeNavigation,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
@@ -869,6 +877,7 @@ impl Default for CanonicalSessionPreferences {
             hold_acceleration: HoldAcceleration::On,
             dts_passthrough: DtsPassthrough::Off,
             truehd_passthrough: None,
+            audio_output: AudioOutputs::default(),
             episode_navigation: EpisodeNavigation::On,
             plaintext_consent: Vec::new(),
             server_key_pins: Vec::new(),
@@ -944,6 +953,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         hold_acceleration: session.hold_acceleration,
         dts_passthrough: session.dts_passthrough,
         truehd_passthrough: session.truehd_passthrough,
+        audio_output: session.audio_output,
         episode_navigation: session.episode_navigation,
         plaintext_consent: session.plaintext_consent.clone(),
         server_key_pins: session.server_key_pins.clone(),
@@ -1031,6 +1041,7 @@ pub(crate) fn join_canonical(
         hold_acceleration: preferences.hold_acceleration,
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
+        audio_output: preferences.audio_output,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
@@ -1077,6 +1088,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         hold_acceleration: preferences.hold_acceleration,
         dts_passthrough: preferences.dts_passthrough,
         truehd_passthrough: preferences.truehd_passthrough,
+        audio_output: preferences.audio_output,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
         server_key_pins: preferences.server_key_pins,
@@ -1653,9 +1665,11 @@ fn de_soft_hold_acceleration<'de, D: Deserializer<'de>>(d: D) -> Result<HoldAcce
 }
 fn is_default_hold_acceleration(value: &HoldAcceleration) -> bool { *value == HoldAcceleration::default() }
 
-/// Send DTS to a receiver as IEC 61937 bursts (`devcaps::set_dts_passthrough`). Off by default:
-/// the bursts are noise to anything but a DTS decoder, and only the owner knows one is attached.
-/// Unknown persisted values use the default.
+/// The receiver settings before Settings → Audio output (`dts_passthrough`, `truehd_passthrough`),
+/// read only to migrate a row the owner has not set since ([`Session::audio_route`]): how DTS (or
+/// Dolby TrueHD) reached a receiver. Off by default: the bursts are noise to anything but a
+/// decoder for them, and only the owner knows one is attached. Unknown persisted values use the
+/// default.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DtsPassthrough {
@@ -1664,7 +1678,6 @@ pub(crate) enum DtsPassthrough {
     On,
 }
 impl DtsPassthrough {
-    pub(crate) const LADDER: [Self; 2] = [Self::Off, Self::On];
     pub(crate) fn is_on(self) -> bool { self == Self::On }
 }
 fn de_soft_dts_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<DtsPassthrough, D::Error> {
@@ -1676,6 +1689,94 @@ fn is_default_dts_passthrough(value: &DtsPassthrough) -> bool { *value == DtsPas
 fn de_soft_truehd_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DtsPassthrough>, D::Error> {
     let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
     Ok(serde_json::from_value(v).ok())
+}
+
+pub(crate) use nj_platform::devcaps::{AudioRoute, AudioRow, Eac3Rate};
+
+/// Settings → Audio output: each format's route, `None` for a row the owner has not set (it reads
+/// as its migrated legacy setting, else the row's default). An unreadable row is an unset one.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AudioOutputs {
+    #[serde(default, deserialize_with = "de_soft_route", skip_serializing_if = "Option::is_none")]
+    truehd: Option<AudioRoute>,
+    #[serde(default, deserialize_with = "de_soft_route", skip_serializing_if = "Option::is_none")]
+    dts: Option<AudioRoute>,
+    #[serde(default, deserialize_with = "de_soft_route", skip_serializing_if = "Option::is_none")]
+    dtshd: Option<AudioRoute>,
+    #[serde(default, deserialize_with = "de_soft_route", skip_serializing_if = "Option::is_none")]
+    lpcm: Option<AudioRoute>,
+    /// Settings → eARC multichannel sample rates; unset is `devcaps::EARC_RATES_DEFAULT`.
+    #[serde(default, deserialize_with = "de_soft_rates", skip_serializing_if = "Option::is_none")]
+    earc_rates: Option<RateSet>,
+    /// Settings → E-AC-3 bitrate; unset (or unreadable) is 2 Mb/s.
+    #[serde(default, deserialize_with = "de_soft_eac3_rate", skip_serializing_if = "Option::is_none")]
+    eac3_rate: Option<Eac3Rate>,
+}
+/// A set of sample rates, held as `devcaps::rate_bits` and stored as the list of rates in Hz
+/// (`[48000, 96000, 192000]`); a rate no setting offers is dropped on reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RateSet(u8);
+impl Serialize for RateSet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        nj_platform::devcaps::rates_of(self.0).serialize(s)
+    }
+}
+impl AudioOutputs {
+    fn is_unset(&self) -> bool { *self == Self::default() }
+    fn slot(&mut self, row: AudioRow) -> &mut Option<AudioRoute> {
+        match row { AudioRow::Truehd => &mut self.truehd, AudioRow::Dts => &mut self.dts, AudioRow::Dtshd => &mut self.dtshd, AudioRow::Lpcm => &mut self.lpcm }
+    }
+    fn get(&self, row: AudioRow) -> Option<AudioRoute> {
+        match row { AudioRow::Truehd => self.truehd, AudioRow::Dts => self.dts, AudioRow::Dtshd => self.dtshd, AudioRow::Lpcm => self.lpcm }
+    }
+}
+/// A row by the key it is stored under.
+fn row_name(row: AudioRow) -> &'static str {
+    match row { AudioRow::Truehd => "truehd", AudioRow::Dts => "dts", AudioRow::Dtshd => "dtshd", AudioRow::Lpcm => "lpcm" }
+}
+/// A stored value by the name it is stored as.
+fn stored_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+fn de_soft_route<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AudioRoute>, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
+    Ok(serde_json::from_value(v).ok())
+}
+fn de_soft_eac3_rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Eac3Rate>, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
+    Ok(serde_json::from_value(v).ok())
+}
+fn de_soft_rates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RateSet>, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
+    Ok(serde_json::from_value::<Vec<u32>>(v).ok().map(|rates| RateSet(nj_platform::devcaps::rate_bits(&rates))))
+}
+fn de_soft_audio_output<'de, D: Deserializer<'de>>(d: D) -> Result<AudioOutputs, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(AudioOutputs::default()); };
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+/// The `liblxa` an earlier receiver setting is read by. Releases v0.11.0 to v0.13.0 wrote
+/// `dts_passthrough` (and from v0.12.0 `truehd_passthrough`), and "on" went through LG's liblxa on
+/// webOS 6 only, and as Passthrough (TrueHD as AC-3) on every other version. So only on webOS 6 does
+/// it become a liblxa route; elsewhere it keeps the route it played, whatever liblxa this TV has.
+/// The owner can still choose a liblxa route there.
+pub(crate) fn legacy_liblxa(webos_major: u32, liblxa: bool) -> bool {
+    webos_major == 6 && liblxa
+}
+
+/// The route an earlier receiver setting stands for on this TV: On is liblxa (with the HBR Plugin
+/// where the row offers it) or Passthrough, TrueHD's On liblxa + HBR Plugin or Convert to AC-3; Off
+/// is nothing (the row's default). The PCM row never reads them.
+fn legacy_route(row: AudioRow, value: DtsPassthrough, liblxa: bool, hbr: bool) -> Option<AudioRoute> {
+    use AudioRoute::*;
+    if !value.is_on() {
+        return None;
+    }
+    match row {
+        AudioRow::Lpcm => None,
+        AudioRow::Dts => Some(if liblxa { Liblxa } else { Passthrough }),
+        AudioRow::Dtshd => Some(if liblxa && hbr { LiblxaHbr } else if liblxa { Liblxa } else { Passthrough }),
+        AudioRow::Truehd => Some(if liblxa && hbr { LiblxaHbr } else { ConvertAc3 }),
+    }
 }
 
 /// Install-wide playback navigation option; unknown persisted values use the safe default.
@@ -2972,12 +3073,83 @@ impl Session {
     pub(crate) fn with_back_hides_controls(&self, value: BackHidesControls) -> Self {
         let mut next = self.clone(); next.back_hides_controls = value; next
     }
+    #[cfg(test)]
     pub(crate) fn dts_passthrough(&self) -> DtsPassthrough { self.dts_passthrough }
+    #[cfg(test)]
     pub(crate) fn with_dts_passthrough(&self, value: DtsPassthrough) -> Self {
         let mut next = self.clone(); next.dts_passthrough = value; next
     }
     /// TrueHD's setting: its own once set, else the DTS one (see the field).
-    pub(crate) fn truehd_passthrough(&self) -> DtsPassthrough { self.truehd_passthrough.unwrap_or(self.dts_passthrough) }
+    /// Unset, it follows the DTS setting (one setting used to cover both, issue #50).
+    pub(crate) fn truehd_passthrough(&self) -> DtsPassthrough {
+        self.truehd_passthrough.unwrap_or(self.dts_passthrough)
+    }
+    /// A row's route: the owner's setting, else the earlier receiver setting it migrates from
+    /// (`dts_passthrough` for both DTS rows, `truehd_passthrough` for TrueHD), else the row's default.
+    pub(crate) fn audio_route(&self, row: AudioRow, liblxa: bool, hbr: bool) -> AudioRoute {
+        self.set_audio_route(row).or_else(|| self.legacy_audio_route(row, liblxa, hbr)).unwrap_or_else(|| row.default_route())
+    }
+    /// The route the owner set a row to; one the row does not offer reads as unset.
+    fn set_audio_route(&self, row: AudioRow) -> Option<AudioRoute> {
+        self.audio_output.get(row).filter(|route| row.choices().contains(route))
+    }
+    /// The route the earlier receiver setting of an unset row stands for on this TV (`liblxa` as
+    /// [`legacy_liblxa`] has it): DTS On becomes liblxa where it is (liblxa + HBR Plugin and Core
+    /// via liblxa on DTS-HD), else
+    /// Passthrough; TrueHD On liblxa + HBR Plugin, else Convert to AC-3.
+    fn legacy_audio_route(&self, row: AudioRow, liblxa: bool, hbr: bool) -> Option<AudioRoute> {
+        let value = if row == AudioRow::Truehd { self.truehd_passthrough() } else { self.dts_passthrough };
+        legacy_route(row, value, liblxa, hbr)
+    }
+    /// The one-time migration: this session with every row the owner has not set written as its
+    /// earlier receiver setting reads on this TV, so a later TV (or a plugin installed later) never
+    /// moves it; `None` when nothing is left to migrate.
+    pub(crate) fn with_audio_output_migrated(&self, liblxa: bool, hbr: bool) -> Option<Self> {
+        let mut next = self.clone();
+        for row in AudioRow::ALL {
+            if self.set_audio_route(row).is_none() {
+                if let Some(route) = self.legacy_audio_route(row, liblxa, hbr) {
+                    *next.audio_output.slot(row) = Some(route);
+                }
+            }
+        }
+        (next.audio_output != self.audio_output).then_some(next)
+    }
+    /// The boot log's line: each row's route as this TV reads it, by its stored name, then the
+    /// E-AC-3 bitrate and the eARC multichannel rates. `audio routes: truehd=convert_ac3
+    /// dts=decode_on_tv dtshd=decode_on_tv lpcm=convert_ac3 eac3_rate=high earc_rates=48000,96000,192000`
+    pub(crate) fn audio_routes_line(&self, liblxa: bool, hbr: bool) -> String {
+        let rows: Vec<String> = AudioRow::ALL.iter()
+            .map(|&row| format!("{}={}", row_name(row), stored_name(&self.audio_route(row, liblxa, hbr))))
+            .collect();
+        let rates: Vec<String> = self.earc_rates().iter().map(u32::to_string).collect();
+        format!("audio routes: {} eac3_rate={} earc_rates={}", rows.join(" "), stored_name(&self.eac3_rate()), rates.join(","))
+    }
+    /// The migration's log line: each row it writes, with the earlier receiver setting it stood for.
+    /// `truehd: unset (truehd_passthrough=on) -> liblxa_hbr`
+    pub(crate) fn audio_migration_line(&self, next: &Session) -> String {
+        let moved: Vec<String> = AudioRow::ALL.iter().filter(|&&row| self.audio_output.get(row) != next.audio_output.get(row)).map(|&row| {
+            let (setting, value) = if row == AudioRow::Truehd { ("truehd_passthrough", self.truehd_passthrough()) } else { ("dts_passthrough", self.dts_passthrough) };
+            let after = next.audio_output.get(row).map_or_else(|| "unset".to_owned(), |r| stored_name(&r));
+            format!("{}: unset ({setting}={}) -> {after}", row_name(row), stored_name(&value))
+        }).collect();
+        moved.join(", ")
+    }
+    pub(crate) fn with_audio_route(&self, row: AudioRow, route: AudioRoute) -> Self {
+        let mut next = self.clone(); *next.audio_output.slot(row) = Some(route); next
+    }
+    /// Settings → eARC multichannel sample rates: the owner's, else the default.
+    pub(crate) fn earc_rates(&self) -> Vec<u32> {
+        self.audio_output.earc_rates.map_or_else(|| nj_platform::devcaps::EARC_RATES_DEFAULT.to_vec(), |set| nj_platform::devcaps::rates_of(set.0))
+    }
+    pub(crate) fn eac3_rate(&self) -> Eac3Rate { self.audio_output.eac3_rate.unwrap_or_default() }
+    pub(crate) fn with_eac3_rate(&self, rate: Eac3Rate) -> Self {
+        let mut next = self.clone(); next.audio_output.eac3_rate = Some(rate); next
+    }
+    pub(crate) fn with_earc_rates(&self, rates: Vec<u32>) -> Self {
+        let mut next = self.clone(); next.audio_output.earc_rates = Some(RateSet(nj_platform::devcaps::rate_bits(&rates))); next
+    }
+    #[cfg(test)]
     pub(crate) fn with_truehd_passthrough(&self, value: DtsPassthrough) -> Self {
         let mut next = self.clone(); next.truehd_passthrough = Some(value); next
     }
@@ -6683,6 +6855,25 @@ mod playback_navigation_preferences_tests {
         assert!(!json.contains("episode_navigation"));
     }
     #[test]
+    fn an_old_on_becomes_a_liblxa_route_only_on_webos_6() {
+        use AudioRoute::*;
+        let old: Session = serde_json::from_str(r#"{"dts_passthrough":"on","truehd_passthrough":"on"}"#).unwrap();
+        let routes = |s: &Session, liblxa| [AudioRow::Truehd, AudioRow::Dts, AudioRow::Dtshd].map(|row| s.audio_route(row, liblxa, true));
+        for (major, has_liblxa, want) in [
+            (4, true, [ConvertAc3, Passthrough, Passthrough]),
+            (5, true, [ConvertAc3, Passthrough, Passthrough]),
+            (6, true, [LiblxaHbr, Liblxa, LiblxaHbr]),
+            (9, false, [ConvertAc3, Passthrough, Passthrough]),
+        ] {
+            let liblxa = legacy_liblxa(major, has_liblxa);
+            assert_eq!(routes(&old, liblxa), want, "webOS {major}, read");
+            let moved = old.with_audio_output_migrated(liblxa, true).unwrap();
+            // Written once: what a later boot reads no longer depends on the set.
+            assert_eq!(routes(&moved, !liblxa), want, "webOS {major}, written");
+        }
+    }
+
+    #[test]
     fn truehd_passthrough_follows_dts_until_set_and_then_stands_alone() {
         let old: Session = serde_json::from_str(r#"{"dts_passthrough":"on"}"#).unwrap();
         assert_eq!(old.truehd_passthrough(), DtsPassthrough::On, "one setting used to cover both");
@@ -6697,6 +6888,104 @@ mod playback_navigation_preferences_tests {
         assert!(!serde_json::to_string(&Session::default()).unwrap().contains("truehd_passthrough"));
         let junk: Session = serde_json::from_str(r#"{"dts_passthrough":"on","truehd_passthrough":7}"#).unwrap();
         assert_eq!(junk.truehd_passthrough(), DtsPassthrough::On, "an unreadable value is unset");
+    }
+
+    /// The boot log names each row's route by its stored name; the migration's line says what
+    /// each moved row was and what it became.
+    #[test]
+    fn the_boot_log_names_the_routes_and_the_migration_says_what_moved() {
+        let fresh = Session::default();
+        assert_eq!(fresh.audio_routes_line(false, false),
+            "audio routes: truehd=convert_ac3 dts=decode_on_tv dtshd=decode_on_tv lpcm=convert_ac3 eac3_rate=high earc_rates=48000,96000,192000");
+        let old: Session = serde_json::from_str(r#"{"dts_passthrough":"on"}"#).unwrap();
+        let moved = old.with_audio_output_migrated(true, true).unwrap();
+        assert_eq!(old.audio_migration_line(&moved),
+            "truehd: unset (truehd_passthrough=on) -> liblxa_hbr, dts: unset (dts_passthrough=on) -> liblxa, \
+             dtshd: unset (dts_passthrough=on) -> liblxa_hbr");
+        assert_eq!(moved.audio_routes_line(false, false),
+            "audio routes: truehd=liblxa_hbr dts=liblxa dtshd=liblxa_hbr lpcm=convert_ac3 eac3_rate=high earc_rates=48000,96000,192000",
+            "written: the TV no longer decides");
+    }
+
+    #[test]
+    fn audio_output_rows_migrate_from_the_receiver_settings_until_the_owner_sets_them() {
+        use super::{AudioRoute as R, AudioRow as W};
+        let fresh = Session::default();
+        assert_eq!(W::ALL.map(|r| fresh.audio_route(r, true, true)), [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3],
+            "a new install keeps what the app has always done");
+        assert!(fresh.with_audio_output_migrated(true, true).is_none(), "nothing to migrate");
+        // Every earlier value of every row, on a TV with no liblxa, liblxa, and liblxa with the HBR
+        // Plugin: what the row reads as, and that the migration writes it once.
+        #[rustfmt::skip]
+        let table: &[(&str, [R; 4], [R; 4], [R; 4])] = &[
+            // stored session                                  → (TrueHD, DTS, DTS-HD, PCM) with no liblxa | liblxa | liblxa + HBR
+            (r#"{"dts_passthrough":"on"}"#,
+                [R::ConvertAc3, R::Passthrough, R::Passthrough, R::ConvertAc3],
+                [R::ConvertAc3, R::Liblxa, R::Liblxa, R::ConvertAc3],
+                [R::LiblxaHbr, R::Liblxa, R::LiblxaHbr, R::ConvertAc3]),
+            (r#"{"dts_passthrough":"on","truehd_passthrough":"off"}"#,
+                [R::ConvertAc3, R::Passthrough, R::Passthrough, R::ConvertAc3],
+                [R::ConvertAc3, R::Liblxa, R::Liblxa, R::ConvertAc3],
+                [R::ConvertAc3, R::Liblxa, R::LiblxaHbr, R::ConvertAc3]),
+            (r#"{"truehd_passthrough":"on"}"#,
+                [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3],
+                [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3],
+                [R::LiblxaHbr, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3]),
+            (r#"{"dts_passthrough":"off"}"#,
+                [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3],
+                [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3],
+                [R::ConvertAc3, R::DecodeOnTv, R::DecodeOnTv, R::ConvertAc3]),
+            // Rows the owner set, and a route the row does not offer as unset.
+            (r#"{"audio_output":{"truehd":"convert_ac3","dts":"gst_passthrough","dtshd":"decode_on_tv","lpcm":"tv_pcm"}}"#,
+                [R::ConvertAc3, R::GstPassthrough, R::DecodeOnTv, R::TvPcm],
+                [R::ConvertAc3, R::GstPassthrough, R::DecodeOnTv, R::TvPcm],
+                [R::ConvertAc3, R::GstPassthrough, R::DecodeOnTv, R::TvPcm]),
+            (r#"{"audio_output":{"truehd":"passthrough","lpcm":"gst_passthrough"},"dts_passthrough":"on"}"#,
+                [R::ConvertAc3, R::Passthrough, R::Passthrough, R::ConvertAc3],
+                [R::ConvertAc3, R::Liblxa, R::Liblxa, R::ConvertAc3],
+                [R::LiblxaHbr, R::Liblxa, R::LiblxaHbr, R::ConvertAc3]),
+        ];
+        for (stored, none, lxa, hbr) in table {
+            let session: Session = serde_json::from_str(stored).unwrap();
+            for ((liblxa, plugin), want) in [((false, false), none), ((true, false), lxa), ((true, true), hbr)] {
+                assert_eq!(W::ALL.map(|r| session.audio_route(r, liblxa, plugin)), *want, "{stored} liblxa {liblxa} HBR {plugin}");
+                let moved = session.with_audio_output_migrated(liblxa, plugin).unwrap_or_else(|| session.clone());
+                assert_eq!(W::ALL.map(|r| moved.audio_route(r, !liblxa, !plugin)), *want, "{stored}: written, no longer read from the TV");
+                assert!(moved.with_audio_output_migrated(!liblxa, !plugin).is_none(), "{stored}: once");
+            }
+        }
+        let on: Session = serde_json::from_str(r#"{"dts_passthrough":"on","truehd_passthrough":"off"}"#).unwrap();
+        let set = on.with_audio_route(W::Dtshd, R::ServerTranscode);
+        let json = serde_json::to_string(&set).unwrap();
+        assert!(json.contains(r#""audio_output":{"dtshd":"server_transcode"}"#), "{json}");
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.audio_route(W::Dts, false, false), back.audio_route(W::Dtshd, false, false)), (R::Passthrough, R::ServerTranscode), "a set row wins, the others still migrate");
+        assert!(!serde_json::to_string(&fresh).unwrap().contains("audio_output"));
+        let rates = fresh.with_earc_rates(vec![48_000, 44_100]);
+        assert!(serde_json::to_string(&rates).unwrap().contains(r#""earc_rates":[44100,48000]"#));
+        assert_eq!(fresh.earc_rates(), vec![48_000, 96_000, 192_000], "unset is the default");
+        let read: Session = serde_json::from_str(r#"{"audio_output":{"earc_rates":[32000,123]}}"#).unwrap();
+        assert_eq!(read.earc_rates(), vec![32_000], "a rate no setting offers is dropped");
+        assert_eq!(fresh.eac3_rate(), super::Eac3Rate::High, "2 Mb/s until set");
+        let set = fresh.with_eac3_rate(super::Eac3Rate::Standard);
+        assert!(serde_json::to_string(&set).unwrap().contains(r#""eac3_rate":"standard""#));
+        let junk: Session = serde_json::from_str(r#"{"audio_output":{"eac3_rate":"fast"}}"#).unwrap();
+        assert_eq!(junk.eac3_rate(), super::Eac3Rate::High, "an unreadable one reads as unset");
+        let none: Session = serde_json::from_str(r#"{"audio_output":{"earc_rates":[]}}"#).unwrap();
+        assert!(none.earc_rates().is_empty(), "nothing ticked stays nothing ticked");
+        let junk: Session = serde_json::from_str(r#"{"audio_output":{"truehd":"sideways","lpcm":"gst_lpcm"}}"#).unwrap();
+        assert_eq!((junk.audio_route(W::Truehd, false, false), junk.audio_route(W::Lpcm, false, false)), (R::ConvertAc3, R::GstLpcm), "an unreadable row is unset");
+        let junk: Session = serde_json::from_str(r#"{"dts_passthrough":"sideways","truehd_passthrough":"sideways","audio_output":{"truehd":"sideways"},"back_hides_controls":"on"}"#).unwrap();
+        assert_eq!(W::ALL.map(|r| junk.audio_route(r, true, true)), W::ALL.map(W::default_route), "unreadable settings are unset");
+        assert_eq!(junk.back_hides_controls(), super::BackHidesControls::On, "and the rest of the session is read");
+    }
+
+    #[test]
+    fn a_saved_receiver_setting_keeps_its_meaning() {
+        for (raw, value) in [("off", DtsPassthrough::Off), ("on", DtsPassthrough::On)] {
+            let old: Session = serde_json::from_str(&format!("{{\"dts_passthrough\":\"{raw}\"}}")).unwrap();
+            assert_eq!(old.dts_passthrough(), value, "a saved {raw} keeps its meaning");
+        }
     }
 
     #[test]

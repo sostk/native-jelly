@@ -167,8 +167,7 @@ fn live_playback_decisions_reports_and_watched_state() {
         direct_play: true, live: false, direct_unproven: false, video_copy: true, forced: false, burn: false, hls_segment_secs: None,
         caps: nj_platform::devcaps::caps(),
     }).playable().expect("negotiated");
-    eprintln!("negotiated: {} video {}->{} audio {}->{}", n.method.as_str(),
-        n.video.source, n.video.output, n.audio.source, n.audio.output);
+    eprintln!("negotiated: {} video {} audio {}", n.method.as_str(), n.video.source, n.audio.source);
 
     let url = c.direct_play_url(&part, session);
     assert!(url.path.contains("PlaySessionId=") && super::url::has_api_key(&url.path));
@@ -190,8 +189,7 @@ fn live_playback_decisions_reports_and_watched_state() {
         caps: nj_platform::devcaps::caps(),
     };
     let enc = c.transcode(&spec).playable().expect("transcode");
-    eprintln!("encode: {} video {}->{} audio {}->{}", enc.method.as_str(),
-        enc.video.source, enc.video.output, enc.audio.source, enc.audio.output);
+    eprintln!("encode: {} video {} audio {}", enc.method.as_str(), enc.video.source, enc.audio.source);
     assert_eq!(enc.method, crate::catalog::PlayMethod::Transcode);
     assert!(enc.url.contains("StartTimeTicks=300000000"));
     let start = crate::catalog::StreamUrl::parse(&enc.url);

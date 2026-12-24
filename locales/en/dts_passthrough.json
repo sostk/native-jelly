@@ -1,27 +1,54 @@
 {
-  "settings.playback.dts_passthrough": {
-    "value": "DTS to receiver",
-    "description": "Playback preference title: send DTS audio unchanged to an external receiver."
+  "settings.playback.audio_dolby": {
+    "value": "Dolby Digital / Digital Plus",
+    "description": "Settings → Audio output row title: Dolby Digital / Digital Plus."
   },
-  "settings.playback.dts_passthrough.copy": {
-    "value": "Send DTS soundtracks unchanged to an AV receiver or soundbar, which decodes them. On HDMI eARC/ARC, DTS-HD MA travels inside the TV's Dolby Digital Plus pass-through; DTS:X and high-bitrate DTS-HD MA also need HBR support, which the Atmos, TrueHD and DTS:X setting below can add on a rooted TV. Otherwise, and on optical, DTS plays as its 5.1 core. Leave it off if your receiver does not decode DTS. Used only while the TV's sound goes to that output; set Digital Sound Output to Pass Through.",
-    "description": "Playback preference explanation."
+  "settings.playback.audio_truehd": {
+    "value": "Dolby TrueHD",
+    "description": "Settings → Audio output row title: Dolby TrueHD."
   },
-  "settings.playback.truehd_passthrough": {
-    "value": "Dolby TrueHD to receiver",
-    "description": "Playback preference title: send Dolby TrueHD and Atmos audio unchanged to an external receiver."
+  "settings.playback.audio_dts": {
+    "value": "DTS",
+    "description": "Settings → Audio output row title: DTS."
   },
-  "settings.playback.truehd_passthrough.copy": {
-    "value": "Send Dolby TrueHD and Atmos soundtracks unchanged to an AV receiver or soundbar, which decodes them. This needs HBR support, which the Atmos, TrueHD and DTS:X setting below can add on a rooted TV; without it, or with this off, TrueHD is converted to Dolby Digital on the TV. Used only while the TV's sound goes to that output; set Digital Sound Output to Pass Through.",
-    "description": "Playback preference explanation for the TrueHD setting."
+  "settings.playback.audio_dtshd": {
+    "value": "DTS-HD",
+    "description": "Settings → Audio output row title: DTS-HD."
+  },
+  "settings.playback.audio_lpcm": {
+    "value": "PCM / FLAC / ALAC",
+    "description": "Settings → Audio output row title: PCM, FLAC and ALAC tracks."
+  },
+  "settings.playback.earc_rates": {
+    "value": "eARC multichannel rates",
+    "description": "Settings → Audio output: title of the picker page for the sample rates audio with more than two channels is sent at over eARC (a multi-select)."
+  },
+  "settings.playback.earc_rates.short": {
+    "value": "eARC rates",
+    "description": "Settings → Audio output row title for the eARC multichannel rates picker: the short form, beside the row's read-out of the ticked rates."
+  },
+  "settings.playback.earc_rates.none": {
+    "value": "None",
+    "description": "eARC multichannel rates row read-out when no rate is ticked."
+  },
+  "settings.playback.earc_rates.khz": {
+    "value": "{rates} kHz",
+    "description": "A sample rate or a list of them, in kilohertz: an eARC multichannel rates option (\"44.1 kHz\") and the row read-out for up to three ticked rates (\"48, 96, 192 kHz\").",
+    "args": {
+      "rates": "str"
+    }
+  },
+  "settings.playback.earc_rates.span": {
+    "value": "{span} kHz ({count})",
+    "description": "eARC multichannel rates row read-out for four or more ticked rates: the lowest to the highest in kilohertz, then how many are ticked (\"32–192 kHz (7)\").",
+    "args": {
+      "span": "str",
+      "count": "i64"
+    }
   },
   "settings.playback.hbr_support": {
-    "value": "Atmos, TrueHD and DTS:X (root)",
+    "value": "HBR Plugin",
     "description": "Playback preference title: HBR (8-channel high-bitrate) audio support on a rooted TV."
-  },
-  "settings.playback.hbr_support.copy": {
-    "value": "Needs a rooted TV with the Homebrew Channel. TrueHD and Atmos, DTS:X and full-rate DTS-HD MA need the TV's HDMI eARC link in its 8-channel high-bitrate (HBR) mode, which LG does not open to apps. Native Jelly does not include the kernel module that opens it: Download and install fetches it from Native Jelly's GitHub repository, checks it, and loads it into the TV's kernel now and at every start. Remove undoes it.",
-    "description": "HBR support explanation: what installing it does."
   },
   "settings.playback.hbr_support.installed": {
     "value": "Installed",
@@ -30,14 +57,6 @@
   "settings.playback.hbr_support.not_installed": {
     "value": "Not installed",
     "description": "HBR support value: not installed."
-  },
-  "settings.playback.hbr_support.install": {
-    "value": "Download and install",
-    "description": "HBR support choice: download the kernel module and install it (asks first)."
-  },
-  "settings.playback.hbr_support.remove": {
-    "value": "Remove",
-    "description": "HBR support choice: remove the kernel module and everything installed with it."
   },
   "settings.playback.hbr_support.question": {
     "value": "Install the HBR kernel module?",
@@ -73,5 +92,320 @@
       "why": "str"
     },
     "description": "HBR install failed: the installer's own reason (English, from the TV)."
+  },
+  "settings.audio.route_gstreamer": {
+    "value": "GStreamer",
+    "description": "Audio route name: the track through the app's GStreamer audio output, as it is (a bitstream to the receiver, or PCM)."
+  },
+  "settings.audio.route_liblxa_hbr": {
+    "value": "liblxa + HBR Plugin",
+    "description": "Audio route name: the whole bitstream through LG's liblxa, widened by the HBR Plugin."
+  },
+  "settings.audio.route_liblxa": {
+    "value": "liblxa",
+    "description": "Audio route name (DTS row): the bitstream through LG's liblxa."
+  },
+  "settings.audio.route_core_liblxa": {
+    "value": "Core via liblxa",
+    "description": "Audio route name (DTS-HD row): only the DTS core, through LG's liblxa."
+  },
+  "settings.audio.route_system": {
+    "value": "System",
+    "description": "Audio route name: the track as it is to the TV's decoder."
+  },
+  "settings.audio.route_core_system": {
+    "value": "Core via System",
+    "description": "Audio route name (DTS-HD row): only the DTS core, to the TV's decoder."
+  },
+  "settings.audio.route_passthrough": {
+    "value": "Passthrough",
+    "description": "Audio route name (DTS row): the TV forwards the bitstream to the receiver."
+  },
+  "settings.audio.route_core_passthrough": {
+    "value": "Core via Passthrough",
+    "description": "Audio route name (DTS-HD row): only the DTS core, forwarded by the TV to the receiver."
+  },
+  "settings.audio.route_pcm_gstreamer": {
+    "value": "PCM via GStreamer",
+    "description": "Audio route name: the track decoded to PCM, then through GStreamer."
+  },
+  "settings.audio.route_pcm_system": {
+    "value": "PCM via System",
+    "description": "Audio route name: the track decoded to PCM, then to the TV's decoder."
+  },
+  "settings.audio.route_convert_eac3": {
+    "value": "Convert to E-AC-3",
+    "description": "Audio route name: decoded and encoded again as E-AC-3."
+  },
+  "settings.audio.route_convert_ac3": {
+    "value": "Convert to AC-3",
+    "description": "Audio route name: decoded and encoded again as AC-3."
+  },
+  "settings.audio.route_server_transcode": {
+    "value": "Server transcode",
+    "description": "Audio route name: the Jellyfin server transcodes the audio."
+  },
+  "settings.audio.note_system": {
+    "value": "Gives the original encoding to the TV's decoder",
+    "description": "Line under System (Dolby and DTS rows)."
+  },
+  "settings.audio.note_gstreamer": {
+    "value": "Sends to the receiver through GStreamer",
+    "description": "Line under GStreamer on the TrueHD, DTS and DTS-HD rows."
+  },
+  "settings.audio.note_liblxa_hbr": {
+    "value": "Sends to the receiver through liblxa + HBR Plugin",
+    "description": "Line under liblxa + HBR Plugin."
+  },
+  "settings.audio.note_liblxa": {
+    "value": "Sends to the receiver through liblxa",
+    "description": "Line under liblxa (DTS row)."
+  },
+  "settings.audio.note_core_liblxa": {
+    "value": "Takes only the DTS core and sends it to the receiver through liblxa",
+    "description": "Line under Core via liblxa."
+  },
+  "settings.audio.note_passthrough": {
+    "value": "The TV sends it to the receiver, which decodes it",
+    "description": "Line under Passthrough."
+  },
+  "settings.audio.note_core_system": {
+    "value": "Takes only the DTS core and gives it to the TV's decoder",
+    "description": "Line under Core via System."
+  },
+  "settings.audio.note_core_passthrough": {
+    "value": "Takes only the DTS core; the TV sends it to the receiver to decode",
+    "description": "Line under Core via Passthrough."
+  },
+  "settings.audio.note_pcm_gstreamer": {
+    "value": "Decodes the track to PCM and sends it through GStreamer",
+    "description": "Line under PCM via GStreamer."
+  },
+  "settings.audio.note_pcm_system": {
+    "value": "Decodes the track to PCM and gives it to the TV's decoder",
+    "description": "Line under PCM via System."
+  },
+  "settings.audio.note_gstreamer_pcm": {
+    "value": "Sends the PCM through GStreamer",
+    "description": "Line under GStreamer on the PCM / FLAC / ALAC row."
+  },
+  "settings.audio.note_system_pcm": {
+    "value": "Gives the PCM to the TV's decoder",
+    "description": "Line under System on the PCM / FLAC / ALAC row."
+  },
+  "settings.audio.note_convert_eac3": {
+    "value": "Decodes the track and encodes it again as E-AC-3",
+    "description": "Line under Convert to E-AC-3."
+  },
+  "settings.audio.note_convert_ac3": {
+    "value": "Decodes the track and encodes it again as AC-3",
+    "description": "Line under Convert to AC-3."
+  },
+  "settings.audio.note_server_transcode": {
+    "value": "The Jellyfin server transcodes the audio",
+    "description": "Line under Server transcode."
+  },
+  "settings.audio.need_gstreamer": {
+    "value": "GStreamer audio output is available",
+    "description": "A TV ability an audio route needs (a condition, met or not)."
+  },
+  "settings.audio.need_liblxa": {
+    "value": "liblxa is detected",
+    "description": "A TV ability an audio route needs (a condition, met or not)."
+  },
+  "settings.audio.need_hbr": {
+    "value": "The HBR Plugin is installed",
+    "description": "A TV ability an audio route needs (a condition, met or not)."
+  },
+  "settings.audio.need_dts_decoder": {
+    "value": "The TV supports DTS decoding",
+    "description": "A TV ability an audio route needs (a condition, met or not)."
+  },
+  "settings.audio.eac3_rate": {
+    "value": "E-AC-3 bitrate",
+    "description": "Settings → Audio output row title: the bitrate Convert to E-AC-3 encodes 5.1 at."
+  },
+  "settings.audio.eac3_rate.copy": {
+    "value": "Used by \"Convert to E-AC-3\" for TrueHD, DTS, DTS-HD and PCM.",
+    "description": "Under the E-AC-3 bitrate title: which routes it applies to."
+  },
+  "settings.audio.eac3_rate_high": {
+    "value": "2 Mb/s",
+    "description": "E-AC-3 bitrate option (the default)."
+  },
+  "settings.audio.eac3_rate_standard": {
+    "value": "1 Mb/s",
+    "description": "E-AC-3 bitrate option."
+  },
+  "settings.audio.advanced": {
+    "value": "Audio output",
+    "description": "Video & playback row and page title: the audio route rows and their settings."
+  },
+  "settings.audio.conditions": {
+    "value": "Conditions",
+    "description": "Left panel: the group title of the TV abilities an option needs, each met or not."
+  },
+  "settings.audio.need_root": {
+    "value": "The TV is rooted",
+    "description": "A condition the HBR Plugin install needs (met or not)."
+  },
+  "settings.audio.includes_atmos": {
+    "value": "Includes Atmos",
+    "description": "Under a row title: the tracks the row also covers."
+  },
+  "settings.audio.includes_dtshd": {
+    "value": "Includes DTS-HD MA, DTS-HD HRA and DTS:X",
+    "description": "Under the DTS-HD row title: the tracks the row covers."
+  },
+  "settings.audio.earc_use": {
+    "value": "Used for multichannel PCM that GStreamer sends over eARC",
+    "description": "Under the eARC multichannel sample rates title: what the setting applies to."
+  },
+  "settings.audio.hbr_use": {
+    "value": "Used by \"liblxa + HBR Plugin\" for TrueHD and DTS-HD.",
+    "description": "Under the HBR Plugin title: what uses it."
+  },
+  "settings.audio.earc_receiver": {
+    "value": "Receiver supports PCM {count} channels, {rates} kHz",
+    "description": "Left panel of eARC multichannel sample rates: the receiver's PCM, as read at run time.",
+    "args": {
+      "count": "i64",
+      "rates": "str"
+    }
+  },
+  "settings.audio.earc_plain_arc": {
+    "value": "The receiver connects through ARC; this setting has no effect",
+    "description": "Left panel of eARC multichannel sample rates on plain ARC."
+  },
+  "settings.audio.earc_no_receiver": {
+    "value": "No receiver connected; this setting has no effect",
+    "description": "Left panel of eARC multichannel sample rates without a receiver."
+  },
+  "settings.audio.earc_key_tick": {
+    "value": "OK: tick or untick",
+    "description": "Key hint on the eARC multichannel sample rates page, first line: what OK does."
+  },
+  "settings.audio.earc_key_back": {
+    "value": "Back: save and exit",
+    "description": "Key hint on the eARC multichannel sample rates page, second line: what Back does."
+  },
+  "settings.audio.rate_sent": {
+    "value": "Sent at this rate",
+    "description": "Under a ticked rate on eARC multichannel sample rates."
+  },
+  "settings.audio.rate_resampled": {
+    "value": "Resampled to {rate} kHz",
+    "description": "Under an unticked rate: the ticked rate it is sent at instead.",
+    "args": {
+      "rate": "str"
+    }
+  },
+  "settings.audio.rate_none": {
+    "value": "Multichannel is not sent over eARC",
+    "description": "Under a rate when no rate is ticked."
+  },
+  "settings.audio.eac3_panel_high": {
+    "value": "Convert to E-AC-3 encodes at 2 Mb/s",
+    "description": "Left panel of the 2 Mb/s option."
+  },
+  "settings.audio.eac3_panel_standard": {
+    "value": "Convert to E-AC-3 encodes at 1 Mb/s",
+    "description": "Left panel of the 1 Mb/s option."
+  },
+  "settings.audio.panel_system_dolby": {
+    "value": "The app does not decode or convert the audio. The TV decodes it or passes it through, as set in its sound settings.",
+    "description": "Left panel of System on the Dolby row."
+  },
+  "settings.audio.panel_gstreamer": {
+    "value": "For newer webOS TVs. Root access is not necessary; the receiver must connect through eARC.",
+    "description": "Left panel of GStreamer on the TrueHD, DTS and DTS-HD rows."
+  },
+  "settings.audio.panel_liblxa_hbr": {
+    "value": "For older webOS TVs. It needs the HBR Plugin, and the HBR Plugin needs a rooted TV.",
+    "description": "Left panel of liblxa + HBR Plugin."
+  },
+  "settings.audio.panel_older": {
+    "value": "For older webOS TVs. Root access is not necessary.",
+    "description": "Left panel of liblxa and Core via liblxa."
+  },
+  "settings.audio.panel_dts_decoder": {
+    "value": "The TV must support DTS decoding.",
+    "description": "Left panel of System and Core via System on the DTS rows."
+  },
+  "settings.audio.panel_passthrough": {
+    "value": "Set the TV's Digital Sound Output to Pass Through.",
+    "description": "Left panel of Passthrough and Core via Passthrough; after their own text also on GStreamer and the liblxa routes."
+  },
+  "settings.audio.panel_bitstream_pcm": {
+    "value": "If the soundtrack's sample rate cannot be sent, or the TV's speakers play the sound (WOW Orchestra included), the app decodes it to PCM.",
+    "description": "Left panel of GStreamer on the TrueHD, DTS and DTS-HD rows, after what it needs: when the app sends PCM instead of the unchanged soundtrack."
+  },
+  "settings.audio.panel_newer": {
+    "value": "For newer webOS TVs. Root access is not necessary.",
+    "description": "Left panel of PCM via GStreamer, and GStreamer on the PCM row."
+  },
+  "settings.audio.panel_tv_pcm": {
+    "value": "The channel count depends on the current output. The TV's decoder takes PCM up to 48 kHz; the app resamples higher rates to 48 kHz.",
+    "description": "Left panel of PCM via System, and System on the PCM row."
+  },
+  "settings.audio.panel_convert_eac3": {
+    "value": "Up to 5.1 channels, at the bitrate in \"E-AC-3 bitrate\". The TV's decoder plays the result.",
+    "description": "Left panel of Convert to E-AC-3."
+  },
+  "settings.audio.panel_convert_ac3": {
+    "value": "Up to 5.1 channels, at 640 kb/s. The TV's decoder plays the result.",
+    "description": "Left panel of Convert to AC-3."
+  },
+  "settings.audio.panel_server": {
+    "value": "The server converts the audio to AC-3 or AAC. The app plays the result.",
+    "description": "Left panel of Server transcode."
+  },
+  "settings.audio.hbr_option_install": {
+    "value": "Install",
+    "description": "HBR Plugin option."
+  },
+  "settings.audio.hbr_option_skip": {
+    "value": "Do not install",
+    "description": "HBR Plugin option (removes it when installed)."
+  },
+  "settings.audio.hbr_note_install": {
+    "value": "Downloads the HBR Plugin and installs it on the TV",
+    "description": "Under Install."
+  },
+  "settings.audio.hbr_note_remove": {
+    "value": "Removes the HBR Plugin from the TV",
+    "description": "Under Do not install while the plugin is installed."
+  },
+  "settings.audio.hbr_panel_install": {
+    "value": "It widens the TV's pass-through channel to 8 channels for \"liblxa + HBR Plugin\". Installation needs a rooted TV, and the plugin runs in the TV's system kernel.",
+    "description": "Left panel of Install."
+  },
+  "settings.audio.hbr_panel_removed": {
+    "value": "After removal, \"liblxa + HBR Plugin\" is not available.",
+    "description": "Left panel of Do not install while installed."
+  },
+  "settings.audio.hbr_panel_skip": {
+    "value": "Without the plugin, \"liblxa + HBR Plugin\" is not available.",
+    "description": "Left panel of Do not install while not installed."
+  },
+  "settings.audio.hbr_key_install": {
+    "value": "OK: Download and install",
+    "description": "Key hint on Install."
+  },
+  "settings.audio.hbr_key_remove": {
+    "value": "OK: Remove",
+    "description": "Key hint on Do not install while installed."
+  },
+  "widgets.info.audio_track": {
+    "value": "Audio track",
+    "description": "Info card, during playback: label of the line that names the playing audio track's codec, channels and sample rate."
+  },
+  "widgets.info.audio_output": {
+    "value": "Audio output",
+    "description": "Info card, during playback: label of the line that names the route the track takes (the same names as Settings → Audio output)."
+  },
+  "widgets.info.output_format": {
+    "value": "Output format",
+    "description": "Info card, during playback: label of the line that names the codec, channels and sample rate the app actually sends."
   }
 }

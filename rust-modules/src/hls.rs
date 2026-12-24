@@ -239,17 +239,24 @@ impl Resource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MasterPlaylist {
     pub(crate) source: Resource,
     pub(crate) version: Option<u32>,
     pub(crate) variant: Variant,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Variant {
     pub(crate) resource: Resource,
     pub(crate) bandwidth: u64,
+    /// `FRAME-RATE`, 0 without one (or with a value that is no positive decimal). RFC 8216 makes it
+    /// optional and the MAXIMUM rate of the variant's video, so it only fills in for a bitstream
+    /// that states no rate (`ff::stream_facts`).
+    pub(crate) frame_rate: f64,
+    /// `CODECS`, one RFC 6381 string per entry (`avc1.640028`, `ec-3`); empty without one. RFC 8216
+    /// makes it a SHOULD, so a server may leave it out (`abr::CodecFamily::from_codecs`).
+    pub(crate) codecs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,12 +498,12 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
     let lines = playlist_lines(text)?;
     let mut version = None;
     let mut independent_segments = false;
-    let mut pending_bandwidth = None;
+    let mut pending_variant = None;
     let mut variant = None;
 
     for (line_no, line) in lines.into_iter().skip(1) {
         if line.is_empty() {
-            if pending_bandwidth.is_some() {
+            if pending_variant.is_some() {
                 return malformed(
                     line_no,
                     "variant URI must immediately follow EXT-X-STREAM-INF",
@@ -506,14 +513,14 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
         }
 
         if line.starts_with('#') {
-            if pending_bandwidth.is_some() {
+            if pending_variant.is_some() {
                 return malformed(
                     line_no,
                     "variant URI must immediately follow EXT-X-STREAM-INF",
                 );
             }
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-                pending_bandwidth = Some(parse_variant_bandwidth(value, line_no)?);
+                pending_variant = Some(parse_variant_attributes(value, line_no)?);
             } else if let Some(value) = line.strip_prefix("#EXT-X-VERSION:") {
                 set_once(
                     &mut version,
@@ -539,7 +546,7 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
             continue;
         }
 
-        let bandwidth = pending_bandwidth.take().ok_or(Error::Malformed {
+        let (bandwidth, frame_rate, codecs) = pending_variant.take().ok_or(Error::Malformed {
             line: line_no,
             reason: "URI has no EXT-X-STREAM-INF",
         })?;
@@ -552,10 +559,12 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
         variant.get_or_insert(Variant {
             resource,
             bandwidth,
+            frame_rate,
+            codecs,
         });
     }
 
-    if pending_bandwidth.is_some() {
+    if pending_variant.is_some() {
         return Err(Error::Malformed {
             line: 0,
             reason: "EXT-X-STREAM-INF has no URI",
@@ -758,7 +767,9 @@ fn playlist_lines(text: &str) -> Result<Vec<(usize, &str)>, Error> {
     Ok(lines)
 }
 
-fn parse_variant_bandwidth(value: &str, line: usize) -> Result<u64, Error> {
+/// `EXT-X-STREAM-INF`'s `BANDWIDTH`, its `FRAME-RATE` (0 when absent or not a positive decimal)
+/// and its `CODECS` entries (none when absent).
+fn parse_variant_attributes(value: &str, line: usize) -> Result<(u64, f64, Vec<String>), Error> {
     if value.is_empty() {
         return malformed(line, "empty variant attribute list");
     }
@@ -782,6 +793,8 @@ fn parse_variant_bandwidth(value: &str, line: usize) -> Result<u64, Error> {
 
     let mut keys = Vec::new();
     let mut bandwidth = None;
+    let mut frame_rate = 0.0;
+    let mut codecs = Vec::new();
     for item in items {
         let (key, raw_value) = item.split_once('=').ok_or(Error::Malformed {
             line,
@@ -813,12 +826,22 @@ fn parse_variant_bandwidth(value: &str, line: usize) -> Result<u64, Error> {
                 return malformed(line, "bandwidth must be an integer");
             }
             bandwidth = Some(parse_positive_u64(raw_value, line, "invalid bandwidth")?);
+        } else if key == "FRAME-RATE" {
+            frame_rate = raw_value.parse::<f64>().ok().filter(|fps| fps.is_finite() && *fps > 0.0).unwrap_or(0.0);
+        } else if key == "CODECS" && quoted_value {
+            codecs = raw_value[1..raw_value.len() - 1]
+                .split(',')
+                .map(str::trim)
+                .filter(|codec| !codec.is_empty())
+                .map(str::to_owned)
+                .collect();
         }
     }
-    bandwidth.ok_or(Error::Malformed {
+    let bandwidth = bandwidth.ok_or(Error::Malformed {
         line,
         reason: "variant has no bandwidth",
-    })
+    })?;
+    Ok((bandwidth, frame_rate, codecs))
 }
 
 fn parse_extinf(value: &str, line: usize) -> Result<Duration, Error> {
@@ -1101,6 +1124,8 @@ mod tests {
 
         assert_eq!(parsed.version, Some(4));
         assert_eq!(parsed.variant.bandwidth, 3_538_000);
+        assert_eq!(parsed.variant.frame_rate, 60.0);
+        assert_eq!(parsed.variant.codecs, ["avc1.640028", "mp4a.40.2"]);
         assert_eq!(
             parsed.variant.resource.path,
             "/video/:/transcode/universal/session/example/base/index.m3u8"
@@ -1142,6 +1167,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(same.variant.resource.path, "/session/index.m3u8");
+        assert_eq!(same.variant.frame_rate, 0.0, "no FRAME-RATE");
+        assert!(same.variant.codecs.is_empty(), "no CODECS (a SHOULD in RFC 8216)");
 
         let cross = parse_master(
             &master,
@@ -1276,7 +1303,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.variant.bandwidth, 7_104_000);
+        assert_eq!(parsed.variant.frame_rate, 23.976, "the first variant's FRAME-RATE");
+        assert_eq!(parsed.variant.codecs, ["avc1.424029", "mp4a.40.2"], "the first variant's CODECS");
         assert_eq!(parsed.variant.resource.path, "/videos/0000-item/main.m3u8?MediaSourceId=src&PlaySessionId=ps&ApiKey=k1");
+    }
+
+    /// FRAME-RATE only fills in for a bitstream that states no rate, so a value that is no
+    /// positive decimal is read as absent rather than refusing the playlist.
+    #[test]
+    fn an_unreadable_frame_rate_is_no_frame_rate() {
+        let master = source("/start.m3u8");
+        for value in ["abc", "0", "-25", "inf"] {
+            let parsed = parse_master(
+                &master,
+                &format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,FRAME-RATE={value}\nsession/index.m3u8\n"),
+            )
+            .unwrap();
+            assert_eq!(parsed.variant.frame_rate, 0.0, "FRAME-RATE={value}");
+        }
     }
 
     /// Jellyfin's credential is `ApiKey`, and the server repeats it in every child it lists; it is

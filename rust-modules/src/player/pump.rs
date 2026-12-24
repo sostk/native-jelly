@@ -115,19 +115,27 @@ fn prime_before_play(rebase_pending: bool, segmented_hls: bool) -> bool {
 /// thread needs this read for the exact depleted-buffer fallback and for rebuffer diagnostics;
 /// ordinary ABR decisions remain on the worker.
 fn hls_buffered_ms() -> Option<i64> {
-    let video = SHARED.hls_video_tail_ns.load(Acquire);
+    buffered_ms(
+        SHARED.hls_video_tail_ns.load(Acquire),
+        SHARED.hls_audio_tail_ns.load(Acquire),
+        super::bypass::on(),
+        SHARED.disp_base.load(Relaxed),
+        SHARED.playpos_ns.load(Relaxed),
+    )
+}
+
+/// The reserve ahead of the playhead, in milliseconds, from the lanes' tails: the shorter of the two,
+/// or the video's alone under the audio bypass. Starfish's Load has no audio lane then, and the
+/// bypass's own audio waits for Starfish to play after a seek, so counting it held a TrueHD
+/// playback decoded to PCM 10 s after a seek on an LG G6 (its first audio comes only at the next
+/// major sync, so the lane was empty when Starfish started; the hold paused Starfish, the bypass
+/// paused with it and could take no more audio, and only the hold's ceiling released it).
+fn buffered_ms(video: i64, audio: i64, bypass: bool, display_base: i64, playpos: i64) -> Option<i64> {
     if video < 0 {
         return None;
     }
-    let audio = SHARED.hls_audio_tail_ns.load(Acquire);
-    let tail = if audio >= 0 { video.min(audio) } else { video };
-    let display_base = SHARED.disp_base.load(Relaxed).max(0);
-    Some(
-        tail.saturating_add(display_base)
-            .saturating_sub(SHARED.playpos_ns.load(Relaxed).max(0))
-            .max(0)
-            / 1_000_000,
-    )
+    let tail = if audio >= 0 && !bypass { video.min(audio) } else { video };
+    Some(tail.saturating_add(display_base.max(0)).saturating_sub(playpos.max(0)).max(0) / 1_000_000)
 }
 
 /// The measured period of LG's native position callback, in milliseconds.
@@ -1120,17 +1128,22 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         SHARED.load_failed.store(true, Release);
         return;
     }
-    if crate::player::es_carrier::silent_route(SHARED.frames.load(Relaxed)) {
-        // LG played our silent E-AC-3 itself: its DD+ route is not in pass-through on this output.
-        super::log("es_carrier: no ES write after the first pictures; reloading without the DD+ carrier");
-        settle_reload(
-            super::engine::reload_at(ps, pa, SHARED.playpos_ns.load(Relaxed).max(0)),
-            "reload without the DD+ carrier",
-        );
-        return;
-    }
-    // wait for the media-thread ctor
-    if unsafe { super::sink().ready(mt) } == 0 {
+    super::bypass::tick(mt, eng.stage != Stage::Loading);
+    if eng.load_pending {
+        // Phase one of a streamed start (`player::load_facts`): no Load yet, so nothing native to
+        // wait for. The Load is issued on the frame the demux thread's facts are in, and the sound
+        // output's where the track's route depends on it (`engine::facts_ready`); a demuxer that
+        // failed first, or a stream phase two refused, falls through to the open-failure arms
+        // below, which need no native object.
+        if !SHARED.demux_failed.load(Acquire) {
+            if super::engine::facts_ready(ps, eng) {
+                super::engine::issue_stream_load(ps, eng, mt);
+            }
+            set_state(PlaybackState::Connecting);
+            return;
+        }
+    } else if unsafe { super::sink().ready(mt) } == 0 {
+        // wait for the media-thread ctor
         // Same `!eng.preview_abandon` reasoning as the loadCompleted arms below: an abandoned
         // trailer-preview Load must not drive the D.1.4 deferral logging/budget clock just
         // because this earlier ctor-wait poll happens to run first.
@@ -1286,7 +1299,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                     crate::route::UserRouteIntent::AdaptiveReload => {
                         if crate::route::is_transcoding(ps) {
                             let secs = user_target / 1_000_000_000;
-                            if crate::route::transcode_seek(ps, secs).is_some() {
+                            if crate::route::claimed_transcode_seek(ps, secs).is_some() {
                                 crate::route::honour_displaced_pick(ps, action.displaced_pick, "AdaptiveReload");
                                 crate::route::finish_route_action(
                                     ps,
@@ -1437,6 +1450,42 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                                     return;
                                 }
                             }
+                        }
+                        crate::route::AutomaticRouteIntent::StreamFormatChanged { ticket, position_ns } => {
+                            let position_ns = position_ns.max(0);
+                            let secs = position_ns / 1_000_000_000;
+                            if ticket != action.ticket {
+                                crate::route::finish_route_action(
+                                    ps,
+                                    &action,
+                                    crate::route::RouteApplyResult::Cancelled,
+                                );
+                                super::log("hls: discarded stream-format reload whose ticket changed before claim");
+                                return;
+                            }
+                            // The worker stopped feeding at a segment the Load does not describe; a
+                            // fresh Load is declared from the stream the reload opens.
+                            if crate::route::reload_for_stream_format(ps, secs).is_some() {
+                                crate::route::finish_route_action(
+                                    ps,
+                                    &action,
+                                    crate::route::RouteApplyResult::Prepared,
+                                );
+                                crate::route::commit_user_seek();
+                                super::log(&format!("hls: stream format changed; reloading at {secs}s"));
+                                settle_reload(
+                                    super::engine::reload_transcode(ps, pa, position_ns),
+                                    "stream-format reload",
+                                );
+                                return;
+                            }
+                            crate::route::finish_route_action(
+                                ps,
+                                &action,
+                                crate::route::RouteApplyResult::Rejected,
+                            );
+                            super::log("hls: the stream-format reload could not rebuild the route");
+                            SHARED.demux_io_failed.store(true, Relaxed);
                         }
                     }
                 }
@@ -1672,6 +1721,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             }
         }
         drain_aq(eng);
+        super::bypass::flush(mt); // the audio bypass waits for Starfish's new segment
         // in-place direct-play seek: publish the target and let the DEMUX THREAD av_seek_frame
         // between two reads (ff.rs's inner loop). Nothing here interrupts the socket: the pump
         // used to shutdown(2) it to break the read so the outer loop would reopen+seek, but our
@@ -1986,11 +2036,24 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
 mod tests {
     use super::{
         commit_or_carry_seek, rearm_carried_seek, TX,
-        hls_buffered_ms, native_clock_silence_ms, native_clock_stopped, open_failure_action,
+        buffered_ms, hls_buffered_ms, native_clock_silence_ms, native_clock_stopped, open_failure_action,
         prime_before_play, rebuffer_request_is_current, should_begin_hls_rebuffer,
         OpenFailureAction, CLOCK_WATCH_SINCE_MS, NATIVE_CLOCK_STOPPED_MS, SHARED,
         direct_hold_may_begin, stall_hold_applies, stream_ended,
     };
+
+    /// Under the audio bypass the reserve is the video's alone: Starfish has no audio lane, and the
+    /// bypass's own audio may still be empty right after a seek (TrueHD decoded to PCM) without
+    /// any stall to hold for.
+    #[test]
+    fn the_audio_bypass_reserve_counts_video_alone() {
+        const S: i64 = 1_000_000_000;
+        assert_eq!(buffered_ms(3 * S, S, false, 0, 0), Some(1000), "the shorter lane otherwise");
+        assert_eq!(buffered_ms(3 * S, S, true, 0, 0), Some(3000), "video alone under the bypass");
+        assert_eq!(buffered_ms(3 * S, -1, false, 0, 0), Some(3000), "no audio lane yet");
+        assert_eq!(buffered_ms(3 * S, 0, true, 0, 2 * S), Some(1000), "measured from the playhead");
+        assert_eq!(buffered_ms(-1, S, true, 0, 0), None);
+    }
 
     /// Issue #63: a Direct Play stream that ran dry stalled with no hold, so the viewer's
     /// Pause/Play restarted it unbalanced and the sound stayed offset from the picture. A

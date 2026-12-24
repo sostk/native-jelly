@@ -87,8 +87,10 @@ fn apply_plan_installs_contract_outcome_audio() {
         ordinal: 2,
         codec: "truehd".into(),
         channels: 8,
+        rate: 0,
         can_normalize_loudness: true,
         immersive: false,
+        dts_hd: false,
     };
     let audio = crate::catalog::AudioEnhancements { boost_dialog: true, normalize_loudness: false };
     apply_plan(
@@ -313,7 +315,7 @@ fn a_chosen_subtitle_off_beats_the_users_automatic_subtitle() {
 
 #[test]
 #[cfg(feature = "devtriggers")]
-fn a_transcode_answer_plays_the_transcoding_url_in_its_output_codecs() {
+fn a_transcode_answer_plays_the_transcoding_url_and_leaves_its_codecs_to_the_stream() {
     let url = format!(
         "/videos/{JF_GUID}/master.m3u8?VideoCodec=h264&AudioCodec=aac&TranscodeReasons=VideoCodecNotSupported,AudioCodecNotSupported&PlaySessionId=ps-loopback"
     );
@@ -322,7 +324,10 @@ fn a_transcode_answer_plays_the_transcoding_url_in_its_output_codecs() {
     let _ = playback_info_body(&requests);
     assert!(plan.url.contains(&format!("/videos/{JF_GUID}/master.m3u8?")), "{}", plan.url);
     assert!(plan.url.contains("ApiKey=jf-token"), "{}", plan.url);
-    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", "aac"));
+    // What the server sends is read from the opened stream (`route::adopt_stream_facts`), not
+    // predicted from the URL's lists.
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("", ""));
+    assert_eq!((plan.src_vcodec.as_str(), plan.src_acodec.as_str()), ("hevc", "eac3"));
     assert!(!plan.contract.remux, "a re-encode is not a remux");
     assert!(!plan.tsession.is_empty() && plan.tsession == plan.sess, "the conversion is stoppable by its session");
 }
@@ -408,14 +413,14 @@ fn a_landing_resuming_elsewhere_still_restarts_the_conversion() {
 
 #[test]
 #[cfg(feature = "devtriggers")]
-fn a_direct_stream_answer_is_a_remux_that_keeps_the_source_codecs() {
+fn a_direct_stream_answer_is_a_remux() {
     let url = format!(
         "/videos/{JF_GUID}/stream.mkv?VideoCodec=hevc&AudioCodec=eac3&TranscodeReasons=ContainerNotSupported&PlaySessionId=ps-loopback"
     );
     let (plan, _) =
         resolve_jf(playback_info(false, "avi", HEVC_EAC3, Some(&url)), default_user(), eac3_only(), Vec::new(), |_| {});
     assert!(plan.contract.remux, "{}", plan.url);
-    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("hevc", "eac3"));
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("", ""), "the opened stream's, once opened");
     assert!(!plan.tsession.is_empty());
 }
 
@@ -511,8 +516,7 @@ fn an_unconfirmed_profile_5_withdraws_video_copy() {
         let body = playback_info_body(&requests);
         assert_eq!(body["AllowVideoStreamCopy"], false, "{capability:?}");
         assert!(!plan.contract.remux, "{capability:?}");
-        assert_eq!(plan.dovi, crate::metadata::Dovi::NONE);
-        assert_eq!(plan.dv_decision.presentation, crate::metadata::DvPresentation::NotDv);
+        assert!(plan.dv_decision.presentation.declared().is_none(), "{capability:?}: no node to declare");
     }
 }
 
@@ -731,44 +735,36 @@ fn resolve_dv(answer: &str) -> Plan {
     plan
 }
 
-/// **A conversion that copies the video keeps the file's Dolby Vision** (upstream #839). A C1 has
-/// no DTS decoder, so a DV file with DTS audio is remuxed with the audio converted; the copied
-/// HEVC lane still carries the DOVI configuration record, and the Load must declare it as the
-/// direct play would have, or the panel shows the HDR10 base layer.
+/// **A conversion carries the file's Dolby Vision decision for the stream to confirm** (upstream
+/// #839). A C1 has no DTS decoder, so a DV file with DTS audio is remuxed with the audio converted;
+/// the copied HEVC lane still carries the DOVI configuration record, and the Load must declare it
+/// as the direct play would have, or the panel shows the HDR10 base layer. Whether the server copies
+/// is the opened stream's to say (`route::adopt_stream_facts` keeps the node only while the stream
+/// carries the record), so the plan carries the same decision whatever `TranscodeReasons` claim.
 #[test]
 #[cfg(feature = "devtriggers")]
-fn a_conversion_that_copies_the_video_keeps_the_dolby_vision_declaration() {
-    let plan = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=AudioCodecNotSupported");
-    assert!(plan.contract.remux, "the video lane is copied");
-    assert_eq!(plan.vcodec, "hevc");
-    assert_eq!((plan.dovi.present, plan.dovi.profile), (true, 8));
-    assert_eq!(plan.dv_decision.presentation.declared().map(|n| n.profile_id), Some(8));
-}
-
-/// A conversion that re-encodes the video hands on the server's picture, which carries no DOVI
-/// record: nothing is declared.
-#[test]
-#[cfg(feature = "devtriggers")]
-fn a_conversion_that_reencodes_the_video_declares_no_dolby_vision() {
-    let plan = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=VideoBitrateNotSupported%2CAudioCodecNotSupported");
-    assert!(!plan.contract.remux);
-    assert_eq!(plan.dovi, crate::metadata::Dovi::NONE);
-    assert_eq!(plan.dv_decision, crate::metadata::DvDecision::NONE);
-}
-
-/// **A conversion that copies the video declares the source's frame rate** (upstream #832). The
-/// copied lane is the file's own elementary stream, so the Load describes it as a direct play's:
-/// an H.264 24p stream declared at the 60 an unknown rate keeps is presented at ~13 fps
-/// (`player/CLAUDE.md`, "Load's adaptiveStreaming ceiling"). A re-encode owns its rate and
-/// declares none.
-#[test]
-#[cfg(feature = "devtriggers")]
-fn a_conversion_that_copies_the_video_declares_the_source_rate() {
+fn a_conversion_carries_the_files_dolby_vision_decision_for_the_stream_to_confirm() {
     let copy = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=AudioCodecNotSupported");
-    assert!(copy.fps > 23.0 && copy.fps < 24.0, "the file's own rate: {}", copy.fps);
-    assert_eq!(copy.src_fps, copy.fps);
+    assert!(copy.contract.remux, "the video lane is copied");
+    assert_eq!(copy.vcodec, "", "the opened stream's, once opened");
+    assert_eq!((copy.dovi.present, copy.dovi.profile), (true, 8));
+    assert_eq!(copy.dv_decision.presentation.declared().map(|n| n.profile_id), Some(8));
     let encode = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=VideoBitrateNotSupported%2CAudioCodecNotSupported");
-    assert_eq!(encode.fps, 0.0, "a re-encode owns its rate");
+    assert!(!encode.contract.remux);
+    assert_eq!((encode.dovi, encode.dv_decision), (copy.dovi, copy.dv_decision));
+}
+
+/// **A conversion's frame rate is the opened stream's** (upstream #832): an H.264 24p stream
+/// declared at the 60 an unknown rate keeps is presented at ~13 fps (`player/CLAUDE.md`, "Load's
+/// adaptiveStreaming ceiling"), and the stream states its own rate whether the server copied the
+/// lane or encoded it. The plan leaves it unknown and keeps the file's.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_conversion_leaves_the_frame_rate_to_the_opened_stream() {
+    let copy = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=AudioCodecNotSupported");
+    let encode = resolve_dv("VideoCodec=hevc&AudioCodec=ac3&TranscodeReasons=VideoBitrateNotSupported%2CAudioCodecNotSupported");
+    assert_eq!((copy.fps, encode.fps), (0.0, 0.0));
+    assert!(copy.src_fps > 23.0 && copy.src_fps < 24.0, "the file's own rate: {}", copy.src_fps);
     assert_eq!(encode.src_fps, copy.src_fps, "the file's rate is still the file's");
 }
 

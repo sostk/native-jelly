@@ -247,6 +247,14 @@ pub(crate) struct Engine {
     /// The Dolby Vision landing guard ([`super::dv_start`]): built by [`dv_start_for`], re-armed at
     /// every landing.
     pub(super) dv_start: super::dv_start::Guard,
+    /// A streamed start whose Load has not been issued (`player::load_facts`): it waits for the
+    /// demux thread's facts and what they need ([`facts_ready`]), or phase two refused the stream.
+    /// Nothing native was constructed for it, so the pump has no constructor to wait for.
+    pub load_pending: bool,
+    /// The facts taken from the demux thread, until the Load they declare is issued.
+    facts: Option<crate::player::load_facts::StreamFacts>,
+    /// When this start asked for the sound output ([`ask_output`]); `None` until it did.
+    output_asked: Option<u64>,
 }
 
 /// Test builds only: how many Engines have dropped (the exit's leak is observed by it staying put).
@@ -976,29 +984,6 @@ fn sink_envelope(
     env
 }
 
-/// The sink envelope for THIS Load, from the route (main thread), with the dev override applied.
-/// **What the two STATIC payloads declare**, as the numbers written into their strings — used on
-/// every arm that sends one (the local-sample feeds and the streamed `/tmp/nativejelly-noaudio`
-/// path), so the `load:` line's `max=` reports what was SENT rather than the streamed builder's
-/// initializer. The test below pins these to the strings themselves.
-fn static_envelope(video: LoadVideo) -> SinkEnvelope {
-    match video {
-        LoadVideo::H264 => SinkEnvelope {
-            w: 1920,
-            h: 1080,
-            fps: 30,
-        },
-        LoadVideo::H265 | LoadVideo::Av1 | LoadVideo::Vp9 => ENVELOPE_UHD60,
-    }
-}
-
-/// The `PAYLOAD_H265` template with its codec renamed: the static Load for an AV1 or VP9 stream on
-/// the no-audio path, which keeps that template's envelope and transport.
-fn renamed_static_payload(video: LoadVideo) -> String {
-    let to = format!(r#""video":"{}""#, video.payload_name());
-    PAYLOAD_H265.replacen(r#""video":"H265""#, &to, 1)
-}
-
 /// The smallest of the broadcast/film rate classes the stream fits under: 24, 25, 30, 50, 60,
 /// else the rate rounded up. A ceiling, never below the stream.
 fn fps_class(fps: f64) -> u32 {
@@ -1010,6 +995,7 @@ fn fps_class(fps: f64) -> u32 {
     fps.ceil() as u32
 }
 
+/// The sink envelope for THIS Load, from the route (main thread), with the dev override applied.
 fn sink_envelope_now(ps: &crate::route::PlaybackSession, video: LoadVideo) -> SinkEnvelope {
     if let Some(spec) = nj_base::devtrig::read("sinkmax") {
         if let Some(env) = parse_sinkmax(&spec) {
@@ -1061,7 +1047,7 @@ fn audio_payload_codec(codec: &str) -> Option<(&'static str, u8)> {
 /// The Load's audio declaration for a streamed track: the pipeline's own name for audio it decodes
 /// ([`audio_payload_codec`]), else AC-3 when this attempt converts the track on the television
 /// (`ff_audio_convert.rs`; `converted` is then true), else `None` — a codec the Load cannot name.
-fn load_audio_codec(codec: &str, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
+pub(crate) fn load_audio_codec(codec: &str, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
     match audio_payload_codec(codec) {
         Some((name, diagnostic)) => Some((name, diagnostic, false)),
         None if caps.converts_audio(codec) => Some(("AC3", 1, true)),
@@ -1090,10 +1076,14 @@ fn with_opus_info(p: &str, channels: i64) -> Option<String> {
 
 /// The pipeline reads the true dimensions from the SPS (Phase 0 HEVC probe), so mw/mh are only
 /// the sink envelope.
-fn build_av_payload(ps: &crate::route::PlaybackSession, video: &str, audio: &str, env: SinkEnvelope) -> String {
+/// `audio` empty declares no audio (`needAudio:false`) and the rest of the payload stays the A/V
+/// one: the audio bypass plays the sound itself (`player::bypass`), the stream has no audio track,
+/// or the `noaudio` dev trigger feeds video only.
+fn build_av_payload(ps: &crate::route::PlaybackSession, video: &str, audio: &str, env: SinkEnvelope, convert: &crate::ff::audio_convert::ConvertPlan) -> String {
+    let declared = if audio.is_empty() { String::new() } else { format!(r#","audio":"{audio}""#) };
     let mut p = PAYLOAD_AV
         .replace(r#""video":"H264""#, &format!(r#""video":"{video}""#))
-        .replace(r#""audio":"AC3""#, &format!(r#""audio":"{audio}""#))
+        .replace(r#","audio":"AC3""#, &declared)
         .replace(r#""maxWidth":1920"#, &format!(r#""maxWidth":{}"#, env.w))
         .replace(r#""maxHeight":1080"#, &format!(r#""maxHeight":{}"#, env.h))
         .replace(
@@ -1129,24 +1119,98 @@ fn build_av_payload(ps: &crate::route::PlaybackSession, video: &str, audio: &str
             crate::route::stream_fps(ps)
         ));
     }
+    if audio.is_empty() {
+        p = p.replace(r#""needAudio":true"#, r#""needAudio":false"#);
+    }
     let p = with_dolby_hdr_info(&p, video, crate::route::stream_dv_presentation(ps));
-    with_iec_pcm_info(&with_immersive(&p, audio, crate::route::stream_immersive(ps)), audio)
+    let iec_rate = crate::route::audio_output::dts_core_rate(iec_track_rate(ps));
+    with_iec_pcm_info(&with_immersive(&p, audio, crate::route::stream_immersive(ps)), audio, iec_rate, convert)
+}
+
+/// The `pcmInfo` of PCM handed to the TV (libpf's `setPCMinfo`, sf-pcminfo): `format` S16LE,
+/// S24LE or S32LE by width; `channelMode` "stereo" or "<N>-channel" (six or more turn
+/// `pcm-multi-ch` on by themselves); `sampleRate` in kHz, one of the values libpf names (32, 44.1,
+/// 48: anything else silently becomes 44.1); `bitsPerSample` is read only as 8 or 16 and unused.
+fn tv_pcm_info(channels: u32, rate: u32, bits: u32) -> String {
+    let mode = if channels <= 2 { "stereo".to_owned() } else { format!("{channels}-channel") };
+    let khz = if rate % 1000 == 0 { format!("{}", rate / 1000) } else { format!("{:.1}", f64::from(rate) / 1000.0) };
+    format!(r#"{{"format":"S{bits}LE","channelMode":"{mode}","layout":"interleaved","sampleRate":{khz},"bitsPerSample":16}}"#)
+}
+
+/// The track's sample rate as the Passthrough and liblxa routes read it, 0 when unknown.
+fn iec_track_rate(ps: &crate::route::PlaybackSession) -> u32 {
+    u32::try_from(crate::route::stream_arate(ps)).unwrap_or(0)
+}
+
+/// What PCM's channels and rate are fitted to for this start ([`route_pick`]): where the set sends
+/// its sound and the receiver's link, as the reading this start asked for answered (the Load waits
+/// for it, [`output_due`]), the ticked eARC rates and the track.
+fn output_facts(channels: i64, rate: i64) -> crate::route::audio_output::OutputFacts {
+    use nj_platform::devcaps::sound_output;
+    crate::route::audio_output::OutputFacts {
+        output: sound_output::latest(),
+        link: sound_output::link(),
+        channels: u32::try_from(channels).unwrap_or(0),
+        rate: u32::try_from(rate).unwrap_or(0),
+        earc_rates: nj_platform::devcaps::earc_rates(),
+    }
+}
+
+/// Ask the set for its sound output, without waiting: what [`output_due`] takes the answer by.
+fn ask_output() -> u64 {
+    let asked = nj_platform::devcaps::sound_output::seq();
+    nj_platform::devcaps::sound_output::refresh();
+    asked
+}
+
+/// Must a start wait for the set's answer before its Load? Only where the track's `route` depends on
+/// the output (`route::audio_output::asks_output`), until a reading made since `asked` is in: the
+/// owner may have moved the sound between the receiver and the speakers since the last one. A set
+/// that does not answer reads as unknown when the reader's own budget ends, so this ends by itself.
+fn output_due(route: Option<nj_platform::devcaps::AudioRoute>, asked: &mut Option<u64>) -> bool {
+    route.is_some_and(crate::route::audio_output::asks_output)
+        && !nj_platform::devcaps::sound_output::answered_since(*asked.get_or_insert_with(ask_output))
+}
+
+/// The row of the stream's audio track (TrueHD, DTS, DTS-HD by the track's profile, PCM / FLAC /
+/// ALAC) and the route Settings → Audio output gives it on this TV. One this TV cannot take
+/// (`devcaps::unmet`) sends the track to the server, as the app has always done with a format it
+/// cannot play. `converted`: the app's converter takes the codec ([`load_audio_codec`]).
+fn track_route(ps: &crate::route::PlaybackSession, codec: &str, converted: bool)
+    -> Option<(nj_platform::devcaps::AudioRow, nj_platform::devcaps::AudioRoute)> {
+    let id = nj_platform::devcaps::audio_codec_id(codec);
+    let row = crate::route::audio_output::audio_row(&id, converted, crate::route::stream_track_dts_hd(ps))?;
+    let chosen = crate::route::attempt_caps(ps).audio_routes[row.index()];
+    Some((row, nj_platform::devcaps::playable_route(chosen, &crate::catalog::capabilities::tv_abilities())))
+}
+
+/// The route `row`'s track takes this start, with the channels and rate it goes out at. PCM (to
+/// GStreamer or to the TV's decoder) is fitted to the output read for this start; a GStreamer PCM the output
+/// gives no fit goes as it is, padded to 2, 6 or 8 channels. A bitstream for GStreamer that cannot
+/// go out there goes as PCM (`route::audio_output::gst_passthrough`), one for liblxa without it
+/// (`route::audio_output::liblxa`). Every other route sends the track's.
+fn route_pick(row: nj_platform::devcaps::AudioRow, chosen: nj_platform::devcaps::AudioRoute, channels: i64, rate: i64,
+    facts: impl FnOnce(i64, i64) -> crate::route::audio_output::OutputFacts) -> crate::route::audio_output::Pick {
+    use crate::route::audio_output::{gst_lpcm_pick, gst_passthrough, liblxa, tv_pcm, Pick};
+    use nj_platform::devcaps::AudioRoute;
+    match chosen {
+        AudioRoute::TvPcm => tv_pcm(&facts(channels, rate)),
+        AudioRoute::GstLpcm => gst_lpcm_pick(&facts(channels, rate)),
+        AudioRoute::GstPassthrough => gst_passthrough(row, &facts(channels, rate)),
+        AudioRoute::Liblxa | AudioRoute::LiblxaHbr => liblxa(row, chosen, &facts(channels, rate)),
+        _ => Pick { route: chosen, channels: u32::try_from(channels).unwrap_or(0), rate: u32::try_from(rate).unwrap_or(0) },
+    }
 }
 
 /// Is the sound going to a receiver for this start, so `what` (DTS or TrueHD) may go out as a
-/// bitstream? Only with the owner's setting for that format in the attempt's caps (`wanted`:
-/// `Caps::dts_passthrough` or `Caps::truehd_passthrough`), and on a fresh reading of the
-/// TV's sound output rather than the one the attempt's caps saw: the owner may have moved the sound
-/// to the set's speakers since, and there the bursts are full-scale noise. One bus round trip; an
-/// output that does not answer in time is unknown, which keeps the ordinary declaration. Logged
-/// once per start, with the output the decision read.
-fn receiver_ready(wanted: bool, what: &str) -> bool {
-    if !wanted {
-        return false;
-    }
-    let asked = nj_platform::devcaps::sound_output::seq();
-    nj_platform::devcaps::sound_output::refresh();
-    let output = nj_platform::devcaps::sound_output::fresh_since(asked, std::time::Duration::from_millis(1200));
+/// bitstream over the Passthrough or liblxa route? Asked on the reading this start waited for
+/// ([`output_due`]) rather than the one the attempt's caps saw: the owner may have moved the sound to
+/// the set's speakers since. An output that could not be read is NOT taken as the receiver the owner
+/// chose the route for: on the set's speakers the bursts are noise at full volume, which is worse than
+/// the TV's decoder or a conversion on a receiver. Logged once per start, with the output the decision
+/// read.
+fn receiver_ready(what: &str) -> bool {
+    let output = nj_platform::devcaps::sound_output::latest();
     let ready = output.is_receiver();
     log(&format!(
         "start_bufferfeed: {what} to a receiver {} (sound output {})",
@@ -1156,18 +1220,26 @@ fn receiver_ready(wanted: bool, what: &str) -> bool {
     ready
 }
 
-/// The `PCM` declaration DTS passthrough uses: LG's 2-channel 48 kHz S16 input, the one PCM shape
-/// libpf's tables name (`LUT_ChannelModeType` stops at stereo, `LUT_SampleRateType` at 48 kHz) and
-/// the IEC 61937 carrier of a DTS core. Declared as `DTS`, the C1 (webOS 6) refuses the Load with
-/// `601 Resource Allocation Error`. `sampleRate` is in kilohertz, the unit libpf matches it in.
-/// Spliced at the `provider` anchor like [`with_opus_info`]; any other declaration is unchanged.
-fn with_iec_pcm_info(p: &str, audio: &str) -> String {
+/// The `PCM` declaration DTS passthrough uses: LG's 2-channel S16 input, the IEC 61937 carrier of a
+/// DTS core, at the core's own `rate` in Hz (`route::audio_output::dts_core_rate`: 32, 44.1 or 48 kHz; a
+/// burst paced at another rate than its core's is no DTS to a receiver). Declared as `DTS`, the C1
+/// (webOS 6) refuses the Load with `601 Resource Allocation Error`. `sampleRate` is in kilohertz,
+/// the unit libpf matches it in (`44.1`, a number). Spliced at the `provider` anchor like
+/// [`with_opus_info`]; any other declaration is unchanged.
+fn with_iec_pcm_info(p: &str, audio: &str, rate: u32, convert: &crate::ff::audio_convert::ConvertPlan) -> String {
     if audio != "PCM" {
         return p.to_string();
     }
+    // PCM handed to the TV: what the converter feeds this playback (`convert`).
+    if convert.tv_pcm {
+        let info = tv_pcm_info(convert.channels, convert.rate, convert.bits);
+        log(&format!("start_bufferfeed: PCM to the TV, pcmInfo {info}"));
+        return p.replacen(r#""provider":"nativejelly""#, &format!(r#""provider":"nativejelly","pcmInfo":{info}"#), 1);
+    }
+    let khz = if rate % 1000 == 0 { format!("{}", rate / 1000) } else { format!("{:.1}", f64::from(rate) / 1000.0) };
     p.replacen(
         r#""provider":"nativejelly""#,
-        r#""provider":"nativejelly","pcmInfo":{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":48,"bitsPerSample":16}"#,
+        &format!(r#""provider":"nativejelly","pcmInfo":{{"format":"S16LE","channelMode":"stereo","layout":"interleaved","sampleRate":{khz},"bitsPerSample":16}}"#),
         1,
     )
 }
@@ -1353,9 +1425,11 @@ fn with_window_id(mt: &MainThread, p: &str) -> String {
     p.replace(&anchor, &format!(r#"{anchor},"windowId":"{id}""#))
 }
 
-/// Plex decimal fps → (value, scale) rational for the Load esInfo. Broadcast rates map to their
+/// Decimal fps → (value, scale) rational for the Load esInfo. Broadcast rates map to their
 /// exact NTSC/film ratios; integer rates to n/1; anything else to milli-fps. None if fps is unknown.
-fn fps_rational(fps: f64) -> Option<(i64, i64)> {
+/// The demuxer's facts carry the rate this maps to (`ff::stream_facts`), so two measurements of one
+/// rate are one Load.
+pub(crate) fn fps_rational(fps: f64) -> Option<(i64, i64)> {
     if fps <= 0.0 {
         return None;
     }
@@ -1553,10 +1627,11 @@ fn start_bufferfeed_inner(
         // library item behind it. This is the player-PIPELINE test tier's entry (tests/README.md):
         // `nativejelly-url` below hands over a URL only, which leaves the payload describing
         // whatever the route happened to hold — an empty string, i.e. H264 + "AC3" — so a 4K HEVC
-        // or a Dolby file could never be declared honestly without Plex. Read HERE rather than at
-        // the app.rs entry point because the declaration has to be in `route` before the payload
-        // is composed a few lines below, and because a reload (a seek that escalates) comes back
-        // through this same function and must re-apply it.
+        // or a Dolby file could never be declared honestly without Plex. Its codecs are replaced
+        // by the opened stream's before the Load (`route::adopt_stream_facts`); its policy inputs
+        // (Dolby Vision, the Opus layout override) stand. Read HERE rather than at the app.rs entry
+        // point because a reload (a seek that escalates) comes back through this same function
+        // and must re-apply it.
         //
         // `route::url()` still wins: a real selection is never overridden by a stale trigger.
         match crate::player::playurl::playurl() {
@@ -1574,7 +1649,9 @@ fn start_bufferfeed_inner(
                         &p.url,
                         p.auto_source_kbps,
                         &p.auto_hls_base,
-                        p.auto_start_hls,
+                        p.auto_start_hls.then(|| {
+                            crate::abr::Rung::from_request_kbps(p.auto_start_kbps).unwrap_or(crate::abr::Rung::P480)
+                        }),
                         p.source_raster.map_or((1_920, 1_080), |[w, h]| (w, h)),
                     ) {
                         url = hls;
@@ -1646,171 +1723,19 @@ fn start_bufferfeed_inner(
         return Err(crate::route::RouteStartResult::StartFailed);
     }
     let stream = sample.is_none();
-    // For a streamed direct-play/transcode, pick the Load codecs from the item: video H264 vs
-    // H265 (native HEVC direct-play), audio AC3/EAC3/AAC/DTS. (The local sample paths keep their
-    // fixed payloads.)
     // dev A/B: /tmp/nativejelly-noaudio feeds video only (needAudio:false + skip es=2) to isolate
     // whether the audio ES (E-AC3/Atmos) is what stalls the sink on 4K HEVC.
-    let no_audio = nj_base::devtrig::flag("noaudio");
-    crate::ff::set_feed_audio(!no_audio);
-    let stream_payload;
-    // Every arm below assigns this — the static payloads through `static_envelope`, the streamed
-    // one through `sink_envelope_now` — so a new arm that forgets it fails to compile.
-    let sink_env: SinkEnvelope;
-    // The LG-side audio name the payload ended up carrying, hoisted so the `load:` line below can
-    // report it. "-" is the video-only case, where there is no audio ES to name.
-    let mut audio_declared: &str = "-";
-    let mut dts_iec = false;
-    // ...and the video name beside it, for the same reason and to keep the codec->name mapping
-    // written ONCE (`LoadVideo`): the `load:` line below would otherwise re-read the route and
-    // re-derive it.
-    let mut video_declared: &str = "-";
-    let payload_str: &str = if stream {
-        let stream_vcodec = crate::route::stream_vcodec(ps);
-        let Some(lv) = LoadVideo::of_stream(&stream_vcodec) else {
-            log(&format!(
-                "start_bufferfeed: the pipeline cannot feed video codec {stream_vcodec:?}; refusing the Load instead of declaring it H.264"
-            ));
-            SHARED.demux_failed.store(true, Ordering::Release);
-            return Err(crate::route::RouteStartResult::StartFailed);
-        };
-        if load_video_refused(lv, &crate::route::attempt_caps(ps)) {
-            log(&format!(
-                "start_bufferfeed: {} stream but the device table lists no such decoder; refusing the Load",
-                lv.payload_name()
-            ));
-            SHARED.demux_failed.store(true, Ordering::Release);
-            return Err(crate::route::RouteStartResult::StartFailed);
-        }
-        video_declared = lv.payload_name();
-        // Record what the payload ACTUALLY says, for the diagnostics read-out — including the
-        // video-only case, where `dg_load_a == 0` is the whole explanation for silence.
-        SHARED.dg_load_v.store(lv.diag_code(), Ordering::Relaxed);
-        if no_audio {
-            SHARED.dg_load_a.store(0, Ordering::Relaxed);
-            // A static payload declares its own envelope; say so on the `load:` line.
-            sink_env = static_envelope(lv);
-            match lv {
-                LoadVideo::H264 => PAYLOAD_V,
-                LoadVideo::H265 => PAYLOAD_H265,
-                LoadVideo::Av1 | LoadVideo::Vp9 => {
-                    stream_payload = renamed_static_payload(lv);
-                    stream_payload.as_str()
-                }
-            }
-        } else {
-            // LG's pipeline names E-AC3 "AC3 PLUS" (Dolby Digital Plus), NOT "EAC3" — the
-            // wrong string leaves the audio ES unconfigured, and with audioSync the video
-            // sink slaves to the dead audio clock and stalls (verified: video-only plays).
-            let codec = crate::route::stream_acodec(ps);
-            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, &crate::route::attempt_caps(ps)) else {
-                log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
-                SHARED.demux_failed.store(true, Ordering::Release);
-                return Err(crate::route::RouteStartResult::StartFailed);
-            };
-            // Lossless audio: TrueHD as MAT bursts on the HBR carrier instead of the AC-3 converter; only
-            // when the earc_route lease is granted (MAT needs the 8-channel link).
-            let caps = crate::route::attempt_caps(ps);
-            let truehd = converted
-                && nj_platform::devcaps::audio_codec_id(&codec).as_ref() == "truehd"
-                && caps.truehd_passthrough
-                && crate::player::es_carrier::available()
-                && crate::player::es_carrier::hbr_available()
-                && receiver_ready(caps.truehd_passthrough, "TrueHD")
-                && crate::player::es_carrier::set_on(true);
-            if truehd {
-                crate::player::es_carrier::set_truehd();
-                log("start_bufferfeed: TrueHD as MAT bursts over the DD+ pass-through carrier (HBR)");
-            }
-            let converted = converted && !truehd;
-            if converted {
-                log(&format!("start_bufferfeed: {codec} audio is converted to AC3 on the television"));
-            }
-            dts_iec = ac == "DTS" && receiver_ready(caps.dts_passthrough, "DTS");
-            // Lossless audio: DTS-HD over the DD+ carrier (es_carrier) replaces the PCM core carrier;
-            // `pump` falls back to the core if LG's DD+ route turns out not to be in pass-through.
-            let carrier = dts_iec && crate::player::es_carrier::available();
-            let hbr = if truehd { true } else { crate::player::es_carrier::set_on(carrier) };
-            if carrier {
-                log(&format!("start_bufferfeed: DTS-HD over the DD+ pass-through carrier ({})", if hbr { "HBR" } else { "192 kHz" }));
-            }
-            let ac = if carrier || truehd { "AC3 PLUS" } else if dts_iec { "PCM" } else { ac };
-            SHARED.dg_load_a.store(diagnostic, Ordering::Relaxed);
-            audio_declared = ac;
-            // The sink envelope — `adaptiveStreaming`'s maxWidth/maxHeight/maxFrameRate — used
-            // to be the panel max (4K60) for every codec and every source, on the reasoning that
-            // the pipeline reads the true dims from the SPS and the block is "just a ceiling".
-            // True on the dev set (webOS 4.10); MEASURED FALSE on 10.3.1, which allocates against
-            // the declaration and refuses every H.264 Load at 4K60 (`smp_cb type=18 num=601`) —
-            // i.e. every server transcode. `sink_envelope` is the rule now, and it is deliberately
-            // no wider than what was measured: `docs/webos10-resource-allocation.md`.
-            // `lv` is the STREAM's declared codec; `is_h265` above belongs to the local-sample
-            // path and is false here for every streamed HEVC playback (device-measured 2026-09-03:
-            // three HEVC cells declared FHD before this read the right flag).
-            sink_env = sink_envelope_now(ps, lv);
-            let av = build_av_payload(ps, lv.payload_name(), ac, sink_env);
-            stream_payload = if ac == "OPUS" {
-                let channels = crate::route::stream_achannels(ps);
-                let wide = channels > 2 && crate::player::playurl::playurl()
-                    .is_some_and(|fixture| fixture.is_ok_and(|fixture|
-                        fixture.permits_wide_opus(&url, channels)));
-                if !crate::route::attempt_caps(ps).opus_fixture_supports(channels, wide) {
-                    log("start_bufferfeed: Opus layout exceeds firmware policy without an explicit fixture override");
-                    SHARED.demux_failed.store(true, Ordering::Release);
-                    return Err(crate::route::RouteStartResult::StartFailed);
-                }
-                if wide { log(&format!("Opus: explicit pipeline-only wide experiment channels={channels}")); }
-                let Some(payload) = with_opus_info(&av, channels) else {
-                    log("start_bufferfeed: unknown or unsupported Opus layout; refusing Load");
-                    SHARED.demux_failed.store(true, Ordering::Release);
-                    return Err(crate::route::RouteStartResult::StartFailed);
-                };
-                payload
-            } else {
-                av
-            };
-            &stream_payload
-        }
-    } else if is_h265 {
-        sink_env = static_envelope(LoadVideo::H265);
-        PAYLOAD_H265
-    } else {
-        sink_env = static_envelope(LoadVideo::H264);
-        PAYLOAD_V
-    };
-    // The windowId splice happens HERE, at the single point every payload variant passes through,
-    // rather than inside build_av_payload — three of the four variants are static strings that
-    // never see the builder, and a binding that works only for streamed A/V would be the kind of
-    // bug that reproduces on some content and not others.
-    // ...and the appId substitution happens here for the same reason, and BEFORE the splice —
-    // `with_window_id`'s anchor is the composed `"appId":"<id>"`, so the placeholder has to be
-    // gone by then.
-    let payload_c = std::ffi::CString::new(with_window_id(pa.mt(), &with_app_id(payload_str))).unwrap();
-    if stream {
-        // What the payload ACTUALLY declared, once, in the event log. Not test scaffolding: until
-        // this line, the only answer to "what did we tell the television this stream was" lived in
-        // the on-screen diagnostics read-out (`dg_load_v`/`dg_load_a` above), i.e. nowhere a log
-        // could settle it — and the `"AC3 PLUS"` renaming a few lines up is exactly the kind of
-        // thing a log should be able to settle, since getting it wrong leaves the audio ES
-        // unconfigured and stalls the video sink through audioSync. Streamed only: the two static
-        // sample payloads declare nothing chosen and would be claiming a declaration they never
-        // consulted. Carries no URL and no token, and costs one line per playback.
-        let dv = crate::route::stream_dovi(ps);
-        log(&format!(
-            "load: v={} a={:?} fps={:.3} dv=present:{} P{}/{} el:{} atmos:{} max={}x{}@{}",
-            video_declared,
-            audio_declared,
-            crate::route::stream_fps(ps),
-            dv.present as i32,
-            dv.profile,
-            dv.bl_compat,
-            dv.el_present as i32,
-            crate::route::stream_immersive(ps) as i32,
-            sink_env.w,
-            sink_env.h,
-            sink_env.fps
-        ));
-    }
+    crate::ff::set_feed_audio(!nj_base::devtrig::flag("noaudio"));
+    // **A streamed start is in two phases** (`player::load_facts`): its Load is declared from the
+    // stream the demux thread opens, so the payload is built on a later pump frame, once the facts
+    // and what they need have arrived ([`facts_ready`]); the media thread is spawned there. The local samples
+    // keep their fixed payloads and load at once. The windowId splice and the appId substitution
+    // happen at the one point each payload passes through (here, and in [`stream_load`]), and the
+    // appId first — `with_window_id`'s anchor is the composed `"appId":"<id>"`.
+    let sample_payload = (!stream).then(|| {
+        let payload = if is_h265 { PAYLOAD_H265 } else { PAYLOAD_V };
+        std::ffi::CString::new(with_window_id(pa.mt(), &with_app_id(payload))).unwrap()
+    });
 
     // The native object starts stopped. Publish that physical fact before either worker can arm an
     // ABR trial or observe a user command; the guard rolls it back on every construction failure.
@@ -1869,24 +1794,21 @@ fn start_bufferfeed_inner(
             let aqp = threads::SendPtr(aqv_raw);
             let aqap = threads::SendPtr(aqa_raw);
             let hsp = threads::SendPtr(hs_raw);
-            // The Load payload's audio codec, captured BY VALUE here on the main thread.
-            // `ff::demux` used to call `route::stream_acodec()` from the demux thread, cloning
-            // a `static mut String` that main-thread route transitions and native audio switches
-            // reassign — a data race, and a use-after-free if the reassignment dropped the old
-            // buffer mid-clone.
-            // Capturing is free: every one of those writers is followed by
-            // `teardown(true) + start_bufferfeed()` (reload_at / reload_transcode /
-            // switch_audio_native), which respawns this thread with the new value.
-            let acodec = crate::route::stream_acodec(ps);
-            let achannels = crate::route::stream_achannels(ps);
-            let expected_p7 = crate::route::stream_dovi(ps).converts_to_p81();
+            // The audio track the route carries, captured BY VALUE here on the main thread: it
+            // picks the track to feed (`ff::demux`). Reading the route from the demux thread was a
+            // data race with the main-thread writers, and capturing is free: each of them is
+            // followed by `teardown(true) + start_bufferfeed()`, which respawns this thread.
+            let audio_hint = crate::route::stream_acodec(ps);
             // The item's whole length from the negotiation, by value for the same reason: the
             // total the open publishes when the stream itself cannot say (`ff::open_duration_ns`).
             let runtime_ns = crate::route::runtime_ns(ps);
             let abr = crate::route::hls_abr_control(ps);
             let auto_original = crate::route::auto_original_watch(ps);
+            // This start's facts and answer (`player::load_facts`): nothing from the last one.
+            SHARED.load_handoff.reset();
+            crate::route::forget_stream_audio(ps);
             stream_th = nj_base::task::spawn("demux", move || {
-                crate::ff::demux(origin, path, acodec, achannels, dts_iec, expected_p7, runtime_ns, abr, auto_original, aqp, aqap, hsp)
+                crate::ff::demux(origin, path, audio_hint, runtime_ns, abr, auto_original, aqp, aqap, hsp)
             });
             if stream_th.is_none() {
                 // Nothing will ever fill the AU queues, so there is no session to start. `hs` is
@@ -1903,35 +1825,19 @@ fn start_bufferfeed_inner(
         source = Source::Sample(sample.unwrap());
     }
 
-    // Every Load of this request counts for the C3 audio recovery: the conversion's proof is its
-    // own reload's first picture, with no other Load in between.
-    crate::route::note_open_recovery_load(ps);
-    // the media thread constructs + loads + runs the loop (owns the GMainContext)
-    let payload_ptr = threads::SendPtr(payload_c.as_ptr() as *mut c_char);
     let native_epoch = native_start.epoch();
-    let load_th = nj_base::task::spawn("media", move || {
-        threads::load_thread(payload_ptr, native_epoch, Some(route_attempt))
-    });
-    if load_th.is_none() {
-        // Without the media thread nothing is ever Loaded and nothing drains the AU queues, so the
-        // demuxer would park in aq_push forever holding raw pointers into locals this return is
-        // about to drop. Stop it exactly the way teardown's stream branch does — abort both lanes,
-        // shutdown to wake the recv, join, and only then the real close.
-        for q in [aqv_box.as_mut(), aqa_box.as_mut()].into_iter().flatten() {
-            crate::aq::aq_abort(&mut **q);
+    // A sample's fixed payload loads now; a stream's waits for its facts ([`issue_stream_load`]).
+    let mut payload_c = std::ffi::CString::default();
+    let mut load_th = None;
+    if let Some(payload) = sample_payload {
+        // Every Load of this request counts for the C3 audio recovery: the conversion's proof is
+        // its own reload's first picture, with no other Load in between.
+        crate::route::note_open_recovery_load(ps);
+        payload_c = payload;
+        load_th = spawn_media(&payload_c, native_epoch, route_attempt);
+        if load_th.is_none() {
+            return Err(crate::route::RouteStartResult::StartFailed);
         }
-        let p = SHARED.hs_ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            nj_net::stream::http_shutdown(p);
-        }
-        crate::curlio::abort_active(); // the https demuxer's equivalent — see teardown
-        if let Some(t) = stream_th.take() {
-            nj_base::task::join("demux", t);
-        }
-        if !p.is_null() {
-            nj_net::stream::http_close(p); // sole owner now: the reader is joined
-        }
-        return Err(crate::route::RouteStartResult::StartFailed);
     }
 
     // progress reporter: post the play position to /:/timeline (updates resume + watched).
@@ -1990,10 +1896,11 @@ fn start_bufferfeed_inner(
         report_th,
         report_stop: Some(report_stop),
         preview_abandon: false,
-        dv_start: dv_start_for(ps, {
-            let armed = SHARED.seek_to_ns.load(Ordering::Relaxed);
-            (armed >= 0).then_some(armed)
-        }),
+        // A stream's guard is armed with its Load, from the facts ([`issue_stream_load`]).
+        dv_start: if stream { super::dv_start::Guard::inert() } else { armed_dv_start(ps) },
+        load_pending: stream,
+        facts: None,
+        output_asked: None,
     };
     // Select this session's direct-play seek mode (`SeekMode`, mod.rs, whose SCOPE note argues why
     // it is per session). `feed_stream` can downgrade it to `Reload` mid-session (the pipeline was
@@ -2020,6 +1927,306 @@ fn start_bufferfeed_inner(
     Ok(route_attempt)
 }
 
+/// **Phase two of a streamed start**: the Load payload for the stream the demux thread opened, built
+/// from the facts the route has just adopted (`route::adopt_stream_facts`) and the route's policy,
+/// with every side effect of that choice (the audio output, the carriers, the bypass, the
+/// diagnostics codes), and the answer the demux thread opens its lanes with. `None` — already
+/// logged, `demux_failed` set — for a stream the Load cannot declare.
+fn stream_load(ps: &crate::route::PlaybackSession, mt: &MainThread) -> Option<(std::ffi::CString, crate::player::load_facts::LaneDecision)> {
+    // A stream without an audio track, or the dev A/B /tmp/nativejelly-noaudio, which feeds video
+    // only (the demux thread's half was armed at the start, `ff::set_feed_audio`).
+    let no_audio = crate::route::stream_acodec(ps).is_empty() || nj_base::devtrig::flag("noaudio");
+    let stream_payload;
+    // Every arm below assigns this, so a new arm that forgets it fails to compile.
+    let sink_env: SinkEnvelope;
+    // The LG-side audio name the payload ended up carrying, hoisted so the `load:` line below can
+    // report it. "-" is the video-only case, where there is no audio ES to name.
+    let mut audio_declared: &str = "-";
+    // The rate the DTS core's bursts are built for and their PCM carrier declared at, 0 for none.
+    let mut dts_iec_rate = 0u32;
+    // Handed back to the demux thread with the Load: Settings → Audio output sends the track to the
+    // server, and what the converter does (`ff::demux`).
+    let mut audio_to_server = false;
+    let mut convert = crate::ff::audio_convert::ConvertPlan::default();
+    // ...and the video name beside it, for the same reason and to keep the codec->name mapping
+    // written ONCE (`LoadVideo`): the `load:` line below would otherwise re-read the route and
+    // re-derive it.
+    let video_declared: &str;
+    let payload_str: &str = {
+        let stream_vcodec = crate::route::stream_vcodec(ps);
+        let Some(lv) = LoadVideo::of_stream(&stream_vcodec) else {
+            log(&format!(
+                "start_bufferfeed: the pipeline cannot feed video codec {stream_vcodec:?}; refusing the Load instead of declaring it H.264"
+            ));
+            SHARED.demux_failed.store(true, Ordering::Release);
+            return None;
+        };
+        if load_video_refused(lv, &crate::route::attempt_caps(ps)) {
+            log(&format!(
+                "start_bufferfeed: {} stream but the device table lists no such decoder; refusing the Load",
+                lv.payload_name()
+            ));
+            SHARED.demux_failed.store(true, Ordering::Release);
+            return None;
+        }
+        video_declared = lv.payload_name();
+        // Record what the payload ACTUALLY says, for the diagnostics read-out — including the
+        // video-only case, where `dg_load_a == 0` is the whole explanation for silence.
+        SHARED.dg_load_v.store(lv.diag_code(), Ordering::Relaxed);
+        if no_audio {
+            SHARED.dg_load_a.store(0, Ordering::Relaxed);
+            // The A/V declaration less its audio, so the picture keeps its own envelope, frame
+            // rate and Dolby Vision node.
+            sink_env = sink_envelope_now(ps, lv);
+            stream_payload = build_av_payload(ps, lv.payload_name(), "", sink_env, &convert);
+            &stream_payload
+        } else {
+            // LG's pipeline names E-AC3 "AC3 PLUS" (Dolby Digital Plus), NOT "EAC3" — the
+            // wrong string leaves the audio ES unconfigured, and with audioSync the video
+            // sink slaves to the dead audio clock and stalls (verified: video-only plays).
+            let codec = crate::route::stream_acodec(ps);
+            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, &crate::route::attempt_caps(ps)) else {
+                log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
+                SHARED.demux_failed.store(true, Ordering::Release);
+                return None;
+            };
+            // Settings → Audio output: the route of this track's row, as `route_pick` fits it.
+            use nj_platform::devcaps::{AudioRoute, AudioRow};
+            let chosen = track_route(ps, &codec, converted);
+            let row = chosen.map(|(r, _)| r);
+            let pick = chosen.map(|(r, route)| route_pick(r, route,
+                crate::route::stream_achannels(ps), crate::route::stream_arate(ps), output_facts));
+            let route = pick.map(|p| p.route);
+            if let (Some(r), Some(p)) = (row, pick) {
+                log(&format!("start_bufferfeed: audio route {r:?} = {:?} {} ch {} Hz (set to {:?})", p.route, p.channels, p.rate, nj_platform::devcaps::audio_route(r)));
+            }
+            crate::player::set_audio_output(row.zip(route));
+            // The track as it is, until the demuxer fills in its channels and rate or the
+            // converter or the DTS core says what goes out instead.
+            crate::player::set_audio_format(Some(crate::player::AudioFormat {
+                codec: crate::player::audio_codec_name(&codec, crate::route::stream_track_atmos(ps), crate::route::stream_track_dts_hd(ps)),
+                channels: 0,
+                rate: 0,
+            }));
+            // What the route makes of the track (`route::audio_output::audio_plan`); what only the set
+            // can say (the carrier, the HBR lease, a receiver on the output) is asked below.
+            let plan = crate::route::audio_output::audio_plan(&crate::route::audio_output::AudioPlanInput {
+                codec: &codec, declared: ac, diagnostic, converted, row, pick, core_rate: iec_track_rate(ps),
+            });
+            audio_to_server = plan.to_server;
+            convert = plan.convert;
+            if plan.dts_decode {
+                log("start_bufferfeed: DTS decoded in the app");
+            }
+            let (ac, converted, diagnostic) = (plan.declared, plan.converted, plan.diagnostic);
+            let (thd_bypass, thd_source, pcm_bypass) = (plan.thd_bypass, plan.thd_source, plan.pcm_bypass);
+            let thd_decoded = pcm_bypass && row == Some(AudioRow::Truehd);
+            let (tv_pcm, eac3) = (convert.tv_pcm, convert.eac3);
+            let truehd = thd_source
+                && !pcm_bypass
+                && crate::player::es_carrier::liblxa_detected()
+                && crate::player::es_carrier::hbr_available()
+                && receiver_ready("TrueHD")
+                && crate::player::es_carrier::set_on(true);
+            if truehd {
+                crate::player::es_carrier::set_truehd();
+                log("start_bufferfeed: TrueHD as MAT bursts over the DD+ pass-through carrier (HBR)");
+            }
+            let converted = converted && !truehd && !thd_bypass && !pcm_bypass;
+            if converted {
+                let to = if tv_pcm { "PCM for the TV's decoder" } else if eac3 { "E-AC-3" } else { "AC3" };
+                log(&format!("start_bufferfeed: {codec} audio is converted to {to} on the television"));
+            }
+            let dts_bypass = plan.dts_bypass;
+            // liblxa (and liblxa + HBR Plugin) carry DTS over the DD+ pass-through carrier;
+            // Passthrough sends the core's IEC 61937 bursts as PCM. Both only to a receiver: on the
+            // TV's speakers the bursts would be noise.
+            let dts_lxa = plan.dts_lxa;
+            // The same judgement the capabilities made (`devcaps::dts_through_tv_output`), on this
+            // start's reading of the output.
+            let dts_iec = ac == "DTS"
+                && !thd_bypass
+                && (dts_bypass || (route.is_some_and(nj_platform::devcaps::dts_through_tv_output) && receiver_ready("DTS")));
+            // Lossless audio: DTS-HD over the DD+ carrier (es_carrier) replaces the PCM core carrier;
+            // `route_pick` has turned to it where LG would not pass DD+ through.
+            dts_iec_rate = match (dts_iec, dts_bypass) {
+                (false, _) => 0,
+                (true, true) => 48_000,
+                (true, false) => crate::route::audio_output::dts_core_rate(iec_track_rate(ps)),
+            };
+            let carrier = dts_iec && dts_lxa && crate::player::es_carrier::liblxa_detected();
+            // liblxa + HBR Plugin sends the whole DTS-HD frame on the 8-channel carrier; liblxa (and
+            // Core via liblxa) the core alone on the 2-channel one, with no lease.
+            let hbr = if truehd {
+                true
+            } else {
+                crate::player::es_carrier::set_on_with(carrier, route == Some(AudioRoute::LiblxaHbr))
+            };
+            if carrier {
+                log(&format!("start_bufferfeed: DTS over the DD+ pass-through carrier ({})",
+                    if hbr { "HBR, the whole frame" } else if route == Some(AudioRoute::Liblxa) { "192 kHz, the core" } else { "192 kHz" }));
+            }
+            let bypass = thd_bypass || dts_bypass || pcm_bypass;
+            if pcm_bypass {
+                crate::player::bypass::arm_pcm(if thd_decoded { "TrueHD (decoded)" } else if plan.dts_decode { "DTS (decoded)" } else { "PCM" });
+            } else if bypass {
+                // A DTS row's core goes on a 2-channel carrier at four times its rate; DTS-HD and
+                // TrueHD on the 8-channel 192 kHz one.
+                crate::player::bypass::arm(thd_bypass, thd_bypass && crate::route::stream_track_atmos(ps), plan.dts_core_rate);
+            }
+            let tv_pcm = converted && tv_pcm;
+            let eac3 = converted && eac3;
+            let ac = if bypass { "" } else if carrier || truehd || eac3 { "AC3 PLUS" } else if dts_iec || tv_pcm { "PCM" } else { ac };
+            // `needAudio:false` under the bypass (code 0). Once the bypass has attached to the Load's
+            // pipeline (`Diag::bypass_attached`) the read-out's Audio row names what it sends; until
+            // then it reads, in red, that the Load declares no audio.
+            let code = if bypass { 0 } else if eac3 { 2 } else if tv_pcm { 5 } else { diagnostic };
+            SHARED.dg_load_a.store(code, Ordering::Relaxed);
+            audio_declared = if bypass { "none (audio bypass)" } else { ac };
+            // The sink envelope — `adaptiveStreaming`'s maxWidth/maxHeight/maxFrameRate — used
+            // to be the panel max (4K60) for every codec and every source, on the reasoning that
+            // the pipeline reads the true dims from the SPS and the block is "just a ceiling".
+            // True on the dev set (webOS 4.10); MEASURED FALSE on 10.3.1, which allocates against
+            // the declaration and refuses every H.264 Load at 4K60 (`smp_cb type=18 num=601`) —
+            // i.e. every server transcode. `sink_envelope` is the rule now, and it is deliberately
+            // no wider than what was measured: `docs/webos10-resource-allocation.md`.
+            // `lv` is the STREAM's declared codec; `is_h265` above belongs to the local-sample
+            // path and is false here for every streamed HEVC playback (device-measured 2026-09-03:
+            // three HEVC cells declared FHD before this read the right flag).
+            sink_env = sink_envelope_now(ps, lv);
+            let av = build_av_payload(ps, lv.payload_name(), ac, sink_env, &convert);
+            stream_payload = if ac == "OPUS" {
+                let channels = crate::route::stream_achannels(ps);
+                let wide = channels > 2 && crate::player::playurl::playurl()
+                    .is_some_and(|fixture| fixture.is_ok_and(|fixture|
+                        fixture.permits_wide_opus(&crate::route::url(ps), channels)));
+                if !crate::route::attempt_caps(ps).opus_fixture_supports(channels, wide) {
+                    log("start_bufferfeed: Opus layout exceeds firmware policy without an explicit fixture override");
+                    SHARED.demux_failed.store(true, Ordering::Release);
+                    return None;
+                }
+                if wide { log(&format!("Opus: explicit pipeline-only wide experiment channels={channels}")); }
+                let Some(payload) = with_opus_info(&av, channels) else {
+                    log("start_bufferfeed: unknown or unsupported Opus layout; refusing Load");
+                    SHARED.demux_failed.store(true, Ordering::Release);
+                    return None;
+                };
+                payload
+            } else {
+                av
+            };
+            &stream_payload
+        }
+    };
+    // The windowId splice happens HERE, on whichever payload was chosen above, and in the sample
+    // payloads' arm of `start_bufferfeed`, rather than inside build_av_payload — the samples are
+    // static strings that never see the builder, and a binding that works only for built payloads
+    // would be the kind of bug that reproduces on some content and not others.
+    // ...and the appId substitution happens here for the same reason, and BEFORE the splice —
+    // `with_window_id`'s anchor is the composed `"appId":"<id>"`, so the placeholder has to be
+    // gone by then.
+    let payload_c = std::ffi::CString::new(with_window_id(mt, &with_app_id(payload_str))).unwrap();
+    // What the payload ACTUALLY declared, once, in the event log. Not test scaffolding: until
+    // this line, the only answer to "what did we tell the television this stream was" lived in
+    // the on-screen diagnostics read-out (`dg_load_v`/`dg_load_a` above), i.e. nowhere a log
+    // could settle it — and the `"AC3 PLUS"` renaming a few lines up is exactly the kind of
+    // thing a log should be able to settle, since getting it wrong leaves the audio ES
+    // unconfigured and stalls the video sink through audioSync. Streamed only: the two static
+    // sample payloads declare nothing chosen and would be claiming a declaration they never
+    // consulted. Carries no URL and no token, and costs one line per Load.
+    let dv = crate::route::stream_dovi(ps);
+    log(&format!(
+        "load: v={} a={:?} fps={:.3} dv=present:{} P{}/{} el:{} atmos:{} max={}x{}@{}",
+        video_declared,
+        audio_declared,
+        crate::route::stream_fps(ps),
+        dv.present as i32,
+        dv.profile,
+        dv.bl_compat,
+        dv.el_present as i32,
+        crate::route::stream_immersive(ps) as i32,
+        sink_env.w,
+        sink_env.h,
+        sink_env.fps
+    ));
+    let decision = crate::player::load_facts::LaneDecision {
+        acodec: crate::route::stream_acodec(ps),
+        achannels: crate::route::stream_achannels(ps),
+        dts_iec_rate,
+        audio_to_server,
+        convert,
+        expected_p7: crate::route::stream_dovi(ps).converts_to_p81(),
+    };
+    Some((payload_c, decision))
+}
+
+/// The Dolby Vision landing guard for the Load `ps`'s route is about to get, armed with the seek
+/// armed for its first open, if any.
+fn armed_dv_start(ps: &crate::route::PlaybackSession) -> super::dv_start::Guard {
+    let armed = SHARED.seek_to_ns.load(Ordering::Relaxed);
+    dv_start_for(ps, (armed >= 0).then_some(armed))
+}
+
+/// Spawn the media thread, which constructs the Starfish object and Loads `payload` (it owns its
+/// GMainContext). `payload` must outlive the thread: the Engine holds it.
+fn spawn_media(
+    payload: &std::ffi::CStr,
+    native_epoch: u32,
+    route_attempt: crate::route::RouteStartAttempt,
+) -> Option<std::thread::JoinHandle<()>> {
+    let payload_ptr = threads::SendPtr(payload.as_ptr() as *mut c_char);
+    nj_base::task::spawn("media", move || {
+        threads::load_thread(payload_ptr, native_epoch, Some(route_attempt))
+    })
+}
+
+/// Is everything in that the Load of a streamed start is built from? Asked by the pump every frame
+/// until it is: the demux thread's facts (`player::load_facts`) and, where their audio track's route
+/// depends on it, the sound output, asked for once the stream is open ([`output_due`]). Neither is
+/// waited for on the main thread. The route adopts the facts anew each time: a track picked while
+/// the start waits has already changed the route, and this Load is still for the stream that is open.
+pub(super) fn facts_ready(ps: &mut crate::route::PlaybackSession, eng: &mut Engine) -> bool {
+    if eng.facts.is_none() {
+        eng.facts = SHARED.load_handoff.take_facts();
+    }
+    let Some(facts) = &eng.facts else { return false };
+    crate::route::adopt_stream_facts(ps, &facts.load);
+    let codec = crate::route::stream_acodec(ps);
+    let route = load_audio_codec(&codec, &crate::route::attempt_caps(ps))
+        .and_then(|(_, _, converted)| track_route(ps, &codec, converted))
+        .map(|(_, route)| route);
+    !output_due(route, &mut eng.output_asked)
+}
+
+/// **Phase two of a streamed start**, run by the pump on the frame [`facts_ready`] says so: the
+/// payload is built from the facts the route adopted ([`stream_load`]), the Load is issued on a
+/// fresh media thread — its 20 s budget starts here — and the demux thread is answered. A stream the Load cannot declare, or a media thread that
+/// cannot be spawned, ends as a demux failure: `demux_failed` is set, the demux thread is told
+/// to stop, and the pump's open-failure arm takes it from there on the next frame.
+pub(super) fn issue_stream_load(
+    ps: &mut crate::route::PlaybackSession,
+    eng: &mut Engine,
+    mt: &MainThread,
+) {
+    let Some((payload, decision)) = stream_load(ps, mt) else {
+        SHARED.load_handoff.decide(None);
+        return;
+    };
+    crate::route::note_open_recovery_load(ps);
+    eng.dv_start = armed_dv_start(ps);
+    eng.payload = payload;
+    SHARED.note_native_load_issued(eng.native_epoch);
+    eng.load_th = spawn_media(&eng.payload, eng.native_epoch, eng.route_start);
+    if eng.load_th.is_none() {
+        log("start_bufferfeed: the media thread could not be spawned; ending the start");
+        SHARED.demux_failed.store(true, Ordering::Release);
+        SHARED.load_handoff.decide(None);
+        return;
+    }
+    eng.load_pending = false;
+    SHARED.load_handoff.decide(Some(decision));
+}
+
 /// Validate and publish the no-Plex synthetic route as one admission step. The URL must remain
 /// absent when declaration policy refuses it: a later PLAY uses URL presence to decide whether to
 /// revisit this validation, so publishing first turns a one-time refusal into a retry bypass.
@@ -2037,7 +2244,7 @@ fn install_synthetic_playurl(
     ) {
         return Err(crate::route::RouteStartResult::StartFailed);
     }
-    if !crate::route::set_synthetic_audio_channels(ps, play.achannels, play.allow_wide_opus) {
+    if !crate::route::set_synthetic_audio_channels(ps, play.achannels, play.arate, &play.aprofile, play.allow_wide_opus) {
         return Err(crate::route::RouteStartResult::StartFailed);
     }
     let url = play.url.clone();
@@ -2320,6 +2527,12 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     // Lossless audio: release the earc_route lease and stop swapping as soon as playback ends, so the
     // HBR hooks never outlive the title (a reload re-arms them in start_bufferfeed).
     crate::player::es_carrier::set_on(false);
+    if !for_reload {
+        crate::player::set_audio_output(None);
+        crate::player::set_audio_format(None);
+    }
+    // The audio bypass holds Starfish's pipeline and its own: both go before the object does.
+    crate::player::bypass::stop(pa.mt());
     // A start still queued behind the previous object's `Unload` is the playback this stop ends.
     // Always sent: the machine owns whether anything is queued (a no-op otherwise), and no copy of
     // that fact in the session can go stale across a landing that replaced the session.
@@ -2421,6 +2634,8 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
         {
             crate::aq::aq_abort(&mut **q);
         }
+        // ...and the Load hand-off: a demuxer waiting there for phase two's answer stops now.
+        SHARED.load_handoff.close();
         let p = SHARED.hs_ptr.load(Ordering::Acquire);
         if !p.is_null() {
             // shutdown, not close: the demux thread is still inside recv here and is joined
@@ -2961,6 +3176,19 @@ pub(crate) const DIRECT_REBUFFER_MAX_HOLD_MS: u32 = 10_000;
 /// healthy one is — or the hold must have lasted [`DIRECT_REBUFFER_MAX_HOLD_MS`]. A stream the
 /// demuxer proved audioless needs only the video lane. The decoder prime (`PRIME_NS`,
 /// `PRIME_AUDIO_NS`) is still required by the caller on top of this.
+/// Has Starfish's decoder enough to start on? Both lanes to their prime depth when audio is
+/// expected; video to its prime depth alone under the audio bypass, whose Load has no audio; else
+/// the video-only escape's longer depth, for a segment the demuxer proved audioless.
+pub(crate) fn prime_decoder_ready(vbuf: i64, abuf: i64, audio_expected: bool, bypass: bool) -> bool {
+    if audio_expected {
+        vbuf >= PRIME_NS && abuf >= PRIME_AUDIO_NS
+    } else if bypass {
+        vbuf >= PRIME_NS
+    } else {
+        vbuf >= PRIME_VIDEO_MAX_NS
+    }
+}
+
 pub(crate) fn direct_rebuffer_ready(
     playable_vbuf: i64,
     playable_abuf: i64,
@@ -3061,12 +3289,15 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
     // An A/V stream requires both lanes even while audio is temporarily empty. Only a segment the
     // demuxer proved audioless may use the video-only escape; `abuf <= 0` alone is starvation, not
     // evidence that no audio exists.
-    let audio_expected = SHARED.hls_audio_expected.load(Ordering::Acquire) || playable_abuf > 0;
-    let decoder_ready = if audio_expected {
-        accepted_vbuf >= PRIME_NS && accepted_abuf >= PRIME_AUDIO_NS
-    } else {
-        accepted_vbuf >= PRIME_VIDEO_MAX_NS
-    };
+    //
+    // The audio bypass plays the sound outside Starfish, whose Load declares no audio: there is no
+    // audio lane for its clock to wait on. Counting the bypass's audio deadlocked a seek on an LG
+    // G6 (2026-12-14): a few chunks taken before the bypass waited for Starfish's new segment made
+    // the stream count as audible, the bypass then refused audio until Starfish played, and
+    // Starfish waited for audio, PAUSED for good.
+    let bypass = super::bypass::on();
+    let audio_expected = !bypass && (SHARED.hls_audio_expected.load(Ordering::Acquire) || playable_abuf > 0);
+    let decoder_ready = prime_decoder_ready(accepted_vbuf, accepted_abuf, audio_expected, bypass);
     let recovery = SHARED.hls_recovery();
     // A downshift has no discretionary trial reserve, yet it can queue candidate AUs while an
     // internal hold is active. Validate one seqlock generation around the ENTIRE tail/decoder/
@@ -3614,7 +3845,13 @@ fn feed_audio_lane(mt: &MainThread, eng: &mut Engine) {
         if slice.spent(fed, starved) {
             break;
         }
-        let r = nj_base::diag::spans::span("sfa", || unsafe { sink().feed(mt, data, len as u32, fp, es) });
+        let r = if super::bypass::on() {
+            // SAFETY: `data`/`len` are the popped AU's, alive while it is pending.
+            let au = unsafe { std::slice::from_raw_parts(data, len.max(0) as usize) };
+            super::bypass::push(mt, au, fp) as c_char
+        } else {
+            nj_base::diag::spans::span("sfa", || unsafe { sink().feed(mt, data, len as u32, fp, es) })
+        };
         // Accepted only — see the video lane's note.
         if (r as u8) == b'O' && fp > eng.max_fed_audio_pts {
             eng.max_fed_audio_pts = fp;
@@ -3884,9 +4121,91 @@ mod native_lifecycle_host_seam_tests {
     }
 }
 
+/// **The Load is declared from the opened stream's facts** (`player::load_facts`): what the route
+/// predicted — the codecs, the Atmos flag, the Dolby Vision presentation — never decides the
+/// payload once the facts are adopted (`route::adopt_stream_facts`), and the route's policy stays
+/// the precondition.
+#[cfg(all(test, feature = "hostsim"))]
+mod stream_load_tests {
+    use super::stream_load;
+    use crate::metadata::Dovi;
+    use crate::player::load_facts::LoadFacts;
+    use nj_platform::devcaps::dv::DvCapability::Supported;
+
+    fn p8() -> Dovi {
+        Dovi { present: true, profile: 8, bl_compat: 1, ..Dovi::NONE }
+    }
+
+    fn facts(vcodec: &str, acodec: &str, atmos: bool, dovi: Dovi) -> LoadFacts {
+        LoadFacts { vcodec: vcodec.into(), fps: 23.976, dovi, acodec: acodec.into(), atmos, dts_hd: false, channels: 6, rate: 48_000 }
+    }
+
+    /// A route as the planner left it — the HEVC file's Dolby Vision Profile 8 decision and its
+    /// Atmos claimed, `vc`/`ac` the stream codecs it predicted — then the stream's `facts` adopted;
+    /// the payload built.
+    fn payload(vc: &str, ac: &str, facts: &LoadFacts) -> String {
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 0.0, p8(), true, Supported));
+        crate::route::set_stream_codecs(&mut ps, vc, ac);
+        crate::route::adopt_stream_facts(&mut ps, facts);
+        let mt = unsafe { nj_base::task::MainThread::assume() };
+        let (payload, _) = stream_load(&ps, &mt).expect("a declarable stream");
+        payload.into_string().unwrap()
+    }
+
+    #[test]
+    fn an_eac3_joc_stream_is_declared_ac3_plus_with_atmos_and_ac3_without() {
+        let _serial = nj_base::testlock::serial();
+        let joc = payload("hevc", "ac3", &facts("hevc", "eac3", true, p8()));
+        assert!(joc.contains(r#""audio":"AC3 PLUS""#), "{joc}");
+        assert!(joc.contains(r#""immersive":"ATMOS""#), "{joc}");
+        let plain = payload("hevc", "eac3", &facts("hevc", "eac3", false, p8()));
+        assert!(plain.contains(r#""audio":"AC3 PLUS""#) && !plain.contains("immersive"), "{plain}");
+        let ac3 = payload("hevc", "eac3", &facts("hevc", "ac3", false, p8()));
+        assert!(ac3.contains(r#""audio":"AC3""#), "{ac3}");
+        assert!(!ac3.contains("immersive"), "AC-3 carries no Atmos whatever the route claimed: {ac3}");
+    }
+
+    #[test]
+    fn hevc_without_a_dovi_record_sends_no_dolby_vision_node() {
+        let _serial = nj_base::testlock::serial();
+        let copied = payload("hevc", "eac3", &facts("hevc", "eac3", false, p8()));
+        assert!(copied.contains("DolbyHdrInfo"), "the record is there and the route declares: {copied}");
+        let encoded = payload("hevc", "eac3", &facts("hevc", "eac3", false, Dovi::NONE));
+        assert!(!encoded.contains("DolbyHdrInfo"), "{encoded}");
+        assert!(encoded.contains(r#""video":"H265""#), "{encoded}");
+    }
+
+    /// A stream without an audio track is declared without audio, with the picture's own envelope,
+    /// frame rate and Dolby Vision node.
+    #[test]
+    fn a_stream_without_audio_is_declared_without_audio() {
+        let _serial = nj_base::testlock::serial();
+        let silent = LoadFacts { fps: 59.94, ..facts("hevc", "", false, p8()) };
+        let p = payload("hevc", "eac3", &silent);
+        assert!(p.contains(r#""needAudio":false"#), "{p}");
+        assert!(!p.contains(r#""audio":"#), "{p}");
+        assert!(p.contains(r#""video":"H265""#), "{p}");
+        assert!(p.contains("DolbyHdrInfo"), "{p}");
+        assert!(p.contains(r#""videoFpsValue":"#), "{p}");
+    }
+
+    #[test]
+    fn the_negotiation_does_not_change_the_payload() {
+        let _serial = nj_base::testlock::serial();
+        let stream = facts("hevc", "eac3", true, p8());
+        let first = payload("h264", "ac3", &stream);
+        for (vc, ac) in [("hevc", "eac3"), ("h264", "aac"), ("", "")] {
+            assert_eq!(payload(vc, ac, &stream), first, "predicted {vc:?}/{ac:?}");
+        }
+        assert!(first.contains(r#""video":"H265""#) && first.contains(r#""audio":"AC3 PLUS""#), "{first}");
+    }
+}
+
 #[cfg(test)]
 mod payload_tests {
     use super::{build_av_payload, with_dolby_hdr_info, with_immersive, SinkEnvelope, PAYLOAD_AV, PAYLOAD_H265, PAYLOAD_V};
+    use crate::ff::audio_convert::ConvertPlan;
     use crate::metadata::Dovi;
 
     fn p5() -> Dovi {
@@ -3925,9 +4244,9 @@ mod payload_tests {
             false,
             nj_platform::devcaps::dv::DvCapability::Supported,
         ));
-        assert!(build_av_payload(&ps, "H265", "AC3 PLUS", env).contains("DolbyHdrInfo"));
+        assert!(build_av_payload(&ps, "H265", "AC3 PLUS", env, &ConvertPlan::default()).contains("DolbyHdrInfo"));
         assert!(crate::route::withdraw_dv_presentation(&mut ps, "test"));
-        let payload = build_av_payload(&ps, "H265", "AC3 PLUS", env);
+        let payload = build_av_payload(&ps, "H265", "AC3 PLUS", env, &ConvertPlan::default());
         assert!(!payload.contains("DolbyHdrInfo"), "{payload}");
         assert_eq!(
             crate::route::stream_dv_decision(&ps).capability,
@@ -3948,7 +4267,7 @@ mod payload_tests {
         ));
         assert!(!crate::route::dv_withdrawable(&p5_route));
         assert!(!crate::route::withdraw_dv_presentation(&mut p5_route, "test"));
-        assert!(build_av_payload(&p5_route, "H265", "AC3 PLUS", env).contains("DolbyHdrInfo"));
+        assert!(build_av_payload(&p5_route, "H265", "AC3 PLUS", env, &ConvertPlan::default()).contains("DolbyHdrInfo"));
     }
 
     #[test]
@@ -3968,6 +4287,7 @@ mod payload_tests {
             "H265",
             "AC3 PLUS",
             SinkEnvelope { w: 3840, h: 2160, fps: 60 },
+            &ConvertPlan::default(),
         );
         assert!(payload.contains("DolbyHdrInfo"), "{payload}");
         assert!(payload.contains(r#""profileId":8"#), "{payload}");
@@ -3986,6 +4306,7 @@ mod payload_tests {
             "H265",
             "AC3 PLUS",
             SinkEnvelope { w: 3840, h: 2160, fps: 60 },
+            &ConvertPlan::default(),
         );
         assert!(!payload.contains("DolbyHdrInfo"), "{payload}");
     }
@@ -4017,6 +4338,7 @@ mod payload_tests {
             "H265",
             "AC3 PLUS",
             SinkEnvelope { w: 3840, h: 2160, fps: 60 },
+            &ConvertPlan::default(),
         );
         assert!(!payload.contains("DolbyHdrInfo"), "{payload}");
     }
@@ -4056,6 +4378,8 @@ mod payload_tests {
             vcodec: "hevc".into(),
             acodec: "eac3".into(),
             achannels: 0,
+            arate: 0,
+            aprofile: String::new(),
             allow_wide_opus: false,
             fps: 23.976,
             dovi: crate::player::playurl::PlayDovi {
@@ -4067,6 +4391,7 @@ mod payload_tests {
             auto_source_kbps: 0,
             auto_hls_base: String::new(),
             auto_start_hls: false,
+            auto_start_kbps: 0,
             source_raster: None,
         };
 
@@ -4229,7 +4554,7 @@ mod payload_tests {
             &mut ps, "av1", "eac3", 23.976, p10, false,
             nj_platform::devcaps::dv::DvCapability::Supported));
         let payload = build_av_payload(&ps, "AV1", "AC3 PLUS",
-            SinkEnvelope { w: 3840, h: 2160, fps: 60 });
+            SinkEnvelope { w: 3840, h: 2160, fps: 60 }, &ConvertPlan::default());
         assert!(payload.contains(r#""video":"AV1""#), "{payload}");
         assert!(payload.contains(r#""DolbyHdrInfo":{"trackType":"single","encryptionType":"clear","profileId":10}"#), "{payload}");
     }
@@ -4463,6 +4788,9 @@ mod prime_livelock_tests {
             report_stop: None,
             preview_abandon: false,
             dv_start: crate::player::dv_start::Guard::inert(),
+            load_pending: false,
+            facts: None,
+            output_asked: None,
         }
     }
 
@@ -5157,6 +5485,19 @@ mod prime_livelock_tests {
             !eng.prime_play,
             "balanced accepted A/V plus validated queued runway did not release ResumePrime",
         );
+    }
+
+    /// Under the audio bypass Starfish's Load has no audio, so its decoder starts on video alone at
+    /// the ordinary prime depth, however much audio the bypass took (an LG G6 seek stayed PAUSED
+    /// for good while this waited for bypass audio the bypass was refusing).
+    #[test]
+    fn the_audio_bypass_primes_starfish_on_video_alone() {
+        assert!(prime_decoder_ready(PRIME_NS, 0, false, true), "no audio needed");
+        assert!(!prime_decoder_ready(PRIME_NS - 1, PRIME_AUDIO_NS * 4, false, true), "video still is");
+        assert!(prime_decoder_ready(PRIME_NS, PRIME_AUDIO_NS, true, false), "an A/V Load needs both");
+        assert!(!prime_decoder_ready(PRIME_NS, PRIME_AUDIO_NS - 1, true, false));
+        assert!(!prime_decoder_ready(PRIME_VIDEO_MAX_NS - 1, 0, false, false), "the audioless escape waits longer");
+        assert!(prime_decoder_ready(PRIME_VIDEO_MAX_NS, 0, false, false));
     }
 
     /// Issue #63's release rule. The #63 resume measured `v=1960ms a=2155ms runway=0ms` and played;
@@ -6173,6 +6514,7 @@ mod load_in_flight_tests {
 #[cfg(test)]
 mod sink_envelope_tests {
     use super::*;
+    use crate::ff::audio_convert::ConvertPlan;
 
     fn caps(h264: (u32, u32, u32), hevc: (u32, u32, u32)) -> nj_platform::devcaps::Caps {
         let mut c = nj_platform::devcaps::Caps::assumed();
@@ -6192,14 +6534,14 @@ mod sink_envelope_tests {
             assert_eq!(audio_payload_codec(codec), None);
         }
         let ps = crate::route::PlaybackSession::IDLE;
-        let payload = build_av_payload(&ps, "H264", "DTS", ENVELOPE_FHD60);
+        let payload = build_av_payload(&ps, "H264", "DTS", ENVELOPE_FHD60, &ConvertPlan::default());
         assert!(payload.contains(r#""audio":"DTS""#));
     }
 
     #[test]
     fn dts_passthrough_is_declared_as_lgs_stereo_48k_pcm_input() {
         let ps = crate::route::PlaybackSession::IDLE;
-        let payload = build_av_payload(&ps, "H264", "PCM", ENVELOPE_FHD60);
+        let payload = build_av_payload(&ps, "H264", "PCM", ENVELOPE_FHD60, &ConvertPlan::default());
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         let contents = &v["args"][0]["option"]["externalStreamingInfo"]["contents"];
         assert_eq!(contents["codec"]["audio"], "PCM");
@@ -6207,11 +6549,87 @@ mod sink_envelope_tests {
             "format": "S16LE", "channelMode": "stereo", "layout": "interleaved", "sampleRate": 48, "bitsPerSample": 16
         }));
         for audio in ["DTS", "AC3", "AAC"] {
-            assert!(!build_av_payload(&ps, "H264", audio, ENVELOPE_FHD60).contains("pcmInfo"), "{audio}");
+            assert!(!build_av_payload(&ps, "H264", audio, ENVELOPE_FHD60, &ConvertPlan::default()).contains("pcmInfo"), "{audio}");
         }
-        let off = nj_platform::devcaps::Caps::assumed();
-        assert!(!receiver_ready(off.dts_passthrough, "DTS"), "never without the setting in the attempt's caps");
-        assert!(!receiver_ready(off.truehd_passthrough, "TrueHD"), "never without the setting in the attempt's caps");
+    }
+
+    /// PCM handed to the TV declares what the converter feeds this playback, not the DTS core's
+    /// stereo carrier.
+    #[test]
+    fn pcm_for_the_tv_is_declared_from_the_playbacks_convert_plan() {
+        let ps = crate::route::PlaybackSession::IDLE;
+        let plan = ConvertPlan { tv_pcm: true, bits: 24, rate: 44_100, channels: 6, ..ConvertPlan::default() };
+        let v: serde_json::Value = serde_json::from_str(&build_av_payload(&ps, "H264", "PCM", ENVELOPE_FHD60, &plan)).unwrap();
+        let want: serde_json::Value = serde_json::from_str(&tv_pcm_info(6, 44_100, 24)).unwrap();
+        assert_eq!(v["args"][0]["option"]["externalStreamingInfo"]["contents"]["pcmInfo"], want);
+    }
+
+    #[test]
+    fn pcm_for_the_tv_declares_its_channels_rate_and_width_as_libpf_reads_them() {
+        let v: serde_json::Value = serde_json::from_str(&tv_pcm_info(6, 44_100, 24)).unwrap();
+        assert_eq!(v, serde_json::json!({"format": "S24LE", "channelMode": "6-channel", "layout": "interleaved", "sampleRate": 44.1, "bitsPerSample": 16}));
+        let v: serde_json::Value = serde_json::from_str(&tv_pcm_info(2, 48_000, 16)).unwrap();
+        assert_eq!((v["channelMode"].as_str(), v["sampleRate"].as_u64(), v["format"].as_str()), (Some("stereo"), Some(48), Some("S16LE")));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&tv_pcm_info(8, 32_000, 32)).unwrap()["channelMode"], "8-channel");
+    }
+
+    /// The Load waits for a reading made since the start, even when there is an earlier one: PCM fitted
+    /// to the speakers read before would go to a receiver chosen since. A route that does not depend
+    /// on the output neither asks nor waits.
+    #[test]
+    fn a_load_waits_for_the_output_only_where_its_route_depends_on_it() {
+        use nj_platform::devcaps::{sound_output::{self, SoundOutput}, AudioRoute};
+        let _serial = nj_base::testlock::serial();
+        sound_output::publish(SoundOutput::named("tv_speaker"));
+        let mut asked = None;
+        for route in [None, Some(AudioRoute::ConvertAc3), Some(AudioRoute::DecodeOnTv), Some(AudioRoute::ServerTranscode)] {
+            assert!(!output_due(route, &mut asked), "{route:?}");
+        }
+        assert_eq!(asked, None, "nothing was asked");
+        for route in [AudioRoute::GstPassthrough, AudioRoute::GstLpcm, AudioRoute::TvPcm, AudioRoute::Liblxa, AudioRoute::LiblxaHbr, AudioRoute::Passthrough] {
+            let mut asked = None;
+            assert!(output_due(Some(route), &mut asked) && output_due(Some(route), &mut asked), "{route:?}: the speakers read before do not count");
+            sound_output::publish(SoundOutput::named("external_arc"));
+            assert!(!output_due(Some(route), &mut asked), "{route:?}");
+            assert!(output_facts(6, 44_100).output.is_receiver(), "the reading made since");
+        }
+        let mut asked = None;
+        assert!(output_due(Some(AudioRoute::Passthrough), &mut asked));
+        sound_output::publish(SoundOutput::default());
+        assert!(!output_due(Some(AudioRoute::Passthrough), &mut asked), "a set that did not answer ends the wait too");
+        assert!(!receiver_ready("DTS"), "and is not taken for a receiver");
+    }
+
+    /// GStreamer's and liblxa's bitstreams and both PCM routes are decided from the output read at the
+    /// start; the others play as chosen, with nothing read.
+    #[test]
+    fn a_start_reads_the_output_only_for_the_routes_that_depend_on_it() {
+        use crate::route::audio_output::Pick;
+        use nj_platform::devcaps::{sound_output::SoundOutput, AudioRoute, AudioRow};
+        let _serial = nj_base::testlock::serial();
+        let speakers = |channels, rate| crate::route::audio_output::OutputFacts { output: SoundOutput::named("tv_speaker"), ..output_facts(channels, rate) };
+        for (chosen, plays) in [(AudioRoute::GstPassthrough, AudioRoute::GstLpcm), (AudioRoute::GstLpcm, AudioRoute::GstLpcm),
+            (AudioRoute::TvPcm, AudioRoute::TvPcm), (AudioRoute::Liblxa, AudioRoute::Passthrough),
+            (AudioRoute::LiblxaHbr, AudioRoute::Passthrough)] {
+            assert_eq!(route_pick(AudioRow::Dts, chosen, 6, 48_000, speakers), Pick { route: plays, channels: 6, rate: 48_000 }, "{chosen:?}");
+        }
+        for chosen in [AudioRoute::ConvertAc3, AudioRoute::Passthrough, AudioRoute::DecodeOnTv] {
+            let pick = route_pick(AudioRow::Dtshd, chosen, 8, 44_100, |_, _| panic!("{chosen:?} read the output"));
+            assert_eq!(pick, Pick { route: chosen, channels: 8, rate: 44_100 });
+        }
+    }
+
+    #[test]
+    fn dts_passthrough_declares_the_cores_own_rate_in_khz() {
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        crate::route::set_stream_acodec(&mut ps, "dts");
+        for (track, want) in [(44_100, serde_json::json!(44.1)), (32_000, serde_json::json!(32)), (48_000, serde_json::json!(48)), (88_200, serde_json::json!(44.1)), (96_000, serde_json::json!(48)), (0, serde_json::json!(48))] {
+            assert!(crate::route::set_synthetic_audio_channels(&mut ps, 6, track, "", false));
+            let payload = build_av_payload(&ps, "H264", "PCM", ENVELOPE_FHD60, &ConvertPlan::default());
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let info = &v["args"][0]["option"]["externalStreamingInfo"]["contents"]["pcmInfo"];
+            assert_eq!(info["sampleRate"], want, "{track}");
+        }
     }
 
     #[test]
@@ -6248,7 +6666,7 @@ mod sink_envelope_tests {
         let ps = crate::route::PlaybackSession::IDLE;
         for video in ["H264", "H265", "AV1", "VP9"] {
             for channels in [1, 2, 6, 8] {
-                let av = build_av_payload(&ps, video, "OPUS", ENVELOPE_FHD60);
+                let av = build_av_payload(&ps, video, "OPUS", ENVELOPE_FHD60, &ConvertPlan::default());
                 let payload = with_opus_info(&av, channels).unwrap();
                 let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
                 let contents = &v["args"][0]["option"]["externalStreamingInfo"]["contents"];
@@ -6336,24 +6754,13 @@ mod sink_envelope_tests {
     #[test]
     fn the_payload_carries_all_three_envelope_numbers() {
         let ps = crate::route::PlaybackSession::IDLE;
-        let p = build_av_payload(&ps, "H264", "AAC", ENVELOPE_FHD60);
+        let p = build_av_payload(&ps, "H264", "AAC", ENVELOPE_FHD60, &ConvertPlan::default());
         assert!(p.contains(r#""maxWidth":1920"#), "{p}");
         assert!(p.contains(r#""maxHeight":1080"#), "{p}");
         assert!(p.contains(r#""maxFrameRate":60"#), "{p}");
-        let p = build_av_payload(&ps, "H265", "AC3 PLUS", ENVELOPE_UHD60);
+        let p = build_av_payload(&ps, "H265", "AC3 PLUS", ENVELOPE_UHD60, &ConvertPlan::default());
         assert!(p.contains(r#""maxWidth":3840"#) && p.contains(r#""maxHeight":2160"#), "{p}");
         assert!(!p.contains(r#""maxFrameRate":30"#), "the template's 30 must be replaced: {p}");
-    }
-
-    /// The static payloads' declared envelopes, read out of the strings that are actually sent.
-    #[test]
-    fn the_static_envelopes_are_the_static_payloads_own_numbers() {
-        for (video, payload) in [(LoadVideo::H264, PAYLOAD_V), (LoadVideo::H265, PAYLOAD_H265)] {
-            let e = static_envelope(video);
-            assert!(payload.contains(&format!(r#""maxWidth":{}"#, e.w)), "{video:?}");
-            assert!(payload.contains(&format!(r#""maxHeight":{}"#, e.h)), "{video:?}");
-            assert!(payload.contains(&format!(r#""maxFrameRate":{}"#, e.fps)), "{video:?}");
-        }
     }
 
     #[test]
@@ -6416,25 +6823,6 @@ mod sink_envelope_tests {
         );
         c.av1_row = (0, 0, 0);
         assert_eq!(sink_envelope(LoadVideo::Av1, (1920, 1080), 23.976, &c, true), ENVELOPE_UHD60);
-    }
-
-    #[test]
-    fn static_envelope_av1_and_vp9_are_uhd60() {
-        assert_eq!(static_envelope(LoadVideo::Av1), ENVELOPE_UHD60);
-        assert_eq!(static_envelope(LoadVideo::Vp9), ENVELOPE_UHD60);
-        assert_eq!(static_envelope(LoadVideo::H265), ENVELOPE_UHD60);
-        assert_eq!(static_envelope(LoadVideo::H264), SinkEnvelope { w: 1920, h: 1080, fps: 30 });
-    }
-
-    #[test]
-    fn the_renamed_static_payloads_declare_their_codec() {
-        assert_eq!(PAYLOAD_H265.matches(r#""video":"H265""#).count(), 1);
-        for (video, name) in [(LoadVideo::Av1, "AV1"), (LoadVideo::Vp9, "VP9")] {
-            let p = renamed_static_payload(video);
-            assert!(p.contains(&format!(r#""video":"{name}""#)), "{p}");
-            assert!(!p.contains("H265"), "{p}");
-            assert!(p.contains(r#""maxWidth":3840"#) && p.contains(r#""maxHeight":2160"#), "{p}");
-        }
     }
 
     #[test]
@@ -6552,6 +6940,10 @@ mod inplace_layout_tests {
         assert!(!inplace_layout_known(0, true));
     }
 }
+
+#[cfg(all(test, feature = "hostsim"))]
+#[path = "facts_ready_tests.rs"]
+mod facts_ready_tests;
 
 /// Test-only: an Engine parked at `Stage::Streaming` on the host sink, for the pump-level rigs
 /// that live outside this module (`pump::native_seek_pump_tests`).

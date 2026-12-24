@@ -660,6 +660,7 @@ fn hls_commit_during_a_staged_user_contract_merges_only_physical_fields() {
         "http://fixture.invalid/new-720.m3u8",
         crate::abr::Rung::P720,
         None,
+        Default::default(),
     )
     .is_some());
     sync_active_hls_to_session(&mut ps).expect("physical HLS commit");
@@ -978,7 +979,7 @@ fn audio_change_invalidates_a_pending_original_recovery() {
     );
     request_user_route_intent(&ps, UserRouteIntent::RecoverOriginal(RecoveryCause::ManualOriginal));
 
-    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, can_normalize_loudness: false, immersive: false });
+    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, rate: 0, can_normalize_loudness: false, immersive: false, dts_hd: false });
 
     assert!(ps.auto_original.is_none());
     let action = claim_route_action().expect("the new audio track needs HLS retranscode");

@@ -478,7 +478,8 @@ its own and PINS it.** This doc used to file FFmpeg beside curl and ACB as "SONA
 55→57→58→59→60", which is the wrong mental model to carry into any FFmpeg change today.
 `ci/build-ffmpeg.sh` cross-compiles FFmpeg **9.0** with the NDK — shared, LGPL-clean (no
 `--enable-gpl`), under a `-plx` build suffix: `libavutil-plx.so.61`, `libavcodec-plx.so.63`,
-`libavformat-plx.so.63`, plus `libswscale-plx.so.10` in dev builds only. `make deploy`/`make ipk`
+`libavformat-plx.so.63`, `libswresample-plx.so.7` (the audio converter's resampler, every build),
+plus `libswscale-plx.so.10` in dev builds only. `make deploy`/`make ipk`
 ship those `.so` files **beside the binary**, and `ff.rs::load_libraries` opens them by **absolute
 path out of `paths::app_dir()`**, in dependency order under `RTLD_GLOBAL` (they carry no rpath —
 FFmpeg's configure evals its flags and `$ORIGIN` does not survive), after which `boot()` refuses to
@@ -1493,7 +1494,7 @@ sharing — so it is the only tier a stranger can run, and it is what separates 
 broken" from "the library layer is broken" when a server case fails. **What it covers, precisely:**
 the player feeds `{h264,hevc}` (plus `av1` / `vp9` on a set whose codec table lists that decoder's row) × `{aac,ac3,eac3,dts}` in mkv/webm/mp4/m4v. Auto intersects this
 software set with the device table and per-codec channel ceilings; DTS requires a measured
-DTS row and feeds only the DTS core when an HD extension is present. With **DTS to receiver** / **Dolby TrueHD to receiver** on (one setting each since issue #50) and a receiver as the sound output, that format goes out unconverted: inside LG's own Dolby Digital Plus pass-through (`player/es_carrier.rs`, an exported `ioctl` in `src/es_swap.c` swaps LG's IEC 61937 bursts), on HBR when a separate package on a rooted TV provides the `earc_route` lease node, else the DTS core as IEC 61937 bursts declared `PCM` (`docs/playback-settings.md`). The implemented Load
+DTS row and feeds only the DTS core when an HD extension is present. With that format's row in **Audio output** (TrueHD, DTS, DTS-HD, PCM / FLAC / ALAC) set to *GStreamer*, it goes out unconverted through the app's own LG audiosink pipeline with no audio in the Load (`player/bypass.rs`, `src/audio_bypass.c`); on *liblxa* or *liblxa + HBR Plugin* it goes out inside LG's own Dolby Digital Plus pass-through (`player/es_carrier.rs`, an exported `ioctl` in `src/es_swap.c` swaps LG's IEC 61937 bursts; HBR when the `earc_route` lease node is present); on *Passthrough* the DTS core goes as IEC 61937 bursts declared `PCM`; the PCM and encoder routes decode it in the app (FFmpeg's `dca` for DTS). A route the TV lacks the ability for plays through the server's transcode (`docs/playback-settings.md`). The implemented Load
 strings are `H264`/`H265`/`AV1`/`VP9` (AV1 and VP9 only on a set whose table lists that decoder; elsewhere the Load is refused) and `AC3`/`AC3 PLUS`/`AAC`/`DTS`, plus a staged `OPUS` declaration (normal mono/stereo, wider layouts only through an explicit debug fixture); these are not the firmware's whole
 vocabulary. Firmware restrictions are implemented; Opus remains excluded from Auto/Force routing and Jellyfin profiles; the per-play capability
 snapshot, refusal records and audio-conversion recovery are in place, and enabling waits on
@@ -1521,15 +1522,14 @@ server-tier by construction), and the transcode INPUT space
 gap — `devcaps` reads the table's `maxFrameRate` only into the per-codec rows the Starfish Load
 envelope clamps against (since 2026-09-03), so the profile sent to PMS still bounds no frame rate
 at all. Three things about it
-are worth knowing before reading a result. **(1)** The declaration is the interesting half and the
-main false-PASS risk: `engine`'s `_ =>` arm maps an unrecognised AUDIO codec to `"AC3"`, but the video side no longer
-defaults: `LoadVideo::of_stream` is case-insensitive, `""` and `h264` are the only H264, `hevc`/`h265`, `av1` and `vp9` get their own
-payloads (`av1` and `vp9` only where the device's codec table lists the row, otherwise the Load is refused), and any other `vcodec` in a
-`playurl` declaration refuses the Load with a log line naming it. So a trigger that was never read (`""`) still produces exactly the right
-payload for the AC-3 baseline case — which is why the matrix carries cases expecting
-`"AC3 PLUS"` and `"AAC"`, and why the engine now logs one `load: v=… a=… fps=… dv=… atmos=…` line
-per streamed playback (the only place an event log says what the app told the television the stream
-WAS, as opposed to what the demuxer found in it). **(2)** `python3 -m http.server` is DISQUALIFIED
+are worth knowing before reading a result. **(1)** The declaration is the interesting half: the Load is
+declared from the stream the demuxer opened (`player::load_facts`; `route::adopt_stream_facts` overwrites
+`stream_vcodec`/`stream_acodec`/`stream_fps`/`stream_immersive` before every Load), so a `playurl` trigger's
+`vcodec`, `acodec`, `fps` and `atmos` no longer reach the payload, and its `dovi` only gates the DV node, which
+is sent only when the clip carries a DOVI record. The matrix carries cases expecting `"AC3 PLUS"`, `"AAC"` and
+`"DTS"` so that each fixture's own stream is shown to produce its declaration. The event log says what
+the demuxer found (`stream facts: …`, when the stream opens) and what the app then told the television
+(`load: v=… a=… fps=… dv=… atmos=…`, once per Load). **(2)** `python3 -m http.server` is DISQUALIFIED
 and the failure is silent: the AVIO seeks by reopening with `Range: bytes=N-`, `stream.rs` accepts
 any 2xx, and a server that ignores the header answers 200 from byte zero while the demuxer believes
 it is at N. `serve_fixtures.py` answers 206 or 416, never 200-with-a-Range, and the suite asserts
