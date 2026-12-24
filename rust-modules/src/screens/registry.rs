@@ -254,6 +254,8 @@ pub(crate) enum PreferenceCmd {
     NextEpisode { mode: crate::catalog::session::NextEpisodeMode, reply: std::sync::mpsc::Sender<bool> },
     InstantDpadSeeking { value: crate::catalog::session::InstantDpadSeeking, reply: std::sync::mpsc::Sender<bool> },
     StillWatching { value: crate::catalog::session::StillWatching, reply: std::sync::mpsc::Sender<bool> },
+    /// An On/Off row of a preference page (`preferences::Switch`): `save` runs on the storage worker.
+    Switch { save: fn(bool) -> bool, on: bool, reply: std::sync::mpsc::Sender<bool> },
     BackHidesControls { value: crate::catalog::session::BackHidesControls, reply: std::sync::mpsc::Sender<bool> },
     DtsPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },
     TruehdPassthrough { value: crate::catalog::session::DtsPassthrough, reply: std::sync::mpsc::Sender<bool> },

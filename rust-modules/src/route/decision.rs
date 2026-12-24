@@ -6272,6 +6272,7 @@ impl ResolveEnv {
             audio_sid: cur_audio_sid(ps),
             sub_sid: cur_sub_sid(ps),
             subtitle_override: None,
+            prefer_external_subtitles: crate::catalog::session::peek().prefer_external_subtitles,
             audio_explicit: false,
             cached_item: meta.cached_playing(sid, rk, ""),
             quality: quality(),
@@ -9454,6 +9455,15 @@ pub(crate) fn set_still_watching(value: StillWatching) -> bool {
             crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
     if saved { restore_still_watching(value); nj_machine::idle::invalidate(); }
     saved
+}
+/// Store whether an external subtitle file starts first. The next resolve reads the stored value
+/// (`ResolveEnv::snapshot`), so there is no copy to keep in step.
+pub(crate) fn set_prefer_external_subtitles(value: bool) -> bool {
+    crate::catalog::session::update_with_outcome(|s| {
+        Some(crate::catalog::session::Session { prefer_external_subtitles: value, ..s.clone() })
+    })
+    .is_some_and(|write| matches!(write.classify(),
+        crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)))
 }
 /// Cached after durable storage, like [`instant_dpad_seeking`]: the player's BACK reads it.
 static BACK_HIDES_CONTROLS: AtomicU8 = AtomicU8::new(0);

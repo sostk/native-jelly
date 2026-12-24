@@ -18,13 +18,13 @@ fn frame_w() -> f32 {
 }
 
 fn playback(quality: Quality, direct_play: DirectPlayMode) -> FieldListInputs<'static> {
-    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, busy: false, show_retry: false, hbr_row: true }
+    FieldListInputs { kind: Kind::Playback, quality, direct_play, prefs: None, flips: &[], busy: false, show_retry: false, hbr_row: true }
 }
 
 fn audio(prefs: Option<&AudioPreferences>) -> FieldListInputs<'_> {
     FieldListInputs {
         kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs, busy: false, show_retry: false, hbr_row: true,
+        prefs, flips: &[], busy: false, show_retry: false, hbr_row: true,
     }
 }
 
@@ -113,6 +113,8 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
         for on in [true, false] {
             prefs.play_default_audio_track = on;
             check_field_section(&format!("{tag} default_track={on}"), &audio(Some(&prefs)), &mut out);
+            let flips = [Flip { switch: &PREFER_EXTERNAL_SUBTITLES, on, saved: mpsc::channel().1 }];
+            check_field_section(&format!("{tag} prefer_external={on}"), &FieldListInputs { flips: &flips, ..audio(Some(&prefs)) }, &mut out);
         }
     }
     crate::ui::table::assert_no_fit_failures(&out);

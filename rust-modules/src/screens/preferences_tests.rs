@@ -211,8 +211,48 @@ fn the_field_list_rereads_a_subtitle_look_picked_elsewhere() {
     crate::route::restore_subtitle_position(position);
 }
 
+/// *Prefer external subtitles* is flipped in its row, like the switches of the Settings root: OK opens
+/// no page, shows the new state at once and asks for one write; a write that fails puts the stored
+/// state back. RIGHT opens nested pages only, so it leaves the switch alone.
+#[test]
+fn an_on_off_row_flips_in_place_and_falls_back_when_the_write_fails() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("pref-switch");
+    let account = Account::new("pref-switch", 13, AudioPreferences::default());
+    let mut page = loaded_audio_page(&account);
+    let id = RowId::Switch(&PREFER_EXTERNAL_SUBTITLES);
+    let (row, key) = (page.form.index_of(&id).unwrap(), id.key().0);
+    let shown = |page: &PreferencesPage| (page.form.table.sections[0].rows[row].toggle, page.state.values[row].clone());
+    let (on, off) = ((Some(true), nj_platform::i18n::msg::widgets_toggle_on().to_string()), (Some(false), nj_platform::i18n::msg::widgets_toggle_off().to_string()));
+    assert_eq!(shown(&page), off, "off until it is chosen");
+    form_focus(&mut page.form, key);
+    let right = ScreenEvent::Input(InputEvent { at: Tick::default(), source: nj_machine::machine::Source::RemoteFifo,
+        kind: InputKind::Key { key: Key::Right, edge: Edge::Down, sym: 0, wcode: 0, at_edge: true, held_ms: 0 } });
+    assert_eq!(preference_commands(&drive(&mut page, right, key)), 0, "RIGHT");
+    for stored in [false, true] {
+        let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+        assert!(pushed(&emitted).is_empty(), "no page of its own");
+        assert_eq!(preference_commands(&emitted), 1, "one write");
+        assert_eq!(shown(&page), on, "shown at once");
+        assert_eq!(page.form.selected_id(), Some(&id), "the cursor stays on the row");
+        let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Switch { save, on: true, reply }))) = emitted.into_iter().map(|e| e.fx)
+            .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("OK asks for the write") };
+        drive(&mut page, tick(), key);
+        assert_eq!(shown(&page), on, "while it is being written");
+        reply.send(stored && save(true)).unwrap();
+        drive(&mut page, tick(), key);
+        assert_eq!(shown(&page), if stored { on.clone() } else { off.clone() }, "written: {stored}");
+        assert!(page.flips.is_empty() && page.state.io.status.is_empty());
+    }
+    assert!(crate::catalog::session::peek().prefer_external_subtitles);
+    // A change from elsewhere shows on the next tick, and OK on a switch that is on turns it off.
+    assert!(crate::route::set_prefer_external_subtitles(false));
+    drive(&mut page, tick(), key);
+    assert_eq!(shown(&page), off);
+}
+
 /// Every field belongs to exactly the page whose list shows it: the Audio & Subtitles page lists
-/// its four account fields and nothing else, the Playback page the six local ones, so a picker's
+/// its four account fields and one switch, the Playback page the six local ones, so a picker's
 /// `kind()` (its crumb, its copy, whether it loads the Jellyfin user preferences) can never disagree with the
 /// list that opened it.
 #[test]
@@ -220,14 +260,15 @@ fn every_field_reports_the_page_whose_list_shows_it() {
     let prefs = AudioPreferences::default();
     for kind in [Kind::Playback, Kind::AudioSubtitles] {
         let inputs = FieldListInputs { kind, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-            prefs: Some(&prefs), busy: false, show_retry: false, hbr_row: true };
-        for &field in fields_of(&inputs) {
-            assert_eq!(field.kind(), kind, "{field:?} is listed by {kind:?}");
+            prefs: Some(&prefs), flips: &[], busy: false, show_retry: false, hbr_row: true };
+        for &row in rows_of(&inputs) {
+            if let RowId::Field(field) = row { assert_eq!(field.kind(), kind, "{field:?} is listed by {kind:?}"); }
         }
     }
     let audio = FieldListInputs { kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs: Some(&prefs), busy: false, show_retry: false, hbr_row: true };
-    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack]);
+        prefs: Some(&prefs), flips: &[], busy: false, show_retry: false, hbr_row: true };
+    assert_eq!(rows_of(&audio), &[RowId::Field(PickerKind::AudioLanguage), RowId::Field(PickerKind::SubtitleMode), RowId::Field(PickerKind::SubtitleLanguage),
+        RowId::Switch(&PREFER_EXTERNAL_SUBTITLES), RowId::Field(PickerKind::DefaultAudioTrack)]);
 }
 
 /// The HBR row is offered only while DTS or TrueHD to receiver is on, on the firmware its module is built for
@@ -235,10 +276,10 @@ fn every_field_reports_the_page_whose_list_shows_it() {
 #[test]
 fn the_hbr_row_shows_only_when_offered() {
     let playback = |hbr_row| FieldListInputs { kind: Kind::Playback, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs: None, busy: false, show_retry: false, hbr_row };
-    assert_eq!(fields_of(&playback(true)).last(), Some(&PickerKind::HbrSupport));
-    assert!(!fields_of(&playback(false)).contains(&PickerKind::HbrSupport));
-    assert_eq!(fields_of(&playback(true)).len(), fields_of(&playback(false)).len() + 1);
+        prefs: None, flips: &[], busy: false, show_retry: false, hbr_row };
+    assert_eq!(rows_of(&playback(true)).last(), Some(&RowId::Field(PickerKind::HbrSupport)));
+    assert!(!rows_of(&playback(false)).contains(&RowId::Field(PickerKind::HbrSupport)));
+    assert_eq!(rows_of(&playback(true)).len(), rows_of(&playback(false)).len() + 1);
 }
 
 /// Not installed: the checked option is *Not installed*, and installing is a separate, explicit

@@ -810,6 +810,8 @@ pub(crate) struct ResolveEnv {
     pub sub_sid: i64,
     /// A retry carries the viewer's explicit Off as well as a positive subtitle id.
     pub subtitle_override: Option<i64>,
+    /// An external subtitle file starts before the embedded tracks ([`choose_subtitle`]).
+    pub prefer_external_subtitles: bool,
     /// `audio_sid` is the VIEWER's pick (the Detail page's track chooser), not a session or retry
     /// carry: a track that cannot direct-play is then converted rather than swapped for a
     /// direct-playable sibling, as a pick in the player's own track menu is
@@ -1247,36 +1249,12 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
             }
         ));
     }
-    // the language of the audio that will play — what the Smart subtitle mode is judged by
-    let audio_lang: String = audio_sel
-        .as_ref()
-        .and_then(|(i, _, _)| usize::try_from(*i).ok())
-        .and_then(|i| tracks.get(i))
-        .or_else(|| tracks.iter().find(|s| s.default))
-        .or_else(|| tracks.first())
-        .map(|s| s.lang_code.clone())
-        .unwrap_or_default();
     let subtitle_prefs = SubtitleLangPrefs {
         language: user_prefs.as_ref().and_then(|p| p.subtitle.as_deref()),
         mode: user_prefs.as_ref().map_or(SubtitleMode::Default, |p| SubtitleMode::parse(&p.subtitle_mode)),
+        prefer_external: env.prefer_external_subtitles,
     };
     plan.sub_pref_lang = subtitle_prefs.language.map(str::to_string);
-    // ONE subtitle decision for the negotiation and the direct-play plan.
-    let sub_pick = plan.playing.as_ref().and_then(|p| match env.subtitle_override {
-        Some(id) => p.subs.iter()
-            .position(|s| s.id == id && !s.external && embedded_subtitle_renderable(&s.codec))
-            .and_then(|i| (id > 0).then_some((id, crate::metadata::sub_render_ordinal(&p.subs, i)))),
-        None => pick_dp_subtitle_pref(&p.subs, subtitle_prefs, &audio_lang),
-    });
-    // The same decision, when it lands on an external text file: the landing turns it on as a
-    // sidecar (#107). Only meaningful without an explicit override, which names an embedded track.
-    plan.sub_sidecar_sid = match (env.subtitle_override, plan.playing.as_ref()) {
-        (None, Some(p)) => match pick_auto_subtitle(&p.subs, subtitle_prefs, &audio_lang) {
-            Some(AutoSubtitle::Sidecar(id)) => Some(id),
-            _ => None,
-        },
-        _ => None,
-    };
     let audio_id = audio_sel.as_ref().map(|(_, _, id)| *id).unwrap_or(0);
     // What the connection allows (`link_policy` — a relay forbids the two flavours that ship the
     // file's own bytes) and what the direct-play mode setting allows, composed so the stricter
@@ -1299,7 +1277,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         // The local-sample path: no item for the server to negotiate, only a part to open.
         if !part.is_empty() {
             let url = client.direct_play_url(part, &session).to_url();
-            fill_direct_plan(&mut plan, url, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
+            fill_direct_plan(&mut plan, url, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, None);
         }
         return plan;
     }
@@ -1347,15 +1325,33 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     } else {
         encode_audio_id(audio_id, env.audio_sid, tracks, audio_prefs)
     };
-    // ONE subtitle for either path. Direct play draws the file's own track (`sub_pick`). A
+    // ONE subtitle decision for the negotiation and the direct-play plan: an embedded track, or an
+    // external text file, which the landing turns on as a sidecar (#107). Smart judges it by the
+    // audio asked for just above, which is the audio that will play on either path. An explicit
+    // override names an embedded track here; an external one is restored from the selection it
+    // marked.
+    let (sub_pick, sidecar_pick) = match (env.subtitle_override, plan.playing.as_ref()) {
+        (Some(id), Some(p)) => (p.subs.iter()
+            .position(|s| s.id == id && !s.external && embedded_subtitle_renderable(&s.codec))
+            .and_then(|i| (id > 0).then_some((id, crate::metadata::sub_render_ordinal(&p.subs, i)))), None),
+        (None, Some(p)) => match pick_auto_subtitle(&p.subs, subtitle_prefs, audio_language(tracks, ask_audio)) {
+            Some(AutoSubtitle::Embedded(id, ord)) => (Some((id, ord)), None),
+            Some(AutoSubtitle::Sidecar(id)) => (None, Some(id)),
+            None => (None, None),
+        },
+        (_, None) => (None, None),
+    };
+    plan.sub_sidecar_sid = sidecar_pick;
+    // ONE subtitle for either path, named even where direct play is offered: the server may still
+    // answer with a conversion, and that has to carry it. Direct play draws the pick itself. A
     // conversion asks for the same pick — else the sidecar the server has selected, else a retry's
     // track (`env.sub_sid`) — and the answer says how it arrives (`Plan::sub_delivery`). Nothing
     // here forces a burn: the server burns only a track no soft delivery fits.
+    let picked = sub_pick.map(|(id, _)| id).or(sidecar_pick);
     let subtitle_id = if direct_candidate {
-        sub_pick.map_or(0, |(id, _)| id)
+        picked.unwrap_or(0)
     } else {
-        sub_pick
-            .map(|(id, _)| id)
+        picked
             .or_else(|| plan.playing.as_ref().and_then(crate::metadata::server_selected_sidecar).map(|s| s.id))
             .or((env.sub_sid > 0).then_some(env.sub_sid))
             .unwrap_or(0)
@@ -1759,6 +1755,15 @@ pub(super) fn encode_audio_id(
 }
 
 
+/// The language of the audio track `id` asks for; `0` leaves the choice to the server, which plays
+/// the file's default track.
+fn audio_language(tracks: &[crate::metadata::Stream], id: i64) -> &str {
+    tracks.iter().find(|s| id > 0 && s.id == id)
+        .or_else(|| tracks.iter().find(|s| s.default))
+        .or_else(|| tracks.first())
+        .map_or("", |s| s.lang_code.as_str())
+}
+
 /// Whether the client can render this embedded subtitle codec.
 fn embedded_subtitle_renderable(codec: &str) -> bool {
     // Advertised bitmap/ASS/text codecs plus ff::sub_kind's raw UTF-8 packet formats.
@@ -1785,14 +1790,15 @@ pub(super) fn pick_dp_subtitle(subs: &[crate::metadata::Stream]) -> Option<(i64,
 }
 
 /// Jellyfin's `SubtitlePlaybackMode`, as the user's `UserConfiguration.SubtitleMode` names it.
+/// What each one starts is [`choose_subtitle`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SubtitleMode {
-    /// Turn on what the file flags (default or forced).
+    /// An external file, or a track flagged default or forced.
     #[default]
     Default,
-    /// Always the preferred language's full subtitles, else what the file flags.
+    /// The preferred language's full subtitles, else only forced ones.
     Always,
-    /// Only forced subtitles.
+    /// Only forced subtitles in the preferred language or in none.
     OnlyForced,
     /// Never automatically.
     None,
@@ -1818,6 +1824,9 @@ impl SubtitleMode {
 pub(super) struct SubtitleLangPrefs<'a> {
     pub language: Option<&'a str>,
     pub mode: SubtitleMode,
+    /// The television's own setting beside the two the server keeps
+    /// (`Session::prefer_external_subtitles`).
+    pub prefer_external: bool,
 }
 
 /// What the user's subtitle preferences turn on at the start of a direct play.
@@ -1829,13 +1838,9 @@ pub(super) enum AutoSubtitle {
     Sidecar(i64),
 }
 
-/// The subtitle to turn ON at the start of a direct play: an explicit selection first
-/// ([`pick_dp_subtitle`]), then the rules of the server's own `MediaStreamSelector` over the
-/// tracks the client can draw, preferred language ranked first. Those are the renderable embedded
-/// tracks AND the external text files (#107): a `.srt` beside the movie is a subtitle like any
-/// other, and a preference that only ever looked inside the container left it off however the
-/// settings read. `audio_lang` is the language of the audio that will play — what `Smart` judges
-/// by.
+/// The subtitle to turn ON at the start of a playback: an explicit selection first
+/// ([`pick_dp_subtitle`]), then the server's own rules ([`choose_subtitle`]). `audio_lang` is the
+/// language of the audio that will play — what `Smart` judges by.
 pub(super) fn pick_auto_subtitle(
     subs: &[crate::metadata::Stream], prefs: SubtitleLangPrefs<'_>, audio_lang: &str,
 ) -> Option<AutoSubtitle> {
@@ -1845,31 +1850,7 @@ pub(super) fn pick_auto_subtitle(
     if subs.iter().any(|s| s.selected) {
         return None;
     }
-    let lang = prefs.language.map(str::trim).filter(|l| !l.is_empty());
-    let in_lang = |s: &crate::metadata::Stream| lang.is_some_and(|l| lang_matches(l, &s.lang_code));
-    let mut order: Vec<usize> = (0..subs.len())
-        .filter(|&i| {
-            let s = &subs[i];
-            s.id > 0 && if s.external { s.sidecar_renderable() } else { embedded_subtitle_renderable(&s.codec) }
-        })
-        .collect();
-    order.sort_by_key(|&i| !in_lang(&subs[i]));
-    let first = |pred: &dyn Fn(&crate::metadata::Stream) -> bool| order.iter().copied().find(|&i| pred(&subs[i]));
-    let flagged = |s: &crate::metadata::Stream| s.default || s.forced;
-    let forced = |s: &crate::metadata::Stream| s.forced;
-    let i = match prefs.mode {
-        SubtitleMode::None => None,
-        SubtitleMode::Default => first(&flagged),
-        SubtitleMode::OnlyForced => first(&forced),
-        SubtitleMode::Always => first(&|s| !s.forced && in_lang(s)).or_else(|| first(&flagged)),
-        SubtitleMode::Smart => {
-            if lang.is_some_and(|l| !audio_lang.is_empty() && lang_matches(l, audio_lang)) {
-                first(&forced)
-            } else {
-                first(&in_lang).or_else(|| first(&flagged))
-            }
-        }
-    }?;
+    let i = choose_subtitle(subs, prefs, audio_lang)?;
     if subs[i].external {
         return Some(AutoSubtitle::Sidecar(subs[i].id));
     }
@@ -1877,15 +1858,83 @@ pub(super) fn pick_auto_subtitle(
     (ord >= 0).then_some(AutoSubtitle::Embedded(subs[i].id, ord))
 }
 
-/// [`pick_auto_subtitle`]'s embedded answer: `None` when nothing is picked or when the pick is an
-/// external file, which the sidecar path turns on instead.
-pub(super) fn pick_dp_subtitle_pref(
-    subs: &[crate::metadata::Stream], prefs: SubtitleLangPrefs<'_>, audio_lang: &str,
-) -> Option<(i64, i32)> {
-    match pick_auto_subtitle(subs, prefs, audio_lang)? {
-        AutoSubtitle::Embedded(id, ord) => Some((id, ord)),
-        AutoSubtitle::Sidecar(_) => None,
+/// The server's own choice, `MediaStreamSelector.GetDefaultSubtitleStreamIndex`, as a position in
+/// `subs`: the same order and the same test for each mode, so a title starts here with the track it
+/// starts with in the other Jellyfin clients. Three things differ:
+///
+/// * Only the tracks this client can draw take part: the renderable embedded ones and the external
+///   text files (#107). A track it cannot draw gives way to the next one by the same rules, because
+///   turning it on would show nothing.
+/// * `Smart` is judged by the audio that will play here ([`audio_language`]), which can be another
+///   track than the server's default: one the viewer picked, or one the television can decode.
+/// * Spellings and regions of a language are one language ([`lang_matches`]), as everywhere in this
+///   client: a track tagged `pt` or `pt-BR` answers a preference for `por`. The server matches its
+///   own list of codes. The spelling asked for comes first.
+///
+/// `prefer_external` is this television's addition to those rules. Where the mode turns subtitles on
+/// by itself, a file in the preferred language or without one starts before every embedded track.
+/// A file in another language gives way to a full embedded track in the preferred one, also in
+/// `Default`, where the server puts any file first (and which starts only a flagged track). Forced
+/// subtitles hold only a few lines of the film, so the setting never moves a forced file up, and no
+/// file gives way to a forced track; a forced file in another language gives way like any other.
+fn choose_subtitle(subs: &[crate::metadata::Stream], prefs: SubtitleLangPrefs<'_>, audio_lang: &str) -> Option<usize> {
+    use crate::metadata::Stream;
+    let lang = prefs.language.map(str::trim).filter(|l| !l.is_empty());
+    // Without a preferred language every track is in it.
+    let preferred = |s: &Stream| lang.is_none_or(|l| lang_matches(l, &s.lang_code));
+    let exact = |s: &Stream| lang.is_some_and(|l| l.eq_ignore_ascii_case(&s.lang_code));
+    let undefined = |s: &Stream| language_undefined(&s.lang_code);
+    let mut order: Vec<usize> = (0..subs.len())
+        .filter(|&i| {
+            let s = &subs[i];
+            s.id > 0 && if s.external { s.sidecar_renderable() } else { embedded_subtitle_renderable(&s.codec) }
+        })
+        .collect();
+    // `false` sorts first, and a tie keeps the file's own order.
+    order.sort_by_key(|&i| {
+        let s = &subs[i];
+        (
+            !s.external,
+            !s.default,
+            !(preferred(s) && !s.forced),
+            !(preferred(s) && s.forced),
+            !exact(s),
+            !(undefined(s) && s.forced),
+            !s.forced,
+        )
+    });
+    let first = |wanted: &dyn Fn(&Stream) -> bool| order.iter().copied().find(|&i| wanted(&subs[i]));
+    // `BehaviorOnlyForced`: the preferred language, then no language. Without a preference every
+    // track is preferred, and one without a language comes first, before a file or a default flag.
+    let only_forced = || {
+        first(&|s| s.forced && preferred(s) && undefined(s))
+            .or_else(|| first(&|s| s.forced && preferred(s)))
+            .or_else(|| first(&|s| s.forced && undefined(s)))
+    };
+    let external_first = || {
+        let file = || first(&|s| s.external && !s.forced && (preferred(s) || undefined(s)));
+        prefs.prefer_external.then(file).flatten()
+    };
+    match prefs.mode {
+        SubtitleMode::None => None,
+        SubtitleMode::OnlyForced => only_forced(),
+        SubtitleMode::Smart if lang.is_some_and(|l| lang_matches(l, audio_lang)) => only_forced(),
+        SubtitleMode::Smart => external_first().or_else(|| first(&preferred)),
+        SubtitleMode::Always => external_first()
+            .or_else(|| first(&|s| !s.forced && preferred(s)))
+            .or_else(only_forced),
+        SubtitleMode::Default => external_first().or_else(|| {
+            let i = first(&|s| s.external || s.default || s.forced)?;
+            let foreign_file = subs[i].external && !preferred(&subs[i]) && !undefined(&subs[i]);
+            let own_track = || first(&|s| !s.external && s.default && !s.forced && preferred(s));
+            (prefs.prefer_external && foreign_file).then(own_track).flatten().or(Some(i))
+        }),
     }
+}
+
+/// Whether a language tag names no language: the server's `MediaStreamSelector.IsLanguageUndefined`.
+fn language_undefined(tag: &str) -> bool {
+    ["", "und", "unknown", "undetermined", "mul", "zxx"].iter().any(|t| t.eq_ignore_ascii_case(tag.trim()))
 }
 
 /// Software feed formats and Dolby Vision declaration support. Forced mode bypasses device bounds

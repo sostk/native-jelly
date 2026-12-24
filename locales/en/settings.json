@@ -810,6 +810,14 @@
     "value": "Subtitle language",
     "description": "Settings, consent or sign-in UI: settings.audio.subtitle_language"
   },
+  "settings.audio.prefer_external": {
+    "value": "Prefer external subtitles",
+    "description": "Settings, consent or sign-in UI: the row for starting an external subtitle file (one beside the video on the server) before the subtitle tracks inside the video. A switch."
+  },
+  "settings.audio.prefer_external.detail": {
+    "value": "On this TV, text files in your language or untagged come first.",
+    "description": "One line under the Prefer external subtitles switch, whatever its state. On this television, a text file beside the video that is in the subtitle language, or that names no language, starts before the subtitle tracks inside the video. The rest of the page is saved to the Jellyfin user; this is not."
+  },
   "settings.audio.default_track": {
     "value": "Default audio track",
     "description": "Settings, Audio & subtitle languages: row title for Jellyfin's PlayDefaultAudioTrack (play the track the file marks as default even when it is not in the preferred audio language)"
@@ -895,12 +903,12 @@
     "description": "Settings, consent or sign-in UI: settings.audio.always"
   },
   "settings.audio.mode_default": {
-    "value": "As the file marks them",
-    "description": "Subtitles picker option (Jellyfin SubtitleMode Default): load subtitles the file flags as default or forced"
+    "value": "External files and marked tracks",
+    "description": "Subtitles picker option (Jellyfin SubtitleMode Default): an external subtitle file starts, else a track inside the video that is flagged default or forced"
   },
   "settings.audio.mode_default.short": {
-    "value": "As the file marks them",
-    "description": "Settings, Audio & subtitle languages: SHORT trailing value beside the 'Subtitles' row for the 'As the file marks them' option"
+    "value": "External files and marked tracks",
+    "description": "Settings, Audio & subtitle languages: trailing value beside the 'Subtitles' row for the 'External files and marked tracks' option; short enough to stand beside the row's label"
   },
   "settings.audio.default_track.on": {
     "value": "Play the file's default track",
