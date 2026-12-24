@@ -101,7 +101,7 @@ fn only_api_requests_ask_for_gzip_and_only_while_the_setting_is_on() {
         ("video, plaintext socket", false, Box::new(|| media("/Videos/a/stream.mkv?static=true"))),
         ("HLS playlist and segment", false, Box::new(|| media("/videos/a/hls1/main/0.ts"))),
         ("subtitle stream", false, Box::new(|| media("/Videos/a/a/Subtitles/2/subtitles.m3u8"))),
-        ("discovery probe", false, Box::new(|| drop(crate::http::request_probe(&origin, "/System/Info/Public", Method::Get, &[crate::http::ACCEPT_JSON], 65536, 5, None)))),
+        ("discovery probe", false, Box::new(|| drop(crate::http::request_probe(&origin, "/System/Info/Public", Method::Get, &[crate::http::ACCEPT_JSON], 65536, 5)))),
     ];
     for (name, api, send) in &kinds {
         let mut heads = Vec::new();

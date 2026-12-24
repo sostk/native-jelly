@@ -988,7 +988,7 @@ fn endpoint_owner_bridge_preserves_https_pin_and_rejects_native_replacements() {
         crate::catalog::reset_servers_for_test();
         let initial_origin = crate::catalog::Origin::http("127.0.0.1", 9);
         let sid = crate::catalog::register_pinned_with_client_id("synthetic-server", &initial_origin,
-            "synthetic-profile-token", None, "synthetic-client", crate::catalog::ConnectionFacts::default());
+            "synthetic-profile-token", "synthetic-client", crate::catalog::ConnectionFacts::default());
         let client = crate::catalog::client_for(sid).unwrap();
         let instance = client.instance_gen();
         let token_gen = client.token_gen();
@@ -1012,7 +1012,6 @@ fn endpoint_owner_bridge_preserves_https_pin_and_rejects_native_replacements() {
             tier: Some(crate::catalog::probe::Location::Local), ..grant.clone()
         };
         let expected_origin = fresh.origin().unwrap();
-        let expected_pin = fresh.resolve_pin().unwrap();
         assert!(expected_origin.is_tls());
         let mut rig = Bridge::for_session_test(crate::auth::SessionInit::captured(stored));
         rig.session_adapter.fixture_resources().native_endpoints.insert(sid.raw(), client);
@@ -1047,7 +1046,7 @@ fn endpoint_owner_bridge_preserves_https_pin_and_rejects_native_replacements() {
             2 => {
                 let newer = crate::catalog::Origin::http("127.0.0.1", 10);
                 let replaced_sid = crate::catalog::register_pinned_with_client_id("synthetic-server", &newer,
-                    "synthetic-new-profile-token", None, "synthetic-client", crate::catalog::ConnectionFacts::default());
+                    "synthetic-new-profile-token", "synthetic-client", crate::catalog::ConnectionFacts::default());
                 assert_eq!(replaced_sid, sid);
                 assert!(!std::ptr::eq(client, crate::catalog::client_for(sid).unwrap()));
                 assert_ne!(crate::catalog::client_for(sid).unwrap().instance_gen(), instance);
@@ -1063,12 +1062,10 @@ fn endpoint_owner_bridge_preserves_https_pin_and_rejects_native_replacements() {
             let [RegistryPlan::Endpoint { source, .. }] = resources.registry_writes.as_slice()
                 else { panic!("positive endpoint observation did not commit exactly one route") };
             assert_eq!(source.origin().unwrap(), expected_origin);
-            assert_eq!(source.resolve_pin().as_ref(), Some(&expected_pin));
             assert_eq!(source.token, "synthetic-profile-token");
             assert_eq!(resources.disk.sources[0].origin_url, expected_origin.base());
             let installed = crate::catalog::client_for(sid).unwrap();
             assert_eq!(installed.origin(), &expected_origin);
-            assert_eq!(installed.resolve_pin(), Some(&expected_pin));
         } else {
             assert!(resources.registry_writes.is_empty());
             assert_eq!(resources.disk.sources[0].origin_url, initial_origin.base());

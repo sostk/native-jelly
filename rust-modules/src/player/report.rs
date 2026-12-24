@@ -965,7 +965,7 @@ mod tests {
             Some(crate::catalog::IpVersion::V4),
         );
         let sid = crate::catalog::register_pinned_with_client_id(
-            "m1", &o, "tok", None, "cid", connection,
+            "m1", &o, "tok", "cid", connection,
         );
         let ps = crate::route::PlaybackSession::default();
         requested(&ps, sid);
@@ -982,7 +982,7 @@ mod tests {
             Some(crate::catalog::IpVersion::V6),
         );
         let repointed = crate::catalog::register_pinned_with_client_id(
-            "m1", &o2, "tok", None, "cid", repoint,
+            "m1", &o2, "tok", "cid", repoint,
         );
         assert_eq!(repointed, sid, "re-pointed in place — same slot id");
         assert_eq!(

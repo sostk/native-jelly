@@ -352,19 +352,12 @@ fn is_numeric_address(a: &str) -> bool {
 /// a stranger without sending it a credential.
 ///
 /// That twin was once the point of the whole file — the only candidate the app's transport could
-/// dial. It is the FALLBACK now: the advertised https uri leads its tier, and — since `auth::
-/// race_batch` began pinning every `https://…plex.direct` candidate it dials
-/// (`super::origin::ResolvePin::for_origin`, keyed on the same `address` this file attaches to the
-/// candidate) — the TLS candidate itself can also answer the `/identity` PROBE when DNS cannot, not
-/// only its plaintext twin. **It is not what makes offline play work, and this doc said it was
-/// until 2026-09-05.** A store build sends a token over plaintext only under a consented grant
-/// (`super::grant`), and a grant is minted only from a FRESH plex.tv verdict — which a house with
-/// no route to the internet cannot get — so offline the twin can prove a server is there and
-/// cannot browse it; and a stored-session boot never re-races candidates at all. Offline play on
-/// the house's own server — a LAN with no route to the internet resolves no `plex.direct` name —
-/// is carried by [`super::origin::ResolvePin`] instead: the https uri stays the origin, and the
-/// `address` advertised beside it is what the name is dialled at, with no resolver involved, at the
-/// PROBE that decides a winner and again at every request the winning `Client` makes afterward.
+/// dial. It is the FALLBACK now: the advertised https uri leads its tier. **It is not what makes
+/// offline play work, and this doc said it was until 2026-09-05.** A store build sends a token over
+/// plaintext only under a consented grant (`super::grant`), and a grant is minted only from a FRESH
+/// plex.tv verdict — which a house with no route to the internet cannot get — so offline the twin
+/// can prove a server is there and cannot browse it; and a stored-session boot never re-races
+/// candidates at all.
 ///
 /// A `relay` connection gets no http twin: it is a Plex-operated TLS tunnel, and plain HTTP on it is
 /// not a thing that exists — synthesizing one would only spend a probe slot proving that.
@@ -435,8 +428,7 @@ pub fn candidates(res: &Resource, policy: CredentialPolicy) -> Vec<Candidate> {
 /// one plex.tv minted a certificate for, and the tier is plex.tv's own `local`/`relay` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HttpsRole {
-    /// A `plex.direct` name on a `local` connection — the one `auth::race_batch` pins to the
-    /// advertised address, so it needs no resolver.
+    /// A `plex.direct` name on a `local` connection.
     LanPlexDirect,
     /// A `plex.direct` name on a remote (not relay) connection.
     PublicPlexDirect,

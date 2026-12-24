@@ -39,21 +39,17 @@ looking at:
   the session file, and is **not** encrypted with the Key Manager. A way to read it from another
   process, or to make the app write it somewhere world-readable, is in scope. So is any path where
   the password outlives the sign-in request.
-- **TLS.** Certificate verification is on for every HTTPS request. When a server's certificate
-  fails only its validity-date check (the television has no battery-backed clock) and a public key
-  was remembered for that exact host and port from an earlier fully verified connection, the
-  request is repeated with the chain-and-date check replaced by a pin on that key; the name check
-  stays on. Telemetry and any host with no remembered key never take this path (`net.rs`,
-  `net::keypin`). The product path talks only to the Jellyfin server whose address you enter.
+- **TLS.** Certificate verification (chain, validity dates and name) is on for every HTTPS
+  request the product makes (`net.rs`, `curlio.rs`). The product path talks only to the Jellyfin
+  server whose address you enter.
   Over `http://`, your password, access token and everything Native Jelly exchanges with that
   server travel without encryption — enter `https://` for a server you reach over the internet.
   A token sent over plaintext to an origin the user did not enter, or to a server other than the
   one the token names, is in scope.
   Only an explicit developer-trigger build can otherwise allow the lab path, and it logs the
   exception without the URL.
-  Anything that disables, downgrades or bypasses these rules is in scope — including a key-mode
-  request that accepts a different key or a wrong name; so is any path where a failure to *set* a
-  security option results in a request going out anyway.
+  Anything that disables, downgrades or bypasses these rules is in scope; so is any path where a
+  failure to *set* a security option results in a request going out anyway.
 - **The session file.** `<id>-auth.json` holds one access token per server your account can reach.
   It is encrypted with the firmware's authenticated Key Manager where
   `com.webos.service.keymanager3` is available and permitted, with a 0600 plaintext compatibility

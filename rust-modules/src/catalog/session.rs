@@ -702,26 +702,6 @@ pub struct Session {
     /// entry — and an entry that cannot be read is "never asked", the closed direction.
     #[serde(default, deserialize_with = "de_soft_vec")]
     pub(crate) plaintext_consent: Vec<PlaintextConsent>,
-    /// **Each server's remembered public key** (issue #380, for the offline fallback of #378), one
-    /// entry per `machineIdentifier`: the pin of the leaf certificate the server presented the last
-    /// time a connection to it passed STRICT verification and its `/identity` named that machine.
-    /// A television cold-booted with no internet has a wrong clock, so the server's own valid
-    /// certificate fails its date check; the key it had is what lets the next layer tell "the
-    /// server I know" from a stranger. [`Session::server_key_pin`] is the accessor and
-    /// [`project_server_keys`] its reader: `net::keypin` uses the key to recognise the server when
-    /// only the certificate's dates fail (issue #378).
-    ///
-    /// Session-level, not part of [`ServerRef`], [`SourceRef`] or [`ProfileCreds`]: those are
-    /// cloned per profile, while a key is a fact about one machine seen from this television and
-    /// this account. It sits in the PUBLIC preferences, so a pin write is a public-only edit with no
-    /// credential reseal; the price is that sign-out does not take it with the credentials by
-    /// itself. The native `Mutation::ClearTenure` retains public preferences whole EXCEPT the keys
-    /// in `storage::state::ACCOUNT_BOUND_PREFERENCES`, and this field's key is one: sign-out, and
-    /// so "Delete all local data" which follows it, leave the stored record with no learned key. The
-    /// legacy file store drops it with the file. Skipped on write while empty, so a session that never learned one round-trips
-    /// byte-identical to what it wrote before. Soft-parsed: an unreadable entry costs that entry.
-    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
-    pub(crate) server_key_pins: Vec<ServerKeyPin>,
     /// Plex Pass per-track transcoder DSP preference (issue #266): dialog boost / loudness
     /// normalization. `NONE` by default and skipped on write while `NONE`, so every session
     /// persisted before the field existed — and every viewer who never opted in — round-trips
@@ -820,8 +800,6 @@ struct CanonicalSessionPreferences {
     episode_navigation: EpisodeNavigation,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     plaintext_consent: Vec<PlaintextConsent>,
-    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
-    server_key_pins: Vec<ServerKeyPin>,
     #[serde(default, deserialize_with = "de_soft_audio_enhancements", skip_serializing_if = "crate::catalog::AudioEnhancements::is_none")]
     audio_enhancements: crate::catalog::AudioEnhancements,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
@@ -871,7 +849,6 @@ impl Default for CanonicalSessionPreferences {
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
             plaintext_consent: Vec::new(),
-            server_key_pins: Vec::new(),
             audio_enhancements: crate::catalog::AudioEnhancements::NONE,
             native_audio_refused: Vec::new(),
             extensions: BTreeMap::new(),
@@ -946,7 +923,6 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
         plaintext_consent: session.plaintext_consent.clone(),
-        server_key_pins: session.server_key_pins.clone(),
         audio_enhancements: session.audio_enhancements,
         native_audio_refused: session.native_audio_refused.clone(),
         extensions: BTreeMap::new(),
@@ -1033,7 +1009,6 @@ pub(crate) fn join_canonical(
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
-        server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
         native_audio_refused: preferences.native_audio_refused,
         profiles,
@@ -1079,7 +1054,6 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
-        server_key_pins: preferences.server_key_pins,
         audio_enhancements: preferences.audio_enhancements,
         native_audio_refused: preferences.native_audio_refused,
         home_pins, recent_searches,
@@ -1864,10 +1838,7 @@ pub struct ServerRef {
     pub name: String,
     pub machine_id: String,
     /// The dotted quad (or v6 literal, or hostname) discovery recorded. The LEGACY fallback for a
-    /// file with no `origin` — see [`ServerRef::origin`] — and, since 2026-09-05, **the DNS
-    /// answer for a `plex.direct` origin**: [`ServerRef::resolve_pin`] dials the name at this
-    /// address when the name encodes it, which is what lets a stored session reach the household's
-    /// own server with the internet down.
+    /// file with no `origin` — see [`ServerRef::origin`].
     pub address: String,
     pub port: i64,
     pub token: String,
@@ -1910,14 +1881,6 @@ impl ServerRef {
     pub fn origin(&self) -> Origin {
         Origin::parse_server(&self.origin_url)
             .unwrap_or_else(|| Origin::http(&self.address, self.port as i32))
-    }
-
-    /// The DNS answer this file already holds for its origin: `address` beside a `plex.direct`
-    /// name that encodes it. `None` for a legacy plaintext record or any origin whose address the
-    /// name does not vouch for — see [`super::origin::ResolvePin`]. It is what lets a stored
-    /// session boot against the household's own server with no resolver at all.
-    pub fn resolve_pin(&self) -> Option<super::origin::ResolvePin> {
-        super::origin::ResolvePin::for_origin(&self.origin(), &self.address)
     }
 }
 
@@ -1977,11 +1940,9 @@ pub struct SourceRef {
     /// one advertised. An unmatched share's advertised local address may be this only through its
     /// TLS URI, after certificate and machine-identity verification; its plaintext form is gated.
     ///
-    /// **What [`SourceRef::describe`] prints, the LEGACY fallback, and the resolve pin's address.**
+    /// **What [`SourceRef::describe`] prints, and the LEGACY fallback.**
     /// A connection is built from [`SourceRef::origin`], and for an https server the two genuinely
-    /// differ (`origin.rs`) — but when the origin's `plex.direct` name encodes this very address,
-    /// [`SourceRef::resolve_pin`] hands it to the transport as the name's resolution, so the
-    /// origin is dialled with no resolver at all (the offline case).
+    /// differ (`origin.rs`).
     pub address: String,
     pub port: i64,
     /// This identity's per-(user, server) `accessToken` for THIS server. A secret — never logged.
@@ -2064,15 +2025,6 @@ impl SourceRef {
         }
         super::probe::dial_port(self.port).map(|p| Origin::http(&self.address, p))
     }
-
-    /// [`ServerRef::resolve_pin`] for a roster entry: the answer plex.tv gave beside this
-    /// origin, when the origin's name encodes it. A share on the internet gets none in practice
-    /// (its name is not a LAN literal's); a second household server on the LAN gets the same
-    /// treatment as the primary.
-    pub fn resolve_pin(&self) -> Option<super::origin::ResolvePin> {
-        let origin = self.origin()?;
-        super::origin::ResolvePin::for_origin(&origin, &self.address)
-    }
 }
 
 /// One library the user answered about, named the only way a library CAN be named across two
@@ -2122,16 +2074,6 @@ pub(crate) struct PlaintextConsent {
     #[serde(default)]
     pub account: String,
     pub choice: PlaintextChoice,
-    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
-    pub(crate) extensions: OpaqueExtensions,
-}
-
-/// One server's remembered leaf public key. See [`Session::server_key_pins`].
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ServerKeyPin {
-    pub machine_id: String,
-    /// `sha256//<base64>`, the exact `CURLOPT_PINNEDPUBLICKEY` string (`nj_base::spki`).
-    pub pin: String,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
     pub(crate) extensions: OpaqueExtensions,
 }
@@ -2189,17 +2131,6 @@ impl NativeAudioRefusal {
     fn same_as(&self, other: &Self) -> bool {
         self.build == other.build && self.codec == other.codec && self.channels == other.channels
     }
-}
-
-/// Is `pin` shaped like `nj_base::spki::pin_from_pem`'s answer: `sha256//` and the 44 base64
-/// characters of a 32-byte digest. The file is hand-editable and the value goes to libcurl, so a
-/// string that is not one is treated as absent rather than handed on.
-fn is_key_pin(pin: &str) -> bool {
-    pin.strip_prefix("sha256//").is_some_and(|b64| {
-        b64.len() == 44
-            && b64.ends_with('=')
-            && b64.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
-    })
 }
 
 /// One profile's last-browsed library per content type. See [`Session::last_library`].
@@ -2825,33 +2756,6 @@ impl Session {
             });
         }
         next
-    }
-
-    /// The pin remembered for `machine_id`, or `None` when none was learned (or the stored string
-    /// is not a pin). Read by [`project_server_keys`], which hands it to `net::keypin` (issue #378).
-    pub(crate) fn server_key_pin(&self, machine_id: &str) -> Option<&str> {
-        self.server_key_pins
-            .iter()
-            .find(|k| k.machine_id == machine_id)
-            .map(|k| k.pin.as_str())
-            .filter(|pin| is_key_pin(pin))
-    }
-
-    /// This session with `machine_id`'s remembered pin set to `pin`, or `None` when that changes
-    /// nothing — the same pin already stored, or an empty machine id or a string that is not a
-    /// pin — so the caller skips the write. One entry per machine: a different key replaces it.
-    pub(crate) fn with_server_key_pin(&self, machine_id: &str, pin: &str) -> Option<Self> {
-        if machine_id.is_empty() || !is_key_pin(pin) || self.server_key_pin(machine_id) == Some(pin) {
-            return None;
-        }
-        let mut next = self.clone();
-        next.server_key_pins.retain(|k| k.machine_id != machine_id);
-        next.server_key_pins.push(ServerKeyPin {
-            machine_id: machine_id.to_owned(),
-            pin: pin.to_owned(),
-            extensions: Default::default(),
-        });
-        Some(next)
     }
 
     /// The stored refusals in force, in the shape a play start applies
@@ -3511,24 +3415,6 @@ pub(crate) fn queue_update(edit: impl FnOnce(&Session) -> Option<Session> + Send
     queue_update_ticket(edit).is_ok()
 }
 
-/// Remember `pin` as `machine_id`'s public key (issue #380), best-effort and off the caller's
-/// thread. Called by the identity probe on every verified answer, which is often, so it asks the
-/// cached session first and queues nothing when the stored pin already matches; the queued edit
-/// re-checks against the file under IO and writes only a change. Returns whether an edit was
-/// queued — not whether it was saved.
-pub(crate) fn learn_server_key(machine_id: &str, pin: &str) -> bool {
-    if machine_id.is_empty() || peek().server_key_pin(machine_id) == Some(pin) {
-        return false;
-    }
-    // The key reaches `net::keypin` ONLY through the queued write's own cache replacement
-    // ([`project_server_keys`], the table's single production writer). Key mode cannot be needed
-    // right after a strict success, and a direct write here would let an intervening
-    // `replace_cache` revert it until the write lands, and let a probe that finishes after
-    // sign-out repopulate the table that sign-out just emptied.
-    let (machine_id, pin) = (machine_id.to_owned(), pin.to_owned());
-    queue_update(move |cur| cur.with_server_key_pin(&machine_id, &pin))
-}
-
 /// **The pipeline named a refused native audio track** (`type=18 num=200`): remember
 /// `(this build, codec, channels)`, applied from the next play start. Returns whether a write was
 /// queued, never whether it landed. The request in flight has already narrowed its own attempt.
@@ -3745,53 +3631,7 @@ fn same_visible_session(previous: &Cached, next: &Cached) -> bool {
     }
 }
 
-/// **The session → `net::keypin` projection, spelled once** (issue #378). Replaces the table's
-/// remembered keys with `session`'s and binds every stored server that has a `ResolvePin` — the
-/// primary and the roster — to its `host:port`, so a boot that has not registered anything yet is
-/// already covered. The other half of the binding is `servers::register_lazy`, which binds the
-/// server whose `ResolvePin` it installs. A signed-out session is empty, so sign-out empties the
-/// table. Called from [`replace_cache`] (every read, write and revocation) and by boot for a
-/// session it was handed rather than read. `signed_out` is [`key_projection`]'s statement that the
-/// session is over (signed out, cleared, revoked), which also ends what `net::keypin` published
-/// about the servers it knew; a live session that merely holds no key is NOT, and boot hands over
-/// a session that is live.
-pub(crate) fn project_server_keys(session: &Session, signed_out: bool) {
-    let pins: Vec<(String, String)> = session
-        .server_key_pins
-        .iter()
-        .filter_map(|k| session.server_key_pin(&k.machine_id).map(|p| (k.machine_id.clone(), p.to_owned())))
-        .collect();
-    let mut stored: Vec<(String, String, i32)> = Vec::new();
-    let mut add = |machine: &str, pin: Option<super::origin::ResolvePin>| {
-        if let Some(pin) = pin {
-            stored.push((machine.to_owned(), pin.host().to_owned(), pin.port()));
-        }
-    };
-    add(&session.server.machine_id, session.server.resolve_pin());
-    for source in &session.sources {
-        add(&source.machine_id, source.resolve_pin());
-    }
-    nj_net::net::keypin::project(pins, &stored, signed_out);
-}
-
-/// The session a cache value tells us about, for [`project_server_keys`], and whether it is the end
-/// of one: a read or a write that proved the record (live), a signed-out record or none (empty,
-/// over), a local revocation (empty, over). A transient failure to read (`Locked`, `Blocked`) and
-/// `Unloaded` say nothing and leave the table alone.
-fn key_projection(value: &Cached) -> Option<(std::sync::Arc<Session>, bool)> {
-    match value {
-        Cached::Revoked => Some((empty_session(), true)),
-        Cached::Unloaded => None,
-        Cached::Settled(state) | Cached::Transient { state, .. } => match &**state {
-            ReadState::Ready { session, .. } => Some((session.clone(), false)),
-            ReadState::Missing | ReadState::Cleared { .. } => Some((empty_session(), true)),
-            ReadState::Locked { .. } | ReadState::Blocked => None,
-        },
-    }
-}
-
 fn replace_cache(value: Cached, expected: Option<u64>, proven: bool) -> bool {
-    let projection = key_projection(&value);
     loop {
         let (previous, generation) = {
             let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3807,9 +3647,6 @@ fn replace_cache(value: Cached, expected: Option<u64>, proven: bool) -> bool {
         if CACHE_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation { continue; }
         *cache = value;
         CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Under the cache lock, so two replacements project in the order they landed.
-        // `net::keypin` takes its own lock and never calls back into this module.
-        if let Some((session, signed_out)) = &projection { project_server_keys(session, *signed_out); }
         if changed { VISIBLE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release); }
         return true;
     }
@@ -3997,7 +3834,7 @@ mod cache_timing_tests {
         let _session = test_support::TempSession::new("register-frame-no-load");
         let _frame = nj_base::task::FrameScope::enter();
         crate::catalog::register_origin("frame-client", &crate::catalog::Origin::http("127.0.0.1", 32400),
-            "", None, crate::catalog::ConnectionFacts::default());
+            "", crate::catalog::ConnectionFacts::default());
     }
 
     #[test]
@@ -6350,250 +6187,6 @@ mod audio_enhancements_tests {
             checked += 1;
         }
         assert!(checked > 0, "expected at least one replay fixture manifest to exercise");
-    }
-}
-
-/// Issue #380: `Session::server_key_pins` — each server's remembered leaf public key. The reader
-/// is [`project_server_keys`] (issue #378); these pin the storage contract it relies on.
-#[cfg(test)]
-mod server_key_pin_tests {
-    use super::*;
-
-    fn pin(seed: u8) -> String {
-        nj_base::spki::pin_from_spki_der(&[seed; 8])
-    }
-
-    fn stored(machine: &str, pin: &str) -> Session {
-        Session::default().with_server_key_pin(machine, pin).expect("a new entry")
-    }
-
-    /// `replace_cache` projects on every session read and write. A LIVE session that holds no
-    /// learned key and no stored resolve pin looks empty to the projection, but it is not a
-    /// sign-out: what `net::keypin` published about a bound host must survive it. A sign-out, a
-    /// cleared record and a local revocation end it.
-    #[test]
-    fn only_a_sign_out_ends_what_keypin_published_not_a_live_session_with_no_key() {
-        use nj_net::net::keypin;
-        let _serial = nj_base::testlock::serial();
-        let key = keypin::key_of("session-signed-in.invalid", 32400);
-        let _scoped = keypin::Scoped::watch_machine("m-session-live", &key);
-        let language = nj_platform::i18n::Preference::En;
-        let live = || Cached::Settled(std::sync::Arc::new(ReadState::Ready {
-            session: std::sync::Arc::new(Session::default()), plaintext: false, retry_canonical: false,
-        }));
-        for (what, ended) in [
-            ("a cleared record", Cached::Settled(std::sync::Arc::new(ReadState::Cleared { language }))),
-            ("a missing record", Cached::Settled(std::sync::Arc::new(ReadState::Missing))),
-            ("a local revocation", Cached::Revoked),
-        ] {
-            keypin::strict_failure(&key, 60, Some(10));
-            assert!(replace_cache(live(), None, true));
-            assert_eq!(keypin::blocked_for("m-session-live"), Some(keypin::Blocked::NoKey),
-                "a live session with no key is not a sign-out ({what})");
-            assert!(replace_cache(ended, None, true));
-            assert_eq!(keypin::blocked_for("m-session-live"), None, "{what} is a sign-out");
-        }
-        replace_cache(Cached::Unloaded, None, true);
-    }
-
-    #[test]
-    fn an_absent_key_is_no_pins_and_an_empty_list_is_not_written() {
-        let old: Session = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(old.server_key_pins.is_empty());
-        assert_eq!(old.server_key_pin("m"), None);
-        let session = Session::default();
-        assert!(!serde_json::to_string(&session).unwrap().contains("server_key_pins"));
-        let prefs = serde_json::to_string(&split_public(&session).unwrap().preferences).unwrap();
-        assert!(!prefs.contains("server_key_pins"), "{prefs}");
-    }
-
-    #[test]
-    fn a_pin_round_trips_through_both_storage_formats() {
-        let session = stored("m1", &pin(1)).with_server_key_pin("m2", &pin(2)).unwrap();
-        // Legacy: the whole `Session` serialized directly.
-        let round: Session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
-        assert_eq!(round.server_key_pins, session.server_key_pins);
-        assert_eq!(round.server_key_pin("m1"), Some(pin(1).as_str()));
-        // Canonical split/join, and the locked-bundle public snapshot.
-        let (public, protected) = split_canonical(&session).unwrap();
-        let joined = join_canonical(&public, &protected).unwrap();
-        assert_eq!(joined.server_key_pins, session.server_key_pins);
-        assert_eq!(public_session(&public).server_key_pins, session.server_key_pins);
-    }
-
-    #[test]
-    fn a_damaged_entry_costs_only_that_entry() {
-        let good = pin(3);
-        let session: Session = serde_json::from_value(serde_json::json!({
-            "server_key_pins": [
-                {"machine_id": "m1", "pin": good},
-                {"machine_id": 7, "pin": "x"},
-                "garbage",
-                {"machine_id": "m2"},
-                {"machine_id": "m3", "pin": good},
-            ]
-        }))
-        .unwrap();
-        let machines: Vec<&str> = session.server_key_pins.iter().map(|k| k.machine_id.as_str()).collect();
-        assert_eq!(machines, ["m1", "m3"]);
-        let not_a_list: Session =
-            serde_json::from_value(serde_json::json!({"server_key_pins": {"m1": "x"}})).unwrap();
-        assert!(not_a_list.server_key_pins.is_empty());
-    }
-
-    #[test]
-    fn a_stored_string_that_is_not_a_pin_is_never_handed_on() {
-        for bad in ["", "sha256//", "sha256//short=", "md5//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA;", "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] {
-            let session: Session = serde_json::from_value(
-                serde_json::json!({"server_key_pins": [{"machine_id": "m", "pin": bad}]}),
-            )
-            .unwrap();
-            assert_eq!(session.server_key_pin("m"), None, "{bad:?}");
-            assert!(Session::default().with_server_key_pin("m", bad).is_none(), "{bad:?}");
-        }
-        assert!(Session::default().with_server_key_pin("", &pin(1)).is_none());
-    }
-
-    #[test]
-    fn one_entry_per_machine_a_different_key_replaces_and_the_same_key_changes_nothing() {
-        let one = stored("m", &pin(1));
-        assert!(one.with_server_key_pin("m", &pin(1)).is_none(), "same pin: nothing to write");
-        let replaced = one.with_server_key_pin("m", &pin(2)).unwrap();
-        assert_eq!(replaced.server_key_pins.len(), 1);
-        assert_eq!(replaced.server_key_pin("m"), Some(pin(2).as_str()));
-        let two = replaced.with_server_key_pin("n", &pin(3)).unwrap();
-        assert_eq!(two.server_key_pin("m"), Some(pin(2).as_str()), "another machine's entry is left alone");
-        assert_eq!(two.server_key_pin("n"), Some(pin(3).as_str()));
-    }
-
-    /// The probe runs often: learning queues nothing once the stored pin matches, and the legacy
-    /// file store's sign-out takes the entry with the file. (`TempSession` bypasses the canonical
-    /// store, so this does NOT cover the native one; `migration_tests::
-    /// helper_signout_forgets_the_learned_server_keys_and_the_next_account_inherits_none` does.)
-    #[test]
-    fn learning_writes_a_change_once_and_the_file_sign_out_forgets_it() {
-        let _serial = nj_base::testlock::serial();
-        let _session = test_support::TempSession::new("server-key-learn");
-        save(&test_support::signed_in());
-        assert!(learn_server_key("m", &pin(1)), "a new pin is queued");
-        nj_base::storage_worker::drain_for_test();
-        assert_eq!(peek().server_key_pin("m"), Some(pin(1).as_str()));
-        assert!(!learn_server_key("m", &pin(1)), "the same pin is not");
-        assert!(!learn_server_key("", &pin(1)));
-        assert!(learn_server_key("m", &pin(2)), "a different one replaces it");
-        nj_base::storage_worker::drain_for_test();
-        assert_eq!(peek().server_key_pin("m"), Some(pin(2).as_str()));
-        assert_eq!(peek().account_token, "acct", "the credentials are untouched");
-
-        clear();
-        assert!(peek().server_key_pins.is_empty(), "cleared with the credentials");
-    }
-
-    // ---- Issue #378: the session → `net::keypin` projection. Each test uses its own machine id and
-    // its own port, so the process-wide key table never carries one test's entry into another's;
-    // all hold `testlock::serial()` (the session cache is a crate global too). ----
-
-    const HASH: &str = "0123456789abcdef0123456789abcdef";
-
-    fn plex_direct_origin(port: i32) -> String {
-        format!("https://127-0-0-1.{HASH}.plex.direct:{port}")
-    }
-
-    fn table_key(port: i32) -> String {
-        nj_net::net::keypin::key_of(&format!("127-0-0-1.{HASH}.plex.direct"), port)
-    }
-
-    /// A signed-in session whose primary server is the `plex.direct` origin of `machine` and which
-    /// remembers `pin` for it.
-    fn remembering(machine: &str, port: i32, pin: &str) -> Session {
-        let mut session = test_support::signed_in();
-        session.server = ServerRef {
-            machine_id: machine.into(),
-            address: "127.0.0.1".into(),
-            port: i64::from(port),
-            origin_url: plex_direct_origin(port),
-            ..Default::default()
-        };
-        session.with_server_key_pin(machine, pin).expect("a new entry")
-    }
-
-    /// Restoring a stored session fills the table WITHOUT any registration having happened (the
-    /// offline boot: the stored primary is what knows the host), and sign-out empties it — the
-    /// table and the latch that stood on it.
-    #[test]
-    fn a_restored_session_fills_the_key_table_and_sign_out_empties_it() {
-        let _serial = nj_base::testlock::serial();
-        let _session = test_support::TempSession::new("keys-restore");
-        let (machine, port) = ("m-keys-restore", 41_001);
-        let key = table_key(port);
-        let _scoped = nj_net::net::keypin::Scoped::new(key.clone(), &pin(9));
-        nj_net::net::keypin::forget_for_test(&key);
-        save(&remembering(machine, port, &pin(1)));
-        let _ = load();
-        nj_base::storage_worker::drain_for_test();
-        let _ = peek();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(pin(1)), "stored server + stored key");
-
-        nj_net::net::keypin::key_established(&key, &pin(1), Some(10));
-        assert!(nj_net::net::keypin::is_latched(&key));
-        revoke_cached_session();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), None, "sign-out empties the table");
-        assert!(!nj_net::net::keypin::is_latched(&key), "…and ends key mode");
-    }
-
-    /// A new or changed key reaches the table when the write `learn_server_key` queued is applied
-    /// (the session projection is the only production source of a key), and a changed key ends key
-    /// mode for the host.
-    #[test]
-    fn learning_a_new_or_changed_key_updates_the_table_and_clears_the_latch() {
-        let _serial = nj_base::testlock::serial();
-        let _session = test_support::TempSession::new("keys-learn");
-        let (machine, port) = ("m-keys-learn", 41_002);
-        let key = table_key(port);
-        let _scoped = nj_net::net::keypin::Scoped::new(key.clone(), &pin(9));
-        nj_net::net::keypin::forget_for_test(&key);
-        let mut stored = remembering(machine, port, &pin(1));
-        stored.account_token = "acct".into();
-        save(&stored);
-        let _ = load();
-        nj_base::storage_worker::drain_for_test();
-        let _ = peek();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(pin(1)));
-
-        nj_net::net::keypin::key_established(&key, &pin(1), Some(10));
-        assert!(learn_server_key(machine, &pin(2)), "a different key is queued");
-        nj_base::storage_worker::drain_for_test();
-        let _ = peek();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(pin(2)), "the applied write projects it");
-        assert!(!nj_net::net::keypin::is_latched(&key), "a pin change ends key mode for the host");
-    }
-
-    /// A probe that finishes after sign-out must not put its key back into the table sign-out just
-    /// emptied: nothing but the session projection writes the table, and a signed-out session
-    /// projects nothing.
-    #[test]
-    fn a_learn_that_completes_after_sign_out_leaves_the_table_empty() {
-        let _serial = nj_base::testlock::serial();
-        let _session = test_support::TempSession::new("keys-learn-signout");
-        let (machine, port) = ("m-keys-learn-out", 41_003);
-        let key = table_key(port);
-        let _scoped = nj_net::net::keypin::Scoped::new(key.clone(), &pin(9));
-        nj_net::net::keypin::forget_for_test(&key);
-        let mut stored = remembering(machine, port, &pin(1));
-        stored.account_token = "acct".into();
-        save(&stored);
-        let _ = load();
-        nj_base::storage_worker::drain_for_test();
-        let _ = peek();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(pin(1)));
-
-        revoke_cached_session();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), None, "sign-out empties the table");
-        let _ = learn_server_key(machine, &pin(2));
-        nj_base::storage_worker::drain_for_test();
-        let _ = peek();
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), None, "the late probe did not repopulate it");
     }
 }
 

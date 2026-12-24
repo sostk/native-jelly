@@ -599,7 +599,7 @@ mod tests {
         }
 
         #[test]
-        fn accepted_activation_preserves_https_and_resolve_pin() {
+        fn accepted_activation_preserves_https() {
             let _lock = nj_base::testlock::serial();
             let mt = unsafe { nj_base::task::MainThread::assume() };
             let tmp = session::TempSession::new("native-owner-activation");
@@ -609,7 +609,6 @@ mod tests {
             session::save(&stored_admin());
             let before = std::fs::read(tmp.path()).unwrap();
             let origin = crate::catalog::Origin::parse("https://192-0-2-10.h.plex.direct:32400").unwrap();
-            let pin = crate::catalog::ResolvePin::for_origin(&origin, "192.0.2.10").unwrap();
             let mut rig = live(stored_admin(), &mt);
             let candidate_origin = origin.base();
             rig.session_adapter.inject_fixture_work(1, move |output, input| {
@@ -644,7 +643,6 @@ mod tests {
             let client = crate::catalog::client_for(ids[0]).unwrap();
             assert_eq!(client.machine_id(), "tls-test");
             assert_eq!(client.origin(), &origin);
-            assert_eq!(client.resolve_pin(), Some(&pin));
             assert!(!rig.session_adapter.admitted(&activation));
             assert!(rig.session.snapshot_init().pending.contains_key(&1));
             frame(&mut rig, &mut d, vec![terminal.clone()]);

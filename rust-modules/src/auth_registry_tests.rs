@@ -11,7 +11,6 @@ fn install_stored_source(source: &SourceRef, policy: CredentialPolicy) -> Server
         &source.machine_id,
         &origin,
         &source.token,
-        source.resolve_pin().as_ref(),
         "stored-install-test",
         crate::catalog::ConnectionFacts::new(
             source.tier,
@@ -169,7 +168,7 @@ fn a_boot_primary_install_of_a_plex_direct_origin_derives_ip_from_the_stored_add
     crate::catalog::reset_servers_for_test();
     let origin = Origin::parse("https://192-168-1-50.h4sh.plex.direct:32400").unwrap();
     install_captured_registry(&origin, "192.168.1.50", "tok",
-        Some(probe::Location::Local), None, &[], Some("cid"));
+        Some(probe::Location::Local), &[], Some("cid"));
     let id = crate::catalog::current_server();
     let client = crate::catalog::client_for(id).expect("the primary is registered and current");
     assert_eq!(client.link(), Some(probe::Location::Local), "the stored tier");

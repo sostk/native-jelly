@@ -17,7 +17,6 @@ pub mod task; // the one spawn: a refused thread is a return value, not a panic 
 pub mod cbuf; // fixed NUL-terminated C-string buffer read/write
 pub mod sha256; // SHA-256 / HMAC / PBKDF2, hand-written: the offline PIN verifier's hash
 pub mod b64; // standard base64 encode/decode
-pub mod spki; // a PEM certificate -> its CURLOPT_PINNEDPUBLICKEY string
 pub mod dynlib; // dlopen-by-SONAME-candidate: the libraries whose major moves between webOS releases
 pub mod checkpoint; // the transport-neutral "may I keep waiting?" seam every blocking media wait consults
 pub mod storage_worker; // a bounded FIFO for blocking persistence work

@@ -922,63 +922,6 @@
       "_quality_note": "The standalone CONTROL: it establishes that playback left alone on Auto runs on this server, independently of the switching mechanism. Deliberately asserts nothing about rungs or controller presence: on an unshaped link what Auto chooses is the server's and the network's business, and a bound here would grade the afternoon. Run with `--verbose` when its `auto:` and `abr: sample` lines are wanted as characterisation; no cross-case fact is silently imported into the switch assertions."
     },
     {
-      "name": "offline_play",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline: the television's uplink cut, boot from the stored sign-in, play from the LAN server",
-      "covers": [
-        "offline",
-        "resolve-pin",
-        "stored-session",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "resolve_pin": "v4",
-        "offline": true
-      },
-      "_note": "THE offline case. `session: stored` boots from the install's own sign-in — whose primary is the `https://…plex.direct` name plex.tv advertised, exactly what a household's television persists — and `wan: off` rejects every packet leaving the LAN plus every DNS query, on the set, for this case. What is graded: the boot pinned that name to the stored address (`resolve_pin`), plex.tv was refused and the primary's hubs still landed (`offline`), and a film played and reported progress over the LAN. It plays as the STORED profile, so that profile's history moves; the pre-case unscrobble is on the test user and does not reach it. Needs a sign-in on the install, made with the internet up."
-    },
-    {
-      "name": "offline_play_v6",
-      "item": "movie_h264_ac3_1080p",
-      "kind": "movie",
-      "title": "Offline over IPv6: the primary re-pointed to its IPv6 plex.direct origin, then the same play",
-      "covers": [
-        "offline",
-        "resolve-pin",
-        "ipv6",
-        "e2e"
-      ],
-      "session": "stored",
-      "wan": "off",
-      "primary_ipv6": true,
-      "run_secs": 70,
-      "operations": [
-        {
-          "op": "play"
-        }
-      ],
-      "expect": {
-        "min_timeline_climb_s": 20,
-        "no_playing_error": true,
-        "require_video_bound": true,
-        "resolve_pin": "v6",
-        "offline": true
-      },
-      "_note": "`offline_play` with the primary moved onto the server's IPv6 `plex.direct` origin: the harness reads that connection (uri + address) off plex.tv and writes it as a nativejelly-servers entry with the same machineIdentifier and a `pin`, which RE-POINTS slot 0 rather than adding a source. On the dev set's libcurl 7.53.1 the resolve entry is the bare v6 literal (brackets arrived in 7.57.0), so this is the run that proves that syntax on the television; the media stream is TLS over v6. Skips with a reason when plex.tv advertises no local IPv6 connection for the server."
-    },
-    {
       "name": "offline_pick_cached",
       "item": "movie_h264_ac3_1080p",
       "kind": "movie",
@@ -1010,7 +953,7 @@
         "require_video_bound": true,
         "offline_pick": true
       },
-      "_note": "The 2026-09-06 outage: with the uplink down the picker could seat nobody, because every pick went to plex.tv's /switch. Now a profile this television has seated online before is seated from the credentials that seating cached (`Session::profiles`; a PIN-protected one on its PIN, checked against a local verifier). `prime_online` seats roster tile 1 and then tile 2 with the link up, so tile 1 is CACHED but NOT ACTIVE (the active profile needs no network — an older shortcut this case must not grade); `pickuser=1` then picks tile 1 with the link cut. Tiles 1 and 2 must be UNPROTECTED profiles — the harness cannot type a PIN it does not know; the protected case is proven on the simulator (`docs/measurements/offline-picker-sim-green-2026-09-06.log`) and by hand. Graded: the pick was seated offline (`offline_pick`), plex.tv was refused and the primary's hubs landed (`offline`), and a film played over the LAN. `expect.offline` is deliberately absent: its positive half wants the primary's hubs, and the play trigger enters the player the moment the seating lands, before Home has fetched a shelf; the offline-seat line is itself the proof plex.tv did not answer."
+      "_note": "The 2026-09-06 outage: with the uplink down the picker could seat nobody, because every pick went to plex.tv's /switch. Now a profile this television has seated online before is seated from the credentials that seating cached (`Session::profiles`; a PIN-protected one on its PIN, checked against a local verifier). `prime_online` seats roster tile 1 and then tile 2 with the link up, so tile 1 is CACHED but NOT ACTIVE (the active profile needs no network — an older shortcut this case must not grade); `pickuser=1` then picks tile 1 with the link cut. Tiles 1 and 2 must be UNPROTECTED profiles — the harness cannot type a PIN it does not know; the protected case is proven on the simulator (`docs/measurements/offline-picker-sim-green-2026-09-06.log`) and by hand. Graded: the pick was seated offline (`offline_pick`) and a film played over the LAN; the offline-seat line is itself the proof plex.tv did not answer."
     },
     {
       "name": "auto_hls_pin_and_back",

@@ -66,7 +66,7 @@
 //! replaces the client in it.
 
 use super::client::Client;
-use super::origin::{CredentialPolicy, Origin, ResolvePin};
+use super::origin::{CredentialPolicy, Origin};
 use super::probe::{Location, Outcome};
 use super::IpVersion;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -906,7 +906,7 @@ fn activate(id: ServerId, credential_eligible: bool) {
 /// [`set_current`] to switch, or [`install`], which is the session path and retargets whenever
 /// the supplied origin is credential-eligible.
 pub fn register(machine_id: &str, host: &str, port: i32, token: &str) -> ServerId {
-    register_origin(machine_id, &Origin::http(host, port), token, None, ConnectionFacts::default())
+    register_origin(machine_id, &Origin::http(host, port), token, ConnectionFacts::default())
 }
 
 /// [`register`], given the server's whole [`Origin`] instead of a plaintext address.
@@ -917,23 +917,16 @@ pub fn register(machine_id: &str, host: &str, port: i32, token: &str) -> ServerI
 /// and the certificate is issued for the name. So an origin has to be carried from where it was
 /// parsed ([`super::probe::Candidate::origin`]) all the way to here, and the pair-shaped entry
 /// points are kept only for callers that genuinely have nothing but an address.
-///
-/// `pin` is the origin's [`ResolvePin`] when the caller holds the address plex.tv advertised
-/// beside it (`ResolvePin::for_origin`), `None` otherwise. The registry records it on the
-/// published `Client` for the control plane and in `nj_net::net::resolve` for the media plane;
-/// that table is append-only, so a pin is never retracted — see its doc for why that is sound. The
-/// same registration binds the server's machine to that `host:port` in `nj_net::net::keypin`, which
-/// is how the key the session remembers for the machine reaches the host (issue #378).
 /// Captured bootstrap identity: same registry/refresh path, without a lazy session-file read.
 ///
 /// Carries connection facts to apply atomically (#95 step 8) — the dev-boot / captured-bootstrap
 /// twin of [`register_origin`]. Every production caller already knows a tier (or `None`) at
 /// registration time, so there is no plain, connection-less variant to keep in sync.
 pub(crate) fn register_captured_origin_with_connection(machine_id: &str, origin: &Origin,
-    token: &str, pin: Option<&ResolvePin>, client_id: &str, connection: ConnectionFacts) -> ServerId {
+    token: &str, client_id: &str, connection: ConnectionFacts) -> ServerId {
     let policy = CredentialPolicy::build();
     let id = register_lazy(
-        machine_id, origin, token, pin, connection, policy, &|| client_id.to_owned(),
+        machine_id, origin, token, connection, policy, &|| client_id.to_owned(),
     );
     #[cfg(not(test))]
     if super::grant::allowed_for(policy, machine_id, origin) {
@@ -951,13 +944,12 @@ pub(crate) fn register_origin(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     connection: ConnectionFacts,
 ) -> ServerId {
     let policy = CredentialPolicy::build();
     // Boot/credential completion has already supplied the install identity. Registration also
     // runs inside frames, so a new or re-pointed slot may only consult the cached snapshot.
-    let id = register_lazy(machine_id, origin, token, pin, connection, policy, &|| {
+    let id = register_lazy(machine_id, origin, token, connection, policy, &|| {
         super::session::peek().client_id.clone()
     });
     // Both this cached-identity path and the captured-identity path refresh the server's
@@ -997,21 +989,20 @@ pub(crate) fn register_with_client_id(
     // D5 names and `register_lazy`'s own assertion is one call away rather than at this frame.
     #[cfg(test)]
     nj_base::testlock::assert_held("the server registry (register_with_client_id)");
-    register_pinned_with_client_id(machine_id, &Origin::http(host, port), token, None, client_id,
+    register_pinned_with_client_id(machine_id, &Origin::http(host, port), token, client_id,
         ConnectionFacts::default())
 }
 
-/// [`register_with_client_id`], given the whole [`Origin`] and, optionally, a resolve pin — the
-/// seam for a test that is about the SCHEME (which the `(host, port)` form cannot express) or the
-/// PIN, and for grading [`ConnectionFacts`]'s "leave unchanged on retoken" / "sets both on
-/// re-point" semantics (#95 step 8). Same contract as every `_with_client_id` seam: no session
+/// [`register_with_client_id`], given the whole [`Origin`] — the seam for a test that is about
+/// the SCHEME (which the `(host, port)` form cannot express), and for grading
+/// [`ConnectionFacts`]'s "leave unchanged on retoken" / "sets both on re-point" semantics
+/// (#95 step 8). Same contract as every `_with_client_id` seam: no session
 /// file, no worker — a caller that genuinely knows nothing about the connection passes
 /// `ConnectionFacts::default()` explicitly.
 pub(crate) fn register_pinned_with_client_id(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     client_id: &str,
     connection: ConnectionFacts,
 ) -> ServerId {
@@ -1019,7 +1010,6 @@ pub(crate) fn register_pinned_with_client_id(
         machine_id,
         origin,
         token,
-        pin,
         connection,
         CredentialPolicy::build(),
         &|| client_id.to_owned(),
@@ -1031,19 +1021,17 @@ pub(crate) fn register_pinned_with_client_id_and_policy(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     client_id: &str,
     connection: ConnectionFacts,
     policy: CredentialPolicy,
 ) -> ServerId {
-    register_lazy(machine_id, origin, token, pin, connection, policy, &|| client_id.to_owned())
+    register_lazy(machine_id, origin, token, connection, policy, &|| client_id.to_owned())
 }
 
 fn register_lazy(
     machine_id: &str,
     origin: &Origin,
     token: &str,
-    pin: Option<&ResolvePin>,
     connection: ConnectionFacts,
     policy: CredentialPolicy,
     client_id: &dyn Fn() -> String,
@@ -1057,19 +1045,6 @@ fn register_lazy(
     let client_id = client_id();
     // A transient/revoked session has no install identity. Never publish a malformed client.
     if client_id.is_empty() { return ServerId::UNSET; }
-    // Recorded BEFORE the client is published, so no request made through the new pointer can
-    // reach `curlio` ahead of the table entry it will look for. Once per (host, port); the
-    // log line below names the pin only when it is new, so a token-only re-registration of the
-    // same server (every profile switch) stays byte-identical to what it always logged.
-    let pinned = pin.is_some_and(nj_net::net::resolve::add);
-    // The NOTE names the family and nothing else. The pin's host is a dashed LAN address and its
-    // `addr` is that address again: `nj_base::eventlog::log`'s scrubber rewrites a bare address but has no
-    // rule for a `192-168-0-10.<hash>.plex.direct` label, so printing either would put the
-    // household's LAN layout into the file users paste into issues.
-    let pin_note = match pin {
-        Some(p) if pinned => format!(" (pinned: {} name resolved locally)", p.family()),
-        _ => String::new(),
-    };
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.load(Ordering::Acquire);
     let floor = FLOOR.load(Ordering::Acquire).min(n);
@@ -1088,12 +1063,6 @@ fn register_lazy(
         Some(c) if machine_id.is_empty() => c.machine_id(),
         _ => machine_id,
     };
-    // The same server's remembered key (issue #378), keyed on the same host and port the resolve
-    // table just recorded; a registration with no machine id yet (the boot primary) is covered by
-    // the stored-session projection instead.
-    if let Some(p) = pin {
-        nj_net::net::keypin::bind(grant_machine, p.host(), p.port());
-    }
     let credential_eligible = super::grant::allowed_for(policy, grant_machine, origin);
     let on_grant = super::grant::rests_on_grant(policy, grant_machine, origin);
     let admitted_token = if credential_eligible { token } else { "" };
@@ -1108,13 +1077,7 @@ fn register_lazy(
         } else {
             machine_id
         };
-        // A pin ARRIVING on a slot that had none is a re-publication condition too: the pin lives
-        // on the `Client` (immutable there by design), so a same-origin registration that only
-        // swapped the token would leave the control plane resolving through DNS while the media
-        // table already knew the answer. A pin never goes away (same origin ⇒ same pin), so this
-        // is a one-way upgrade and cannot churn.
-        let pin_arrived = pin.is_some() && c.resolve_pin() != pin;
-        if c.origin() != origin || c.machine_id() != mid || pin_arrived {
+        if c.origin() != origin || c.machine_id() != mid {
             // Re-point. The old `Client` stays alive and merely stale for anyone mid-request
             // with it; the fresh one also gets a fresh token generation, so token-baked caches
             // flush without a special case.
@@ -1122,7 +1085,7 @@ fn register_lazy(
             // `log_form`: the whole URL, so the scrubber can find the host in it, and a run over
             // https can be told from one over http. See `Origin::log_form`.
             nj_base::eventlog::log(&format!(
-                "catalog: server slot {} re-pointed to {}{pin_note}",
+                "catalog: server slot {} re-pointed to {}",
                 id.0,
                 origin.log_form()
             ));
@@ -1133,11 +1096,7 @@ fn register_lazy(
             // The old origin's answer says nothing about the replacement. The activation that
             // proved this address writes its result after `register_origin` returns.
             PROBES[id.0 as usize].store(PROBE_UNKNOWN, Ordering::Release);
-            publish(
-                id,
-                Client::new(id, mid, origin.clone(), admitted_token, &client_id)
-                    .with_resolve_pin(pin.cloned()),
-            );
+            publish(id, Client::new(id, mid, origin.clone(), admitted_token, &client_id));
             ROSTER_GEN.fetch_add(1, Ordering::AcqRel);
         } else {
             c.set_token(admitted_token); // every reference already handed out follows along
@@ -1174,11 +1133,7 @@ fn register_lazy(
     }
     let id = ServerId(n as u16);
     PROBES[n].store(PROBE_UNKNOWN, Ordering::Release);
-    publish(
-        id,
-        Client::new(id, machine_id, origin.clone(), admitted_token, &client_id)
-            .with_resolve_pin(pin.cloned()),
-    );
+    publish(id, Client::new(id, machine_id, origin.clone(), admitted_token, &client_id));
     COUNT.store(n + 1, Ordering::Release); // after the pointer: a visible count implies a live slot
     if let Some(fresh) = populated(id) {
         fresh.apply_connection(connection);
@@ -1191,7 +1146,7 @@ fn register_lazy(
     // Address only — the machineIdentifier is a permanent household fingerprint (see `app::diagnostics`)
     // and the event log is what users send us.
     nj_base::eventlog::log(&format!(
-        "catalog: server slot {} registered at {}{pin_note}",
+        "catalog: server slot {} registered at {}",
         id.0,
         origin.log_form()
     ));
@@ -1212,8 +1167,8 @@ fn register_lazy(
 /// and makes it current when its origin is credential-eligible. An ineligible stored origin is
 /// retained tokenless with an [`Outcome::InsecureOnly`] result, so ordinary endpoint discovery
 /// can repair it without ever making that origin the credentialed current client.
-pub fn install(origin: &Origin, token: &str, pin: Option<&ResolvePin>, connection: ConnectionFacts) {
-    let id = register_origin("", origin, token, pin, connection);
+pub fn install(origin: &Origin, token: &str, connection: ConnectionFacts) {
+    let id = register_origin("", origin, token, connection);
     set_current(id); // eligible session installs retarget; recovery-only metadata is refused
 }
 
@@ -1387,8 +1342,7 @@ pub(crate) fn revoke_for_user_switch() {
         PROBES[i].store(PROBE_UNKNOWN, Ordering::Release);
         publish(
             id,
-            Client::new(id, old.machine_id(), old.origin().clone(), "", old.client_id())
-                .with_resolve_pin(old.resolve_pin().cloned()),
+            Client::new(id, old.machine_id(), old.origin().clone(), "", old.client_id()),
         );
     }
     ROSTER_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1568,99 +1522,6 @@ mod tests {
         assert!(client_opt().is_none());
     }
 
-    /// **The offline fix's registry half.** A pinned registration publishes the pin on the
-    /// `Client` (the control plane reads it there) AND records it in `net::resolve` (the media
-    /// plane looks it up by host); a re-point to a new origin APPENDS a second entry and leaves the
-    /// first in place, because a worker mid-stream may still hold the old client and its URL; and
-    /// a token-only re-registration of the same server records nothing new.
-    #[test]
-    fn installing_a_pinned_origin_appends_to_the_resolve_table_and_a_repoint_appends_not_replaces() {
-        let _g = fresh();
-        nj_net::net::resolve::clear();
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        let o1 = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let p1 = ResolvePin::for_origin(&o1, "192.168.0.10").expect("a valid pin");
-        let id = register_pinned_with_client_id("m1", &o1, "tok", Some(&p1), "cid", ConnectionFacts::default());
-        assert!(id.is_set());
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p1), "the client carries it");
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-10.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.10")),
-            "the media plane can find it by host and port"
-        );
-        // a profile switch: same server, new token, no new entry
-        let again = register_pinned_with_client_id("m1", &o1, "tok2", Some(&p1), "cid", ConnectionFacts::default());
-        assert_eq!(again, id);
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p1));
-        // DHCP moved the server and discovery re-pointed the slot: the old entry survives
-        let o2 = Origin::parse("https://192-168-0-20.h4sh.plex.direct:32400").unwrap();
-        let p2 = ResolvePin::for_origin(&o2, "192.168.0.20").unwrap();
-        let moved = register_pinned_with_client_id("m1", &o2, "tok2", Some(&p2), "cid", ConnectionFacts::default());
-        assert_eq!(moved, id, "re-pointed in place");
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p2));
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-10.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.10")),
-            "append-only: the route an old worker captured still resolves"
-        );
-        assert_eq!(
-            nj_net::net::resolve::lookup("192-168-0-20.h4sh.plex.direct", 32400).map(|p| p.addr()),
-            Some(ip("192.168.0.20"))
-        );
-        // an unpinned registration carries nothing and records nothing
-        let plain = Origin::http("10.0.0.7", 32400);
-        let pid = register_pinned_with_client_id("m2", &plain, "t", None, "cid", ConnectionFacts::default());
-        assert_eq!(client_for(pid).unwrap().resolve_pin(), None);
-        assert_eq!(nj_net::net::resolve::lookup("10.0.0.7", 32400), None);
-        nj_net::net::resolve::clear();
-    }
-
-    /// **Issue #378, the registry's half of the key table.** A registration that installs a server's
-    /// `ResolvePin` binds its machine to that `host:port` in `net::keypin`, so the key the session
-    /// remembers for the machine becomes the key for the host; a registration with no pin binds
-    /// nothing. (The session half — a stored server bound with no registration — is
-    /// `session::server_key_pin_tests`.)
-    #[test]
-    fn registering_a_pinned_server_gives_its_host_the_key_remembered_for_its_machine() {
-        let _g = fresh();
-        let key_pin = nj_base::spki::pin_from_spki_der(&[7; 8]);
-        let origin = Origin::parse("https://127-0-0-1.h4sh.plex.direct:41004").unwrap();
-        let key = nj_net::net::keypin::key_of(origin.host(), origin.port());
-        let _scoped = nj_net::net::keypin::Scoped::new(key.clone(), "sha256//unused");
-        nj_net::net::keypin::forget_for_test(&key);
-        nj_net::net::keypin::project(vec![("m-keys-bind".into(), key_pin.clone())], &[], false);
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), None, "no host bound yet");
-
-        let pin = ResolvePin::for_origin(&origin, "127.0.0.1").unwrap();
-        register_pinned_with_client_id("m-keys-bind", &origin, "tok", Some(&pin), "cid", ConnectionFacts::default());
-        assert_eq!(nj_net::net::keypin::pin_for_test(&key), Some(key_pin));
-
-        let plain = Origin::parse("https://127-0-0-1.h4sh.plex.direct:41005").unwrap();
-        register_pinned_with_client_id("m-keys-bind-2", &plain, "tok", None, "cid", ConnectionFacts::default());
-        let other = nj_net::net::keypin::key_of(plain.host(), plain.port());
-        assert_eq!(nj_net::net::keypin::pin_for_test(&other), None, "no ResolvePin, no binding");
-        nj_net::net::resolve::clear();
-        nj_net::net::keypin::project(Vec::new(), &[], true);
-    }
-
-    /// A pin that arrives on an ALREADY registered origin (a legacy session file re-saved with its
-    /// address, a roster refresh learning it) must reach the control plane: the same origin is
-    /// re-published with the pin rather than only re-tokened, and the slot stays the same.
-    #[test]
-    fn a_pin_arriving_on_a_registered_origin_republishes_the_same_slot() {
-        let _g = fresh();
-        nj_net::net::resolve::clear();
-        let o = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let id = register_pinned_with_client_id("m1", &o, "tok", None, "cid", ConnectionFacts::default());
-        assert_eq!(client_for(id).unwrap().resolve_pin(), None);
-        let p = ResolvePin::for_origin(&o, "192.168.0.10").unwrap();
-        let again = register_pinned_with_client_id("m1", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
-        assert_eq!(again, id, "same slot");
-        assert_eq!(client_for(id).unwrap().resolve_pin(), Some(&p), "…now pinned");
-        assert_eq!(count(), 1);
-        nj_net::net::resolve::clear();
-    }
-
     /// #95 step 8 / A1: `ConnectionFacts::default()` (both fields `None`) on a same-origin
     /// retoken — `register_lazy`'s IN-PLACE branch — must LEAVE the prior tier/IP exactly as they
     /// were, never blank them. A naive unconditional write here would regress `abr::bootstrap`
@@ -1670,7 +1531,7 @@ mod tests {
         let _g = fresh();
         let o = Origin::http("10.0.0.5", 32400);
         let connection = ConnectionFacts::new(Some(Location::Local), Some(IpVersion::V4));
-        let id = register_pinned_with_client_id("m1", &o, "tok", None, "cid",
+        let id = register_pinned_with_client_id("m1", &o, "tok", "cid",
             connection);
         let c = client_for(id).unwrap();
         assert_eq!(c.link(), Some(Location::Local));
@@ -1678,7 +1539,7 @@ mod tests {
         // Same origin, same machine id: `register_lazy` takes the in-place branch. A plain
         // retoken (e.g. a profile switch swapping only the token) knows nothing new about the
         // connection, so it passes `ConnectionFacts::default()`.
-        let again = register_pinned_with_client_id("m1", &o, "tok2", None, "cid",
+        let again = register_pinned_with_client_id("m1", &o, "tok2", "cid",
             ConnectionFacts::default());
         assert_eq!(again, id, "same slot — in place, not a re-point");
         let c = client_for(id).unwrap();
@@ -1693,13 +1554,13 @@ mod tests {
     fn a_repoint_with_some_connection_sets_both_tier_and_ip_on_the_fresh_client() {
         let _g = fresh();
         let o1 = Origin::http("10.0.0.5", 32400);
-        let id = register_pinned_with_client_id("m1", &o1, "tok", None, "cid",
+        let id = register_pinned_with_client_id("m1", &o1, "tok", "cid",
             ConnectionFacts::new(Some(Location::Relay), Some(IpVersion::V4)));
         assert_eq!(client_for(id).unwrap().link(), Some(Location::Relay));
         // DHCP moved the server: a different origin for the same machine id re-points the slot.
         let o2 = Origin::http("10.0.0.9", 32400);
         let connection = ConnectionFacts::new(Some(Location::Local), Some(IpVersion::V6));
-        let moved = register_pinned_with_client_id("m1", &o2, "tok", None, "cid",
+        let moved = register_pinned_with_client_id("m1", &o2, "tok", "cid",
             connection);
         assert_eq!(moved, id, "re-pointed in place (same slot id)");
         let c = client_for(id).unwrap();
@@ -1710,17 +1571,15 @@ mod tests {
     /// The boot gate registers the stored roster (with machine ids) and then installs the
     /// primary by ORIGIN alone (`install` has no id): that must land in the roster's slot, not a
     /// second one. Written because a device log read as two slots at one origin (it was the
-    /// friend's share pinned to its own LAN label), and the coalescing rule deserved a pin.
+    /// friend's share at its own LAN label), and the coalescing rule deserved a test.
     #[test]
     fn installing_the_primary_after_the_roster_reuses_its_slot() {
         let _g = fresh();
         let o = Origin::parse("https://192-168-0-10.h4sh.plex.direct:32400").unwrap();
-        let p = ResolvePin::for_origin(&o, "192.168.0.10").unwrap();
-        let roster = register_pinned_with_client_id("m1", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
-        let primary = register_pinned_with_client_id("", &o, "tok", Some(&p), "cid", ConnectionFacts::default());
+        let roster = register_pinned_with_client_id("m1", &o, "tok", "cid", ConnectionFacts::default());
+        let primary = register_pinned_with_client_id("", &o, "tok", "cid", ConnectionFacts::default());
         assert_eq!(primary, roster);
         assert_eq!(count(), 1);
-        nj_net::net::resolve::clear();
     }
 
     /// The table's basic contract: a registration round trips through its id, the reserved UNSET
@@ -1808,7 +1667,7 @@ mod tests {
     fn moving_a_server_to_https_re_points_its_slot() {
         let _g = fresh();
         let reg_at = |o: &Origin, tok: &str| {
-            register_pinned_with_client_id("mach-A", o, tok, None, "test-client-id", ConnectionFacts::default())
+            register_pinned_with_client_id("mach-A", o, tok, "test-client-id", ConnectionFacts::default())
         };
         let plain = Origin::http("10.0.0.1", 32400);
         let id = reg_at(&plain, "tok-a");
@@ -2218,7 +2077,7 @@ mod tests {
 
     /// What a sign-in or a user switch registers: the server by address alone, as the current one.
     fn install_user(origin: &Origin, token: &str) {
-        let id = register_pinned_with_client_id("", origin, token, None, "test-client-id", ConnectionFacts::default());
+        let id = register_pinned_with_client_id("", origin, token, "test-client-id", ConnectionFacts::default());
         set_current(id);
     }
 

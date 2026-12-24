@@ -597,7 +597,7 @@ impl SessionAdapter {
                 crate::catalog::IpVersion::of_host(&primary.address),
             );
             let id = crate::catalog::register_pinned_with_client_id("", &origin,
-                &primary.token, primary.resolve_pin().as_ref(), client_id, connection);
+                &primary.token, client_id, connection);
             if self.replay_resources {
                 if let Some(client) = crate::catalog::client_for(id) { client.disable_data_io(); }
             }

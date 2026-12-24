@@ -111,7 +111,6 @@ pub(super) fn ready_creds(origin: &crate::catalog::Origin, token: String) -> cra
         address: origin.host().to_owned(),
         token,
         tier: Some(crate::catalog::probe::configured_tier(origin.host())),
-        pin: None,
     }
 }
 
@@ -352,7 +351,7 @@ pub(super) fn step_plaintext(now: u32) {
     if crate::jf::plaintext::granted(&origin) {
         if let Some(proved) = proved {
             reconnect(&user, &origin, &proved, |origin, token|
-                crate::catalog::install(origin, token, None, crate::catalog::ConnectionFacts::default()));
+                crate::catalog::install(origin, token, crate::catalog::ConnectionFacts::default()));
         }
         return;
     }
@@ -548,7 +547,7 @@ mod adopt_tests {
     fn land(bridge: &mut super::super::bridge::Bridge, origin: &crate::catalog::Origin, who: SignedIn) {
         super::adopt(bridge, origin.clone(), who);
         let c = bridge.take_jf_ready_for_test().expect("a sign-in hands its credentials over");
-        crate::auth::install_captured_registry(&c.origin, &c.address, &c.token, c.tier, c.pin.as_ref(), &[], Some("cid"));
+        crate::auth::install_captured_registry(&c.origin, &c.address, &c.token, c.tier, &[], Some("cid"));
     }
 
     /// **Adding a user from another server leaves the first person's server behind.** The app shows

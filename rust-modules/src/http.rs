@@ -78,7 +78,7 @@
 //! cannot, because libcurl owns that framing and `net.rs` sees only the assembled body. The gap is
 //! narrower than it looks: `catalog::client::get_json` logs the byte count and where the parser stopped
 //! ([`json_fault`]) whenever a 2xx will not parse, over either transport.
-use crate::catalog::{CredentialPolicy, Origin, Scheme, ResolvePin};
+use crate::catalog::{CredentialPolicy, Origin, Scheme};
 
 #[path = "http/compression.rs"]
 pub(crate) mod compression;
@@ -116,10 +116,6 @@ impl Method {
 pub(crate) struct Reply {
     pub status: i32,
     pub body: Vec<u8>,
-    /// The peer leaf's `CURLOPT_PINNEDPUBLICKEY` string. Present only on the answer to a
-    /// [`request_probe_learning_key`] over a strictly verified TLS connection (see
-    /// [`nj_net::net::Resp::peer_pin`]); `None` for every other request and always over plaintext.
-    pub peer_pin: Option<String>,
 }
 
 /// One deadline-bearing request, classified where its transport still knows what ended it.
@@ -173,7 +169,7 @@ enum BodyPolicy {
     /// [`Bulk`](BodyPolicy::Bulk) timeouts for a server's artwork, which — on the TLS arm alone —
     /// follows a redirect to the image's public source (module doc, *Redirects*).
     Image,
-    Probe { max: usize, timeout_s: i32, learn_pin: bool },
+    Probe { max: usize, timeout_s: i32 },
     Deadline { at: std::time::Instant },
 }
 
@@ -216,9 +212,8 @@ pub(crate) fn request(
     path: &str,
     method: Method,
     headers: &[&str],
-    pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Api, pin, &[]).response()
+    request_with(origin, path, method, headers, BodyPolicy::Api, &[]).response()
 }
 
 /// A PMS request whose response size is content-dependent. Only the TLS arm differs from
@@ -228,9 +223,8 @@ pub(crate) fn request_bulk(
     path: &str,
     method: Method,
     headers: &[&str],
-    pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Bulk, pin, &[]).response()
+    request_with(origin, path, method, headers, BodyPolicy::Bulk, &[]).response()
 }
 
 /// **A server's artwork** — a `GET` with [`request_bulk`]'s timeouts that, on the TLS arm,
@@ -244,9 +238,8 @@ pub(crate) fn request_image(
     path: &str,
     method: Method,
     headers: &[&str],
-    pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    request_with(origin, path, method, headers, BodyPolicy::Image, pin, &[]).response()
+    request_with(origin, path, method, headers, BodyPolicy::Image, &[]).response()
 }
 
 /// [`request_bulk`] with a request BODY — the Jellyfin control plane, whose writes
@@ -259,9 +252,8 @@ pub(crate) fn request_with_body(
     method: Method,
     headers: &[&str],
     body: &[u8],
-    pin: Option<&ResolvePin>,
 ) -> Option<Reply> {
-    let (outcome, cost) = exchange(origin, path, method, headers, BodyPolicy::Bulk, pin, body);
+    let (outcome, cost) = exchange(origin, path, method, headers, BodyPolicy::Bulk, body);
     let reply = outcome.response()?;
     compression::log_answer(method.as_str(), origin.relative(path), &reply, &cost);
     Some(reply)
@@ -279,7 +271,6 @@ pub(crate) fn request_until_outcome(
     method: Method,
     headers: &[&str],
     deadline: std::time::Instant,
-    pin: Option<&ResolvePin>,
 ) -> RequestOutcome {
     request_with(
         origin,
@@ -287,7 +278,6 @@ pub(crate) fn request_until_outcome(
         method,
         headers,
         BodyPolicy::Deadline { at: deadline },
-        pin,
         &[],
     )
 }
@@ -295,14 +285,6 @@ pub(crate) fn request_until_outcome(
 /// A bounded discovery probe. The caller chooses 5 s for a local candidate and 10 s for a remote
 /// or relay candidate; this façade carries that policy into either transport without either arm
 /// trying to infer locality from an address.
-///
-/// **Pinned.** `auth::race_batch` builds a [`ResolvePin`] for each `https://…plex.direct`
-/// candidate from the address plex.tv advertised beside it (`ResolvePin::for_origin`) and hands it
-/// down here — exactly the mechanism data calls already use (the `tls` arm below), now run at the
-/// DIAL that decides a winner rather than only after one is already decided. The plaintext arm
-/// ignores it: a pin belongs to a TLS name, never to a literal. A candidate whose dashed label does
-/// not encode the address it was persisted with gets no pin, and resolves through DNS exactly as
-/// before.
 ///
 /// `Err` is a transport failure, carrying libcurl's [`nj_net::net::RequestFailure`] when the TLS
 /// arm produced one — the evidence a discovery verdict names per route
@@ -314,27 +296,8 @@ pub(crate) fn request_probe(
     headers: &[&str],
     max_body: usize,
     timeout_s: i32,
-    pin: Option<&ResolvePin>,
 ) -> Result<Reply, Option<nj_net::net::RequestFailure>> {
-    probe(origin, path, method, headers, max_body, timeout_s, pin, false)
-}
-
-/// [`request_probe`] that also reads the peer's public key off a connection libcurl verified, into
-/// [`Reply::peer_pin`] (issue #380, for the offline fallback of #378). The identity probe is its
-/// only caller, and only for a candidate that has a [`ResolvePin`] (`auth::get_identity`):
-/// reading the chain makes libcurl decode all of it, which no ordinary request should pay, and the
-/// key is only worth remembering when the same probe also learns WHICH machine answered. The rules for when a pin is present live on [`nj_net::net::Resp::peer_pin`]; over
-/// plaintext it is always `None`.
-pub(crate) fn request_probe_learning_key(
-    origin: &Origin,
-    path: &str,
-    method: Method,
-    headers: &[&str],
-    max_body: usize,
-    timeout_s: i32,
-    pin: Option<&ResolvePin>,
-) -> Result<Reply, Option<nj_net::net::RequestFailure>> {
-    probe(origin, path, method, headers, max_body, timeout_s, pin, true)
+    probe(origin, path, method, headers, max_body, timeout_s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,8 +308,6 @@ fn probe(
     headers: &[&str],
     max_body: usize,
     timeout_s: i32,
-    pin: Option<&ResolvePin>,
-    learn_pin: bool,
 ) -> Result<Reply, Option<nj_net::net::RequestFailure>> {
     match request_with(
         origin,
@@ -356,9 +317,7 @@ fn probe(
         BodyPolicy::Probe {
             max: max_body,
             timeout_s,
-            learn_pin,
         },
-        pin,
         &[],
     ) {
         RequestOutcome::Response(reply) => Ok(reply),
@@ -375,10 +334,9 @@ fn request_with(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
-    pin: Option<&ResolvePin>,
     body: &[u8],
 ) -> RequestOutcome {
-    exchange(origin, path, method, headers, body_policy, pin, body).0
+    exchange(origin, path, method, headers, body_policy, body).0
 }
 
 /// [`request_with`] that also says what the exchange cost.
@@ -388,7 +346,6 @@ fn exchange(
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
-    pin: Option<&ResolvePin>,
     body: &[u8],
 ) -> (RequestOutcome, compression::Cost) {
     let mut cost = compression::Cost::default();
@@ -407,9 +364,8 @@ fn exchange(
     }
     let started = std::time::Instant::now();
     let outcome = match origin.scheme() {
-        // The plaintext arm dials the literal it is given; a pin belongs to a TLS NAME only.
         Scheme::Http => plaintext(origin, path, method, headers, body_policy, body, &mut cost.coding),
-        Scheme::Https => tls(origin, path, method, headers, body_policy, pin, body, &mut cost.coding),
+        Scheme::Https => tls(origin, path, method, headers, body_policy, body, &mut cost.coding),
     };
     cost.transfer = started.elapsed();
     let RequestOutcome::Response(reply) = outcome else {
@@ -439,7 +395,7 @@ fn exchange(
             nj_base::eventlog::log("http: asking once more without gzip");
             // Without the header this arm is not reached again.
             let plain: Vec<&str> = headers.iter().copied().filter(|h| *h != nj_net::coding::ACCEPT_GZIP).collect();
-            exchange(origin, path, method, &plain, body_policy, pin, body)
+            exchange(origin, path, method, &plain, body_policy, body)
         }
         Err(_) => (RequestOutcome::Transport(None), cost),
     }
@@ -762,7 +718,7 @@ fn plaintext(
     if status == 0 {
         RequestOutcome::Transport(None)
     } else {
-        RequestOutcome::Response(Reply { status, body, peer_pin: None })
+        RequestOutcome::Response(Reply { status, body })
     }
 }
 
@@ -771,31 +727,20 @@ fn plaintext(
 /// The URL is `origin.base()` + `path`, so the authority is the one the origin PARSED — the
 /// `plex.direct` name a certificate is issued for, bracketed if it is a v6 literal — and never a
 /// pair reassembled from an address. `net` verifies peer and host (`SSL_VERIFYPEER` +
-/// `SSL_VERIFYHOST=2`) — with one exception, `net::keypin`'s wrong-clock retry, which replaces the
-/// chain-and-date check with a pin on a remembered key and still checks the name — so a retained
+/// `SSL_VERIFYHOST=2`) — so a retained
 /// public or matched-LAN candidate must authenticate the name plex.tv advertised. Unmatched private-LAN connections on a share are removed earlier by
 /// `probe::candidates`; validation could reject a stranger there, but could not refund its 8 s
 /// sequential connect setting (subject to the synchronous-resolver caveat in the module doc).
-///
-/// `pin`, when the origin has one, is handed to `net` as a ready `CURLOPT_RESOLVE` entry, so the
-/// `plex.direct` name is dialled at the address plex.tv advertised beside it and no resolver is
-/// consulted — the whole of offline mode, from this layer's point of view. A pin for a DIFFERENT
-/// host than this origin's is ignored: the entry is keyed on the URL's own host, and curl would
-/// simply never match it, but refusing to send it keeps the log honest.
 fn tls(
     origin: &Origin,
     path: &str,
     method: Method,
     headers: &[&str],
     body_policy: BodyPolicy,
-    pin: Option<&ResolvePin>,
     request_body: &[u8],
     coding: &mut nj_net::coding::ContentCoding,
 ) -> RequestOutcome {
     let url = format!("{}{}", origin.base(), path);
-    let resolve = pin
-        .filter(|p| p.host() == origin.host() && p.port() == origin.port())
-        .map(nj_net::net::resolve::entry_of);
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
     // A POST carries a body even when that body is empty — the Plex control plane's POSTs put
     // their params in the query string — while GET and the body-less PUT carry none. `net` turns
@@ -858,7 +803,6 @@ fn tls(
     // exception is a server's artwork, whose redirect leads to the image's public source and
     // carries no credential (`follows_redirects`; `net` bounds it to five hops, HTTP(S) only,
     // never HTTPS down to HTTP).
-    let learn_pin = matches!(body_policy, BodyPolicy::Probe { learn_pin: true, .. });
     match nj_net::net::request_result_evidence(
         &url,
         &owned,
@@ -867,15 +811,12 @@ fn tls(
         timeouts,
         follows_redirects(body_policy),
         max_body,
-        resolve.as_deref(),
-        learn_pin,
     ) {
         Ok(r) => {
             *coding = r.coding;
             RequestOutcome::Response(Reply {
                 status: r.status as i32,
                 body: r.body,
-                peer_pin: r.peer_pin,
             })
         }
         Err(failure) if failure.cause == nj_net::net::RequestError::TimedOut && caller_owns_timeout => {
@@ -912,7 +853,7 @@ mod tests {
         assert!(follows_redirects(BodyPolicy::Image));
         assert!(!follows_redirects(BodyPolicy::Api));
         assert!(!follows_redirects(BodyPolicy::Bulk));
-        assert!(!follows_redirects(BodyPolicy::Probe { max: 1, timeout_s: 1, learn_pin: false }));
+        assert!(!follows_redirects(BodyPolicy::Probe { max: 1, timeout_s: 1 }));
         assert!(!follows_redirects(BodyPolicy::Deadline { at: std::time::Instant::now() }));
     }
 
@@ -927,117 +868,6 @@ mod tests {
         );
     }
 
-    /// The dispatch is on the SCHEME and on nothing else — not on whether the host looks numeric,
-    /// not on the port, not on what the caller thinks it is doing. Asserted through the arms'
-    /// observable edge rather than by reading a branch: with no libcurl bound on this host the TLS
-    /// arm returns `None` without touching a socket, and the plaintext arm reaches
-    /// `stream::http_open` and fails to connect. Both are `None`, so what this really pins is that
-    /// neither one PANICS and neither one dials the other's target — the useful half on a machine
-    /// that has no PMS.
-    /// **The control plane end to end.** An https origin whose name no resolver answers for is
-    /// dialled at the pinned address: the loopback listener ACCEPTS a connection (the TLS
-    /// handshake against a plaintext listener then fails, which is fine — reaching the socket is
-    /// the whole claim, and a DNS failure never reaches one). A pin for a different host is not
-    /// sent, so the same request stays undialled.
-    #[test]
-    fn a_pinned_tls_origin_is_dialled_at_the_pinned_address() {
-        let _g = nj_base::testlock::serial();
-        if !nj_net::net::global_init() {
-            return;
-        }
-        let Ok(srv) = std::net::TcpListener::bind("127.0.0.1:0") else { return };
-        let port = srv.local_addr().unwrap().port();
-        srv.set_nonblocking(true).unwrap();
-        let accepts = std::sync::atomic::AtomicUsize::new(0);
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|sc| {
-            sc.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match srv.accept() {
-                        Ok(_) => {
-                            accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(1))
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            let origin = Origin::parse(&format!("https://no-such-host.invalid:{port}")).unwrap();
-            let pin = ResolvePin::for_test("no-such-host.invalid", port as i32, "127.0.0.1".parse().unwrap());
-            let other = ResolvePin::for_test("other.invalid", port as i32, "127.0.0.1".parse().unwrap());
-            assert!(request(&origin, "/identity", Method::Get, &[], Some(&other)).is_none());
-            assert_eq!(accepts.load(std::sync::atomic::Ordering::Acquire), 0, "a foreign pin is not sent");
-            assert!(request(&origin, "/identity", Method::Get, &[], Some(&pin)).is_none(), "TLS against a plaintext listener fails, as it must");
-            assert_eq!(accepts.load(std::sync::atomic::Ordering::Acquire), 1, "…but the socket was reached through the pin");
-            stop.store(true, std::sync::atomic::Ordering::Release);
-        });
-    }
-
-    /// **`request_probe` — one of the two discovery-probe entry points; `auth::get_identity`
-    /// uses `request_probe_learning_key`, the same request that also reads the peer key, when it
-    /// holds a pin, and this one otherwise — carries a pin the same way [`request`] does over TLS, and structurally cannot over plaintext.** `auth::race_batch`
-    /// builds a [`ResolvePin`] only for a TLS origin (`ResolvePin::for_origin` refuses anything
-    /// else outright), and `request_with`'s `Scheme::Http` arm calls `plaintext(...)`, which has no
-    /// `pin` parameter at all — there is no plumbing left for a foreign value to travel through even
-    /// if one were built. Proved the same way as the test above, at this entry point instead of
-    /// `request`'s: the TLS probe reaches the pinned loopback socket with no resolver involved, and a
-    /// plaintext probe against a guaranteed-unrouted TEST-NET-1 (RFC 5737) address, given the SAME
-    /// pin pointed at that socket, never reaches it.
-    #[test]
-    fn request_probe_hands_the_pin_to_the_tls_path_only() {
-        let _g = nj_base::testlock::serial();
-        if !nj_net::net::global_init() {
-            return;
-        }
-        let Ok(srv) = std::net::TcpListener::bind("127.0.0.1:0") else { return };
-        let port = srv.local_addr().unwrap().port();
-        srv.set_nonblocking(true).unwrap();
-        let accepts = std::sync::atomic::AtomicUsize::new(0);
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|sc| {
-            sc.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match srv.accept() {
-                        Ok(_) => {
-                            accepts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(1))
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            let tls_origin = Origin::parse(&format!("https://no-such-host.invalid:{port}")).unwrap();
-            let pin = ResolvePin::for_test("no-such-host.invalid", port as i32, "127.0.0.1".parse().unwrap());
-            assert!(
-                request_probe(&tls_origin, "/identity", Method::Get, &[], 4096, 1, Some(&pin)).is_err(),
-                "TLS against a plaintext listener fails, as it must"
-            );
-            assert_eq!(
-                accepts.load(std::sync::atomic::Ordering::Acquire),
-                1,
-                "the TLS probe reached the pinned socket with no resolver"
-            );
-
-            let http_origin = Origin::parse("http://192.0.2.1:32400").unwrap();
-            let same_pin = ResolvePin::for_test("192.0.2.1", 32400, "127.0.0.1".parse().unwrap());
-            assert!(
-                request_probe(&http_origin, "/identity", Method::Get, &[], 4096, 1, Some(&same_pin))
-                    .is_err(),
-                "the unrouted literal never answers, pin or no pin"
-            );
-            assert_eq!(
-                accepts.load(std::sync::atomic::Ordering::Acquire),
-                1,
-                "a plaintext probe must never be redirected to the pinned socket"
-            );
-            stop.store(true, std::sync::atomic::Ordering::Release);
-        });
-    }
-
     #[test]
     fn a_request_is_routed_by_the_origins_scheme() {
         // TEST-NET-1 (RFC 5737): guaranteed unrouted, so nothing can answer either of these.
@@ -1046,8 +876,8 @@ mod tests {
         assert_eq!(http.scheme(), Scheme::Http);
         assert_eq!(https.scheme(), Scheme::Https);
 
-        assert!(request(&http, "/identity", Method::Get, &[ACCEPT_JSON], None).is_none());
-        assert!(request(&https, "/identity", Method::Get, &[ACCEPT_JSON], None).is_none());
+        assert!(request(&http, "/identity", Method::Get, &[ACCEPT_JSON]).is_none());
+        assert!(request(&https, "/identity", Method::Get, &[ACCEPT_JSON]).is_none());
     }
 
     /// The verb tokens are what goes on the request line, and `plex::client::put` and the
@@ -1068,7 +898,6 @@ mod tests {
         let r = |status| Reply {
             status,
             body: Vec::new(),
-            peer_pin: None,
         };
         assert!(r(200).ok() && r(204).ok() && r(299).ok());
         assert!(
@@ -1102,7 +931,7 @@ mod tests {
 
     /// `GET /x` at a loopback port through [`request`], the door the control plane uses.
     fn loopback(port: u16) -> Option<Reply> {
-        request(&Origin::http("127.0.0.1", port as i32), "/x", Method::Get, &[], None)
+        request(&Origin::http("127.0.0.1", port as i32), "/x", Method::Get, &[])
     }
 
     /// The plaintext arm's composition, end to end against a real socket: the stream primitives'
@@ -1274,7 +1103,7 @@ mod tests {
         });
 
         let origin = Origin::http("127.0.0.1", port as i32);
-        assert!(request_probe(&origin, "/identity", Method::Get, &[ACCEPT_JSON], 4, 1, None).is_err());
+        assert!(request_probe(&origin, "/identity", Method::Get, &[ACCEPT_JSON], 4, 1).is_err());
         server.join().expect("server");
     }
 
@@ -1296,7 +1125,7 @@ mod tests {
         let origin = Origin::http("127.0.0.1", port as i32);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
 
-        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
+        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline);
         server.join().unwrap();
         cross(deadline);
 
@@ -1334,7 +1163,7 @@ mod tests {
         let origin = Origin::http("127.0.0.1", port as i32);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
 
-        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
+        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline);
         server.join().unwrap();
         cross(deadline);
 
@@ -1353,7 +1182,7 @@ mod tests {
         let origin = Origin::http("127.0.0.1", port as i32);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
 
-        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline, None);
+        let outcome = request_until_outcome(&origin, "/decision", Method::Get, &[], deadline);
         let _ = release_tx.send(());
         server.join().unwrap();
 

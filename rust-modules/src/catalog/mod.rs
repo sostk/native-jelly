@@ -92,7 +92,7 @@ pub use client::{Client, IpVersion, StreamUrl};
 // `Client` carries; `Scheme` is re-exported beside it because `dev::DevServer` deserializes one
 // straight out of the `nativejelly-servers` trigger.
 #[allow(unused_imports)]
-pub use origin::{plex_direct_literal, url_host, CredentialPolicy, Origin, ResolvePin, Scheme};
+pub use origin::{url_host, CredentialPolicy, Origin, Scheme};
 // The registry surface. `client`/`client_opt`/`install` keep the exact signatures they had as
 // singleton accessors, so every call site outside `plex/` reads unchanged; `client_for`,
 // `register`, `set_current` and `ServerId` are the multi-server additions.
@@ -164,15 +164,14 @@ pub(crate) fn endpoint_admission_from_reply(status: i32, body: &[u8]) -> Endpoin
 }
 
 /// Validate a freshly reached source with `GET /library/sections`, using the source's own token,
-/// origin and resolve pin through the ordinary PMS client/transport boundary.
+/// origin through the ordinary PMS client/transport boundary.
 pub(crate) fn admit_source_until(source: &session::SourceRef, client_id: &str,
     overall_deadline: std::time::Instant) -> EndpointAdmission {
     let Some(origin) = source.origin() else { return EndpointAdmission::Transport };
     if !grant::credential_allowed_for(&source.machine_id, &origin) {
         return EndpointAdmission::InsecureOnly;
     }
-    let client = Client::new(ServerId::UNSET, &source.machine_id, origin, &source.token, client_id)
-        .with_resolve_pin(source.resolve_pin());
+    let client = Client::new(ServerId::UNSET, &source.machine_id, origin, &source.token, client_id);
     let now = std::time::Instant::now();
     if now >= overall_deadline { return EndpointAdmission::Timeout; }
     let attempt_budget = if source.tier == Some(probe::Location::Local) {

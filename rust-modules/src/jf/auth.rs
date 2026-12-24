@@ -2,7 +2,7 @@
 //! QuickConnect sign-in, and sign-out.
 //!
 //! Every call goes through an unregistered `plex::Client` for the origin, so it takes the same
-//! transport, resolve pin and plaintext-credential authority as everything after it. A password
+//! transport and plaintext-credential authority as everything after it. A password
 //! is sent only in the JSON body of `POST /Users/AuthenticateByName` — never in a URL — and
 //! [`SignedIn::token`] is the one secret the caller has to keep.
 use super::api::Jf;

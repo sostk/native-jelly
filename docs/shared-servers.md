@@ -224,17 +224,8 @@ and curl is *push*, and `stream.rs`'s single-closer teardown protocol has to be 
 terms. The bundled FFmpeg cannot help — it is built `--disable-network`,
 `--enable-protocol=file` (`ci/build-ffmpeg.sh:122,129`) and pinned to majors 63/63/61.
 
-**Offline (2026-09-05): the `plex.direct` name is dialled with no DNS at all.** A LAN whose uplink
-is down resolves no `plex.direct` name, and the plaintext twin cannot carry a token in a store
-build (a consented plaintext grant needs a fresh plex.tv resource list, which an offline boot does
-not have), so the household's own server used to be unreachable exactly when it was the only thing
-left. `rust-modules/net/src/net/origin.rs`'s `ResolvePin` (re-exported as `plex::ResolvePin`) keeps the https origin and hands libcurl the
-`address` plex.tv advertised beside it through `CURLOPT_RESOLVE`, on both the control and the media
-plane; the certificate is still validated against the name. `rust-modules/src/plex/CLAUDE.md` has
-the rules, and `/tmp/nativejelly-nowan` is the reproduction.
-
-**Offline, the who's-watching pick (2026-09-06).** A profile pick is a plex.tv call, so the pinned
-origin alone still left the picker unable to seat anybody the first time the uplink really went
+**Offline, the who's-watching pick (2026-09-06).** A profile pick is a plex.tv call, so a reachable
+server alone still left the picker unable to seat anybody the first time the uplink really went
 down. Every online seating now caches that profile's credentials in `Session::profiles` (a
 PIN-protected one with a local verifier of the PIN, never the PIN), and a pick that plex.tv does
 not answer is seated from the cache — an unprotected profile on the pick, a protected one on its

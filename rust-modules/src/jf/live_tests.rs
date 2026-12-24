@@ -173,7 +173,7 @@ fn live_playback_decisions_reports_and_watched_state() {
     let url = c.direct_play_url(&part, session);
     assert!(url.path.contains("PlaySessionId=") && super::url::has_api_key(&url.path));
     // The ranged GET the player makes first.
-    let r = crate::http::request_bulk(c.origin(), &format!("{}", url.path), crate::http::Method::Get, &["Range: bytes=0-1023"], None).expect("range");
+    let r = crate::http::request_bulk(c.origin(), &format!("{}", url.path), crate::http::Method::Get, &["Range: bytes=0-1023"]).expect("range");
     assert!(r.status == 206 || r.status == 200, "direct play answered {}", r.status);
 
     for (t, state) in [(1000, TimelineState::Playing), (6000, TimelineState::Paused), (9000, TimelineState::Stopped)] {

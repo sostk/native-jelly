@@ -4,7 +4,7 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
-use nj_net::net::{curl_ready, expired_leaf, identity_request, key_of_port, leaf_pin, remember, ymd_from_now, TestCaGuard};
+use nj_net::net::{curl_ready, TestCaGuard};
 
 /// PLX-NATIVE-12: authorization has already succeeded, so a transient failure listing plex.tv
 /// resources must be retried in place instead of becoming the terminal silent verdict.
@@ -197,7 +197,7 @@ fn a_stalled_discovery_retries_discovery_rather_than_minting_a_new_qr() {
 #[test]
 fn a_worse_candidate_finishing_last_never_downgrades_the_winner() {
     let plan = race_plan();
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host().starts_with("203-") {
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -228,7 +228,7 @@ fn a_worse_candidate_finishing_last_never_downgrades_the_winner() {
 fn a_better_candidate_finishing_last_causes_exactly_one_final_repoint() {
     let mut plan = race_plan();
     plan.candidates.swap(0, 1); // remote launches first; local remains the better score
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host().starts_with("192-") {
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -255,7 +255,7 @@ fn a_better_candidate_finishing_last_causes_exactly_one_final_repoint() {
 #[test]
 fn one_refused_spawn_still_settles_on_the_worker_that_exists() {
     let plan = race_plan();
-    let dial: ProbeDial = status_dial(|_, _, _| (200, identity_json("race-machine")));
+    let dial: ProbeDial = status_dial(|_, _| (200, identity_json("race-machine")));
     let spawn = |index: usize, job: ProbeJob| {
         if index == 0 {
             false
@@ -275,7 +275,7 @@ fn one_refused_spawn_still_settles_on_the_worker_that_exists() {
 #[test]
 fn all_refused_spawns_terminate_as_failure() {
     let plan = race_plan();
-    let dial: ProbeDial = status_dial(|_, _, _| panic!("a refused job must never run"));
+    let dial: ProbeDial = status_dial(|_, _| panic!("a refused job must never run"));
     let mut activations = 0;
     let reach =
         probe_server_racing(&plan, dial, &|_, _| false, test_policy(), &mut |_, _, _| {
@@ -302,7 +302,7 @@ fn relay_is_dialled_only_after_every_nonrelay_candidate_settles() {
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_dial = Arc::clone(&seen);
-    let dial: ProbeDial = status_dial(move |origin, _, _| {
+    let dial: ProbeDial = status_dial(move |origin, _| {
         seen_by_dial.lock().unwrap().push(origin.host().to_string());
         if origin.host() == "relay.example.test" {
             (200, identity_json("race-machine"))
@@ -341,7 +341,7 @@ fn relay_only_server_gets_a_fresh_probe_budget_after_direct_timeouts_and_is_admi
     };
     let relay_budgets = Arc::new(Mutex::new(Vec::new()));
     let relay_budgets_at_dial = Arc::clone(&relay_budgets);
-    let dial: ProbeDial = status_dial(move |origin, _, budget| {
+    let dial: ProbeDial = status_dial(move |origin, budget| {
         if origin.host() == "relay.example.test" {
             relay_budgets_at_dial.lock().unwrap().push(budget);
             if budget == policy.remote {
@@ -388,7 +388,7 @@ fn a_reachable_relay_beats_a_direct_proxy_401() {
         ipv6: false,
         credential_eligible: true,
     });
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host() == "relay.example.test" {
             (200, identity_json("race-machine"))
         } else {
@@ -453,7 +453,7 @@ fn a_direct_401_remains_the_reason_when_relay_is_silent() {
         ipv6: false,
         credential_eligible: true,
     });
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host() == "relay.example.test" {
             (0, Vec::new())
         } else {
@@ -476,7 +476,7 @@ fn a_direct_401_remains_the_reason_when_relay_is_silent() {
 fn an_on_time_result_queued_before_the_deadline_survives_coordinator_delay() {
     let mut plan = race_plan();
     plan.candidates.truncate(1);
-    let dial: ProbeDial = status_dial(|_, _, _| (200, identity_json("race-machine")));
+    let dial: ProbeDial = status_dial(|_, _| (200, identity_json("race-machine")));
     let spawn = |_: usize, job: ProbeJob| {
         job();
         std::thread::sleep(Duration::from_millis(20));
@@ -493,7 +493,7 @@ fn an_on_time_result_queued_before_the_deadline_survives_coordinator_delay() {
 #[test]
 fn a_late_local_result_is_ignored_while_a_remote_deadline_remains_live() {
     let plan = race_plan();
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host().starts_with("192-") {
             std::thread::sleep(Duration::from_millis(25));
         } else {
@@ -518,7 +518,7 @@ fn a_late_local_result_is_ignored_while_a_remote_deadline_remains_live() {
 #[test]
 fn a_verified_reachable_candidate_wins_over_a_parallel_401() {
     let plan = race_plan();
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host().starts_with("192-") {
             (401, Vec::new())
         } else {
@@ -563,7 +563,7 @@ fn under_allow_plaintext_the_lan_twin_wins_and_relay_is_never_dialled() {
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_dial = Arc::clone(&seen);
-    let dial: ProbeDial = status_dial(move |origin, _, _| {
+    let dial: ProbeDial = status_dial(move |origin, _| {
         seen_by_dial.lock().unwrap().push(origin.host().to_string());
         if origin.host() == "192.0.2.10" {
             (200, identity_json("race-machine"))
@@ -604,7 +604,7 @@ fn insecure_only_outranks_a_refusal() {
         ipv6: false,
         credential_eligible: false,
     };
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host() == "192.0.2.10" {
             (200, identity_json("race-machine")) // verified, but ineligible
         } else {
@@ -640,7 +640,7 @@ fn a_late_eligible_answer_after_an_early_plaintext_one_becomes_first_and_activat
         ipv6: false,
         credential_eligible: false,
     };
-    let dial: ProbeDial = status_dial(|origin, _, _| {
+    let dial: ProbeDial = status_dial(|origin, _| {
         if origin.host() == "192.0.2.10" {
             (200, identity_json("race-machine")) // instant, but ineligible
         } else {
@@ -700,7 +700,7 @@ fn under_https_only_every_activation_and_every_reach_at_origin_is_tls() {
 
     assert_case(
         &race_plan(),
-        status_dial(|origin, _, _| {
+        status_dial(|origin, _| {
             if origin.host().starts_with("192-") {
                 (200, identity_json("race-machine"))
             } else {
@@ -772,13 +772,8 @@ fn issue_95_account(with_relay: bool) -> Resource {
 /// because the remote custom connection's plaintext twin shares its HOST with its HTTPS
 /// candidate — only the scheme tells them apart — while the LAN connection's twin has a
 /// DIFFERENT host from its `plex.direct` name, exactly as a real advertised uri does.
-/// Ignores `_pin` on purpose: this fixture keeps testing the UNPINNED path (the plaintext
-/// candidate answers by its literal address already, and no `.plex.direct` host appears here),
-/// so a pin — present or not — must not change what it returns. `issue_95_dial_pinned` below is
-/// the pinning-specific fixture.
 fn issue_95_dial(
     origin: &Origin,
-    _pin: Option<&crate::catalog::ResolvePin>,
     _budget: Duration,
 ) -> (i32, Vec<u8>) {
     match (origin.host(), origin.is_tls()) {
@@ -807,9 +802,9 @@ fn issue_95_a_plaintext_only_winner_must_not_be_reach_at_and_must_not_starve_the
     let plan = probe::plan(&issue_95_account(true), CredentialPolicy::HttpsOnly);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_dial = Arc::clone(&seen);
-    let dial: ProbeDial = status_dial(move |origin, pin, budget| {
+    let dial: ProbeDial = status_dial(move |origin, budget| {
         seen_by_dial.lock().unwrap().push(origin.log_form());
-        issue_95_dial(origin, pin, budget)
+        issue_95_dial(origin, budget)
     });
     let mut activated = Vec::new();
     let reach = probe_server_racing(
@@ -966,47 +961,27 @@ fn insecure_only_copy_is_one_shared_const_naming_the_fixable_cause() {
     assert!(discovery_insecure_only_message().contains("HTTPS"));
 }
 
-// ---- issue #95, step 4: probe pinning ----
-//
-// A router with DNS-rebind protection answers every `*.plex.direct` name with NXDOMAIN, so the
-// TLS LAN candidate above never even reached a socket — only its ineligible plaintext twin did,
-// which is what left the account stuck on relay. `race_batch` now pins that candidate exactly
-// as `apply_candidate_activation` pins the winner it persists (`ResolvePin::for_origin`, keyed
-// on `Candidate::address`), so the fixture below answers the SAME topology as
-// `issue_95_account`, except the LAN TLS candidate now verifies too — but only when it is
-// dialled with the pin `192.168.1.50` decodes to, standing in for "no resolver reached this
-// name, but the pinned address did."
+// ---- issue #95, step 4: the LAN candidate that answers ----
 
-/// Identical to [`issue_95_dial`] except the LAN `plex.direct` TLS candidate now answers, and
-/// only when dialled with the pin its own label decodes to — standing in for the DNS-rebind
-/// router, which would otherwise make this exact candidate NXDOMAIN.
-fn issue_95_dial_pinned(
-    origin: &Origin,
-    pin: Option<&crate::catalog::ResolvePin>,
-    budget: Duration,
-) -> (i32, Vec<u8>) {
+/// Identical to [`issue_95_dial`] except the LAN `plex.direct` TLS candidate now answers.
+fn issue_95_dial_lan_https(origin: &Origin, budget: Duration) -> (i32, Vec<u8>) {
     if origin.host() == "192-168-1-50.h.plex.direct" && origin.is_tls() {
-        return if pin.is_some_and(|p| p.addr() == "192.168.1.50".parse::<std::net::IpAddr>().unwrap()) {
-            (200, identity_json("issue95mid"))
-        } else {
-            (0, Vec::new()) // no resolver reaches this name on the reporter's LAN
-        };
+        return (200, identity_json("issue95mid"));
     }
-    issue_95_dial(origin, pin, budget)
+    issue_95_dial(origin, budget)
 }
 
-/// **A pinned LAN `plex.direct` candidate wins outright, and the relay is never dialled.**
-/// This is the fix for #95 itself: with the pin, the TLS candidate a DNS-rebind-protected
-/// router used to make unreachable now verifies first — `credential_eligible`, `local` tier —
-/// so `probe_server_racing`'s `first.is_none() && !relay.is_empty()` gate never opens.
+/// **A LAN `plex.direct` candidate that answers wins outright, and the relay is never dialled.**
+/// It is `credential_eligible` and `local` tier, so `probe_server_racing`'s
+/// `first.is_none() && !relay.is_empty()` gate never opens.
 #[test]
-fn a_pinned_lan_https_candidate_wins_and_the_relay_is_never_dialled() {
+fn a_lan_https_candidate_wins_and_the_relay_is_never_dialled() {
     let plan = probe::plan(&issue_95_account(true), CredentialPolicy::HttpsOnly);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_dial = Arc::clone(&seen);
-    let dial: ProbeDial = status_dial(move |origin, pin, budget| {
+    let dial: ProbeDial = status_dial(move |origin, budget| {
         seen_by_dial.lock().unwrap().push(origin.log_form());
-        issue_95_dial_pinned(origin, pin, budget)
+        issue_95_dial_lan_https(origin, budget)
     });
     let reach = probe_server_racing(
         &plan,
@@ -1018,7 +993,7 @@ fn a_pinned_lan_https_candidate_wins_and_the_relay_is_never_dialled() {
 
     let Reach::At(candidate, origin) = reach else {
         panic!(
-            "the pinned LAN candidate verifies and must be reached: {:?}",
+            "the LAN candidate verifies and must be reached: {:?}",
             seen.lock().unwrap()
         )
     };
@@ -1030,52 +1005,15 @@ fn a_pinned_lan_https_candidate_wins_and_the_relay_is_never_dialled() {
             .unwrap()
             .iter()
             .any(|s| s.contains("relay.example.net")),
-        "the pinned LAN candidate verified; relay must not have been dialled: {:?}",
+        "the LAN candidate verified; relay must not have been dialled: {:?}",
         seen.lock().unwrap()
     );
 }
 
-/// **The same fixture through the whole-roster path**: what a boot actually persists is
-/// `SourceRef::origin_url`, and a pinned winner must persist as the `plex.direct` NAME — never
-/// the bare address the pin dialled it at — so a later boot or data call re-derives the same
-/// pin from the same stored address (`session.rs` re-installs through `register_origin`/
-/// `install`, both of which take a fresh `ResolvePin::for_origin` computed the identical way).
-#[test]
-fn a_pinned_winner_is_recorded_as_the_plex_direct_origin_not_the_dialled_address() {
-    let resources = vec![issue_95_account(true)];
-    let dial: ProbeDial = status_dial(issue_95_dial_pinned);
-    let mut probe_one = |plan: &ProbePlan| {
-        probe_server_racing(
-            plan,
-            Arc::clone(&dial),
-            &threaded_spawn,
-            test_policy(),
-            &mut |_, _, _| {},
-        )
-    };
-    let resolved =
-        resolve_roster_using(
-            &resources,
-            &[],
-            CredentialPolicy::HttpsOnly,
-            &mut probe_one,
-            &mut || {},
-            &mut |_, _, _, _| {},
-        );
-    let Resolved::Reached(roster) = resolved else {
-        panic!("the pinned LAN candidate verifies and must be recorded as reached");
-    };
-    assert_eq!(roster.len(), 1);
-    assert_eq!(roster[0].origin_url, "https://192-168-1-50.h.plex.direct:32400");
-    assert_eq!(roster[0].address, "192.168.1.50");
-    assert_eq!(roster[0].tier, Some(probe::Location::Local));
-}
-
-/// A `Resource` fixture for the issue #95 E2E race: one LAN `plex.direct` HTTPS candidate at
-/// `lan_port`, a dead gateway at `dead_port` (same address, a port nothing answers — pinned
-/// exactly like the real candidate, so it proves a pin alone is not enough to win), and,
-/// when `relay_port` is `Some`, a relay candidate over a bare-IP HTTPS uri (no pin needed:
-/// `ResolvePin::for_origin` only fires for a `plex.direct` name).
+/// A `Resource` fixture for the issue #95 E2E race: one LAN HTTPS candidate at `lan_port`, a dead
+/// gateway at `dead_port` (same address, a port nothing answers), and, when `relay_port` is
+/// `Some`, a relay candidate. Every HTTPS uri is a bare loopback address, so the real transport
+/// dials it with no name to resolve.
 fn e2e95_resource(lan_port: u16, dead_port: u16, relay_port: Option<u16>) -> Resource {
     let relay = match relay_port {
         Some(p) => format!(
@@ -1089,39 +1027,33 @@ fn e2e95_resource(lan_port: u16, dead_port: u16, relay_port: Option<u16>) -> Res
             "sourceTitle":null,"publicAddressMatches":true,"httpsRequired":false,
             "accessToken":"tok-e2e95","connections":[
               {{"protocol":"https","address":"127.0.0.1","port":{lan_port},
-               "uri":"https://127-0-0-1.e2e95.plex.direct:{lan_port}","local":true,"relay":false,"IPv6":false}},
+               "uri":"https://127.0.0.1:{lan_port}","local":true,"relay":false,"IPv6":false}},
               {{"protocol":"https","address":"127.0.0.1","port":{dead_port},
-               "uri":"https://127-0-0-1.e2e95dead.plex.direct:{dead_port}","local":true,"relay":false,"IPv6":false}}{relay}
+               "uri":"https://127.0.0.1:{dead_port}","local":true,"relay":false,"IPv6":false}}{relay}
             ]}}"#
     ))
 }
 
-/// **The real curl/TLS stack reaches the pinned HTTPS LAN candidate and never activates its
+/// **The real curl/TLS stack reaches the HTTPS LAN candidate and never activates its
 /// plaintext twin.** Issue #95's shape, driven through the PRODUCTION dial
-/// (`get_identity` → `crate::http::request_probe_learning_key` → `nj_net::net::request_result_evidence`) rather
+/// (`get_identity` → `crate::http::request_probe` → `nj_net::net::request_result_evidence`) rather
 /// than a fake [`ProbeDial`] closure: a loopback double
 /// ([`nj_net::net::spawn_dual_protocol`]) answers the SAME `/identity` body over
 /// both a real TLS handshake (against a minted self-signed cert curl is told to trust via
 /// `net::test_ca_bundle`, the same seam `request_tls_evidence` reads `CURLOPT_CAINFO` from)
 /// and plaintext HTTP, on one port — exactly what `probe::candidates` assumes when it
 /// synthesizes a plaintext twin at a connection's own address and port. A relay candidate (a
-/// second loopback double, reached over a bare `127.0.0.1` uri covered by the same cert's IP
-/// SAN) and a dead gateway round out the fixture. Under `CredentialPolicy::HttpsOnly` the
-/// pinned LAN candidate must win outright, and no plaintext origin may ever be activated.
+/// second loopback double, covered by the same cert's IP SAN) and a dead gateway round out the
+/// fixture. Under `CredentialPolicy::HttpsOnly` the
+/// LAN candidate must win outright, and no plaintext origin may ever be activated.
 #[test]
-fn e2e_real_curl_race_reaches_the_pinned_https_lan_candidate_over_a_real_tls_handshake() {
+fn e2e_real_curl_race_reaches_the_https_lan_candidate_over_a_real_tls_handshake() {
     let _serial = nj_base::testlock::serial();
     if !(nj_net::net::global_init() && nj_net::net::available()) {
         eprintln!("curl unavailable on this host; skipping");
         return;
     }
-    // The verified probe remembers the server's key (issue #380): into a scratch session, never
-    // the developer's own.
-    let _session = crate::catalog::session::TempSession::new("lan-race");
-    let cert = std::sync::Arc::new(nj_net::net::mint_cert(&[
-        "127-0-0-1.e2e95.plex.direct",
-        "127.0.0.1",
-    ]));
+    let cert = std::sync::Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
     let _ca = TestCaGuard::install(&cert.pem, "lan-race");
 
     let body = identity_json("e2e95mid");
@@ -1143,9 +1075,9 @@ fn e2e_real_curl_race_reaches_the_pinned_https_lan_candidate_over_a_real_tls_han
     );
 
     let Reach::At(candidate, origin) = reach else {
-        panic!("the pinned LAN candidate answers a real identity over real TLS and must be reached");
+        panic!("the LAN candidate answers a real identity over real TLS and must be reached");
     };
-    assert_eq!(origin.host(), "127-0-0-1.e2e95.plex.direct");
+    assert_eq!((origin.host(), origin.port()), ("127.0.0.1", i32::from(lan_port)));
     assert!(origin.is_tls());
     assert_eq!(candidate.location, probe::Location::Local);
     for activated_origin in &activated {
@@ -1155,29 +1087,20 @@ fn e2e_real_curl_race_reaches_the_pinned_https_lan_candidate_over_a_real_tls_han
             activated_origin.base()
         );
     }
-    // The same race, through `race_batch`'s real worker, taught the session the LAN leaf's key.
-    assert_eq!(
-        learned_pin("e2e95mid"),
-        Some(nj_base::spki::pin_from_spki_der(&cert.spki_der)),
-        "a verified, accepted LAN answer is remembered"
-    );
 }
 
-/// **The whole-roster path persists the pinned `plex.direct` origin, never the plaintext
-/// twin, over the real dial.** Same fixture as the test above, through
+/// **The whole-roster path persists the HTTPS origin, never the plaintext twin, over the real
+/// dial.** Same fixture as the test above, through
 /// `resolve_roster_using` — what a boot actually stores is `SourceRef::origin_url`.
 #[test]
-fn e2e_real_curl_resolve_roster_only_ever_records_the_pinned_https_origin() {
+fn e2e_real_curl_resolve_roster_only_ever_records_the_https_origin() {
     let _serial = nj_base::testlock::serial();
     if !(nj_net::net::global_init() && nj_net::net::available()) {
         eprintln!("curl unavailable on this host; skipping");
         return;
     }
     let _session = crate::catalog::session::TempSession::new("lan-roster");
-    let cert = std::sync::Arc::new(nj_net::net::mint_cert(&[
-        "127-0-0-1.e2e95.plex.direct",
-        "127.0.0.1",
-    ]));
+    let cert = std::sync::Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
     let _ca = TestCaGuard::install(&cert.pem, "lan-roster");
 
     let body = identity_json("e2e95mid");
@@ -1204,10 +1127,10 @@ fn e2e_real_curl_resolve_roster_only_ever_records_the_pinned_https_origin() {
         &mut |_, _, _, _| {},
     );
     let Resolved::Reached(roster) = resolved else {
-        panic!("the pinned LAN candidate verifies over real TLS and must be reached");
+        panic!("the LAN candidate verifies over real TLS and must be reached");
     };
     assert_eq!(roster.len(), 1);
-    assert_eq!(roster[0].origin_url, format!("https://127-0-0-1.e2e95.plex.direct:{lan_port}"));
+    assert_eq!(roster[0].origin_url, format!("https://127.0.0.1:{lan_port}"));
     assert_eq!(roster[0].address, "127.0.0.1");
     assert_eq!(roster[0].tier, Some(probe::Location::Local));
 }
@@ -1278,52 +1201,6 @@ fn e2e_real_curl_tls_failure_with_a_verified_plaintext_answer_yields_insecure_on
         resolved_without_roster(resolved, DiscoveryTrigger::Login),
         Err(Discovery::InsecureOnly(Some(_)))
     ));
-}
-
-/// **A candidate whose dashed label does not encode the address stored beside it gets no
-/// pin.** A stale plex.tv cache, a re-point, or any fixture where the two simply disagree must
-/// not make `race_batch` guess — `ResolvePin::for_origin` already refuses this, and this test
-/// is the boundary that would notice `race_batch` computing the pin from the wrong field.
-#[test]
-fn a_candidate_whose_label_does_not_encode_its_own_address_gets_no_pin() {
-    let mismatched = Candidate {
-        url: "https://192-0-2-10.h.plex.direct:32400".into(),
-        scheme: Scheme::Https,
-        location: probe::Location::Local,
-        // What plex.tv advertised beside this connection does NOT decode from the label.
-        address: "192.0.2.99".into(),
-        port: 32400,
-        ipv6: false,
-        credential_eligible: true,
-    };
-    let plan = ProbePlan {
-        machine_id: "mismatch-machine".into(),
-        token: "tok".into(),
-        owned: true,
-        name: "mismatch-server".into(),
-        source_title: None,
-        candidates: vec![mismatched],
-        policy: CredentialPolicy::HttpsOnly,
-    };
-    let seen_pin: Arc<Mutex<Option<Option<crate::catalog::ResolvePin>>>> = Arc::new(Mutex::new(None));
-    let seen_pin_by_dial = Arc::clone(&seen_pin);
-    let dial: ProbeDial = status_dial(move |_origin, pin, _budget| {
-        *seen_pin_by_dial.lock().unwrap() = Some(pin.cloned());
-        (200, identity_json("mismatch-machine"))
-    });
-    let reach = probe_server_racing(
-        &plan,
-        dial,
-        &threaded_spawn,
-        test_policy(),
-        &mut |_, _, _| {},
-    );
-    assert!(matches!(reach, Reach::At(_, _)));
-    assert_eq!(
-        seen_pin.lock().unwrap().clone(),
-        Some(None),
-        "a mismatched label must reach the dial with no pin at all"
-    );
 }
 
 #[test]
@@ -2262,7 +2139,7 @@ fn every_route_server(relay: bool) -> Resource {
 }
 
 /// **(a) A real failed TLS handshake is named as TLS, not folded into silence.** The same real
-/// curl fixture as the `Reach::At`-refusal test above: the LAN `plex.direct` name points at a
+/// curl fixture as the `Reach::At`-refusal test above: the LAN HTTPS uri points at a
 /// plaintext-only double, so curl's ClientHello fails (a TLS `CURLcode`), while the plaintext
 /// twin on that port verifies the machine. The evidence must say which route failed and how,
 /// and carry the plaintext answer's closed facts — a loopback literal on a `local` connection.
@@ -2277,9 +2154,9 @@ fn e2e_insecure_only_evidence_names_the_failed_tls_handshake() {
     let dead = nj_net::net::dead_port();
     let d = insecure_verdict(e2e95_resource(plain_port, dead, None), Arc::new(get_identity));
     let e = insecure_evidence_of(&d);
-    assert_eq!(e.https.lan_plex_direct, probe::RouteOutcome::Tls, "{e:?}");
+    assert_eq!(e.https.custom_https, probe::RouteOutcome::Tls, "{e:?}");
+    assert_eq!(e.https.lan_plex_direct, probe::RouteOutcome::Absent);
     assert_eq!(e.https.public_plex_direct, probe::RouteOutcome::Absent);
-    assert_eq!(e.https.custom_https, probe::RouteOutcome::Absent);
     assert_eq!(e.https.relay, probe::RouteOutcome::Absent);
     assert!(e.plaintext_local && e.owned && e.public_address_matches && !e.https_required, "{e:?}");
     assert_eq!(e.plaintext_scope, probe::AddressScope::Loopback);
@@ -2291,7 +2168,7 @@ fn e2e_insecure_only_evidence_names_the_failed_tls_handshake() {
 /// them — times out. The plaintext facts are the ones a same-network decision would need.
 #[test]
 fn insecure_only_evidence_records_a_timeout_on_every_https_route() {
-    let dial: ProbeDial = Arc::new(|origin, _, _| {
+    let dial: ProbeDial = Arc::new(|origin, _| {
         if origin.is_tls() {
             ProbeReply::Failed(Some(timed_out()))
         } else if origin.host() == "192.168.0.10" {
@@ -2320,7 +2197,7 @@ fn insecure_only_evidence_records_a_timeout_on_every_https_route() {
 /// public one, DNS on the custom name); only the relay row differs.
 #[test]
 fn insecure_only_evidence_tells_an_absent_relay_from_a_failed_one() {
-    let dial: ProbeDial = Arc::new(|origin, _, _| {
+    let dial: ProbeDial = Arc::new(|origin, _| {
         let host = origin.host();
         if !origin.is_tls() {
             return if host == "192.168.0.10" {
@@ -2474,7 +2351,7 @@ fn the_account_name_is_fetched_only_for_a_no_servers_verdict() {
 /// host (the hostname variant below re-addresses it): every plaintext candidate but the remote
 /// custom one answers `/identity` for the machine, every HTTPS route is dead. `relay` switches
 /// the relay back on and lets it verify.
-fn plx10_dial(origin: &Origin, _pin: Option<&crate::catalog::ResolvePin>, _budget: Duration) -> (i32, Vec<u8>) {
+fn plx10_dial(origin: &Origin, _budget: Duration) -> (i32, Vec<u8>) {
     match (origin.host(), origin.is_tls()) {
         ("custom.example.net", false) => (400, Vec::new()),
         ("relay.example.net", true) => (200, identity_json("issue95mid")),
@@ -2499,7 +2376,7 @@ fn plx10_discover(resource: Resource, ask: &PlaintextAsk) -> (Resolution, Vec<(S
 fn plx10_discover_with(
     resource: Resource,
     ask: &PlaintextAsk,
-    dial: fn(&Origin, Option<&crate::catalog::ResolvePin>, Duration) -> (i32, Vec<u8>),
+    dial: fn(&Origin, Duration) -> (i32, Vec<u8>),
     answer: impl Fn(&SourceRef) -> crate::catalog::EndpointAdmission,
 ) -> (Resolution, Vec<(String, String)>, Vec<SettledProbe>) {
     let dial: ProbeDial = status_dial(dial);
@@ -2628,7 +2505,7 @@ fn plx10_an_https_origin_refused_at_admission_is_not_a_reason_to_go_plaintext() 
     let _g = nj_base::testlock::serial();
     crate::catalog::reset_servers_for_test();
     crate::catalog::grant::reset_for_test();
-    fn dial(origin: &Origin, _pin: Option<&crate::catalog::ResolvePin>, _budget: Duration) -> (i32, Vec<u8>) {
+    fn dial(origin: &Origin, _budget: Duration) -> (i32, Vec<u8>) {
         match (origin.host(), origin.is_tls()) {
             ("192-168-1-50.h.plex.direct", true) => (200, identity_json("issue95mid")),
             ("192.168.1.50", false) => (200, identity_json("issue95mid")),
@@ -2657,11 +2534,11 @@ fn plx10_an_https_origin_refused_at_admission_is_not_a_reason_to_go_plaintext() 
 fn plx10_a_fresh_verdict_that_does_not_reach_the_granted_origin_revokes_the_grant() {
     let _g = nj_base::testlock::serial();
     let allowed = PlaintextAsk::undecided().with("issue95mid", PlaintextChoice::Allowed);
-    let silent = |_: &Origin, _: Option<&crate::catalog::ResolvePin>, _: Duration| (0, Vec::new());
+    let silent = |_: &Origin, _: Duration| (0, Vec::new());
     for (label, resource, dial) in [
         ("no longer eligible", {
             let mut r = issue_95_account(false); r.public_address_matches = false; r
-        }, plx10_dial as fn(&Origin, Option<&crate::catalog::ResolvePin>, Duration) -> (i32, Vec<u8>)),
+        }, plx10_dial as fn(&Origin, Duration) -> (i32, Vec<u8>)),
         ("no longer answers", issue_95_account(false), silent),
     ] {
         crate::catalog::reset_servers_for_test();
@@ -2710,476 +2587,13 @@ fn localized_discovery_retries_use_the_whole_sentence_and_belarusian_count_rules
     }
 }
 
-/// **Issue #380: a strictly verified TLS answer carries the pin of the served leaf, and only when
-/// the request asked.** Both halves of the expectation are independent of the code under test:
-/// the pin of the PEM the server serves, and the pin of the key pair the certificate was minted
-/// from (`TestCert::spki_der`). The host's libcurl (LibreSSL, 8.x) is not the television's
-/// (OpenSSL, 7.53.1); this test passing is the proof that the host reports `CERTINFO`, and a host
-/// that did not would fail here rather than skip.
 #[test]
-fn a_verified_tls_answer_carries_the_leaf_pin_only_when_asked() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = std::sync::Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
-    let _ca = TestCaGuard::install(&cert.pem, "pin-learn");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&cert), identity_json("m"));
-
-    let asked = identity_request(port, "https", true).expect("a trusted loopback leaf verifies");
-    assert_eq!(asked.peer_pin, nj_base::spki::pin_from_pem(&cert.pem), "the served leaf's pin");
-    assert_eq!(asked.peer_pin, Some(nj_base::spki::pin_from_spki_der(&cert.spki_der)), "the key pair's pin");
-
-    let not_asked = identity_request(port, "https", false).expect("verifies");
-    assert_eq!(not_asked.peer_pin, None, "an ordinary request pays for no chain and learns nothing");
-}
-
-/// The chain the host reports starts at the peer's OWN certificate: a leaf issued by a CA is
-/// pinned by the leaf's key, not the issuer's. The server sends `[leaf, CA]` (the way a real
-/// server does), so the order is what is being proved, not an accident of a one-element list.
-#[test]
-fn the_pin_is_the_leaf_of_a_ca_issued_chain_not_its_issuer() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = Arc::new(nj_net::net::mint_ca_issued_cert(&["127.0.0.1"], ymd_from_now(-30), ymd_from_now(30)).serving_chain());
-    let _ca = TestCaGuard::install(&cert.pem, "pin-ca-issued");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&cert), identity_json("m"));
-    let resp = identity_request(port, "https", true).expect("a leaf chaining to the trusted CA verifies");
-    assert_eq!(resp.peer_pin, Some(nj_base::spki::pin_from_spki_der(&cert.spki_der)));
-    assert_ne!(resp.peer_pin, nj_base::spki::pin_from_pem(&cert.pem), "not the CA's key");
-}
-
-#[test]
-fn plaintext_and_failed_verification_learn_no_pin() {
+fn a_post_body_arrives_once_and_intact_over_tls() {
     let _serial = nj_base::testlock::serial();
     if !curl_ready() { return; }
     let cert = Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
-    let _ca = TestCaGuard::install(&cert.pem, "pin-none");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&cert), identity_json("m"));
-    // Plaintext: there is no certificate to read, whatever was asked.
-    let plain = identity_request(port, "http", true).expect("the twin answers in the clear");
-    assert_eq!(plain.peer_pin, None);
-
-    // Verification fails: the expired leaf of `an_expired_leaf_…`. No `Resp` exists to carry a pin,
-    // and the failure is the date check the next layer will care about.
-    let expired = Arc::new(nj_net::net::mint_ca_issued_cert(&["127.0.0.1"], ymd_from_now(-90), ymd_from_now(-30)));
-    let _expired_ca = TestCaGuard::install(&expired.pem, "pin-expired");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&expired), identity_json("m"));
-    let failure = identity_request(port, "https", true).err().expect("an expired leaf must not verify");
-    assert_eq!(failure.curl_rc, Some(60));
-}
-
-/// Only the identity probe asks libcurl for the chain, and an ordinary control-plane request over
-/// the same strictly verified connection comes back with no pin at all.
-#[test]
-fn only_the_learning_probe_reads_the_peer_key() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
-    let _ca = TestCaGuard::install(&cert.pem, "pin-http");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&cert), identity_json("m"));
-    let origin = Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap();
-    let get = crate::http::Method::Get;
-    let hdr = [crate::http::ACCEPT_JSON];
-    let ordinary = crate::http::request(&origin, IDENTITY, get, &hdr, None).expect("answers");
-    assert_eq!(ordinary.peer_pin, None, "an ordinary request");
-    let plain_probe = crate::http::request_probe(&origin, IDENTITY, get, &hdr, 4096, 5, None).expect("answers");
-    assert_eq!(plain_probe.peer_pin, None, "a probe that did not ask");
-    let learning = crate::http::request_probe_learning_key(&origin, IDENTITY, get, &hdr, 4096, 5, None)
-        .expect("answers");
-    assert_eq!(learning.peer_pin, Some(nj_base::spki::pin_from_spki_der(&cert.spki_der)));
-}
-
-/// What the session remembers for `machine_id`, once the queued write has landed.
-fn learned_pin(machine_id: &str) -> Option<String> {
-    nj_base::storage_worker::drain_for_test();
-    crate::catalog::session::peek().server_key_pin(machine_id).map(str::to_owned)
-}
-
-/// The hash label of the `plex.direct` names these tests dial; plex.tv's is 32 hex digits.
-const LEARN_HASH: &str = "0123456789abcdef0123456789abcdef";
-
-/// The name plex.tv would mint for a LAN server at `127.0.0.1`: the only kind of origin that has a
-/// `ResolvePin`, and so the only kind the probe learns from.
-fn learn_host() -> String {
-    format!("127-0-0-1.{LEARN_HASH}.plex.direct")
-}
-
-/// One identity probe of a loopback server, graded the way the race grades it: `https` dials the
-/// `plex.direct` name through its `ResolvePin` (as `race_batch` and `probe_cached` build one),
-/// `http` the bare-address plaintext twin, which has none.
-fn probe_and_learn(scheme: &str, port: u16, machine_id: &str, location: probe::Location) -> Outcome {
-    let (origin, pin) = if scheme == "https" {
-        let origin = Origin::parse(&format!("https://{}:{port}", learn_host())).unwrap();
-        let pin = crate::catalog::ResolvePin::for_origin(&origin, "127.0.0.1").expect("a dashed plex.direct name pins");
-        (origin, Some(pin))
-    } else {
-        (Origin::parse(&format!("{scheme}://127.0.0.1:{port}")).unwrap(), None)
-    };
-    get_identity(&origin, pin.as_ref(), Duration::from_secs(5)).grade_learning(machine_id, location).0
-}
-
-/// **The pin is learned when, and only when, the answer is accepted for the machine asked for over
-/// a strictly verified connection to a pinned `plex.direct` origin.** Every refusal below leaves
-/// the session without an entry.
-#[test]
-fn an_accepted_identity_over_verified_tls_is_remembered_and_nothing_else_is() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let _session = crate::catalog::session::TempSession::new("pin-learn-accept");
-    let cert = Arc::new(nj_net::net::mint_cert(&[&learn_host(), "127.0.0.1"]));
-    let _ca = TestCaGuard::install(&cert.pem, "pin-learn-accept");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&cert), identity_json("m-real"));
-    let want = nj_base::spki::pin_from_spki_der(&cert.spki_der);
-
-    // A different machine answering at the address: WrongServer, and no key is anyone's.
-    assert_eq!(probe_and_learn("https", port, "m-other", probe::Location::Local), Outcome::WrongServer);
-    assert_eq!(learned_pin("m-other"), None);
-    assert_eq!(learned_pin("m-real"), None);
-    // Relay ends at Plex's relay; skipping it is a conservative choice.
-    assert_eq!(probe_and_learn("https", port, "m-real", probe::Location::Relay), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), None, "a relay route is never learned from");
-    // Plaintext twin: reachable, but there is no certificate.
-    assert_eq!(probe_and_learn("http", port, "m-real", probe::Location::Local), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), None);
-    // Verified HTTPS to an origin WITHOUT a pin (a custom host, a bare address): reachable, but
-    // not a name the offline fallback could ever apply to, so it teaches nothing.
-    let unpinned = Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap();
-    let (outcome, _) = get_identity(&unpinned, None, Duration::from_secs(5)).grade_learning("m-real", probe::Location::Local);
-    assert_eq!(outcome, Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), None, "no ResolvePin, no key");
-
-    // The accepted answer.
-    assert_eq!(probe_and_learn("https", port, "m-real", probe::Location::Local), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), Some(want));
-    assert_eq!(learned_pin("m-other"), None);
-}
-
-#[test]
-fn an_identity_that_fails_verification_teaches_no_key() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let _session = crate::catalog::session::TempSession::new("pin-learn-unverified");
-    // The server's certificate is NOT in the trust store this request verifies against.
-    let trusted = Arc::new(nj_net::net::mint_cert(&[&learn_host()]));
-    let stranger = Arc::new(nj_net::net::mint_cert(&[&learn_host()]));
-    let _ca = TestCaGuard::install(&trusted.pem, "pin-learn-unverified");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&stranger), identity_json("m-real"));
-    assert_eq!(probe_and_learn("https", port, "m-real", probe::Location::Local), Outcome::Unreachable);
-    assert_eq!(learned_pin("m-real"), None);
-}
-
-/// A new key replaces the old entry; the same key again writes nothing at all (the probe runs on
-/// every boot and every re-discovery).
-#[test]
-fn a_changed_key_replaces_the_entry_and_the_same_key_costs_no_write() {
-    use std::os::unix::fs::MetadataExt;
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let session = crate::catalog::session::TempSession::new("pin-learn-replace");
-    let file = session.path();
-    let first = Arc::new(nj_net::net::mint_cert(&[&learn_host()]));
-    let second = Arc::new(nj_net::net::mint_cert(&[&learn_host()]));
-    // One trusted certificate at a time: both are minted with the same subject, so a bundle holding
-    // the two would let the first shadow the second by name.
-    let ca_a = TestCaGuard::install(&first.pem, "pin-learn-replace-a");
-    let port_a = nj_net::net::spawn_dual_protocol(Arc::clone(&first), identity_json("m-real"));
-    let port_b = nj_net::net::spawn_dual_protocol(Arc::clone(&second), identity_json("m-real"));
-
-    assert_eq!(probe_and_learn("https", port_a, "m-real", probe::Location::Local), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), Some(nj_base::spki::pin_from_spki_der(&first.spki_der)));
-
-    let stamp = |f: &std::path::Path| (std::fs::read(f).unwrap(), std::fs::metadata(f).unwrap().ino());
-    let before = stamp(&file);
-    assert_eq!(probe_and_learn("https", port_a, "m-real", probe::Location::Local), Outcome::Reachable);
-    nj_base::storage_worker::drain_for_test();
-    assert_eq!(stamp(&file), before, "the same key again must not rewrite the session file");
-
-    drop(ca_a);
-    let _ca_b = TestCaGuard::install(&second.pem, "pin-learn-replace-b");
-    assert_eq!(probe_and_learn("https", port_b, "m-real", probe::Location::Local), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), Some(nj_base::spki::pin_from_spki_der(&second.spki_der)));
-    let after = crate::catalog::session::peek();
-    assert_eq!(after.server_key_pins.len(), 1, "one entry per machine");
-    assert_ne!(stamp(&file), before);
-}
-
-/// **One machine published at a `plex.direct` name AND at a custom host with its own certificate
-/// (a reverse proxy) keeps the `plex.direct` leaf's key, however the two answers interleave.**
-/// Both routes are dialled by the same race and both answer as the same machine over verified
-/// TLS; only the pinned one is a name the offline fallback can apply to, so only it may write. The
-/// custom route answers LAST here on purpose: it is the order in which an unconditional learner
-/// leaves the proxy's key stored.
-#[test]
-fn a_custom_host_with_its_own_certificate_never_overwrites_the_plex_direct_key() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let _session = crate::catalog::session::TempSession::new("pin-learn-flap");
-    // Different subjects, so one bundle can trust both: a CA-issued leaf behind the plex.direct
-    // name, a self-signed certificate behind the proxy.
-    let direct = Arc::new(nj_net::net::mint_ca_issued_cert(&[&learn_host()], ymd_from_now(-30), ymd_from_now(30)).serving_chain());
-    let proxy = Arc::new(nj_net::net::mint_cert(&["127.0.0.1"]));
-    let _ca = TestCaGuard::install(&format!("{}{}", direct.pem, proxy.pem), "pin-learn-flap");
-    let body = identity_json("flapmid");
-    let direct_port = nj_net::net::spawn_dual_protocol(Arc::clone(&direct), body.clone());
-    let proxy_port = nj_net::net::spawn_dual_protocol(Arc::clone(&proxy), body);
-    let resource = resource(&format!(
-        r#"{{"name":"flap","clientIdentifier":"flapmid","provides":"server","owned":true,
-            "sourceTitle":null,"publicAddressMatches":true,"httpsRequired":false,
-            "accessToken":"tok-flap","connections":[
-              {{"protocol":"https","address":"127.0.0.1","port":{direct_port},
-               "uri":"https://{host}:{direct_port}","local":true,"relay":false,"IPv6":false}},
-              {{"protocol":"https","address":"127.0.0.1","port":{proxy_port},
-               "uri":"https://127.0.0.1:{proxy_port}","local":true,"relay":false,"IPv6":false}}
-            ]}}"#,
-        host = learn_host()
-    ));
-    let plan = probe::plan(&resource, CredentialPolicy::HttpsOnly);
-
-    let proxy_answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = Arc::clone(&proxy_answered);
-    let dial: ProbeDial = Arc::new(move |origin, pin, budget| {
-        let is_proxy = origin.port() == i32::from(proxy_port);
-        if is_proxy {
-            std::thread::sleep(Duration::from_millis(400));
-        }
-        let reply = get_identity(origin, pin, budget);
-        if is_proxy {
-            seen.store(true, std::sync::atomic::Ordering::Release);
-        }
-        reply
-    });
-    let reach = probe_server_racing(&plan, dial, &threaded_spawn, test_policy(), &mut |_, _, _| {});
-    assert!(matches!(reach, Reach::At(..)), "both routes answer; one of them is reached");
-
-    // Let the proxy's worker finish, learning or not, before reading what the session kept.
-    let give_up = Instant::now() + Duration::from_secs(10);
-    while !proxy_answered.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < give_up {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(proxy_answered.load(std::sync::atomic::Ordering::Acquire), "the proxy route was dialled");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        learned_pin("flapmid"),
-        Some(nj_base::spki::pin_from_spki_der(&direct.spki_der)),
-        "the pin is the plex.direct leaf's; the custom host's answer wrote nothing"
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Issue #378: a strictly verified request that fails ONLY on the certificate's dates is retried
-// recognising the server by its remembered key. Every certificate's dates are relative to NOW, and
-// every test keys the process-wide key table by its own loopback server's ephemeral port
-// (`net::keypin::Scoped`), so nothing leaks between the threads of the suite; each also holds
-// `testlock::serial()` because the CA override they all use is process-global.
-// ---------------------------------------------------------------------------------------------
-
-fn not_yet_valid_leaf(names: &[&str]) -> Arc<nj_net::net::TestCert> {
-    Arc::new(nj_net::net::mint_ca_issued_cert(names, ymd_from_now(30), ymd_from_now(90)))
-}
-
-fn valid_leaf(names: &[&str]) -> Arc<nj_net::net::TestCert> {
-    Arc::new(nj_net::net::mint_ca_issued_cert(names, ymd_from_now(-30), ymd_from_now(30)))
-}
-
-/// A loopback server serving `cert`, trusted through the test CA override.
-fn serve_trusted(cert: &Arc<nj_net::net::TestCert>, tag: &str) -> (TestCaGuard, u16) {
-    let ca = TestCaGuard::install(&cert.pem, tag);
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(cert), identity_json("m"));
-    (ca, port)
-}
-
-/// An expired leaf and the loopback server serving it, trusted through the test CA override.
-fn expired_server(tag: &str) -> (Arc<nj_net::net::TestCert>, TestCaGuard, u16) {
-    let cert = expired_leaf(&["127.0.0.1"]);
-    let (ca, port) = serve_trusted(&cert, tag);
-    (cert, ca, port)
-}
-
-#[test]
-fn an_expired_leaf_is_served_when_its_remembered_key_is_known() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let (cert, _ca, port) = expired_server("clock-expired");
-    let _key = remember(port, &cert);
-    let resp = identity_request(port, "https", false).expect("the date alone must not refuse the server we know");
-    assert_eq!(resp.status, 200);
-    let facts = nj_net::net::keypin::fact_for(&key_of_port(port));
-    assert!(
-        matches!(facts.engaged, Some(Some(year)) if (2025..2200).contains(&year)),
-        "key mode engaged, carrying the year the device believed: {facts:?}"
-    );
-    assert_eq!(facts.blocked, None, "a served request blocks nothing");
-}
-
-#[test]
-fn a_not_yet_valid_leaf_is_served_when_its_remembered_key_is_known() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = not_yet_valid_leaf(&["127.0.0.1"]);
-    let (_ca, port) = serve_trusted(&cert, "clock-not-yet");
-    let _key = remember(port, &cert);
-    let resp = identity_request(port, "https", false).expect("a leaf from the future, a clock in the past");
-    assert_eq!(resp.status, 200);
-}
-
-#[test]
-fn an_expired_leaf_whose_key_differs_from_the_remembered_one_is_refused_with_a_pin_mismatch() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let (_cert, _ca, port) = expired_server("clock-other-key");
-    let someone_else = nj_net::net::mint_cert(&["127.0.0.1"]);
-    let _key = remember(port, &someone_else);
-    let failure = identity_request(port, "https", false).err().expect("a stranger's key is not the server's");
-    assert_eq!(failure.curl_rc, Some(90));
-    assert!(!nj_net::net::keypin::is_latched(&key_of_port(port)), "a refusal never latches");
-    assert_eq!(
-        nj_net::net::keypin::fact_for(&key_of_port(port)).blocked,
-        Some(nj_net::net::keypin::Blocked::KeyChanged),
-        "the control plane publishes the changed key",
-    );
-}
-
-#[test]
-fn an_expired_leaf_for_another_name_is_refused_even_with_its_key_remembered() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    // The leaf is issued for a name that is not the one dialled: the host check stays ON in key
-    // mode, so remembering the key cannot make any certificate the server's for any name.
-    let cert = expired_leaf(&["not-this-name.example"]);
-    let (_ca, port) = serve_trusted(&cert, "clock-wrong-name");
-    let _key = remember(port, &cert);
-    let failure = identity_request(port, "https", false).err().expect("the name check still applies");
-    assert!(matches!(failure.curl_rc, Some(51 | 60)), "{failure:?}");
-    assert!(!nj_net::net::keypin::is_latched(&key_of_port(port)));
-}
-
-#[test]
-fn an_expired_leaf_with_no_remembered_key_is_refused_as_before() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let (_cert, _ca, port) = expired_server("clock-no-key");
-    let _watched = nj_net::net::keypin::Scoped::watch(&key_of_port(port));
-    let failure = identity_request(port, "https", false).err().expect("nothing to recognise it by");
-    assert_eq!(failure.curl_rc, Some(60));
-    assert_eq!(
-        nj_net::net::keypin::fact_for(&key_of_port(port)).blocked,
-        Some(nj_net::net::keypin::Blocked::NoKey),
-        "a date failure with no key to fall back on is published",
-    );
-}
-
-#[test]
-fn an_untrusted_issuer_is_refused_even_with_the_leafs_key_remembered() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    // Valid dates, but the CA this request trusts is not the one that issued the leaf: the date
-    // fallback is for dates only.
-    let served = valid_leaf(&["127.0.0.1"]);
-    let trusted = nj_net::net::mint_cert(&["127.0.0.1"]);
-    let _ca = TestCaGuard::install(&trusted.pem, "clock-untrusted");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&served), identity_json("m"));
-    let _key = remember(port, &served);
-    let failure = identity_request(port, "https", false).err().expect("an untrusted issuer is not a date problem");
-    assert_eq!(failure.curl_rc, Some(60));
-    assert!(!nj_net::net::keypin::is_latched(&key_of_port(port)));
-    assert_eq!(nj_net::net::keypin::fact_for(&key_of_port(port)).blocked, None, "not a date failure, not a fact");
-}
-
-#[test]
-fn a_valid_leaf_is_served_strictly_and_key_mode_is_never_engaged() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = valid_leaf(&["127.0.0.1"]);
-    let _ca = TestCaGuard::install(&cert.pem, "clock-valid");
+    let _ca = TestCaGuard::install(&cert.pem, "post-body");
     let served = nj_net::net::spawn_observed(Arc::clone(&cert), identity_json("m"));
-    let key = key_of_port(served.port);
-    let _key = nj_net::net::keypin::Scoped::new(key.clone(), &leaf_pin(&cert));
-    let resp = identity_request(served.port, "https", true).expect("verifies");
-    assert_eq!(resp.peer_pin, Some(leaf_pin(&cert)), "strict mode still learns");
-    assert!(!nj_net::net::keypin::is_latched(&key));
-    assert_eq!(served.accepted(), 1, "one handshake: no retry");
-}
-
-#[test]
-fn a_key_mode_answer_carries_no_peer_pin_and_teaches_nothing() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let (cert, ca, port) = expired_server("clock-no-learn");
-    let _key = remember(port, &cert);
-    let resp = identity_request(port, "https", true).expect("served by its key");
-    assert_eq!(resp.peer_pin, None, "that handshake was not strictly verified");
-    drop(ca);
-
-    // And through the real probe, which is the only thing that learns: the answer is accepted for
-    // the machine and still no key reaches the session.
-    let _session = crate::catalog::session::TempSession::new("clock-no-learn");
-    let named = expired_leaf(&[&learn_host()]);
-    let _named_ca = TestCaGuard::install(&named.pem, "clock-no-learn-named");
-    let port = nj_net::net::spawn_dual_protocol(Arc::clone(&named), identity_json("m-real"));
-    let _named_key = nj_net::net::keypin::Scoped::new(
-        nj_net::net::keypin::key_of(&learn_host(), i32::from(port)), &leaf_pin(&named));
-    assert_eq!(probe_and_learn("https", port, "m-real", probe::Location::Local), Outcome::Reachable);
-    assert_eq!(learned_pin("m-real"), None, "a key-mode handshake never reaches learn_server_key");
-}
-
-#[test]
-fn after_a_fallback_succeeds_later_requests_make_one_handshake_until_the_pin_changes() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = expired_leaf(&["127.0.0.1"]);
-    let _ca = TestCaGuard::install(&cert.pem, "clock-latch");
-    let served = nj_net::net::spawn_observed(Arc::clone(&cert), identity_json("m"));
-    let key = key_of_port(served.port);
-    let _key = nj_net::net::keypin::Scoped::new(key.clone(), &leaf_pin(&cert));
-
-    identity_request(served.port, "https", false).expect("first: strict fails, key mode serves");
-    assert_eq!(served.accepted(), 2, "the failed strict handshake and the key-mode one");
-    assert!(nj_net::net::keypin::is_latched(&key));
-
-    identity_request(served.port, "https", false).expect("second: straight to key mode");
-    assert_eq!(served.accepted(), 3, "exactly one handshake");
-
-    // A pin change for the host clears the latch: the next request starts strict again.
-    let other = nj_net::net::mint_cert(&["127.0.0.1"]);
-    nj_net::net::keypin::set_for_test(&key, &leaf_pin(&other));
-    assert!(!nj_net::net::keypin::is_latched(&key));
-    let failure = identity_request(served.port, "https", false).err().expect("the new pin is not the server's");
-    assert_eq!(failure.curl_rc, Some(90));
-    assert_eq!(served.accepted(), 5, "strict first again, then key mode");
-}
-
-#[test]
-fn a_pin_mismatch_in_key_mode_clears_the_latch_and_is_the_failure() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = expired_leaf(&["127.0.0.1"]);
-    let _ca = TestCaGuard::install(&cert.pem, "clock-latch-mismatch");
-    let served = nj_net::net::spawn_observed(Arc::clone(&cert), identity_json("m"));
-    let key = key_of_port(served.port);
-    // The latch stands on a key the server does not present (it rotated while we were latched).
-    let wrong = leaf_pin(&nj_net::net::mint_cert(&["127.0.0.1"]));
-    let _key = nj_net::net::keypin::Scoped::new(key.clone(), &wrong);
-    nj_net::net::keypin::key_established(&key, &wrong, Some(10));
-    assert!(nj_net::net::keypin::is_latched(&key));
-    let failure = identity_request(served.port, "https", false).err().expect("the key changed");
-    assert_eq!(failure.curl_rc, Some(90));
-    assert_eq!(served.accepted(), 1, "latched: no strict attempt first");
-    assert!(!nj_net::net::keypin::is_latched(&key), "rc 90 ends key mode for the host");
-    assert_eq!(
-        nj_net::net::keypin::fact_for(&key).blocked,
-        Some(nj_net::net::keypin::Blocked::KeyChanged),
-        "the engaged fact stands and the change is published",
-    );
-    assert!(nj_net::net::keypin::fact_for(&key).engaged.is_some(), "…and the engaged fact survives the refusal");
-}
-
-#[test]
-fn a_post_body_survives_the_retry_once_and_intact() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let cert = expired_leaf(&["127.0.0.1"]);
-    let _ca = TestCaGuard::install(&cert.pem, "clock-post");
-    let served = nj_net::net::spawn_observed(Arc::clone(&cert), identity_json("m"));
-    let _key = remember(served.port, &cert);
     let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
     let resp = nj_net::net::request_result_evidence(
         &format!("https://127.0.0.1:{}/hubs/search", served.port),
@@ -3189,41 +2603,13 @@ fn a_post_body_survives_the_retry_once_and_intact() {
         nj_net::net::API,
         false,
         None,
-        None,
-        false,
     )
-    .expect("the retried POST is answered");
+    .expect("the POST is answered");
     assert_eq!(resp.status, 200);
     let seen = served.requests.lock().unwrap();
-    assert_eq!(seen.len(), 1, "the strict handshake failed before anything was sent");
+    assert_eq!(seen.len(), 1, "one request");
     let request = &seen[0];
     let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     assert!(request.starts_with(b"POST /hubs/search"), "{:?}", String::from_utf8_lossy(&request[..40]));
     assert_eq!(&request[head_end..], &payload[..], "the body arrived once and intact");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Issue #378, both planes: a fact is the host's latest strict outcome. The media plane's tests
-// (`curlio::CurlSource` opening, reopening and seeking in key mode) are `curlio_keymode_tests.rs`,
-// in the layer that may name `curlio`.
-// ---------------------------------------------------------------------------------------------
-
-/// **A fact is the host's LATEST strict outcome** (both planes, the real handshake): a date failure
-/// with no key publishes NoKey; once the date is not what fails (here the CA is no longer trusted,
-/// the stand-in for "the clock was fixed and the server is unreachable or untrusted for another
-/// reason") the next strict failure ends it, so *Try again* stops blaming a clock that is right.
-#[test]
-fn a_later_strict_failure_that_is_not_the_date_ends_no_key_on_the_control_plane() {
-    let _serial = nj_base::testlock::serial();
-    if !curl_ready() { return; }
-    let (_cert, ca, port) = expired_server("clock-later-control");
-    let key = key_of_port(port);
-    let _watched = nj_net::net::keypin::Scoped::watch(&key);
-    let failure = identity_request(port, "https", false).err().expect("nothing to recognise it by");
-    assert_eq!(failure.curl_rc, Some(60));
-    assert_eq!(nj_net::net::keypin::fact_for(&key).blocked, Some(nj_net::net::keypin::Blocked::NoKey));
-    drop(ca);
-    let failure = identity_request(port, "https", false).err().expect("the issuer is no longer trusted");
-    assert_eq!(failure.curl_rc, Some(60));
-    assert_eq!(nj_net::net::keypin::fact_for(&key).blocked, None, "the date is no longer what fails");
 }

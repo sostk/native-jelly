@@ -514,7 +514,7 @@ fn captured_dev_sources(servers: &[crate::dev::DevServer]) -> Vec<crate::catalog
     servers.iter().filter(|s| s.usable()).filter_map(|s| {
         let origin = s.origin()?;
         Some(crate::catalog::session::SourceRef { machine_id: s.machine_id.clone(), name: s.name.clone(),
-            address: s.resolve_pin().map_or_else(|| s.host.clone(), |pin| pin.addr().to_string()),
+            address: s.host.clone(),
             port: s.port, origin_url: origin.server_url(), token: s.token.clone(),
             shared_by: s.handle.clone(), owned: s.handle.is_empty(), tier: s.tier, ..Default::default() })
     }).collect()
@@ -555,11 +555,10 @@ pub(super) fn install_pms_owned(
     address: &str,
     token: &str,
     tier: Option<crate::catalog::probe::Location>,
-    pin: Option<&crate::catalog::ResolvePin>,
     install: &crate::auth::owner::ReadyInstall,
 ) -> crate::stores::EndpointRefreshSet {
     if let crate::auth::owner::ReadyInstall::PrimaryAndExtras(extras) = install {
-        crate::auth::install_captured_registry(origin, address, token, tier, pin, extras, None);
+        crate::auth::install_captured_registry(origin, address, token, tier, extras, None);
     }
     activate_server_owned(bridge)
 }
@@ -899,16 +898,6 @@ pub(crate) unsafe fn construct(
         Some(initial) => initial.session.persisted.clone(),
         None => crate::catalog::session::load(),
     };
-    // The remembered server keys of the session this boot runs on, handed over before any request
-    // can leave: a captured session was never READ through the cache that projects them.
-    crate::catalog::session::project_server_keys(&session, false);
-    // dev: /tmp/nativejelly-tls-selftest — exercises the wrong-clock TLS fallback on both planes with
-    // no account (a no-op without the trigger; absent in shipping builds). Armed HERE, after the
-    // projection above, and not beside `global_init`: the projection replaces the key table
-    // wholesale, and the self-test's pin is filed under a machine no session holds, so a projection
-    // landing while round 1's first handshake is in flight would wipe it and the round be refused.
-    #[cfg(feature = "devtriggers")]
-    crate::dev::scenarios::tls_selftest::arm_at_boot();
     // dev: /tmp/nativejelly-toast=<text> — asks the TV's notification service for a system toast,
     // once plain and once as the app, and logs each full outcome (`toast-probe …`).
     #[cfg(feature = "devtriggers")]
@@ -1059,7 +1048,7 @@ pub(crate) unsafe fn construct(
                 pages.frame_with(bridge, nj_machine::machine::Tick::default(), Vec::new(), Vec::new(), rec, false);
             } else {
                 let endpoints = install_pms_owned(bridge, &ready.origin, &ready.address,
-                    &ready.token, ready.tier, ready.pin.as_ref(), &ready.install);
+                    &ready.token, ready.tier, &ready.install);
                 super::bridge::execute_endpoint_outcomes(pages, endpoints);
             }
             BootTo::Home

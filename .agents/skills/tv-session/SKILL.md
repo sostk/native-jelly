@@ -69,7 +69,7 @@ history of this rule.
 v4 packet leaving the LAN and every DNS query, an `unreachable 2000::/3` route cuts public v6
 (the firmware has no `ip6tables` filter table), and a watchdog on the set restores both after the
 TTL whatever happens to your shell. Read what the APP saw from its own log (`net: curl
-rc=6`, `pinned: … name resolved locally`), not from this command's status lines.
+rc=6`), not from this command's status lines.
 
 `down` hands back the APP (triggers cleared, app closed and NOT relaunched); `tools/tv-lock.sh release` hands
 back the TELEVISION. Do both, in that order — a released lock with an automated app still on

@@ -602,7 +602,7 @@ impl Bridge {
         let (epoch, scope, server, token, install) = self.session_ready.take()?;
         if !self.session.ready_is_current(epoch, scope) { return None; }
         Some(crate::auth::ReadyCreds { origin: server.origin(), address: server.address.clone(),
-            token, install, tier: server.tier, pin: server.resolve_pin() })
+            token, install, tier: server.tier })
     }
 
     pub(crate) fn hand_off_jf(&mut self, creds: crate::auth::ReadyCreds) {
@@ -2617,7 +2617,7 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
         crate::player::restore_subtitle_tone(saved.subtitle_tone());
         crate::player::restore_audio_enhancements(saved.audio_enhancements());
         let endpoints = super::boot::install_pms_owned(bridge, &c.origin,
-            &c.address, &c.token, c.tier, c.pin.as_ref(), &c.install);
+            &c.address, &c.token, c.tier, &c.install);
         execute_endpoint_outcomes(pages, endpoints);
         // **A new user must never be able to walk BACK into the previous one's pages**, which is
         // the fourth store an identity change must not survive beside the `browse`/`pms`/`person`

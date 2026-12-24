@@ -80,7 +80,7 @@ fn against<R>(transport: Transport, reply: Vec<u8>, f: impl FnOnce(&Origin) -> R
 
 /// One API request (the Jellyfin control plane's door) that asks for gzip.
 fn api(transport: Transport, method: Method, reply: Vec<u8>) -> Option<Option<Reply>> {
-    against(transport, reply, |o| request_with_body(o, "/Items?limit=1", method, &[ACCEPT_JSON, ASK], &[], None))
+    against(transport, reply, |o| request_with_body(o, "/Items?limit=1", method, &[ACCEPT_JSON, ASK], &[]))
         .map(|(reply, request)| {
             assert_eq!(request.matches(ASK).count(), 1, "{transport:?}: {request}");
             reply
@@ -186,7 +186,7 @@ fn the_body_limit_counts_decompressed_bytes() {
     each_transport(|t| {
         for (max, fits) in [(big.len(), true), (big.len() - 1, false), (1000, false)] {
             let got = against(t, sized("200 OK", GZIP, &packed), |o| {
-                request_probe(o, "/Items", Method::Get, &[ASK], max, 5, None).ok().map(|r| r.body.len())
+                request_probe(o, "/Items", Method::Get, &[ASK], max, 5).ok().map(|r| r.body.len())
             });
             if let Some((got, _)) = got {
                 assert_eq!(got, fits.then_some(big.len()), "{t:?} max={max}");
@@ -227,7 +227,7 @@ fn a_request_that_did_not_ask_is_handed_the_bytes_as_sent() {
     let packed = gz(JSON);
     each_transport(|t| {
         let got = against(t, sized("200 OK", GZIP, &packed), |o| {
-            request_with_body(o, "/Items", Method::Get, &[ACCEPT_JSON], &[], None).map(|r| r.body)
+            request_with_body(o, "/Items", Method::Get, &[ACCEPT_JSON], &[]).map(|r| r.body)
         });
         if let Some((got, request)) = got {
             assert_eq!(got.as_deref(), Some(packed.as_slice()), "{t:?}");
@@ -265,7 +265,7 @@ fn replies_in_turn(replies: Vec<Vec<u8>>, f: impl FnOnce(&Origin)) -> Vec<String
 }
 
 fn send(o: &Origin, method: Method) -> Option<(i32, Vec<u8>)> {
-    request_with_body(o, "/Items?limit=1", method, &[ACCEPT_JSON, ASK], &[], None).map(|r| (r.status, r.body))
+    request_with_body(o, "/Items?limit=1", method, &[ACCEPT_JSON, ASK], &[]).map(|r| (r.status, r.body))
 }
 
 /// An answer this app cannot decode: a damaged gzip stream, or a coding it did not ask for.

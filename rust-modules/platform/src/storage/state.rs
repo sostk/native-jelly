@@ -163,9 +163,9 @@ pub struct AuthContext {
 
 /// Public preference keys that describe the SIGNED-IN account's world rather than this
 /// installation, so [`Mutation::ClearTenure`] removes them while it retains every other
-/// preference (the install-wide language among them). They live in the public half on purpose:
-/// writing one must stay a public-only edit with no credential reseal. `server_key_pins` is the
-/// learned public key of each server the account reached (`plex::session::Session::server_key_pins`).
+/// preference (the install-wide language among them). `server_key_pins` is listed to clear old
+/// data: the server public keys an earlier version stored there. No code uses them, and a save
+/// keeps them as they are.
 pub const ACCOUNT_BOUND_PREFERENCES: &[&str] = &["server_key_pins"];
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]

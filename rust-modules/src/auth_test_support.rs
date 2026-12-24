@@ -117,9 +117,9 @@ pub(super) fn race_plan() -> ProbePlan {
 /// answered", with no transport evidence (`ProbeReply::from`). For the racing fixtures that are
 /// about completion order and acceptance, not about how a failure is named.
 pub(super) fn status_dial(
-    f: impl Fn(&Origin, Option<&crate::catalog::ResolvePin>, Duration) -> (i32, Vec<u8>) + Send + Sync + 'static,
+    f: impl Fn(&Origin, Duration) -> (i32, Vec<u8>) + Send + Sync + 'static,
 ) -> ProbeDial {
-    Arc::new(move |origin, pin, budget| ProbeReply::from(f(origin, pin, budget)))
+    Arc::new(move |origin, budget| ProbeReply::from(f(origin, budget)))
 }
 
 pub(super) fn test_policy() -> ProbeDeadlines {
