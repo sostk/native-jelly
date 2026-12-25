@@ -146,11 +146,16 @@ pub(crate) struct CarriedAudio {
     pub(crate) ordinal: i32,
     pub(crate) codec: String,
     pub(crate) channels: i64,
+    /// The sample rate in Hz, 0 when unknown.
+    pub(crate) rate: i64,
     /// PMS 1.43.4+ Plex Pass: can the server honor `boostDialog`/`normalizeLoudness` for this
     /// track (issue #266; wire field is `plex::Stream::can_normalize_loudness`).
     pub(crate) can_normalize_loudness: bool,
     /// Dolby Atmos (`metadata::Stream::has_atmos`) — the Load payload's `contents.immersive`.
     pub(crate) immersive: bool,
+    /// A DTS track with an HD extension (DTS-HD MA, DTS-HD HRA, DTS:X), by its profile: the DTS-HD
+    /// row of Settings → Audio output, not the DTS one.
+    pub(crate) dts_hd: bool,
 }
 
 impl CarriedAudio {
@@ -166,8 +171,10 @@ impl CarriedAudio {
             // payload disagree with the direct play it restores.
             codec: s.codec.to_lowercase(),
             channels: s.channels,
+            rate: s.sample_rate,
             can_normalize_loudness: s.can_normalize_loudness,
             immersive: s.has_atmos(),
+            dts_hd: s.is_dts_hd(),
         }
     }
 
@@ -182,8 +189,10 @@ impl CarriedAudio {
             ordinal,
             codec: String::new(),
             channels: 0,
+            rate: 0,
             can_normalize_loudness: false,
             immersive: false,
+            dts_hd: false,
         }
     }
 }
@@ -358,7 +367,7 @@ pub(super) fn transcode_spec<'a>(
 }
 
 
-pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, StillWatching, SkipInterval, RootBack, InstantDpadSeeking, BackHidesControls, DtsPassthrough, EpisodeNavigation, SubtitleSize, SubtitlePosition};
+pub(crate) use crate::catalog::session::{PlaybackQuality as Quality, DirectPlayMode, NextEpisodeMode, StillWatching, SkipInterval, RootBack, InstantDpadSeeking, BackHidesControls, AudioRoute, AudioRow, EpisodeNavigation, SubtitleSize, SubtitlePosition};
 
 
 /// The ladder IN ORDER, best first. The ONE place row order lives, so the picker's index mapping
@@ -1221,7 +1230,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     };
     let audio_sel = if env.audio_sid > 0 {
         tracks.iter().enumerate().find(|(_, t)| t.id == env.audio_sid
-            && audio_direct_plays_with(caps, env.direct_play_mode, &t.codec, t.channels))
+            && audio_direct_plays_with(caps, env.direct_play_mode, &t.codec, t.is_dts_hd(), t.channels))
             .map(|(i, t)| (i as i32, t.codec.to_lowercase(), t.id))
             .or_else(|| (!forced && !env.audio_explicit).then(|| pick_dp_audio_mode(caps, tracks, acodec, audio_prefs, DirectPlayMode::Auto)).flatten())
     } else if rk.is_empty() {
@@ -1287,7 +1296,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         let failure = if part.is_empty() { Some(ForcedFailure::NoOriginal) }
             else if !streamable { Some(ForcedFailure::Container) }
             else if !video_dp { Some(ForcedFailure::Video) }
-            else if audio_sel.is_none() && (!tracks.is_empty() || !audio_direct_plays_with(caps, env.direct_play_mode, acodec, 0)) {
+            else if audio_sel.is_none() && (!tracks.is_empty() || !audio_direct_plays_with(caps, env.direct_play_mode, acodec, false, 0)) {
                 Some(ForcedFailure::Audio)
             } else { None };
         if let Some(failure) = failure {
@@ -1663,16 +1672,20 @@ pub(super) fn pick_dp_audio_pref(
 
 /// [`audio_direct_plays_with`] against what the next play start would offer; for pages, not for
 /// an attempt in flight (which reads its own snapshot).
-pub(super) fn audio_direct_plays(mode: DirectPlayMode, codec: &str, channels: i64) -> bool {
-    audio_direct_plays_with(&crate::catalog::capabilities::start_caps(), mode, codec, channels)
+pub(super) fn audio_direct_plays(mode: DirectPlayMode, codec: &str, dts_hd: bool, channels: i64) -> bool {
+    audio_direct_plays_with(&crate::catalog::capabilities::start_caps(), mode, codec, dts_hd, channels)
 }
 
 /// [`audio_direct_plays`] over an explicit capability snapshot. Auto and Forced both go through
-/// `devcaps`' canonicaliser (the catalog's `dca` is the table's `dts`), so they cannot drift apart.
+/// `devcaps`' canonicaliser (the catalog's `dca` is the table's `dts`), so they cannot drift apart. A track
+/// whose row goes to the server (`Caps::track_on_server`; `dts_hd`: its profile is a DTS-HD one) does
+/// not play here in either mode: the device profile leaves it out, so the server would convert it.
 pub(super) fn audio_direct_plays_with(
-    caps: &nj_platform::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
+    caps: &nj_platform::devcaps::Caps, mode: DirectPlayMode, codec: &str, dts_hd: bool, channels: i64,
 ) -> bool {
-    if mode == DirectPlayMode::Forced {
+    if caps.track_on_server(codec, dts_hd) {
+        false
+    } else if mode == DirectPlayMode::Forced {
         caps.forced_supports_audio(codec, channels)
     } else {
         caps.audio_supports(codec, channels)
@@ -1685,14 +1698,14 @@ fn pick_dp_audio_mode(
     prefs: AudioLangPrefs<'_>, mode: DirectPlayMode,
 ) -> Option<(i32, String, i64)> {
     pick_dp_audio_eligible(tracks, default_acodec, prefs,
-        |codec, channels| audio_direct_plays_with(caps, mode, codec, channels))
+        |codec, dts_hd, channels| audio_direct_plays_with(caps, mode, codec, dts_hd, channels))
 }
 
 fn pick_dp_audio_eligible(
     tracks: &[crate::metadata::Stream], default_acodec: &str, prefs: AudioLangPrefs<'_>,
-    eligible: impl Fn(&str, i64) -> bool,
+    eligible: impl Fn(&str, bool, i64) -> bool,
 ) -> Option<(i32, String, i64)> {
-    let dp = |codec: &str| eligible(codec, 0);
+    let dp = |codec: &str| eligible(codec, false, 0);
     if tracks.is_empty() {
         // no track info — fall back to the codec-default (or a conversion if that isn't DP)
         return if dp(default_acodec) {
@@ -1702,7 +1715,7 @@ fn pick_dp_audio_eligible(
         };
     }
     let pick = |i: usize| (i as i32, tracks[i].codec.to_lowercase(), tracks[i].id);
-    let dp_at = |s: &crate::metadata::Stream| eligible(&s.codec, s.channels);
+    let dp_at = |s: &crate::metadata::Stream| eligible(&s.codec, s.is_dts_hd(), s.channels);
     let honoured = audio_intents(tracks, prefs).into_iter().find_map(|intent| match intent {
         AudioIntent::Language(l) => tracks
             .iter()
@@ -2074,7 +2087,7 @@ pub(crate) fn playback_preview_of(
     let video = video_direct_plays(vcodec, width, height, dv, &crate::catalog::capabilities::start_caps());
     let audio = audio_streams
         .iter()
-        .any(|a| crate::catalog::is_dp_audio_track(&a.codec, a.channels));
+        .any(|a| crate::catalog::is_dp_audio_track(&a.codec, a.is_dts_hd(), a.channels));
     // Mirrors `build_stream`'s own ladder: the video gate decides whether an ENCODER runs at all,
     // and only once it has passed do the container and the audio decide between pulling the file
     // ourselves and asking the server to repackage it.

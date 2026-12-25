@@ -1,8 +1,10 @@
-//! HBR support on rooted webOS 6 TVs, installed from Settings only when the owner asks for it.
+//! The HBR Plugin on rooted TVs with LG's liblxa, installed from Settings only when the owner asks
+//! for it.
 //!
-//! Native Jelly ships no kernel module. When the owner turns on *DTS to receiver* or *Dolby TrueHD to receiver* and then
-//! explicitly chooses *Download and install* under the HBR row (whose description says what that
-//! installs and that it runs in the TV's kernel), this:
+//! Native Jelly ships no kernel module. When the owner explicitly chooses *Install* on the HBR Plugin
+//! row of Settings → Audio output (shown where liblxa is found; greyed out where Homebrew Channel says
+//! the TV is not rooted) and confirms the question that says what it installs and that it runs
+//! in the TV's kernel, this:
 //!
 //! 1. downloads `earc_route-4.4.ko` and its loader from this repository at the pinned commit
 //!    [`SOURCE_COMMIT`] (`companion/hbr/earc_route/`, GPL-2.0-only, complete source beside it);
@@ -48,9 +50,41 @@ pub(crate) enum HbrError {
     Refused(String),
 }
 
-/// May this TV show the HBR row at all? The module is built for webOS 6 (kernel 4.4) only.
+/// Homebrew Channel's answer to whether this TV is rooted: 0 not asked yet or no answer, 1 no,
+/// 2 yes ([`refresh_root`]).
+static ROOTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Ask Homebrew Channel, off the calling thread, whether this TV is rooted: once, at boot, where the
+/// HBR Plugin row is offered.
+pub(crate) fn refresh_root() {
+    if !offered() {
+        return;
+    }
+    let started = nj_base::task::spawn_small("root status", || {
+        let answer = nj_platform::tv::root_status();
+        ROOTED.store(match answer { Some(true) => 2, Some(false) => 1, None => 0 }, std::sync::atomic::Ordering::Relaxed);
+        nj_base::eventlog::log(&format!("hbr: Homebrew Channel says root {answer:?}"));
+        nj_machine::idle::invalidate();
+    });
+    if !started {
+        nj_base::eventlog::log("hbr: root status worker not started");
+    }
+}
+
+/// Is this TV rooted, as Homebrew Channel said? `None` when it has not answered: unknown, not
+/// "no", and an install tried then reports [`HbrError::NoRoot`] if there is no root.
+pub(crate) fn root() -> Option<bool> {
+    match ROOTED.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// May this TV show the HBR Plugin row at all? Where LG's liblxa is: the plugin widens the carrier
+/// liblxa writes. Whether it installs is the module loader's check of the kernel it was built for.
 pub(crate) fn offered() -> bool {
-    super::es_carrier::carrier_firmware()
+    super::es_carrier::liblxa_detected()
 }
 
 /// Download, verify and install. Blocking (a download and a root command): a worker thread's job.

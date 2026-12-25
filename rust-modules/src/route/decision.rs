@@ -4644,12 +4644,33 @@ pub(crate) fn stream_achannels(ps: &PlaybackSession) -> i64 {
             == nj_platform::devcaps::audio_codec_id(&ps.stream_acodec)
     }).map_or(0, |track| track.channels)
 }
+/// The playing audio track as the source has it (codec, channels, rate in Hz; 0 when unknown),
+/// whatever the server sends: the Info card's *Audio track*. `None` with no audio track.
+pub(crate) fn source_audio_track(ps: &PlaybackSession) -> Option<(String, u32, u32)> {
+    ps.cur_audio.as_ref().map(|t| (t.codec.clone(), t.channels.max(0) as u32, t.rate.max(0) as u32))
+}
+/// The carried track's sample rate in Hz, under the same codec check as [`stream_achannels`]; 0
+/// when unknown.
+pub(crate) fn stream_arate(ps: &PlaybackSession) -> i64 {
+    ps.cur_audio.as_ref().filter(|track| {
+        nj_platform::devcaps::audio_codec_id(&track.codec)
+            == nj_platform::devcaps::audio_codec_id(&ps.stream_acodec)
+    }).map_or(0, |track| track.rate)
+}
 /// An explicit pipeline fixture has no server-selected track. Its declaration
 /// is validated against the probed staged decoder policy and again against the
 /// actual container before feed. It never changes shipping route capabilities.
-pub(crate) fn set_synthetic_audio_channels(ps: &mut PlaybackSession, channels: i64, allow_wide: bool) -> bool {
+pub(crate) fn set_synthetic_audio_channels(ps: &mut PlaybackSession, channels: i64, rate: i64, profile: &str, allow_wide: bool) -> bool {
     ps.cur_audio = None;
     if nj_platform::devcaps::audio_codec_id(&ps.stream_acodec) != "opus" {
+        // A fixture that states its track's width, rate or profile carries them, as a server's
+        // track does (the server's own probe of the same file): the routes read them, and the
+        // profile says DTS-HD through the same `Stream::is_dts_hd` a server's track goes through.
+        if channels > 0 || !profile.is_empty() {
+            ps.cur_audio = Some(CarriedAudio::from_stream(&crate::metadata::Stream {
+                codec: ps.stream_acodec.clone(), channels, sample_rate: rate, profile: profile.to_owned(), ..Default::default()
+            }, 0));
+        }
         return true;
     }
     if !attempt_caps(ps).opus_fixture_supports(channels, allow_wide) {
@@ -4782,6 +4803,19 @@ pub(crate) fn stream_immersive(ps: &PlaybackSession) -> bool {
     // This pipeline's Atmos path is E-AC3 JOC.  AAC/AC3 are ordinary output even if a stale
     // source flag exists, so neither diagnostics nor Load may repeat that source-only claim.
     s.stream_acodec.eq_ignore_ascii_case("eac3") && s.stream_immersive
+}
+/// Does the audio track being fed carry Dolby Atmos, whatever its codec? The track's own fact
+/// (its profile, [`crate::metadata::Stream::has_atmos`]), for the audio bypass, which reports a
+/// TrueHD track's Atmos to the set's audio service. [`stream_immersive`] is the Load's narrower
+/// question, which only E-AC3 can answer yes.
+pub(crate) fn stream_track_atmos(ps: &PlaybackSession) -> bool {
+    ps.stream_immersive
+}
+/// The track being fed is DTS with an HD extension (its profile, [`crate::metadata::Stream::is_dts_hd`]):
+/// Settings → Audio output's DTS-HD row decides its route, not the DTS one. An unknown track is
+/// the core alone.
+pub(crate) fn stream_track_dts_hd(ps: &PlaybackSession) -> bool {
+    ps.cur_audio.as_ref().is_some_and(|a| a.dts_hd)
 }
 /// Override the audio codec used to build the Load payload — set by a native audio-track
 /// switch to the chosen track's codec before the direct-play reload.
@@ -5844,8 +5878,8 @@ pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }
 
-pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64) -> bool {
-    audio_direct_plays_with(&attempt_caps(ps), ps.direct_play_mode, codec, channels)
+pub(crate) fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, dts_hd: bool, channels: i64) -> bool {
+    audio_direct_plays_with(&attempt_caps(ps), ps.direct_play_mode, codec, dts_hd, channels)
 }
 
 /// The capability snapshot the current attempt was planned under; before any plan has landed
@@ -6342,7 +6376,7 @@ fn playback_preview_with_capability(
     if mode == DirectPlayMode::Forced {
         return (!part.is_empty() && part_is_streamable(part)
             && video_feed_supported(vcodec, presentation, &crate::catalog::capabilities::start_caps())
-            && audio.iter().any(|a| audio_direct_plays(mode, &a.codec, a.channels)))
+            && audio.iter().any(|a| audio_direct_plays(mode, &a.codec, a.is_dts_hd(), a.channels)))
             .then_some(Preview::DirectPlay);
     }
     let p = playback_preview_of(
@@ -8328,7 +8362,7 @@ pub(crate) enum LegacyAction {
 
 pub(crate) fn legacy_action(ps: &PlaybackSession) -> LegacyAction {
     match (live_family(ps), ps.cur_audio.as_ref()) {
-        (RouteFamily::Direct, Some(a)) if audio_track_direct_plays(ps, &a.codec, a.channels) => {
+        (RouteFamily::Direct, Some(a)) if audio_track_direct_plays(ps, &a.codec, a.dts_hd, a.channels) => {
             LegacyAction::Native {
                 ordinal: a.ordinal,
                 codec: a.codec.clone(),
@@ -9020,8 +9054,10 @@ pub(crate) fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSessio
         ordinal: 1,
         codec: "ac3".into(),
         channels: 2,
+        rate: 0,
         can_normalize_loudness: capable,
         immersive: false,
+        dts_hd: false,
     });
     ps.auto_original = route.base_present.then(|| AutoOriginalCandidate {
         direct: route.remux.is_none(),
@@ -9065,7 +9101,7 @@ pub(crate) fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSessio
 /// CONTAINER audio ordinal (the menu converts its row via metadata::audio_ordinal); `audio` itself
 /// is the frozen `CarriedAudio` snapshot (issue #266) the menu built via `CarriedAudio::from_stream`.
 pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) {
-    if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels) {
+    if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.dts_hd, audio.channels) {
         ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion));
         return;
     }
@@ -9086,7 +9122,7 @@ pub(crate) fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAud
     // Original candidate; the queued reload below crosses its own action boundary afterwards.
     let _edit = begin_user_contract_boundary();
     let family = live_family(ps);
-    let direct_plays = audio_track_direct_plays(ps, &audio.codec, audio.channels);
+    let direct_plays = audio_track_direct_plays(ps, &audio.codec, audio.dts_hd, audio.channels);
     match family {
         // The recovery declaration captures one exact source/audio pairing. Once the user changes
         // that pairing while HLS is live, do not later resurrect the old track behind their back.
@@ -9429,32 +9465,69 @@ pub(crate) fn restore_instant_dpad_seeking(value: InstantDpadSeeking) {
     nj_base::testlock::assert_held("playback navigation preference");
     INSTANT_DPAD_SEEKING.store(value.index(), Ordering::Relaxed);
 }
-/// The DTS passthrough setting; `devcaps` holds the one copy every play attempt reads.
-pub(crate) fn dts_passthrough() -> DtsPassthrough {
-    if nj_platform::devcaps::dts_passthrough() { DtsPassthrough::On } else { DtsPassthrough::Off }
+/// A row's route as Settings → Audio output has it; `devcaps` holds the one copy every play
+/// attempt reads.
+pub(crate) fn audio_route(row: crate::catalog::session::AudioRow) -> crate::catalog::session::AudioRoute {
+    nj_platform::devcaps::audio_route(row)
 }
-pub(crate) fn restore_dts_passthrough(value: DtsPassthrough) {
-    nj_platform::devcaps::set_dts_passthrough(value.is_on());
+/// Install a row's route (at boot, from a write, from a debug trigger).
+pub(crate) fn restore_audio_route(row: crate::catalog::session::AudioRow, route: crate::catalog::session::AudioRoute) {
+    nj_platform::devcaps::set_audio_route(row, route);
 }
-/// The TrueHD passthrough setting, held beside DTS's in `devcaps`.
-pub(crate) fn truehd_passthrough() -> DtsPassthrough {
-    if nj_platform::devcaps::truehd_passthrough() { DtsPassthrough::On } else { DtsPassthrough::Off }
+/// Every row from the saved session, and Settings → eARC multichannel sample rates. The earlier
+/// receiver settings (`dts_passthrough`, `truehd_passthrough`) are read as routes on this TV
+/// (the webOS version, liblxa, the HBR Plugin) and written once, off this thread
+/// (`Session::with_audio_output_migrated`).
+pub(crate) fn restore_audio_routes(session: &crate::catalog::session::Session) {
+    let (liblxa, hbr) = nj_platform::devcaps::noted_liblxa();
+    let liblxa = crate::catalog::session::legacy_liblxa(nj_platform::tv::device::info().major, liblxa);
+    for row in crate::catalog::session::AudioRow::ALL {
+        restore_audio_route(row, session.audio_route(row, liblxa, hbr));
+    }
+    nj_platform::devcaps::set_earc_rates(&session.earc_rates());
+    nj_platform::devcaps::set_eac3_rate(session.eac3_rate());
+    nj_base::eventlog::log(&session.audio_routes_line(liblxa, hbr));
+    if session.with_audio_output_migrated(liblxa, hbr).is_some() {
+        let _ = nj_base::storage_worker::submit_retained(move || {
+            let mut line = String::new();
+            let moved = crate::catalog::session::update_with_outcome(|s| {
+                let next = s.with_audio_output_migrated(liblxa, hbr)?;
+                line = s.audio_migration_line(&next);
+                Some(next)
+            });
+            nj_base::eventlog::log(&format!("settings: audio routes migrated (earlier setting via liblxa {liblxa}, HBR Plugin {hbr}): {}",
+                if moved.is_some() { line.as_str() } else { "nothing to write" }));
+        });
+    }
 }
-pub(crate) fn restore_truehd_passthrough(value: DtsPassthrough) {
-    nj_platform::devcaps::set_truehd_passthrough(value.is_on());
+/// Settings → eARC multichannel sample rates, as `devcaps` holds them for every play attempt.
+pub(crate) fn earc_rates() -> Vec<u32> {
+    nj_platform::devcaps::earc_rates()
 }
-pub(crate) fn set_truehd_passthrough(value: DtsPassthrough) -> bool {
-    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_truehd_passthrough(value)))
+pub(crate) fn set_earc_rates(rates: Vec<u32>) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_earc_rates(rates.clone())))
         .is_some_and(|write| matches!(write.classify(),
             crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
-    if saved { restore_truehd_passthrough(value); nj_machine::idle::invalidate(); }
+    if saved { nj_platform::devcaps::set_earc_rates(&rates); nj_machine::idle::invalidate(); }
+    nj_base::eventlog::log(&format!("settings: eARC multichannel rates {rates:?} {}", if saved { "saved" } else { "not saved" }));
     saved
 }
-pub(crate) fn set_dts_passthrough(value: DtsPassthrough) -> bool {
-    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dts_passthrough(value)))
+/// Settings → E-AC-3 bitrate; `devcaps` holds the copy the converter reads.
+pub(crate) fn eac3_rate() -> crate::catalog::session::Eac3Rate {
+    nj_platform::devcaps::eac3_rate()
+}
+pub(crate) fn set_eac3_rate(rate: crate::catalog::session::Eac3Rate) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_eac3_rate(rate)))
         .is_some_and(|write| matches!(write.classify(),
             crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
-    if saved { restore_dts_passthrough(value); nj_machine::idle::invalidate(); }
+    if saved { nj_platform::devcaps::set_eac3_rate(rate); nj_machine::idle::invalidate(); }
+    saved
+}
+pub(crate) fn set_audio_route(row: crate::catalog::session::AudioRow, route: crate::catalog::session::AudioRoute) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_audio_route(row, route)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_audio_route(row, route); nj_machine::idle::invalidate(); }
     saved
 }
 /// Cached after durable storage, like [`instant_dpad_seeking`]: read before an episode starts by

@@ -11,6 +11,7 @@
   "core.season": "T{season}",
   "core.episode": "E{episode}",
   "core.episode_ordinal": "T{season}, E{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Informe alternativo de fallo de C",
   "core.preview_panic": "Informe alternativo de pánico de Rust",
   "core.preview_domains": "Valores posibles de errores de reproducción:",

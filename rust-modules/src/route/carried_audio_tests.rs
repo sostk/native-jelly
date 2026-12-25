@@ -11,6 +11,24 @@ use super::*;
 use super::test_support::*;
 use super::test_support::apply_plan;
 
+/// A TrueHD Atmos direct play: the Load declares no Atmos (only E-AC3 carries `immersive`), and
+/// the track's own Atmos still reaches the audio bypass, which reports it to the audio service.
+#[test]
+fn a_truehd_atmos_track_is_atmos_for_the_bypass_and_not_for_the_load() {
+    let mut ps = PlaybackSession::IDLE;
+    assert!(set_stream_declaration_for_test(
+        &mut ps,
+        "hevc",
+        "truehd",
+        23.976,
+        crate::metadata::Dovi::NONE,
+        true,
+        nj_platform::devcaps::dv::DvCapability::Supported,
+    ));
+    assert!(!stream_immersive(&ps));
+    assert!(stream_track_atmos(&ps));
+}
+
 /// `has_atmos` (and therefore `CarriedAudio::immersive`) reads `Stream.profile` alone — Dolby's
 /// own spec says the channel layout cannot tell Atmos apart from plain surround, and PMS composes
 /// `"dolby digital plus + dolby atmos"` for a JOC track regardless of its ordinary 5.1 layout.
@@ -75,8 +93,10 @@ fn none_round_trips_publication_projection_pending() {
         ordinal: 0,
         codec: "aac".into(),
         channels: 2,
+        rate: 0,
         can_normalize_loudness: false,
         immersive: false,
+        dts_hd: false,
     });
     install_route_projection(&mut installed, &projection);
     assert!(
@@ -178,4 +198,28 @@ fn opus_load_channels_follow_the_exact_carried_track() {
     ps.stream_acodec = "opus".into();
     ps.cur_audio = Some(CarriedAudio::named(7, -1));
     assert_eq!(stream_achannels(&ps), 0, "a named track has no layout evidence");
+}
+
+#[test]
+fn a_fixture_that_states_its_width_carries_it_for_any_codec() {
+    let mut ps = PlaybackSession::IDLE;
+    ps.stream_acodec = "pcm_s24le".into();
+    assert!(set_synthetic_audio_channels(&mut ps, 8, 44_100, "", false));
+    assert_eq!((stream_achannels(&ps), stream_arate(&ps)), (8, 44_100), "PCM fitting reads both");
+    assert!(set_synthetic_audio_channels(&mut ps, 0, 48_000, "", false));
+    assert_eq!((stream_achannels(&ps), stream_arate(&ps)), (0, 0), "unstated is unknown");
+}
+
+/// A fixture's profile says DTS-HD as a server's does, through `Stream::is_dts_hd`: the track
+/// takes the DTS-HD row.
+#[test]
+fn a_fixture_that_states_its_profile_puts_dts_on_the_dts_hd_row() {
+    let mut ps = PlaybackSession::IDLE;
+    ps.stream_acodec = "dts".into();
+    assert!(set_synthetic_audio_channels(&mut ps, 8, 48_000, "DTS-HD MA", false));
+    assert!(stream_track_dts_hd(&ps));
+    assert!(set_synthetic_audio_channels(&mut ps, 0, 0, "DTS-HD MA + DTS:X", false));
+    assert!(stream_track_dts_hd(&ps), "the profile alone is enough");
+    assert!(set_synthetic_audio_channels(&mut ps, 6, 48_000, "", false));
+    assert!(!stream_track_dts_hd(&ps), "no profile: the core");
 }
