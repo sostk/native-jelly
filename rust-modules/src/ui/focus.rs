@@ -14,9 +14,10 @@
 //! container's own `seat` (`column_near_x`'s contract), `Remembered` from the remembered
 //! cursor — except that an UP/DOWN press into a card lattice (`ElemKind::Card` `Row` or `Grid`)
 //! lands through `seat` too, on the card above or below the cursor ("down, right, up" closes a
-//! square) — `RememberedFirst` is the explicit linked-heading door (remembered cursor, then the
-//! first element), `RememberedNear{rows}` only within `rows` element-widths, `First` at the
-//! extent's head;
+//! square), and that a press out of the top strip finds the remembered cursor wherever one of these
+//! would go through `seat` — `RememberedFirst` is the explicit linked-heading door (remembered
+//! cursor, then the first element), `RememberedNear{rows}` only within `rows` element-widths,
+//! `First` at the extent's head;
 //! (5) the engine records the move and emits it; (6) after a landing, the owner's pure
 //! `reconcile(want)` — if the answer differs, `FocusMoved{by: Reconcile}` (the Slot→Item
 //! promotion is exactly this); (7) scope: the input owner's groups only.
@@ -25,6 +26,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use nj_machine::machine::{Canon, EntryId, FocusKey, GroupId, Host, InputOwner};
+use super::containers::tabs::STRIP;
 use super::screen::{At, By, Dir, EdgeRule, ElemKind, Focusable, FocusTarget, GroupKind, GroupSpec, Link, Placed, Seat, Step};
 use super::Rect;
 use nj_machine::machine::Cx;
@@ -245,20 +247,29 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
         }
     }
 
-    /// Land in `spec` by its `Seat` policy from a source placement. `dir` is the press that
-    /// crossed into it, `None` for an entry, a restore or the no-focus fallback.
+    /// Land in `spec` by its `Seat` policy from a source placement. `press` is the group left and
+    /// the direction of the press that crossed into `spec`, `None` for an entry, a restore or the
+    /// no-focus fallback.
     fn seat_in<H: Host<Elem = K>>(
         &self,
         f: &dyn Focusable<H>,
         groups: &[GroupSpec],
         spec: &GroupSpec,
         from: Placed,
-        dir: Option<Dir>,
+        press: Option<(GroupId, Dir)>,
         cx: &Cx<'_, H>,
     ) -> FocusKey<K> {
         let entry_of = |k: FocusKey<K>| k.entry;
-        let projected = f.seat(spec.id, from, cx);
-        if projects_across(spec, dir) {
+        let mut projected = f.seat(spec.id, from, cx);
+        // The strip is entered on its selected tab, so its place does not tell where on the page the
+        // viewer was: a press out of it goes back to what the group remembers.
+        if let Some((STRIP, _)) = press {
+            projected = self.remembered_in(projected.entry, spec.id)
+                .map(|elem| f.reconcile(FocusKey { entry: projected.entry, elem }, cx))
+                .filter(|key| f.group_of(&key.elem, cx) == Some(spec.id))
+                .unwrap_or(projected);
+        }
+        if projects_across(spec, press.map(|(_, dir)| dir)) {
             return projected;
         }
         match spec.seat {
@@ -354,7 +365,10 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
                     clip: Rect::FULL,
                     index: None,
                 });
-                let key = self.seat_in(f, &groups, spec, from, Some(dir), cx);
+                let key = self.seat_in(f, &groups, spec, from, Some((cur_group, dir)), cx);
+                // What the way back out of the strip answers with (`seat_in`), also where only the
+                // pointer had put the focus, which no group remembers by itself.
+                if spec.id == STRIP { self.remember(cur, cur_group); }
                 return self.set(owner, key, Some(spec.id), By::Dir);
             }
         }
@@ -373,7 +387,8 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
                 let Some(dest) = geometric(&groups, cur_group, from.rect, dir) else {
                     return Outcome::Nothing;
                 };
-                let key = self.seat_in(f, &groups, dest, from, Some(dir), cx);
+                let key = self.seat_in(f, &groups, dest, from, Some((cur_group, dir)), cx);
+                if dest.id == STRIP { self.remember(cur, cur_group); }
                 self.set(owner, key, Some(dest.id), By::Dir)
             }
         }

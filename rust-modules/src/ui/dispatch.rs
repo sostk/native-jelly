@@ -49,6 +49,7 @@ struct PageWithStrip<'a, H: Host> {
     page: &'a dyn Screen<H>,
     strip: Option<(GroupSpec, &'a [super::containers::tabs::StripMember<H::Elem>])>,
     strip_fallback: Option<H::Elem>,
+    strip_selected: Option<H::Elem>,
     entry: EntryId,
 }
 
@@ -58,8 +59,9 @@ where
 {
     /// Where an arrival that names a group seats focus. A page opened from the strip may not have that
     /// group: its content is still being read, or its groups have other ids. The strip would then take
-    /// the focus as the first group there is, and a seat with no place to come from lands on its head,
-    /// the account chip: focus stays on `pressed`, the pill that opened the page, instead.
+    /// the focus as the first group there is, and a tab's arrival is reported as the viewer's own move
+    /// (`FocusTarget::FirstInGroupAnimated`), after which a page leaves the focus alone when its content
+    /// comes. So focus stays on `pressed`, the pill that opened the page, as a restore.
     fn arrival(&self, target: FocusTarget<H::Elem>, pressed: Option<H::Elem>, cx: &Cx<'_, H>) -> FocusTarget<H::Elem> {
         let (Some((_, members)), Some(pill)) = (&self.strip, pressed) else { return target };
         let named = match target {
@@ -135,6 +137,11 @@ where
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
         match &self.strip {
             Some((spec, members)) if spec.id == g => {
+                // The strip is entered on the tab of the page on show, wherever on the page the move
+                // starts; the nearest member stands in only while no member is the selected one.
+                if let Some(tab) = members.iter().find(|m| Some(m.elem) == self.strip_selected) {
+                    return FocusKey { entry: self.entry, elem: tab.elem };
+                }
                 let cx_ = from.rect.cx();
                 let mut best = (f32::MAX, 0usize);
                 for (i, member) in members.iter().enumerate() {
@@ -790,7 +797,8 @@ where
         let is_top_page = nav.top_page().map(|t| t.id) == Some(entry);
         let strip = (is_top_page && page.strip_reachable() && !nav.tabs.strip.is_empty())
             .then(|| (nav.tabs.strip_group(), nav.tabs.strip.as_slice()));
-        Some(PageWithStrip { page, strip, strip_fallback: nav.tabs.strip_fallback, entry })
+        Some(PageWithStrip { page, strip, strip_fallback: nav.tabs.strip_fallback,
+            strip_selected: nav.tabs.selected, entry })
     }
 
     /// **Is this frame's picture a hardware VIDEO PLANE?** (spec §9, §16 risk 10.)

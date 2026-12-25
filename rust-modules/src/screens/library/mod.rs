@@ -1250,7 +1250,7 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                     if self.scroll_target > 0.5 {
                         self.scroll_target = 0.0;
                         self.reseat(FocusTarget::ContainerGroup(self.first_group()), fx);
-                    } else { fx.push(Fx::App(AppFx::Library(LibraryReq::BackToHome { kind: self.kind }))); }
+                    } else { fx.push(Fx::App(AppFx::Library(LibraryReq::BackToHome))); }
                     return Handled::Yes;
                 }
             }

@@ -365,6 +365,18 @@ impl LiveTvScreen {
             typing: NumberEntry::default(), jump: None }
     }
 
+    /// The page with its channels already read, the first a favourite, so that every switch above
+    /// them shows.
+    #[cfg(test)]
+    pub(crate) fn with_channels_for_test(entry: EntryId, sid: ServerId, count: usize) -> Self {
+        let mut screen = Self::new(entry, sid);
+        screen.landed = Some(0);
+        screen.lineup = (0..count).map(|at| Row { movie: PmsMovie::default(), at,
+            channel: Channel { number: at.to_string(), favourite: at == 0, ..Default::default() } }).collect();
+        screen.show();
+        screen
+    }
+
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
 
     fn age_ms(&self) -> i64 {

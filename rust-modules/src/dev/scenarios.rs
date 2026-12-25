@@ -2002,13 +2002,11 @@ pub(crate) fn nav_osc_tick(app: &mut App, now: u32) {
             AppArg::Home => {
                 if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
                     let tab = HomeTab::library(kind);
-                    crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
+                    crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None);
                 }
             }
             AppArg::Library => {
-                let origin = app.bridge.strip_destination(1);
-                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge,
-                    HomeTab::Home, Some(origin), None);
+                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, None);
             }
             _ => {}
         }
@@ -2251,7 +2249,7 @@ fn push_bench_open(app: &mut App, target: bench::PushTarget) -> bench::PushTarge
         bench::PushTarget::Library => {
             if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
                 let tab = HomeTab::library(kind);
-                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
+                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None);
             }
             bench::PushTarget::Library
         }
@@ -2266,8 +2264,7 @@ fn push_bench_close(app: &mut App, opened: bench::PushTarget) {
             crate::app::bridge::nav_pop(&mut app.pages);
         }
         bench::PushTarget::Library => {
-            let origin = app.bridge.strip_destination(1);
-            crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(origin), None);
+            crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, None);
         }
     }
 }

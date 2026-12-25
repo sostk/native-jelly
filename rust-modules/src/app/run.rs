@@ -4677,6 +4677,88 @@ mod lifecycle_regression_tests {
         assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(origin));
     }
 
+    /// One key press and its release, and the page change it may start, to its end: the focused element.
+    fn press(app: &mut App, t: &mut u32, key: nj_machine::machine::Key) -> Option<u32> {
+        let at = nj_machine::machine::Tick { ms: *t + 16, dt_us: 16_000 };
+        step(app, t, super::super::bridge::script_key(key, at));
+        settle(app, t);
+        app.pages.focus().map(|key| key.elem)
+    }
+
+    /// Reported from Playlists: Back led to Home, and the focus of the top bar was still on Playlists,
+    /// so the way to Movies went from there. After Back from any tab's page the bar is on Home's tab,
+    /// one step from the next. With real keys, from OK on the tab to the last Back.
+    #[test]
+    fn back_to_home_finds_the_bar_on_homes_tab() {
+        use crate::{app::bridge::top_bar_entry_tests::SignedIn, screens::registry::HomeTab, ui::dispatch::STRIP_BASE};
+        use nj_machine::machine::Key;
+        let _serial = nj_base::testlock::serial();
+        let mut elsewhere = Vec::new();
+        for (tab, open_list) in [(HomeTab::Movies, false), (HomeTab::Shows, false), (HomeTab::LiveTv, false),
+            (HomeTab::Playlists, false), (HomeTab::Playlists, true), (HomeTab::Favourites, false), (HomeTab::Search, false)] {
+            let signed_in = SignedIn::new();
+            let mut app = app();
+            signed_in.fill(&mut app.bridge, usize::from(tab == HomeTab::Shows), &["home.continue", "home.recent"]);
+            let mut t = product_transition(&mut app);
+            super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+            settle(&mut app, &mut t);
+            let mut focus = press(&mut app, &mut t, Key::Up);
+            for _ in 0..8 {
+                if focus == Some(tab.strip_elem()) { break; }
+                focus = press(&mut app, &mut t, Key::Right);
+            }
+            press(&mut app, &mut t, Key::Ok);
+            assert!(!matches!(app.route(), AppArg::Home), "premise: {tab:?} is open");
+            if open_list {
+                let page = app.pages.nav.tabs.stack.entries.last_mut().unwrap();
+                let (entry, inst) = (page.id, page.inst.as_mut().unwrap());
+                inst.screen = Box::new(crate::screens::playlists::PlaylistsScreen::with_open_list_for_test(entry, inst.id, signed_in.sid));
+                settle(&mut app, &mut t);
+                press(&mut app, &mut t, Key::Back);
+                assert!(matches!(app.route(), AppArg::Playlists { .. }), "premise: Back closes the playlist first");
+            }
+            for _ in 0..4 {
+                if matches!(app.route(), AppArg::Home) { break; }
+                press(&mut app, &mut t, Key::Back);
+            }
+            assert!(matches!(app.route(), AppArg::Home), "premise: Back leads from {tab:?} to Home");
+            focus = app.pages.focus().map(|key| key.elem);
+            if focus.is_some_and(|elem| elem < STRIP_BASE) { focus = press(&mut app, &mut t, Key::Up); }
+            let next = press(&mut app, &mut t, Key::Right);
+            if (focus, next) != (Some(HomeTab::Home.strip_elem()), Some(HomeTab::Movies.strip_elem())) {
+                elsewhere.push((tab, open_list, focus.and_then(HomeTab::from_strip_elem), next.and_then(HomeTab::from_strip_elem)));
+            }
+        }
+        assert!(elsewhere.is_empty(), "(page left, with a playlist opened, where the bar is, one step right): {elsewhere:?}");
+    }
+
+    /// Back from a title's page to a library finds the card it was opened from, and UP from there leads
+    /// to that library's tab.
+    #[test]
+    fn back_from_a_title_leads_up_to_the_tab_of_its_library() {
+        use crate::{app::bridge::top_bar_entry_tests::SignedIn, screens::registry::HomeTab};
+        use nj_machine::machine::Key;
+        let _serial = nj_base::testlock::serial();
+        let signed_in = SignedIn::new();
+        let mut app = app();
+        signed_in.fill(&mut app.bridge, 0, &["home.recent"]);
+        let mut t = product_transition(&mut app);
+        super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+        settle(&mut app, &mut t);
+        press(&mut app, &mut t, Key::Up);
+        press(&mut app, &mut t, Key::Right);
+        press(&mut app, &mut t, Key::Ok);
+        assert!(matches!(app.route(), AppArg::Library), "premise: Movies is open, with the focus on its first card");
+        let card = press(&mut app, &mut t, Key::Right);
+        assert!(card.is_some_and(|elem| elem < crate::ui::dispatch::STRIP_BASE), "premise: focus is on a card");
+        press(&mut app, &mut t, Key::Ok);
+        assert!(matches!(app.route(), AppArg::Content(_)), "premise: the title's page is open");
+        press(&mut app, &mut t, Key::Back);
+        assert!(matches!(app.route(), AppArg::Library));
+        assert_eq!(app.pages.focus().map(|key| key.elem), card);
+        assert_eq!(press(&mut app, &mut t, Key::Up), Some(HomeTab::Movies.strip_elem()));
+    }
+
     /// A GET of the fixture film's own item — the request a detail page's fetch makes — as opposed
     /// to its `PlaybackInfo`, artwork or any other sub-resource.
     fn is_first_item_get(request: &str) -> bool {

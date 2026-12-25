@@ -331,7 +331,8 @@ pub enum GroupKind {
     Document,
 }
 
-/// The focus-ENTRY policy (§7.3 step 4), named cases, never one heuristic.
+/// The focus-ENTRY policy (§7.3 step 4), named cases, never one heuristic. A press out of the top
+/// strip finds the group's remembered element wherever a case here would project from the source.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seat {
     Nearest,

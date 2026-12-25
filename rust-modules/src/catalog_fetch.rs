@@ -2094,6 +2094,19 @@ pub(crate) fn seed_for_directory_test(
     seed_with_scope_for_test(state, adapter, sid, items, hub_state, &BrowseScope::retained(directory));
 }
 
+/// Add an On Now shelf, which is what offers the Live TV tab, to a source seeded with
+/// [`seed_for_directory_test`].
+#[cfg(test)]
+pub(crate) fn seed_live_shelf_for_test(state: &mut PmsState, directory: crate::stores::browse::DirectoryView<'_>) {
+    nj_base::testlock::assert_held("the pms hub catalog (seed_live_shelf_for_test)");
+    let source = state.srcs[0].last.as_mut().expect("a seeded source");
+    let mut shelf = build_test(1).shelves.remove(0);
+    shelf.hub_id = crate::jf::LIVE_SHELF.into();
+    source.shelves.push(shelf);
+    let build = merge_with_scope(&state.srcs, &BrowseScope::retained(directory));
+    commit(state, build);
+}
+
 /// Two-library Home fixture for the application-boundary watch-state regression. Both rows remain
 /// in the source projection; the retained directory alone decides which one is published.
 #[cfg(test)]

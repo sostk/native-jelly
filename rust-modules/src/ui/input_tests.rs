@@ -284,8 +284,8 @@ fn a_control_that_handles_a_direction_keeps_it_from_the_engine() {
 }
 
 /// §6.2: the strip is the CONTAINER's group, contributed above the page's — UP from the row
-/// lands on the nearest pill — and the page gates it: a page snapped to its grid has no strip
-/// to reach.
+/// reaches it, on the nearest pill where none is selected — and the page gates it: a page snapped
+/// to its grid has no strip to reach.
 #[test]
 fn the_strip_is_the_containers_group_and_the_page_gates_it() {
     let (mut d, mut rig, _) = booted();
@@ -300,8 +300,14 @@ fn the_strip_is_the_containers_group_and_the_page_gates_it() {
     assert_eq!(elem(&d), Some(STRIP_BASE + 2), "the pill over the tile");
     d.frame(&mut rig, tick(32), vec![key(Key::Left, tick(32))], vec![], &mut NoTap);
     assert_eq!(elem(&d), Some(STRIP_BASE + 1), "LEFT walks the strip");
+    d.input.engine.restore_remembered(home, &[]);
     d.frame(&mut rig, tick(48), vec![key(Key::Down, tick(48))], vec![], &mut NoTap);
-    assert_eq!(elem(&d), Some(1), "DOWN returns to the row under the pill");
+    assert_eq!(elem(&d), Some(1), "a row that remembers no tile is entered under the pill");
+    for (i, k) in [Key::Up, Key::Left, Key::Down].into_iter().enumerate() {
+        let at = tick(64 + 16 * i as u32);
+        d.frame(&mut rig, at, vec![key(k, at)], vec![], &mut NoTap);
+    }
+    assert_eq!(elem(&d), Some(1), "DOWN goes back to the tile that was left, not to the one under the pill");
     let ev = events_of(&d, 0);
     assert!(ev.matches("\"focus_moved\"").count() >= 3, "the owner heard every move: {ev}");
 
@@ -312,6 +318,49 @@ fn the_strip_is_the_containers_group_and_the_page_gates_it() {
     d.set_focus(Some(FocusKey { entry: e, elem: 0 }));
     d.frame(&mut rig, tick(16), vec![key(Key::Up, tick(16))], vec![], &mut NoTap);
     assert_eq!(elem(&d), Some(0), "nothing above a snapped grid");
+}
+
+/// UP into the strip lands on the tab of the page that is shown, not on the member above the tile:
+/// from either end of the row, on a tab that stands outside the part of the strip on show, and again
+/// after a walk along it.
+#[test]
+fn up_into_the_strip_lands_on_the_selected_tab() {
+    let (mut d, mut rig, _) = booted();
+    let member = |id: u32, x: f32| StripMember { clip: Rect::new(0.0, 0.0, 700.0, 100.0),
+        ..StripMember::new(STRIP_BASE + id, Rect::new(x, 10.0, 160.0, 48.0)) };
+    d.nav.tabs.strip = vec![member(4, 40.0), member(0, 220.0), member(1, 400.0), member(2, 900.0)];
+    let home = d.nav.top_page().unwrap().id;
+    let mut ms = 0;
+    let mut send = |d: &mut Dispatcher<FixtureHost>, input: fn(Tick) -> InputEvent<u32>| {
+        ms += 16;
+        d.frame(&mut rig, tick(ms), vec![input(tick(ms))], vec![], &mut NoTap);
+        elem(d)
+    };
+    let up = |at| key(Key::Up, at);
+    for selected in [0, 1, 2] {
+        d.nav.tabs.selected = Some(STRIP_BASE + selected);
+        for tile in [0, 2] {
+            d.set_focus(Some(FocusKey { entry: home, elem: tile }));
+            assert_eq!(send(&mut d, up), Some(STRIP_BASE + selected), "UP from tile {tile}");
+        }
+    }
+    assert_eq!(send(&mut d, |at| key(Key::Left, at)), Some(STRIP_BASE + 1), "LEFT walks on from the tab");
+    assert!(send(&mut d, |at| key(Key::Down, at)).is_some_and(|elem| elem < STRIP_BASE));
+    assert_eq!(send(&mut d, up), Some(STRIP_BASE + 2), "the strip keeps no cursor of its own");
+}
+
+/// The same way back for a tile that only the pointer had put the focus on.
+#[test]
+fn down_from_the_strip_goes_back_to_the_tile_the_pointer_was_on() {
+    let (mut d, mut rig, _) = booted();
+    d.nav.tabs.strip = vec![StripMember::new(STRIP_BASE, Rect::new(100.0, 10.0, 160.0, 48.0))];
+    d.draw(&mut rig, true);
+    d.frame(&mut rig, tick(16), vec![pointer(490.0, 200.0, tick(16))], vec![], &mut NoTap);
+    assert_eq!(elem(&d), Some(2), "premise: the pointer is on the tile at x 400..580");
+    d.frame(&mut rig, tick(32), vec![key(Key::Up, tick(32))], vec![], &mut NoTap);
+    assert_eq!(elem(&d), Some(STRIP_BASE));
+    d.frame(&mut rig, tick(48), vec![key(Key::Down, tick(48))], vec![], &mut NoTap);
+    assert_eq!(elem(&d), Some(2));
 }
 
 #[test]

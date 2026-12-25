@@ -117,6 +117,20 @@ impl PlaylistsScreen {
             scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
     }
 
+    /// The page with one playlist open, everything already read.
+    #[cfg(all(test, feature = "hostsim"))]
+    pub(crate) fn with_open_list_for_test(entry: EntryId, instance: InstanceId, sid: ServerId) -> Self {
+        let mut screen = Self::new(entry, instance, sid, None);
+        let list = Playlist { id: "p".into(), name: "Family night".into(), ..Default::default() };
+        screen.lists = vec![Playlist { id: "o".into(), name: "Another evening".into(), ..Default::default() }, list.clone()];
+        screen.list = Some(list);
+        screen.entries = ["a", "b", "c"].map(|id| Entry { id: id.into(), name: format!("Film {id}"), ..Default::default() }).into();
+        screen.page = Page::Entries;
+        let form = screen.form_rows();
+        screen.form.open(form, None);
+        screen
+    }
+
     /// An item's element key; [`Self::form_rows`] interned every item before building the rows.
     fn item_key(&self, page: Page, id: &str) -> u32 {
         self.keys.elem(page, id).expect("form_rows syncs the keys before it builds the rows")

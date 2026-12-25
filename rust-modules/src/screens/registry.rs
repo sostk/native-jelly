@@ -483,7 +483,7 @@ pub(crate) enum LibraryReq {
     ItemMenu { sid: crate::catalog::ServerId, rk: String, from_deck: bool },
     Account,
     Tab(HomeTab),
-    BackToHome { kind: crate::stores::browse::SecKind },
+    BackToHome,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

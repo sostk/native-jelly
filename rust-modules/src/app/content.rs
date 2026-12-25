@@ -750,7 +750,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 if matches!(app.route(), AppArg::Playlists { item: None, .. } | AppArg::LiveTv { .. }
                     | AppArg::Favourites { .. })
                     && app.bridge.search_tab_available(tab) {
-                    bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(HomeTab::Home), Some(ret));
+                    bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(ret));
                 }
             }
             ContentReq::Account => chip_activate(&mut app.pages),
@@ -772,12 +772,9 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             } => {}
             ContentReq::Back if app.pages.nav.is_surface(entry) =>
                 app.pages.request_with_return(source, NavOp::Dismiss(entry), ret),
-            ContentReq::Back if matches!(app.route(), AppArg::Playlists { item: None, .. }) =>
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Playlists), Some(ret)),
-            ContentReq::Back if matches!(app.route(), AppArg::LiveTv { .. }) =>
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::LiveTv), Some(ret)),
-            ContentReq::Back if matches!(app.route(), AppArg::Favourites { .. }) =>
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Favourites), Some(ret)),
+            ContentReq::Back if matches!(app.route(), AppArg::Playlists { item: None, .. }
+                | AppArg::LiveTv { .. } | AppArg::Favourites { .. }) =>
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(ret)),
             ContentReq::Back if app.pages.nav.pending_surface().is_some() =>
                 app.pages.request_with_return(source, NavOp::Dismiss(app.pages.nav.pending_surface().unwrap()), ret),
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container
@@ -942,7 +939,7 @@ fn home_requests(app: &mut App, now: u32) {
                     // The Home pill ON Home: nothing to navigate to, but a transition queued a
                     // moment ago is still withdrawable, and that is what this press means.
                     HomeTab::Home => { bridge::nav_cancel(&mut app.pages); }
-                    other => bridge::nav_tab(&mut app.pages, &mut app.bridge, other, None, Some(ret)),
+                    other => bridge::nav_tab(&mut app.pages, &mut app.bridge, other, Some(ret)),
                 }
             }
             HomeReq::Play { sid, rk, resume_ns } =>
@@ -999,12 +996,11 @@ fn search_requests(app: &mut App) {
         let Some(entry) = app.pages.nav.entry_of_instance(instance) else { continue };
         if app.route() != AppArg::Search || app.pages.nav.input_owner() != Some(InputOwner::Entry(entry)) { continue; }
         match &request {
-            SearchReq::Back => bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, None, Some(ret)),
+            SearchReq::Back => bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(ret)),
             SearchReq::Tab(tab) => {
                 if !app.bridge.search_tab_available(*tab) { continue; }
                 if matches!(tab, HomeTab::Search) { continue }
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, *tab,
-                    Some(HomeTab::Home), Some(ret));
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, *tab, Some(ret));
             }
             SearchReq::Account => {
                 // The owned screen releases its keyboard before emitting this request. Do not
@@ -1115,13 +1111,11 @@ fn library_requests(app: &mut App, now: u32) {
                 app.pages.request(source, NavOp::Present(AppArg::LibraryMenu(LibraryMenuArg { host: instance, target, kind, anchor })));
             }
             LibraryReq::Account => chip_activate(&mut app.pages),
-            LibraryReq::BackToHome { kind } => {
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home,
-                    Some(HomeTab::library(kind)), Some(ret));
+            LibraryReq::BackToHome => {
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(ret));
             }
             LibraryReq::Tab(tab) => {
-                bridge::nav_tab(&mut app.pages, &mut app.bridge, tab,
-                    Some(HomeTab::Home), Some(ret));
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(ret));
             }
             LibraryReq::ItemMenu { sid, rk, from_deck } => {
                 let Some((item, opener)) = app.bridge.library_selection(&app.pages, entry, ret.focus) else { continue };

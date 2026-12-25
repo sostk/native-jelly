@@ -100,6 +100,12 @@ impl HubsStore {
         crate::catalog_fetch::seed_for_directory_test(&mut self.state, &adapter, sid, items, hub_state, directory);
     }
 
+    /// Test hook: that source with an On Now shelf too — see `crate::catalog_fetch::seed_live_shelf_for_test`.
+    #[cfg(test)]
+    pub(crate) fn seed_live_shelf_for_test(&mut self, directory: crate::stores::browse::DirectoryView<'_>) {
+        crate::catalog_fetch::seed_live_shelf_for_test(&mut self.state, directory);
+    }
+
     /// Test hook: the two-library Home fixture — see `crate::catalog_fetch::seed_two_library_home_for_test`.
     #[cfg(test)]
     pub(crate) fn seed_two_library_home_for_test(

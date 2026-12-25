@@ -52,25 +52,24 @@ impl<K> StripMember<K> {
 
 pub struct TabContainer<H: Host> {
     pub stack: NavStack<H>,
-    /// The pills, in strip order: what each selects.
-    pub pills: Vec<H::Arg>,
     /// Visual order is independent of identity. Geometry is render state, keys are logical state.
     pub strip: Vec<StripMember<H::Elem>>,
     /// Preferred surviving destination if the focused member disappears. Independent of visual
     /// order: a profile chip may be first without being the application's recovery destination.
     pub strip_fallback: Option<H::Elem>,
-    /// The selected pill: the destination's while a transition is in flight (`ui::nav::view_tab`).
-    pub selected: usize,
+    /// The pill shown as selected: the tab of the page on show, or the destination's while a
+    /// transition is in flight (`ui::nav::view_tab`). A move into the strip lands here. Derived from
+    /// the navigation state every frame, so it is no part of the state hash.
+    pub selected: Option<H::Elem>,
 }
 
 impl<H: Host> TabContainer<H> {
     pub fn new(transition: Box<dyn Transition>) -> Self {
         Self {
             stack: NavStack::new(transition),
-            pills: Vec::new(),
             strip: Vec::new(),
             strip_fallback: None,
-            selected: 0,
+            selected: None,
         }
     }
 
@@ -84,7 +83,8 @@ impl<H: Host> TabContainer<H> {
         GroupSpec {
             id: STRIP,
             kind: GroupKind::Row { wrap: false },
-            seat: Seat::Nearest,
+            // On the selected tab (`PageWithStrip::seat` in `ui::dispatch`).
+            seat: Seat::Projected,
             reachable: AxisMask::VERTICAL,
             // The strip's horizontal endpoints are terminal, independent of where a page's
             // other groups happen to be placed. Only UP/DOWN may cross to page content.
@@ -98,15 +98,5 @@ impl<H: Host> TabContainer<H> {
     /// The entry the strip belongs to — the top page (the strip is chrome on the page).
     pub fn strip_entry(&self) -> Option<EntryId> {
         self.stack.top().map(|e| e.id)
-    }
-
-    /// Select a pill: `SelectTab(pill)` on the shared stack; the capsule moves on the press frame.
-    pub fn select(&mut self, i: usize, ret: super::super::screen::ReturnState<H::Elem, H::Memory>) {
-        let Some(arg) = self.pills.get(i).cloned() else {
-            return;
-        };
-        self.selected = i;
-        self.stack
-            .request(nj_machine::machine::NavOp::SelectTab(arg), ret);
     }
 }

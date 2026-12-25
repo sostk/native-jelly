@@ -6483,8 +6483,8 @@ fn tab_scroll_target(widths: &[f32], idx: usize, cur: f32) -> f32 {
 ///
 /// Off the row it tracks the SELECTED pill, and on Home that means the strip returns to the start
 /// when focus leaves the band. That is deliberate, and it is where this differs from the season
-/// tabs (which HOLD): the way back INTO the band is the profile chip and then the Home pill — its
-/// left end — so a strip parked far to the right would be showing pills that the next keypress
+/// tabs (which HOLD): the way back INTO the band is the selected pill (`PageWithStrip::seat` in
+/// `ui::dispatch`), so a strip parked far to the right would be showing pills that the next keypress
 /// cannot reach without scrolling back anyway, under a row with no selected tab visible. Reveal
 /// is minimal-scroll, so this is a no-op whenever the selected pill is already on screen, which is
 /// the whole of the Library screen's life after [`tab_row_reveal_with`] placed it.
