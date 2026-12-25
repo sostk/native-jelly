@@ -134,6 +134,10 @@
     "value": "Go to Movie",
     "description": "Action button in the in-player information card."
   },
+  "widgets.info.video": {
+    "value": "Video",
+    "description": "Info card, during playback: label of the line that follows the picture: codec, size and dynamic range of the file, then after arrows what the server converts it to and what is played."
+  },
   "widgets.playback.direct_play": {
     "value": "Direct Play",
     "description": "Human-readable description of the active playback delivery mode."
@@ -145,13 +149,6 @@
   "widgets.playback.converting": {
     "value": "Converting",
     "description": "Human-readable description of the active playback delivery mode."
-  },
-  "widgets.playback.converting_codec": {
-    "value": "Converting · {codec}",
-    "description": "Human-readable description of the active playback delivery mode.",
-    "args": {
-      "codec": "str"
-    }
   },
   "widgets.chapters.number": {
     "value": "Chapter {number}",

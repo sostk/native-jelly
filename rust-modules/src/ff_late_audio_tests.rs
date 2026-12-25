@@ -193,6 +193,12 @@ pub(super) struct FileServer {
 
 impl FileServer {
     pub(super) fn start(path: &Path) -> FileServer {
+        Self::start_as(path, true)
+    }
+
+    /// [`start`](Self::start), or without a length and deaf to `Range`, as a server sends a stream that
+    /// it writes while it sends it.
+    fn start_as(path: &Path, sized: bool) -> FileServer {
         let body = std::sync::Arc::new(std::fs::read(path).expect("read the fixture"));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
@@ -204,7 +210,7 @@ impl FileServer {
                 match nj_base::testnet::accept(&listener) {
                     Ok((mut s, _)) => {
                         let (body, stop) = (body.clone(), accept_stop.clone());
-                        std::thread::spawn(move || serve(&mut s, &body, &stop));
+                        std::thread::spawn(move || if sized { serve(&mut s, &body, &stop) } else { serve_unsized(&mut s, &body) });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1))
@@ -223,16 +229,31 @@ impl Drop for FileServer {
     }
 }
 
-fn serve(s: &mut std::net::TcpStream, body: &[u8], stop: &AtomicBool) {
+/// The head of one request, or `None` when the client has gone.
+fn request_head(s: &mut std::net::TcpStream) -> Option<Vec<u8>> {
     let _ = s.set_nonblocking(false);
     let mut head = Vec::new();
     let mut tmp = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         match s.read(&mut tmp) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return None,
             Ok(n) => head.extend_from_slice(&tmp[..n]),
         }
     }
+    Some(head)
+}
+
+fn serve_unsized(s: &mut std::net::TcpStream, body: &[u8]) {
+    if request_head(s).is_none() {
+        return;
+    }
+    let _ = write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len());
+    let _ = s.write_all(body);
+    let _ = s.write_all(b"\r\n0\r\n\r\n");
+}
+
+fn serve(s: &mut std::net::TcpStream, body: &[u8], stop: &AtomicBool) {
+    let Some(head) = request_head(s) else { return };
     let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
     let n = body.len();
     let range = text.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| {
@@ -294,8 +315,15 @@ impl DemuxRun {
     }
 
     fn start_audio(port: u16, codec: &str, channels: i64) -> DemuxRun {
+        Self::start_capped(port, codec, channels, crate::player::engine::aq_caps().0, false)
+    }
+
+    /// [`start_audio`](Self::start_audio) with a video lane of `video_cap` bytes. A lane of 0 holds one
+    /// access unit, so that a short file is still being read when the test acts.
+    /// `live` says that the stream is a channel.
+    fn start_capped(port: u16, codec: &str, channels: i64, video_cap: i64, live: bool) -> DemuxRun {
         let codec = codec.to_owned();
-        let (video_cap, audio_cap) = crate::player::engine::aq_caps();
+        let (_, audio_cap) = crate::player::engine::aq_caps();
         let mut video = crate::aq::aq_new(video_cap as c_long);
         let mut audio = crate::aq::aq_new(audio_cap as c_long);
         let mut hs = nj_net::stream::http_stream_boxed();
@@ -307,7 +335,7 @@ impl DemuxRun {
         let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
         let thread = std::thread::spawn(move || {
             // `acodec` is the Load payload's audio codec: the demuxer feeds the track that matches.
-            demux(origin, "/library/parts/1/file.mkv".into(), codec, channels, false, false, 0, None, None, vp, ap, hp)
+            demux(origin, "/library/parts/1/file.mkv".into(), codec, channels, false, false, 0, live, None, None, vp, ap, hp)
         });
         DemuxRun { video, audio, thread: Some(thread), hs }
     }
@@ -396,6 +424,18 @@ fn prepare(tag: &str, audio_delay_s: f64, video_s: u32) -> Option<Prepared> {
     prepare_with(tag, |dir| generate(dir, audio_delay_s, video_s))
 }
 
+/// The bundled FFmpeg bound, and nothing left of the last session that `demux` reads.
+fn reset() {
+    bind_host_ffmpeg();
+    super::ABI_OK.store(true, Ordering::Relaxed);
+    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+    SHARED.desired_audio_idx.store(-1, Ordering::Relaxed);
+    SHARED.dg_load_v.store(0, Ordering::Relaxed);
+    SHARED.demux_failed.store(false, Ordering::Relaxed);
+    SHARED.demux_io_failed.store(false, Ordering::Relaxed);
+    FEED_AUDIO.store(true, Ordering::Relaxed);
+}
+
 /// [`prepare`] over a fixture `make` writes into the scratch directory.
 fn prepare_with(tag: &str, make: impl FnOnce(&Path) -> PathBuf) -> Option<Prepared> {
     if !tool_present("ffmpeg") || !tool_present("ffprobe") {
@@ -405,14 +445,7 @@ fn prepare_with(tag: &str, make: impl FnOnce(&Path) -> PathBuf) -> Option<Prepar
         eprintln!("SKIP {tag}: the ffmpeg / ffprobe command line tools are not installed");
         return None;
     }
-    bind_host_ffmpeg();
-    super::ABI_OK.store(true, Ordering::Relaxed);
-    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
-    SHARED.desired_audio_idx.store(-1, Ordering::Relaxed);
-    SHARED.dg_load_v.store(0, Ordering::Relaxed);
-    SHARED.demux_failed.store(false, Ordering::Relaxed);
-    SHARED.demux_io_failed.store(false, Ordering::Relaxed);
-    FEED_AUDIO.store(true, Ordering::Relaxed);
+    reset();
 
     let scratch = Scratch::new(tag);
     let file = make(&scratch.0);
@@ -743,15 +776,21 @@ fn audio_bytes_before_first_video(path: &Path) -> (u64, f64) {
 
 /// Wait until the video lane holds an AU, then pop it: `(pts_ns, key)`. `None` at the deadline.
 fn first_video_au(run: &mut DemuxRun, deadline: Duration) -> Option<(i64, i32)> {
+    next_video_au(run, deadline).map(|(pts, key, _)| (pts, key))
+}
+
+/// [`first_video_au`] with the bytes that go to the television.
+fn next_video_au(run: &mut DemuxRun, deadline: Duration) -> Option<(i64, i32, Vec<u8>)> {
     let until = Instant::now() + deadline;
     while Instant::now() < until {
         if crate::aq::aq_bytes(&mut *run.video) > 0 {
             let node = crate::aq::aq_pop(&mut *run.video, std::ptr::null_mut());
             if !node.is_null() {
-                let (es, key, pts, _len, _data) = unsafe { crate::aq::au_fields(node) };
+                let (es, key, pts, len, data) = unsafe { crate::aq::au_fields(node) };
+                let fed = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
                 unsafe { libc::free(node as *mut c_void) };
                 assert_eq!(es, 1, "the video lane carries es=1 AUs");
-                return Some((pts, key));
+                return Some((pts, key, fed));
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1184,4 +1223,142 @@ fn opus_raw_packets_and_mismatched_layout_refusal() {
         }
         eprintln!("Opus demux: source={codec}/{channels} declared={declared} accepted={accepted} bytes={}", received.len());
     }
+}
+
+/// A film may state its light levels in its first access unit alone
+/// (`tests/fixtures/hevc_levels_in_first_unit.mkv`: keyframes at 0, 2 and 4 s, and a container that
+/// is silent). Resumed at a later keyframe it states the same levels, and started at 0 it still
+/// feeds that first access unit.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg - see the module doc"]
+fn a_resumed_film_keeps_the_light_levels_of_its_first_access_unit() {
+    let _g = nj_base::testlock::serial();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/hevc_levels_in_first_unit.mkv");
+    for (resume_ns, landed_ns) in [(-1, 0), (4_000_000_000, 4_000_000_000)] {
+        reset();
+        *SHARED.picture.lock().unwrap() = None;
+        SHARED.seek_to_ns.store(resume_ns, Ordering::Release);
+        let server = FileServer::start(&file);
+        let mut run = DemuxRun::start(server.port);
+        let first = first_video_au(&mut run, FIRST_AUDIO_DEADLINE).expect("a video access unit");
+        assert_eq!(first, (landed_ns, crate::aq::AU_KEY), "resumed at {resume_ns}");
+        let light = SHARED.picture.lock().unwrap().expect("the demuxer names the picture").light;
+        let stated = crate::player::picture::LightLevels { peak: Some(4000), max_cll: Some(1000), max_fall: Some(400) };
+        assert_eq!(light, stated, "resumed at {resume_ns}");
+    }
+}
+
+/// The television knows the brightness of the same film wherever it starts: every keyframe that is fed
+/// carries the two messages of the first access unit, between its parameter sets and its slice, from the
+/// beginning, after a resume, after a seek, and in the stream without a length that a server sends when it
+/// converts the sound and copies the video. A channel is fed as it comes: the next programme may be
+/// another film.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg - see the module doc"]
+fn every_keyframe_that_is_fed_states_the_light_levels() {
+    let _g = nj_base::testlock::serial();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/hevc_levels_in_first_unit.mkv");
+    let kind = |nal: &[u8]| nal[0] >> 1;
+    let (mut stated, mut wrong) = (Vec::new(), Vec::new());
+    for (case, resume_ns, seek_ns, sized, live, landings) in [
+        ("from the start", -1, None, true, false, vec![0, 2, 4]),
+        ("resumed", 4_000_000_000, None, true, false, vec![4]),
+        ("after a seek", -1, Some(4_000_000_000), true, false, vec![0, 4]),
+        ("copied by the server", -1, None, false, false, vec![0, 2, 4]),
+        ("a channel", -1, None, false, true, vec![0, 2, 4]),
+    ] {
+        reset();
+        SHARED.seek_to_ns.store(resume_ns, Ordering::Release);
+        let server = FileServer::start_as(&file, sized);
+        let mut run = DemuxRun::start_capped(server.port, "eac3", 0, 0, live);
+        let mut keyframes = Vec::new();
+        let mut take = |run: &mut DemuxRun| {
+            let (pts, key, fed) = next_video_au(run, FIRST_AUDIO_DEADLINE).expect("a video access unit");
+            if key != 0 {
+                let nals: Vec<_> = nal_units(&fed, NalFraming::AnnexB).map(<[u8]>::to_vec).collect();
+                keyframes.push((pts / 1_000_000_000, nals));
+            }
+            pts
+        };
+        take(&mut run);
+        if let Some(target) = seek_ns {
+            SHARED.seek_to_ns.store(target, Ordering::Release);
+        }
+        // The film ends at 5.8 s.
+        while take(&mut run) < 5_800_000_000 {}
+        assert_eq!(keyframes.iter().map(|k| k.0).collect::<Vec<_>>(), landings, "{case}");
+        for (at, nals) in keyframes {
+            let mut sei: Vec<_> = nals.iter().filter(|nal| kind(nal) == 39).cloned().collect();
+            sei.sort();
+            if stated.is_empty() {
+                assert_eq!(sei.iter().map(|nal| nal[2]).collect::<Vec<_>>(), [137, 144], "the fixture's first access unit");
+                stated = sei.clone();
+            }
+            let kinds: Vec<_> = nals.iter().map(|nal| kind(nal)).collect();
+            let expected = if live && at > 0 { Vec::new() } else { stated.clone() };
+            if sei != expected || kinds[..3] != [32, 33, 34] || kinds.last() != Some(&20) {
+                wrong.push(format!("{case}, keyframe at {at} s: {kinds:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A quality that is only being tried does not say what the picture is: its first segments are held
+/// back and may still be rejected. What a segment is gets published when it is fed, with its raster.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
+fn an_hls_segment_names_the_picture_when_it_is_fed_and_not_before() {
+    let _g = nj_base::testlock::serial();
+    if !tool_present("ffmpeg") {
+        assert!(std::env::var_os("CI").is_none(), "ffmpeg is missing under CI");
+        eprintln!("SKIP HLS picture: the ffmpeg command line tool is not installed");
+        return;
+    }
+    reset();
+    let scratch = Scratch::new("hls-picture");
+    let file = scratch.0.join("0.ts");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=s=320x240:r=25:d=2"])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&file)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not write the segment");
+    let server = FileServer::start(&file);
+    let resource = |path: &str| crate::hls::Resource {
+        origin: crate::catalog::Origin::http("127.0.0.1", i32::from(server.port)),
+        path: path.to_string(),
+    };
+    let auth = crate::hls::InheritedAuth::capture(&resource("/hls/main.m3u8?ApiKey=fixture")).expect("fixture credential");
+    let segment = crate::hls::Segment { sequence: 0, duration: Duration::from_secs(2), resource: resource("/hls/0.ts") };
+    let mut clock = crate::hls::SegmentTimeline::default().begin(segment.duration).expect("fixture clock");
+    let (mut aq, mut aqa) = (crate::aq::aq_new(1 << 20), crate::aq::aq_new(1 << 20));
+    let mut hs = nj_net::stream::http_stream_boxed();
+    let mut net = HlsNet { hs: &mut *hs, curl: None };
+
+    let playing = crate::player::picture::Picture::of_container(
+        crate::player::engine::LoadVideo::H264,
+        100,
+        &[],
+        crate::player::vp9_hdr::ContainerHdr { trc: 1, pri: 1, mc: 1, mastering: None, cll: None },
+    );
+    *SHARED.picture.lock().unwrap() = Some(playing);
+    let staged = unsafe {
+        hls_demux_segment(&segment, &auth, &mut clock, &mut *aq, &mut net, "aac", SegmentAcquisition::for_cursor(None))
+    }
+    .expect("the segment");
+    let while_staged = *SHARED.picture.lock().unwrap();
+    let fed = hls_feed_segment(&staged, &mut *aq, &mut *aqa);
+    let after = *SHARED.picture.lock().unwrap();
+    nj_net::stream::http_close(&mut *hs);
+    crate::aq::aq_destroy(&mut *aq);
+    crate::aq::aq_destroy(&mut *aqa);
+    SHARED.reset_session();
+
+    assert_eq!(while_staged, Some(playing), "the segment may still be rejected");
+    assert!(fed.is_ok(), "the lanes take the segment");
+    assert_eq!(after.map(|p| p.profile), Some("Main"));
 }

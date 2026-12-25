@@ -278,6 +278,7 @@ fn a_refused_p7_stream_frees_its_image_subtitle_decoders() {
         false,
         true, // expected_p7
         0,
+        false,
         None,
         None,
         SendPtr(&mut *video),

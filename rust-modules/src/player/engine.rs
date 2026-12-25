@@ -1883,10 +1883,11 @@ fn start_bufferfeed_inner(
             // The item's whole length from the negotiation, by value for the same reason: the
             // total the open publishes when the stream itself cannot say (`ff::open_duration_ns`).
             let runtime_ns = crate::route::runtime_ns(ps);
+            let live = crate::route::is_live(ps);
             let abr = crate::route::hls_abr_control(ps);
             let auto_original = crate::route::auto_original_watch(ps);
             stream_th = nj_base::task::spawn("demux", move || {
-                crate::ff::demux(origin, path, acodec, achannels, dts_iec, expected_p7, runtime_ns, abr, auto_original, aqp, aqap, hsp)
+                crate::ff::demux(origin, path, acodec, achannels, dts_iec, expected_p7, runtime_ns, live, abr, auto_original, aqp, aqap, hsp)
             });
             if stream_th.is_none() {
                 // Nothing will ever fill the AU queues, so there is no session to start. `hs` is

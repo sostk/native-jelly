@@ -232,6 +232,12 @@ pub struct AVDOVIDecoderConfigurationRecord {
     pub dv_md_compression: u8,             // +8
 }
 
+impl AVDOVIDecoderConfigurationRecord {
+    fn record(&self, converted: bool) -> crate::player::picture::DoviRecord {
+        crate::player::picture::DoviRecord { profile: self.dv_profile, bl_compat: self.dv_bl_signal_compatibility_id, converted }
+    }
+}
+
 // sizeof = 136
 #[repr(C)]
 pub struct AVCodecParameters {
@@ -646,7 +652,8 @@ unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigu
 /// What the container said about a stream's colour: the three H.273 code points from
 /// `AVCodecParameters`, plus the mastering display and content light level from the stream's coded
 /// side data when the demuxer found them (Matroska's `Colour` element fills them; each only when the
-/// file states it). Read for VP9, whose bitstream cannot carry the transfer function.
+/// file states it). `player::picture` reads the rest from the bitstream where one carries it; VP9's
+/// cannot, so there this is all there is.
 unsafe fn container_hdr(cp: *const AVCodecParameters) -> crate::player::vp9_hdr::ContainerHdr {
     use crate::player::vp9_hdr::{parse_cll, parse_mastering, ContainerHdr};
     let mut h = ContainerHdr {
@@ -789,6 +796,21 @@ unsafe fn audio_stream_matching(fmt: *mut AVFormatContext, want: &str) -> Option
         }
     }
     None
+}
+
+/// Take the first packet of stream `vi` among those that the open has read already. Probing keeps
+/// what it reads until `av_read_frame` takes it or a seek drops it, so before the read loop these are
+/// the file's first packets and cost no request. Gives up as soon as libavformat reads on without
+/// returning one.
+unsafe fn probed_packet(fmt: *mut AVFormatContext, vi: c_int, state: *const AvioState, pkt: *mut AVPacket) -> bool {
+    let read_to = (*state).off;
+    while (*state).off == read_to && av_read_frame(fmt, pkt) >= 0 {
+        if (*pkt).stream_index == vi && !(*pkt).data.is_null() {
+            return true;
+        }
+        av_packet_unref(pkt);
+    }
+    false
 }
 
 /// The ffmpeg stream index of the `n`-th audio stream in file order (for native audio-track
@@ -2034,6 +2056,8 @@ fn arm_active_stall_guard(
 mod acquisition;
 #[path = "ff_audio_convert.rs"]
 mod audio_convert;
+#[path = "ff_hdr_levels.rs"]
+mod hdr_levels;
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
 
 /// A rollback-reserve deadline is monotone in one direction: a floor downshift that reaches an
@@ -3546,7 +3570,7 @@ fn annexb_parameter_sets(bytes: &[u8], is_hevc: bool) -> Vec<u8> {
 /// length that runs past the packet ends the walk ([`nal_end`]); Annex-B bytes ahead of the first
 /// start code are not a NAL, and the zero bytes that pad a NAL before the next start code are not
 /// part of it.
-fn nal_units(d: &[u8], framing: NalFraming) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn nal_units(d: &[u8], framing: NalFraming) -> impl Iterator<Item = &[u8]> {
     let mut i = match framing {
         NalFraming::Length(_) => 0,
         NalFraming::AnnexB => annexb_start(d, 0).map_or(d.len(), |(at, prefix)| at + prefix),
@@ -3724,12 +3748,18 @@ fn strip_hdr10plus_sei(nal: &[u8]) -> SeiStrip {
         out_rbsp.extend_from_slice(&rbsp[s..e]);
     }
     out_rbsp.push(0x80);
-    // Emulation prevention (H.265 7.4.2): 03 after two zeros when the next byte is <= 03. The
-    // RBSP ends in the 0x80 trailing byte, so the "ends in 00" case cannot arise.
     let mut out = Vec::with_capacity(out_rbsp.len() + 4);
     out.extend_from_slice(&nal[..2]);
+    push_escaped(&out_rbsp, &mut out);
+    SeiStrip::Rewrite(out)
+}
+
+/// Append an SEI payload behind its NAL header, with emulation prevention (H.265 7.4.2): 03 after two
+/// zeros when the next byte is <= 03. The payload ends in the 0x80 trailing byte, so the "ends in 00"
+/// case cannot arise.
+fn push_escaped(rbsp: &[u8], out: &mut Vec<u8>) {
     let mut zeros = 0;
-    for b in out_rbsp {
+    for &b in rbsp {
         if zeros >= 2 && b <= 3 {
             out.push(3);
             zeros = 0;
@@ -3737,12 +3767,11 @@ fn strip_hdr10plus_sei(nal: &[u8]) -> SeiStrip {
         out.push(b);
         zeros = if b == 0 { zeros + 1 } else { 0 };
     }
-    SeiStrip::Rewrite(out)
 }
 
 /// An SEI payload with its emulation-prevention bytes removed (`00 00 03` reads as `00 00`), so
 /// message sizes count the bytes they describe.
-fn sei_rbsp(ebsp: &[u8]) -> Vec<u8> {
+pub(crate) fn sei_rbsp(ebsp: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ebsp.len());
     let mut zeros = 0;
     for &b in ebsp {
@@ -3861,12 +3890,15 @@ impl Keyframe {
 /// ([`dovi_converts_to_p81`]). Every enhancement-layer NAL ([`is_dv_enhancement_layer`]) is
 /// dropped and every RPU is rewritten by [`rewrite_dv_rpu_p7_to_p81`], so what leaves here is the
 /// single-layer stream the Load payload declares (`DolbyHdrInfo profileId 8`).
+///
+/// `levels`: the HDR10 brightness messages an HEVC keyframe is given where it lacks them ([`hdr_levels`]).
 unsafe fn packet_to_annexb(
     data: *const u8,
     size: usize,
     framing: NalFraming,
     is_hevc: bool,
     dv_p7: &mut DvP7Conversion,
+    levels: Option<&mut hdr_levels::HdrLevels>,
     container_key: bool,
     param: &[u8],
     out: &mut Vec<u8>,
@@ -3908,10 +3940,15 @@ unsafe fn packet_to_annexb(
     if is_key.is_key() {
         out.extend_from_slice(param);
     }
+    let mut missing = levels.filter(|_| is_hevc && is_key.is_key()).map(|l| l.missing(d, framing)).unwrap_or_default();
     // pass 2: emit each NAL as 00 00 00 01 + bytes, dropping per-frame HDR10+ SEI (HEVC) and, on a
     // converted Dolby Vision Profile 7, the enhancement layer (its RPUs are rewritten instead)
     let sc = [0u8, 0, 0, 1];
     for nal in nal_units(d, framing) {
+        // The first slice: every SEI of the unit's own is out by now.
+        if !missing.is_empty() && (nal[0] >> 1) & 0x3f < 32 {
+            out.append(&mut missing);
+        }
         let nl = nal.len();
         if is_hevc && dv_p7.enabled {
             if is_dv_enhancement_layer(nal) {
@@ -5192,6 +5229,8 @@ struct HlsSegmentOutput {
     transfer: SegmentTransfer,
     video_width: i32,
     video_height: i32,
+    /// `None` for a fetch that was given up.
+    picture: Option<crate::player::picture::Picture>,
     video_tail_ns: i64,
     audio_tail_ns: Option<i64>,
 }
@@ -5383,6 +5422,13 @@ unsafe fn hls_demux_segment(
     if video_width <= 0 || video_height <= 0 {
         return Err(HlsExit::Failed("HLS segment has invalid video dimensions"));
     }
+    let mut picture = crate::player::picture::Picture::of_container(
+        crate::player::engine::LoadVideo::H264,
+        (*vcp).profile,
+        &[],
+        container_hdr(vcp),
+    );
+    picture.dovi = dovi_conf(vcp).map(|d| d.record(false));
     let mut params = H264ParamSets::default();
     let mut aubuf = Vec::with_capacity(4 * 1024 * 1024);
     let mut video_packets = 0usize;
@@ -5569,6 +5615,7 @@ unsafe fn hls_demux_segment(
         transfer,
         video_width,
         video_height,
+        picture: Some(picture),
         video_tail_ns,
         audio_tail_ns,
     })
@@ -5595,9 +5642,10 @@ fn hls_feed_segment(
     SHARED
         .hls_prime_runway_ms
         .fetch_max(acquisition_ms, Ordering::AcqRel);
-    // A candidate is demuxed before it owns playback. Publish one coherent raster only after its
-    // first video AU is accepted by the active queue; a rejected candidate and a failed first push
-    // must remain invisible to the video-plane actuator.
+    // A candidate is demuxed before it owns playback. Publish one coherent raster, and what the
+    // picture is, only after its first video AU is accepted by the active queue; a rejected candidate
+    // and a failed first push must remain invisible to the video-plane actuator and to the readers of
+    // the picture.
     let mut raster_published = false;
     for au in &output.aus {
         let queue = if au.es == 1 { aq } else { aqa };
@@ -5615,6 +5663,7 @@ fn hls_feed_segment(
         if au.es == 1 {
             if !raster_published {
                 SHARED.publish_video_raster(output.video_width, output.video_height);
+                *SHARED.picture.lock().unwrap() = output.picture;
                 raster_published = true;
             }
             PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -7012,6 +7061,7 @@ fn hls_stall_abort_outcome(
             transfer,
             video_width: 0,
             video_height: 0,
+            picture: None,
             video_tail_ns: -1,
             audio_tail_ns: None,
         },
@@ -9222,6 +9272,7 @@ pub(crate) fn demux(
     dts_iec: bool,
     expected_p7: bool,
     runtime_ns: i64,
+    live: bool,
     abr: Option<(crate::route::HlsAbrControl, crate::route::WorkerTicket)>,
     auto_original: Option<crate::route::AutoOriginalWatch>,
     aq: SendPtr<AuQueue>,
@@ -9831,6 +9882,7 @@ pub(crate) fn demux(
                     );
                 }
                 let mut dv_conversion = DvP7Conversion::new(dv_p7);
+                let mut levels = (is_hevc && !live).then(hdr_levels::HdrLevels::default);
                 let is_av1 = framing == VideoFraming::Av1;
                 let is_vp9 = framing == VideoFraming::Vp9;
                 let (param_blob, nal_framing) = if is_av1 || is_vp9 {
@@ -9862,10 +9914,19 @@ pub(crate) fn demux(
                         ));
                     }
                 }
-                // A VP9 stream's PQ is in the container only; hand it to the pump, which writes it into
-                // the sourceInfo envelope ACB is sent. Always replaced, so a previous stream's colour
-                // cannot outlive it.
-                *SHARED.container_hdr.lock().unwrap() = if is_vp9 { Some(container_hdr(vcp)) } else { None };
+                // What the picture is, for the diagnostics, the Info card and the pump, which writes a VP9 stream's
+                // PQ into the sourceInfo envelope ACB is sent. Always replaced, so a previous stream's
+                // colour cannot outlive it. The first keyframe completes it below.
+                let mut picture = crate::player::picture::Picture::of_container(
+                    framing.load_video(),
+                    (*vcp).profile,
+                    if is_av1 { av1_ed } else { &[] },
+                    container_hdr(vcp),
+                );
+                picture.dovi = file_dv.map(|d| d.record(dv_p7));
+                *SHARED.picture.lock().unwrap() = Some(picture);
+                let mut picture_complete = false;
+                let hdr10_plus_before = SEI_STRIPPED.load(Ordering::Relaxed);
                 crate::player::log(&format!(
                     "ff: param_sets={} bytes nal_framing={:?} is_hevc={} is_av1={} is_vp9={} av1_cfg={}B",
                     param_blob.len(),
@@ -9893,6 +9954,8 @@ pub(crate) fn demux(
                 let mut headroom = PreAudioHeadroom::default();
                 let mut adts_clock = AdtsClock::default();
                 SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
+                // No video packet has been taken yet: the next one is the film's first access unit.
+                let mut at_start = true;
                 // INNER read loop
                 loop {
                     // Direct-play seek (and the armed resume, which is just a seek published before
@@ -9942,6 +10005,16 @@ pub(crate) fn demux(
                         let ts = av_rescale_q(seek_ns, NS_TB, stream_time_base(vst));
                         // Fence completed renders from the old position before new packets arrive.
                         crate::player::ass_source::seek(ass_generation);
+                        // The light levels may stand in the film's first access unit alone, which a
+                        // resume seeks away from. The keyframe it lands on is given them.
+                        if let Some(levels) = levels.as_mut().filter(|_| at_start) {
+                            if probed_packet(fmt, vi, &raw const *state, pkt) {
+                                let head = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                                levels.note(head, nal_framing);
+                                av_packet_unref(pkt);
+                            }
+                        }
+                        at_start = false;
                         let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
                         crate::player::log(&format!(
                             "ff: seek {}s rv={sr}",
@@ -9966,6 +10039,7 @@ pub(crate) fn demux(
                     }
                     let si = (*pkt).stream_index;
                     if si == vi {
+                        at_start = false;
                         // What kind of keyframe this packet is, if one: only a length-prefixed HEVC
                         // packet can be a non-IDR IRAP ([`Keyframe`]); every other framing answers a bool.
                         let kf = if is_av1 {
@@ -9995,11 +10069,18 @@ pub(crate) fn demux(
                                 nal_framing,
                                 is_hevc,
                                 &mut dv_conversion,
+                                levels.as_mut(),
                                 (*pkt).flags & AV_PKT_FLAG_KEY != 0,
                                 &param_blob,
                                 &mut aubuf,
                             )
                         };
+                        if !picture_complete && kf.is_key() {
+                            picture_complete = true;
+                            picture.read_keyframe(&aubuf);
+                            picture.hdr10_plus = SEI_STRIPPED.load(Ordering::Relaxed) != hdr10_plus_before;
+                            *SHARED.picture.lock().unwrap() = Some(picture);
+                        }
                         let pts = pts_ns(pkt, vst);
                         if DIAG_FIRST.swap(false, Ordering::Relaxed) {
                             let n = aubuf.len().min(40);
@@ -10537,6 +10618,10 @@ mod abr_reject_tests;
 #[cfg(test)]
 #[path = "ff_packet_framing_tests.rs"]
 mod packet_framing_tests;
+
+#[cfg(test)]
+#[path = "ff_hdr_levels_tests.rs"]
+mod hdr_levels_tests;
 
 #[cfg(test)]
 #[path = "ff_aac_timestamp_tests.rs"]

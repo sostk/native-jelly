@@ -530,7 +530,7 @@ pub(crate) fn dovi_rows(d: &Detail) -> Vec<Pair> {
             v.push(Pair { label, value });
         }
     };
-    push(nj_platform::i18n::msg::widgets_tracks_profile(), (dv.profile > 0).then(|| dv.profile.to_string()));
+    push(nj_platform::i18n::msg::widgets_tracks_profile(), metadata::dovi_profile(dv.profile, dv.bl_compat));
     push(nj_platform::i18n::msg::widgets_tracks_level(), (dv.level > 0).then(|| dv.level.to_string()));
     push(nj_platform::i18n::msg::widgets_tracks_version(), dv.version_str());
     push(nj_platform::i18n::msg::widgets_tracks_base_layer(), dv.bl_present.then(|| nj_platform::i18n::msg::widgets_tracks_present().to_string()));
@@ -1561,6 +1561,9 @@ mod tests {
                 ("RPU", "Present"),
             ]
         );
+
+        d.dovi = metadata::Dovi { profile: 8, bl_compat: 1, ..d.dovi };
+        assert_eq!(dovi_rows(&d)[0].value, "8.1", "with the base layer's number, as the diagnostics write it");
 
         // present, but the server said nothing else: the column appears with only what it knows
         d.dovi = metadata::Dovi {

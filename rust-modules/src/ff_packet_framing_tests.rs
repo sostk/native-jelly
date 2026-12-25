@@ -937,7 +937,7 @@ fn an_annex_b_access_unit_with_no_avcc_record_is_fed_whole() {
     let (param, framing) = unsafe { parse_extradata(std::ptr::null(), 0, false) };
     assert_eq!(framing, NalFraming::AnnexB, "no avcC record: the packets carry start codes");
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), true, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), None, true, &param, &mut out) };
     assert!(key.is_key(), "the IDR makes it a keyframe");
     let want: Vec<u8> = [
         &[0u8, 0, 0, 1, 0x09, 0xF0][..],
@@ -966,7 +966,7 @@ fn the_codec_parameters_name_the_packets_framing() {
     // A bare P-slice behind it is fed whole and is no keyframe.
     let mut out = Vec::new();
     let p = [0u8, 0, 1, 0x41, 0x9A, 0x02];
-    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), false, &param, &mut out) };
+    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), None, false, &param, &mut out) };
     assert!(!key.is_key());
     assert_eq!(out, [0, 0, 0, 1, 0x41, 0x9A, 0x02]);
 }

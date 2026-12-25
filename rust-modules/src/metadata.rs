@@ -697,6 +697,12 @@ impl Dovi {
     }
 }
 
+/// A Dolby Vision profile as it is written: `8.1`, with the base layer's compatibility number after the
+/// dot, and `5` where that is 0. `None` for a record that names no profile.
+pub(crate) fn dovi_profile(profile: i64, bl_compat: i64) -> Option<String> {
+    (profile > 0).then(|| if bl_compat > 0 { format!("{profile}.{bl_compat}") } else { profile.to_string() })
+}
+
 /// Only these profile/codec pairs have a supported single-stream Dolby Vision feed.
 pub(crate) fn dv_video_codec(profile: i64, codec: &str) -> bool {
     match profile {
@@ -770,15 +776,6 @@ impl DvPresentation {
             Self::NotDv => "base-layer",
             Self::Declare(_) => "declare",
             Self::Refuse(_) => "refuse",
-        }
-    }
-
-    /// [`Self::label`] in the UI language, for the diagnostics read-out. Logs keep `label`.
-    pub(crate) fn display(&self) -> &'static str {
-        match self {
-            Self::NotDv => nj_platform::i18n::msg::browse_diagnostics_dv_base_layer(),
-            Self::Declare(_) => nj_platform::i18n::msg::browse_diagnostics_dv_declare(),
-            Self::Refuse(_) => nj_platform::i18n::msg::browse_diagnostics_dv_refuse(),
         }
     }
 

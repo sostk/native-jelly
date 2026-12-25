@@ -103,7 +103,7 @@
 //!
 //! The enforcement is structural: every row is built by [`pipeline_rows`]/[`model_rows`] from one
 //! [`crate::player::Diag`] snapshot and a small set of route facts. The compositor's opaque window
-//! id is reduced to `window ready`/`NO WINDOW`; the only server-derived text is the PMS release and
+//! id is reduced to whether there is one; the only server-derived text is the PMS release and
 //! Pass state, never its name or address. There is no generic "push a string to diagnostics" path,
 //! so adding a field is a deliberate edit to the file that carries these rules.
 use crate::ui::label::Label;
@@ -245,7 +245,7 @@ const SAMPLE_MS: u32 = 500;
 /// The schema is fixed across fixed quality, Auto/Original and Auto/HLS.  A mode may say that a
 /// value is inactive, but it may not delete the row and slide unrelated evidence into its place —
 /// photographs from two modes must be directly comparable by y-coordinate.
-const LEFT_ROWS: usize = 13;
+const LEFT_ROWS: usize = 14;
 const RIGHT_ROWS: usize = 9;
 /// Compatibility name for the support-panel budget and its existing host assertions. Playback
 /// uses [`LEFT_ROWS`] as the taller of the two fixed columns; the pre-playback device card uses
@@ -254,7 +254,7 @@ const RIGHT_ROWS: usize = 9;
 /// caller, and it was covering these two.
 #[cfg(test)]
 const PANEL_ROWS: usize = LEFT_ROWS;
-/// The chart occupies the right column's remaining four row pitches.  Naming the budget makes the
+/// The chart occupies the right column's remaining row pitches.  Naming the budget makes the
 /// two columns exactly the same height without a guessed pixel remainder.
 const CHART_ROWS: usize = LEFT_ROWS - RIGHT_ROWS;
 
@@ -462,7 +462,9 @@ fn header(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, now: u32)
     let os = if w.major == 0 {
         nj_platform::i18n::msg::browse_diagnostics_unknown_os().to_string()
     } else {
-        format!("webOS {} · api {}", w.release, w.api)
+        // A set that names no API level has nothing to put after the word.
+        let api = if w.api.is_empty() { String::new() } else { format!(" · api {}", w.api) };
+        format!("webOS {}{api}", w.release)
     };
     let (_, _, vw, vh) = nj_base::surface::viewport();
     [
@@ -646,8 +648,9 @@ fn decoder_summary(c: &nj_platform::devcaps::Caps, measured: bool) -> String {
 
 /// One fixed instrument, split by responsibility rather than by mode.  The left column follows a
 /// byte from the chosen PMS connection to the television plane.  The right column is the adaptive
-/// model.  Fixed playback keeps every right-hand row and says `inactive`; that stability is what
-/// makes a LAN/Original photograph directly comparable with a remote/HLS one.
+/// model.  Without an adaptive session every right-hand row stays in its place and reads "—", and the
+/// Mode row alone says why; that stability is what makes a LAN/Original photograph directly comparable
+/// with a remote/HLS one.
 fn columns(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, prev: (i64, i64, u32), now: u32) -> [Vec<Field>; 2] {
     [pipeline_rows(ps, d, prev, now), model_rows(ps, d)]
 }
@@ -665,23 +668,8 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_connection(), connection_line(ps)));
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_route(), route_line(ps, d)));
 
-    let mut video = chain(
-        crate::route::source_vcodec(ps),
-        crate::route::stream_vcodec(ps),
-        d.load_v_str(),
-    );
-    let dv = crate::route::stream_dovi(ps);
-    if dv.present {
-        let decision = crate::route::stream_dv_decision(ps);
-        video.push_str(&format!(
-            " · Dolby Vision P{}.{} · {} ({})",
-            dv.profile,
-            dv.bl_compat,
-            decision.presentation.display(),
-            decision.capability.display(),
-        ));
-    }
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_video(), video));
+    let (video, unopened) = video_line(ps, d);
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_video(), video).fault(unopened));
 
     let mut audio = chain(
         crate::route::source_acodec(ps),
@@ -706,35 +694,11 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     }
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_audio(), audio).fault(d.load_a == 0 && d.load_v != 0));
 
-    // **The frame rate here is a CLAIM, and the row says whose.** `video_fps_milli` is what LG's
-    // pipeline announced in its own `sourceInfo` callback, and on this set that is not a
-    // measurement of anything presented: a 4K H.264 24p direct play declared at 60 was announced
-    // as 24 and then re-announced as 30 (2026-09-03, the maintainer's "the panel says 30 fps and
-    // the picture is plainly worse"), which is the pipeline's lattice guess, not the stream. The
-    // route's value is what WE told it. Nothing in this process counts presented frames (the
-    // position callback ticks at 5 Hz whatever the picture does), so an unlabelled number here is
-    // the silent-instrument trap on a photographed surface.
-    let route_fps = crate::route::stream_fps(ps);
-    let (fps_milli, fps_src) = if d.video_fps_milli > 0 {
-        (d.video_fps_milli, nj_platform::i18n::msg::browse_diagnostics_pipeline_fps())
-    } else if route_fps > 0.0 {
-        ((route_fps * 1_000.0).round() as i64, nj_platform::i18n::msg::browse_diagnostics_declared_fps())
-    } else {
-        (0, "")
-    };
-    v.push(
-        Field::new(
-            nj_platform::i18n::msg::browse_diagnostics_field_picture(),
-            match (d.video_w, d.video_h) {
-                (0, _) | (_, 0) => nj_platform::i18n::msg::browse_diagnostics_unopened().to_string(),
-                (w, h) if fps_milli > 0 => {
-                    nj_platform::i18n::msg::browse_diagnostics_fps(&h.to_string(), &fps_milli_str(fps_milli), fps_src, &w.to_string())
-                }
-                (w, h) => nj_platform::i18n::msg::browse_diagnostics_fps_unknown(&h.to_string(), &w.to_string()),
-            },
-        )
-        .fault(d.video_w == 0 || d.video_h == 0),
-    );
+    v.push(Field::new(
+        nj_platform::i18n::msg::browse_diagnostics_field_picture(),
+        picture_line(d, &crate::route::stream_dovi(ps), &crate::route::stream_dv_decision(ps)),
+    ));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_brightness(), brightness_line(d)));
     v.push(Field::new(
         nj_platform::i18n::msg::browse_diagnostics_field_timeline(),
         format!(
@@ -763,21 +727,7 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     v.push(
         Field::new(
             nj_platform::i18n::msg::browse_diagnostics_field_load(),
-            format!(
-                "{} · {}",
-                if d.load_failed {
-                    nj_platform::i18n::msg::browse_diagnostics_refused()
-                } else if d.load_completed {
-                    nj_platform::i18n::msg::browse_diagnostics_completed()
-                } else {
-                    nj_platform::i18n::msg::browse_diagnostics_waiting()
-                },
-                match (d.cb_count, d.cb_err) {
-                    (0, _) => nj_platform::i18n::msg::browse_diagnostics_no_callbacks().to_string(),
-                    (n, 0) => nj_platform::i18n::msg::browse_diagnostics_callbacks(n as i64),
-                    (n, e) => nj_platform::i18n::msg::browse_diagnostics_callback_error(n as i64, &e.to_string(), &d.cb_err_at.to_string()),
-                },
-            ),
+            load_line(d),
         )
         .fault(d.load_failed || d.cb_err != 0 || (d.cb_count == 0 && d.load_completed)),
     );
@@ -838,6 +788,88 @@ fn fps_milli_str(fps_milli: i64) -> String {
     }
 }
 
+/// `HEVC Main 10 · 3840×2160 · 23.976 fps`: the stream, and whether it was never opened. A
+/// conversion shows as an arrow (`HEVC → H.264 High`, see [`chain`]); the profile is the demuxer's.
+///
+/// **The television's frame rate is a CLAIM.** `video_fps_milli` is what LG's pipeline announced in its
+/// own `sourceInfo` callback, and that is not a measurement of anything presented: a 4K H.264 24p
+/// direct play declared at 60 was announced as 24 and then re-announced as 30 (2026-09-03, the
+/// maintainer's "the panel says 30 fps and the picture is plainly worse"), which is the pipeline's
+/// lattice guess, not the stream. The route's value is what WE told it. So the number stands alone only
+/// where the two agree; otherwise the row says whose it is. Nothing in this process counts presented
+/// frames (the position callback ticks at 5 Hz whatever the picture does), so an unlabelled number here
+/// is the silent-instrument trap on a photographed surface.
+fn video_line(ps: &crate::route::PlaybackSession, d: &crate::player::Diag) -> (String, bool) {
+    use nj_platform::i18n::msg;
+    let mut codec = chain(crate::route::source_vcodec(ps), crate::route::stream_vcodec(ps), d.load_v_str());
+    if let Some(p) = d.picture.filter(|p| !p.profile.is_empty() && codec.ends_with(&codec_name(p.codec.payload_name()))) {
+        codec.push_str(&format!(" {}", p.profile));
+    }
+    if d.video_w == 0 || d.video_h == 0 {
+        return (format!("{codec} · {}", msg::browse_diagnostics_unopened()), true);
+    }
+    let (w, h) = (d.video_w.to_string(), d.video_h.to_string());
+    let (tv, declared) = (d.video_fps_milli, (crate::route::stream_fps(ps) * 1_000.0).round() as i64);
+    let raster = match (tv > 0, declared > 0) {
+        (true, true) if (tv - declared).abs() <= FPS_SAME_MILLI => msg::browse_diagnostics_fps_agreed(&h, &fps_milli_str(declared), &w),
+        (true, true) => msg::browse_diagnostics_fps(&h, &fps_milli_str(tv), &msg::browse_diagnostics_declared_rate(&fps_milli_str(declared)), &w),
+        (true, false) => msg::browse_diagnostics_fps(&h, &fps_milli_str(tv), msg::browse_diagnostics_pipeline_fps(), &w),
+        (false, true) => msg::browse_diagnostics_fps(&h, &fps_milli_str(declared), msg::browse_diagnostics_declared_fps(), &w),
+        (false, false) => msg::browse_diagnostics_fps_unknown(&h, &w),
+    };
+    (format!("{codec} · {raster}"), false)
+}
+
+/// Two frame rates this close are one: 24 and 23.976 differ by 24, and the pipeline rounds its own.
+const FPS_SAME_MILLI: i64 = 5;
+
+/// The picture's dynamic range, `<range>`, or `<range in the file> → <range sent>` where the app itself
+/// hands on another one ([`range_labels`](crate::player::picture::range_labels)). The row says what is
+/// sent, not what the panel makes of it, which nothing in this process can see.
+fn picture_line(d: &crate::player::Diag, dv: &crate::metadata::Dovi, decision: &crate::metadata::DvDecision) -> String {
+    let (file, sent) = d.picture.map_or((None, None), |p| crate::player::picture::range_labels(p, dv, decision));
+    let Some(file) = file else { return "—".to_string() };
+    let sent = sent.unwrap_or_else(|| nj_platform::i18n::msg::browse_diagnostics_unknown().to_string());
+    if file == sent { file } else { format!("{file} → {sent}") }
+}
+
+/// The brightness the film was graded for, three fixed places: the mastering display's peak and
+/// CTA-861.3's two content light levels, "—" for one that the file does not state. A single "—" where the
+/// picture is not graded that way (SDR, HLG, Dolby Vision without an HDR10 base) or states none of them.
+fn brightness_line(d: &crate::player::Diag) -> String {
+    use crate::player::picture::{LightLevels, Range};
+    let light = match d.picture {
+        Some(p) if matches!(p.range(), Some(Range::Hdr10 | Range::Hdr10Plus)) => p.light,
+        _ => LightLevels::default(),
+    };
+    if light == LightLevels::default() {
+        return "—".to_string();
+    }
+    // Digits without a thousands separator, as every tool and disc label writes them.
+    let level = |nits: Option<u32>| nits.map_or_else(|| "—".to_string(), |n| n.to_string());
+    let peak = nj_platform::i18n::msg::browse_diagnostics_mastering_peak(&level(light.peak));
+    format!("{peak} · MaxCLL {} · MaxFALL {} nits", level(light.max_cll), level(light.max_fall))
+}
+
+/// How far the Load got. The number of callbacks is evidence only until it completes, or beside an
+/// error; a healthy pipeline goes on calling, which the Frames row shows.
+fn load_line(d: &crate::player::Diag) -> String {
+    use nj_platform::i18n::msg;
+    let state = if d.load_failed {
+        msg::browse_diagnostics_refused()
+    } else if d.load_completed {
+        msg::browse_diagnostics_completed()
+    } else {
+        msg::browse_diagnostics_waiting()
+    };
+    match (d.cb_count, d.cb_err) {
+        (0, _) => format!("{state} · {}", msg::browse_diagnostics_no_callbacks()),
+        (_, 0) if d.load_completed && !d.load_failed => state.to_string(),
+        (n, 0) => format!("{state} · {}", msg::browse_diagnostics_callbacks(n as i64)),
+        (n, e) => format!("{state} · {}", msg::browse_diagnostics_callback_error(n as i64, &e.to_string(), &d.cb_err_at.to_string())),
+    }
+}
+
 fn connection_line(ps: &crate::route::PlaybackSession) -> String {
     let sid = crate::route::cur_sid(ps);
     let Some(client) = crate::catalog::client_for(sid) else {
@@ -893,23 +925,25 @@ fn plane_line(d: &crate::player::Diag) -> (String, bool) {
     match d.vp_mode {
         crate::player::VP_EXPORTED => {
             // The identifier itself is not useful evidence and is the only unbounded string in a
-            // field row.  The state we need is whether the compositor gave us one at all.
-            let win = if d.window_id.is_empty() {
-                nj_platform::i18n::msg::browse_diagnostics_no_window()
-            } else {
-                nj_platform::i18n::msg::browse_diagnostics_window_ready()
-            };
+            // field row.  The state we need is whether the compositor gave us one at all, and only a
+            // missing one is worth a word.
+            let mut line = mode.to_string();
+            if d.window_id.is_empty() {
+                line.push_str(&format!(" · {}", nj_platform::i18n::msg::browse_diagnostics_no_window()));
+            }
             // `rv == 0` is "the seam had no window or no symbol", NOT "SDL refused" — worded so a
-            // reader is not sent looking for a rejection that never happened.
+            // reader is not sent looking for a rejection that never happened. A window that took the
+            // whole picture (`rv == 1`) needs no words.
             let placed = match d.place_rv {
-                i32::MIN => nj_platform::i18n::msg::browse_diagnostics_not_placed().to_string(),
-                0 => nj_platform::i18n::msg::browse_diagnostics_placement_failed().to_string(),
-                rv => nj_platform::i18n::msg::browse_diagnostics_placed(&d.placed_h.to_string(), &rv.to_string(), &d.placed_w.to_string()),
+                i32::MIN => Some(nj_platform::i18n::msg::browse_diagnostics_not_placed().to_string()),
+                0 => Some(nj_platform::i18n::msg::browse_diagnostics_placement_failed().to_string()),
+                1 if (d.placed_w, d.placed_h) == (d.video_w, d.video_h) => None,
+                rv => Some(nj_platform::i18n::msg::browse_diagnostics_placed(&d.placed_h.to_string(), &rv.to_string(), &d.placed_w.to_string())),
             };
-            (
-                format!("{mode} · {win} · {placed}"),
-                d.window_id.is_empty() || d.place_rv == i32::MIN || d.place_rv == 0,
-            )
+            if let Some(placed) = placed {
+                line.push_str(&format!(" · {placed}"));
+            }
+            (line, d.window_id.is_empty() || d.place_rv == i32::MIN || d.place_rv == 0)
         }
         crate::player::VP_ACB => (
             format!(
@@ -963,9 +997,10 @@ fn frames_str(d: &crate::player::Diag, now: u32) -> String {
     }
 }
 
-/// Build the fixed right-hand schema.  `inactive` is data: it says that a manual selection owns the
-/// playback and no Auto estimate should be inferred from the empty cells.  Deleting those cells
-/// made every mode a different panel and is the regression this shape prevents.
+/// Build the fixed right-hand schema.  Without an adaptive session the Mode row says who owns the
+/// playback ("controller idle", or the manual choice) and the model's rows read "—": there is no
+/// estimate to infer.  Deleting those cells made every mode a different panel and is the regression
+/// this shape prevents.
 fn model_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag) -> Vec<Field> {
     let mut v = Vec::with_capacity(RIGHT_ROWS);
     // One selection snapshot for the whole block.  A quality press must not leave Mode saying
@@ -977,17 +1012,17 @@ fn model_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag) -> Ve
 
 fn abr_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, selected: crate::route::Quality, v: &mut Vec<Field>) {
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_mode(), abr_mode(d, selected)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_quality(), abr_quality(d, selected)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_sample(), abr_link(d, selected)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_conservative(), abr_budget(d, selected)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_buffer(), abr_buffer(d, selected)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_quality(), abr_quality(d)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_sample(), abr_link(d)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_conservative(), abr_budget(d)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_buffer(), abr_buffer(d)));
     v.push(
-        Field::new(nj_platform::i18n::msg::browse_diagnostics_field_risk(), abr_risk(d, selected))
+        Field::new(nj_platform::i18n::msg::browse_diagnostics_field_risk(), abr_risk(d))
             .fault(d.abr_why == crate::player::ABR_WHY_STARVATION),
     );
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_acquisition(), abr_acquisition_cadence(ps, d)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_action(), abr_action(d, selected)));
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_reason(), abr_reason(d, selected)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_action(), abr_action(d)));
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_reason(), abr_reason(d)));
 }
 
 fn abr_mode(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
@@ -999,23 +1034,16 @@ fn abr_mode(d: &crate::player::Diag, selected: crate::route::Quality) -> String 
     }
 }
 
-/// The controller has no published state (`abr_mode == 0`).  Distinguish an explicit manual
-/// selection from Auto being selected on a path that did not arm an adaptive session; calling the
-/// latter "fixed by user" is exactly the contradiction the simulator screenshot exposed.
-fn inactive_model(selected: crate::route::Quality, absent: &'static str) -> String {
-    if selected == crate::route::Quality::Auto {
-        nj_platform::i18n::msg::browse_diagnostics_model_idle(absent)
-    } else {
-        nj_platform::i18n::msg::browse_diagnostics_manual_inactive().to_string()
-    }
-}
+/// A model row while the controller has published no state (`abr_mode == 0`): [`abr_mode`] says once
+/// whether Auto is idle or the quality was chosen by hand.
+const NO_MODEL: &str = "—";
 
 /// The last request's observed transfer rate.  It is deliberately NOT called connection speed:
 /// an HLS object can only deliver the bytes it contains, so the observation is censored by current
 /// demand rather than being an independent speed test to the server.
-fn abr_link(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_link(d: &crate::player::Diag) -> String {
     if d.abr_mode == 0 {
-        return inactive_model(selected, nj_platform::i18n::msg::browse_diagnostics_not_sampled());
+        return NO_MODEL.to_string();
     }
     if d.abr_net_kbps < 0 {
         return nj_platform::i18n::msg::browse_diagnostics_first_measurement().to_string();
@@ -1032,9 +1060,9 @@ fn abr_link(d: &crate::player::Diag, selected: crate::route::Quality) -> String 
 
 /// What the decision may spend, beside what the current delivery demands.  Keeping it separate
 /// from [`abr_link`] prevents a capped object sample from masquerading as physical link capacity.
-fn abr_budget(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_budget(d: &crate::player::Diag) -> String {
     if d.abr_mode == 0 {
-        return inactive_model(selected, nj_platform::i18n::msg::browse_diagnostics_not_computed());
+        return NO_MODEL.to_string();
     }
     if d.abr_safe_kbps < 0 {
         return nj_platform::i18n::msg::browse_diagnostics_budget_pending().to_string();
@@ -1059,20 +1087,12 @@ fn observed_buffer_ms(d: &crate::player::Diag) -> Option<i64> {
         .or_else(|| (d.abr_mode != 0 && d.abr_buffer_ms >= 0).then_some(d.abr_buffer_ms))
 }
 
-fn abr_buffer(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_buffer(d: &crate::player::Diag) -> String {
     let Some(buffer_ms) = observed_buffer_ms(d) else {
-        return if d.abr_mode == 0 && selected == crate::route::Quality::Auto {
-            nj_platform::i18n::msg::browse_diagnostics_timestamps_idle().to_string()
-        } else {
-            nj_platform::i18n::msg::browse_diagnostics_timestamps().to_string()
-        };
+        return nj_platform::i18n::msg::browse_diagnostics_timestamps().to_string();
     };
     if d.abr_mode == 0 {
-        return if selected == crate::route::Quality::Auto {
-            nj_platform::i18n::msg::browse_diagnostics_reserve_idle(&decimal(buffer_ms as f64 / 1_000.0, 1))
-        } else {
-            nj_platform::i18n::msg::browse_diagnostics_reserve(&decimal(buffer_ms as f64 / 1_000.0, 1))
-        };
+        return nj_platform::i18n::msg::core_seconds(&decimal(buffer_ms as f64 / 1_000.0, 1));
     }
     let trend = match d.abr_slope_ms_per_s.cmp(&0) {
         std::cmp::Ordering::Greater => nj_platform::i18n::msg::browse_diagnostics_filling(),
@@ -1090,16 +1110,16 @@ fn risk_percent(d: &crate::player::Diag) -> Option<i64> {
 /// The discounted model's what-if horizon, explicitly labelled as such.  A finite value is not a
 /// fault by itself: with a filling observed buffer it is evidence about uncertainty, not a claim
 /// that playback is currently draining.
-fn abr_risk(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_risk(d: &crate::player::Diag) -> String {
     if d.abr_mode == 0 {
-        return inactive_model(selected, nj_platform::i18n::msg::browse_diagnostics_not_computed());
+        return NO_MODEL.to_string();
     }
     let mut s = match d.abr_starve_secs {
         n if n >= 0 => nj_platform::i18n::msg::browse_diagnostics_horizon(&n.to_string()),
         _ => nj_platform::i18n::msg::browse_diagnostics_no_deficit().to_string(),
     };
     if let Some(pct) = risk_percent(d) {
-        s.push_str(&nj_platform::i18n::msg::browse_diagnostics_risk_percent(&nj_platform::i18n::current().number(pct)));
+        s.push_str(&format!(" · {}", nj_platform::i18n::msg::core_percent(&nj_platform::i18n::current().number(pct))));
     }
     s
 }
@@ -1112,14 +1132,12 @@ fn abr_risk(d: &crate::player::Diag, selected: crate::route::Quality) -> String 
 /// `predicted` projects the same total-acquisition observation through the candidate's calibrated
 /// work class for diagnostics only. Neither number is charged as a second admission gate.
 fn abr_acquisition_cadence(ps: &crate::route::PlaybackSession, d: &crate::player::Diag) -> String {
-    if !crate::route::is_transcoding(ps) {
-        return nj_platform::i18n::msg::browse_diagnostics_direct_unsampled().to_string();
-    }
-    if crate::route::is_remux(ps) {
-        return nj_platform::i18n::msg::browse_diagnostics_copy_unsampled().to_string();
+    // A file played as it is, or copied, costs the server nothing to make, and the Route row says so.
+    if d.abr_mode == 0 || !crate::route::is_transcoding(ps) || crate::route::is_remux(ps) {
+        return NO_MODEL.to_string();
     }
     if d.abr_ratio_pm < 0 {
-        return nj_platform::i18n::msg::browse_diagnostics_timing_unsampled().to_string();
+        return nj_platform::i18n::msg::browse_diagnostics_not_sampled().to_string();
     }
     let mut s = nj_platform::i18n::msg::browse_diagnostics_measured_ratio(&decimal(d.abr_ratio_pm as f64 / 1_000.0, 2));
     if d.abr_pred_pm >= 0 {
@@ -1156,8 +1174,14 @@ fn abr_rate(kbps: i64) -> String {
     if kbps <= 0 {
         nj_platform::i18n::msg::browse_diagnostics_unknown().to_string()
     } else {
-        crate::ui::fmt::bitrate(kbps)
+        nj_platform::i18n::msg::widgets_tracks_mbps(&mbps(kbps))
     }
+}
+
+/// Every rate on the panel is in Mbps, so that two of them can be compared at a glance. A second digit
+/// below 1 keeps the lowest rungs of the ladder apart.
+fn mbps(kbps: i64) -> String {
+    decimal(kbps as f64 / 1_000.0, if (1..1_000).contains(&kbps) { 2 } else { 1 })
 }
 
 /// Demand is what the current delivery has to carry, not the request ceiling when PMS emitted a
@@ -1192,34 +1216,16 @@ fn network_activity_kbps(net_rx: i64, prev_net_rx: i64, prev_at: u32, now: u32) 
     bytes.saturating_mul(8) / dt_ms
 }
 
-fn chart_rate(kbps: i64) -> String {
-    match kbps {
-        ..=-1 => "—".to_string(),
-        0 => crate::ui::fmt::bitrate(0),
-        _ => abr_rate(kbps),
-    }
+/// The number of a chart's legend; the unit stands once at its end.
+fn chart_number(kbps: i64) -> String {
+    if kbps < 0 { "—".to_string() } else { mbps(kbps) }
 }
 
 fn chart_budget_demand(budget_kbps: i64, demand_kbps: i64) -> String {
-    if budget_kbps.max(demand_kbps) >= 1_000 {
-        let n = |v: i64| {
-            if v < 0 {
-                "—".to_string()
-            } else {
-                decimal(v as f64 / 1_000.0, 1)
-            }
-        };
-        nj_platform::i18n::msg::browse_diagnostics_chart_budget_mbps(&n(budget_kbps), &n(demand_kbps))
-    } else {
-        let n = |v: i64| {
-            if v < 0 {
-                "—".to_string()
-            } else {
-                nj_platform::i18n::current().number(v)
-            }
-        };
-        nj_platform::i18n::msg::browse_diagnostics_chart_budget_kbps(&n(budget_kbps), &n(demand_kbps))
+    if budget_kbps < 0 && demand_kbps < 0 {
+        return "—".to_string();
     }
+    nj_platform::i18n::msg::browse_diagnostics_chart_budget_mbps(&chart_number(budget_kbps), &chart_number(demand_kbps))
 }
 
 fn chart_values(history: &SweepHistory) -> [String; 3] {
@@ -1228,7 +1234,10 @@ fn chart_values(history: &SweepHistory) -> [String; 3] {
     };
     [
         chart_budget_demand(s.budget_kbps, s.demand_kbps),
-        nj_platform::i18n::msg::browse_diagnostics_network_mean(&history.mean_activity_kbps().map(chart_rate).unwrap_or_else(|| "—".to_string()), &chart_rate(s.activity_kbps)),
+        match history.mean_activity_kbps() {
+            Some(mean) => nj_platform::i18n::msg::browse_diagnostics_network_mean(&nj_platform::i18n::msg::widgets_tracks_mbps(&mbps(mean)), &chart_number(s.activity_kbps)),
+            None => "—".to_string(),
+        },
         if s.buffer_ms >= 0 {
             nj_platform::i18n::msg::core_seconds(&decimal(s.buffer_ms as f64 / 1_000.0, 1))
         } else {
@@ -1282,7 +1291,7 @@ fn decoded_raster(d: &crate::player::Diag) -> String {
 /// line: what the client requested as a ceiling, what PMS says it produced, and what the decoder
 /// actually opened.  The controller's next choice belongs in Action; repeating it here made the
 /// widest real row wrap and therefore made every row below it move between photographs.
-fn abr_quality(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_quality(d: &crate::player::Diag) -> String {
     match d.abr_mode {
         crate::player::ABR_MODE_ORIGINAL => nj_platform::i18n::msg::browse_diagnostics_quality_original(&decoded_raster(d), &abr_rate(d.abr_kbps)),
         crate::player::ABR_MODE_HLS => {
@@ -1293,17 +1302,14 @@ fn abr_quality(d: &crate::player::Diag, selected: crate::route::Quality) -> Stri
             now.push_str(&nj_platform::i18n::msg::browse_diagnostics_decoded(&decoded_raster(d)));
             now
         }
-        _ => nj_platform::i18n::msg::browse_diagnostics_quality_decoded(&selected.label(), &decoded_raster(d)),
+        // The choice is on the Mode row and the decoded raster on the Video row.
+        _ => NO_MODEL.to_string(),
     }
 }
 
-fn abr_action(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_action(d: &crate::player::Diag) -> String {
     if d.abr_mode == 0 {
-        return if selected == crate::route::Quality::Auto {
-            nj_platform::i18n::msg::browse_diagnostics_none_idle().to_string()
-        } else {
-            nj_platform::i18n::msg::browse_diagnostics_fixed_user().to_string()
-        };
+        return NO_MODEL.to_string();
     }
     if d.abr_mode == crate::player::ABR_MODE_ORIGINAL {
         // **How long has this been going on**, in seconds of WALL clock. It printed a count of
@@ -1347,19 +1353,15 @@ fn abr_action(d: &crate::player::Diag, selected: crate::route::Quality) -> Strin
     action
 }
 
-fn abr_reason(d: &crate::player::Diag, selected: crate::route::Quality) -> String {
+fn abr_reason(d: &crate::player::Diag) -> String {
     // A typed source failure is playback evidence, not an HLS-only controller field. Keep it
     // visible through rollback, a manual pin and the short controller-restart interval; otherwise
-    // the exact HTTP status disappears behind the generic "no adaptive session" sentence.
+    // the exact HTTP status disappears behind an empty row.
     if let Some(reason) = original_failure_reason(d) {
         return reason;
     }
     if d.abr_mode == 0 {
-        return if selected == crate::route::Quality::Auto {
-            nj_platform::i18n::msg::browse_diagnostics_no_adaptive().to_string()
-        } else {
-            nj_platform::i18n::msg::browse_diagnostics_controller_inactive().to_string()
-        };
+        return NO_MODEL.to_string();
     }
     if d.abr_mode == crate::player::ABR_MODE_ORIGINAL {
         return if d.abr_unsafe_deficit_ms <= 0 {
@@ -1464,13 +1466,21 @@ fn fed_rates(d: &crate::player::Diag, prev: (i64, i64, u32), now: u32) -> Option
     ))
 }
 
-/// How far the audio lane trails the video lane, in whole seconds of stream time.
+/// Which lane has been FED further into the stream, and by how much. It shows a lane that has
+/// stopped; it is not how far the sound is out of step with the picture. Each lane is played after a
+/// buffer of its own on one clock, so a steady lead only says how much the two buffers hold, and the
+/// value names feeding so that it is not read as a sync error.
 fn skew(d: &crate::player::Diag) -> String {
     if d.fed_v_pts == 0 && d.fed_a_pts == 0 {
         return "—".to_string();
     }
     let ms = (d.fed_v_pts - d.fed_a_pts) / 1_000_000;
-    nj_platform::i18n::msg::core_seconds(&crate::ui::fmt::signed_decimal(ms as f64 / 1000.0, 1))
+    let lead = nj_platform::i18n::msg::core_seconds(&decimal(ms.abs() as f64 / 1000.0, 1));
+    if ms >= 0 {
+        nj_platform::i18n::msg::browse_diagnostics_video_ahead(&lead)
+    } else {
+        nj_platform::i18n::msg::browse_diagnostics_audio_ahead(&lead)
+    }
 }
 
 /// A lane trailing by more than this is starving rather than merely interleaved. Real containers
@@ -1483,29 +1493,38 @@ fn skew_bad(d: &crate::player::Diag) -> bool {
 }
 
 /// The codec's whole journey on one line: **what the file is → what the server sends → what we
-/// declared to Starfish**.
+/// declared to Starfish**, each named once.
 ///
-/// Three stages because three different things can be wrong and they are indistinguishable from
-/// any one of them. `hevc → h264 → H264` is a server re-encode working correctly. `hevc → hevc →
-/// H264` is the payload lying to the decoder, which is this repo's documented silent-audio /
-/// stalled-video bug. `hevc → h264 → H265` is the same mistake the other way. The middle stage is
-/// collapsed when it equals the source, so a direct play reads `h264 → H264` and only a real
-/// server-side transform costs the extra arrow.
+/// Three stages because three different things can be wrong and they are indistinguishable from any one
+/// of them. `HEVC → H.264` is a server re-encode working correctly. `HEVC → H.264 → HEVC` is the
+/// payload lying to the decoder, which is this repo's documented silent-audio / stalled-video bug. A
+/// stage that equals the one before it is left out, so a direct play reads `HEVC` and only a conversion,
+/// or a mistake, costs an arrow.
 fn chain(src: String, sent: String, payload: &str) -> String {
-    let src = if src.is_empty() {
-        "—".to_string()
-    } else {
-        src
-    };
-    let sent = if sent.is_empty() {
-        "—".to_string()
-    } else {
-        sent
-    };
-    if src == sent {
-        format!("{src} → {payload}")
-    } else {
-        format!("{src} → {sent} → {payload}")
+    let mut stages: Vec<String> = Vec::with_capacity(3);
+    for stage in [src.as_str(), sent.as_str(), payload] {
+        let name = codec_name(stage);
+        if !matches!(stage, "" | "—") && stages.last() != Some(&name) {
+            stages.push(name);
+        }
+    }
+    if stages.is_empty() { "—".to_string() } else { stages.join(" → ") }
+}
+
+/// One name per codec, whichever vocabulary it comes from: the server's (`eac3`) or the Load payload's
+/// (`AC3 PLUS`). Anything that is not a codec's name stays as it is.
+fn codec_name(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "ac3" | "ac-3" => "AC-3".to_string(),
+        "eac3" | "ec-3" | "ac3 plus" => "E-AC-3".to_string(),
+        "truehd" => "TrueHD".to_string(),
+        "opus" => "Opus".to_string(),
+        "vorbis" => "Vorbis".to_string(),
+        "dca" => "DTS".to_string(),
+        other if other.starts_with("pcm_") => "PCM".to_string(),
+        // Both vocabularies write an id in letters and digits of one case.
+        other if !other.bytes().all(|b| b.is_ascii_alphanumeric()) || (codec != other && codec != codec.to_ascii_uppercase()) => codec.to_string(),
+        _ => crate::appkit::info_panel::video_codec_name(codec),
     }
 }
 
@@ -1606,7 +1625,7 @@ pub(crate) fn panel_rect(&self) -> Rect {
         let lines = FieldList::wrapped_line_count(&self.rows);
         head_h + FieldList::height(lines) + PAD
     } else {
-        // Playback keeps fixed comparable columns. The chart is four row pitches under the
+        // Playback keeps fixed comparable columns. The chart is `CHART_ROWS` pitches under the
         // shorter model column, so both sides share one measured height without clipping.
         let cols = &self.columns;
         let left = FieldList::wrapped_line_count(&cols[0]).max(LEFT_ROWS);
@@ -2097,8 +2116,8 @@ mod tests {
             8_000
         );
         assert_eq!(
-            chart_rate(0),
-            "0 kbps",
+            chart_number(0),
+            "0.0",
             "known idle is not an unknown measurement"
         );
     }
@@ -2115,7 +2134,7 @@ mod tests {
         assert_eq!(history.mean_activity_kbps(), Some(100));
         assert_eq!(
             chart_values(&history)[1],
-            "200 kbps · mean 100 kbps",
+            "0.20 · mean 0.10 Mbps",
             "the right-hand legend names both the current bar and the exact visible-window statistic",
         );
     }
@@ -2270,14 +2289,7 @@ mod tests {
             playable_buffer_ms: Some(12_345),
             ..Default::default()
         };
-        assert_eq!(
-            abr_buffer(&d, crate::route::Quality::Original),
-            "12.3 s · observed reserve",
-        );
-        assert_eq!(
-            abr_buffer(&d, crate::route::Quality::P720),
-            "12.3 s · observed reserve",
-        );
+        assert_eq!(abr_buffer(&d), "12.3 s");
     }
 
     /// **Every row must fit on ONE line**, which is what makes the panel short. A row that wraps
@@ -2564,7 +2576,7 @@ mod tests {
             .collect();
         // One row per thing that did not happen: no video path, a Load with no callbacks, nothing
         // demuxed or fed, and no frame long after the Load completed.
-        for expect in ["Picture", "Video plane", "Load", "Feed", "Frames"] {
+        for expect in ["Video", "Video plane", "Load", "Feed", "Frames"] {
             assert!(
                 faults.contains(&expect),
                 "{expect} should read as a fault; got {faults:?}"
@@ -2680,7 +2692,7 @@ mod tests {
             "3.8 Mbps budget · 11.4 Mbps measured stream · short 7.6 Mbps",
         );
         assert_eq!(val(&v, "Buffer"), "2.8 s · -0.90 s/s · draining");
-        assert_eq!(val(&v, "Risk"), "conservative horizon 3 s · risk 0%");
+        assert_eq!(val(&v, "Risk"), "conservative horizon 3 s · 0%");
         // **Elapsed WALL time, with no denominator.** It read a count of measurement windows, and
         // a window was 750 ms of ACTIVE BODY-READ time — a clock that stops under backpressure,
         // i.e. exactly when the buffer is healthy — so "1 window" named durations an order of
@@ -2744,7 +2756,7 @@ mod tests {
         );
         // 6.25 s: the locale formatter rounds a tie away from zero, where `{:.1}` rounded it to even.
         assert_eq!(val(&v, "Buffer"), "6.3 s · +0.12 s/s · filling");
-        assert_eq!(val(&v, "Risk"), "no conservative deficit · risk 0%");
+        assert_eq!(val(&v, "Risk"), "no conservative deficit · 0%");
         assert_eq!(val(&v, "Action"), "changed up to 4.0 Mbps");
         assert_eq!(val(&v, "Reason"), "link has room");
 
@@ -2763,7 +2775,7 @@ mod tests {
         });
         assert_eq!(
             val(&mismatched, "Quality"),
-            "request ≤22.0 Mbps / ≤4K · Jellyfin 896 kbps · decoded 720×404",
+            "request ≤22.0 Mbps / ≤4K · Jellyfin 0.90 Mbps · decoded 720×404",
         );
 
         // Every actuator on the ladder names its raster, including the ones added after this panel
@@ -2831,38 +2843,20 @@ mod tests {
             "Jellyfin output below request"
         );
 
-        // A fixed rung keeps the schema. Model-only rows state that they are inactive, while the
-        // physical buffer instrument remains present and waits for media timestamps.
-        let fixed = build_with(
-            &crate::player::Diag::default(),
-            crate::route::Quality::Original,
-        );
-        assert_eq!(fixed.len(), RIGHT_ROWS);
-        for key in ["Sample", "Conservative", "Risk"] {
-            assert!(
-                val(&fixed, key).contains("inactive"),
-                "{key} must state fixed mode"
-            );
+        // Without an adaptive session the schema stays, the Mode row says why, and the model's rows are
+        // empty. The physical buffer instrument waits for media timestamps like in every mode.
+        for (selected, mode) in [
+            (crate::route::Quality::Original, format!("Manual · {}", crate::route::Quality::Original.label())),
+            (crate::route::Quality::Auto, "Auto · controller idle".to_string()),
+        ] {
+            let v = build_with(&crate::player::Diag::default(), selected);
+            assert_eq!(v.len(), RIGHT_ROWS);
+            assert_eq!(val(&v, "Mode"), mode);
+            assert_eq!(val(&v, "Buffer"), "waiting for media timestamps");
+            for key in ["Quality", "Sample", "Conservative", "Risk", "Acquisition", "Action", "Reason"] {
+                assert_eq!(val(&v, key), "—", "{key} with {selected:?}");
+            }
         }
-        assert_eq!(val(&fixed, "Buffer"), "waiting for media timestamps");
-
-        // The visual simulator starts its raw fixture with Auto selected but no adaptive session.
-        // That state used to read `Auto · starting` beside `fixed by user`, which cannot both be
-        // true. It is an idle Auto controller, not a manual choice and not an active estimate.
-        let idle_auto = build_with(&crate::player::Diag::default(), crate::route::Quality::Auto);
-        assert_eq!(val(&idle_auto, "Mode"), "Auto · controller idle");
-        assert_eq!(val(&idle_auto, "Sample"), "not sampled · controller idle");
-        assert_eq!(
-            val(&idle_auto, "Conservative"),
-            "not computed · controller idle"
-        );
-        assert_eq!(
-            val(&idle_auto, "Buffer"),
-            "waiting for media timestamps · controller idle"
-        );
-        assert_eq!(val(&idle_auto, "Risk"), "not computed · controller idle");
-        assert_eq!(val(&idle_auto, "Action"), "none · controller idle");
-        assert_eq!(val(&idle_auto, "Reason"), "no adaptive session");
 
         let idle_after_original_failure = build_with(
             &crate::player::Diag {
@@ -2942,7 +2936,7 @@ mod tests {
             .find(|f| f.key == "A/V sync")
             .expect("A/V sync row");
         let sv = sync.val.as_deref().unwrap_or_default();
-        assert_eq!(sv, "+30.0 s");
+        assert_eq!(sv, "video fed 30.0 s ahead");
         assert_eq!(
             sync.tone,
             crate::ui::widgets::Tone::Fault,
@@ -3043,7 +3037,7 @@ mod tests {
             .val
             .as_deref()
             .unwrap()
-            .contains("HTTP 401 · 0 B received"));
+            .contains("HTTP 401 · 0 B"));
         assert_eq!(refused.tone, crate::ui::widgets::Tone::Fault);
 
         // answered fine and delivered bytes — the fault is downstream, and this row says so
@@ -3057,7 +3051,7 @@ mod tests {
             .val
             .as_deref()
             .unwrap()
-            .contains("HTTP 200 · 12.4 MB received"));
+            .contains("HTTP 200 · 12.4 MB"));
         assert_ne!(ok.tone, crate::ui::widgets::Tone::Fault);
     }
 
@@ -3114,7 +3108,30 @@ mod tests {
             ..Default::default()
         };
         assert!(!skew_bad(&d), "0.4 s apart is normal interleave");
-        assert_eq!(skew(&d), "+0.4 s");
+        assert_eq!(skew(&d), "video fed 0.4 s ahead");
+    }
+
+    /// The number is how far one lane is FED ahead of the other, not how far the sound is out of
+    /// step with the picture, so the row says which lane and that it is about feeding, on one line
+    /// in every shipped language.
+    #[test]
+    fn the_sync_row_names_the_lane_that_is_fed_ahead() {
+        let _serial = nj_base::testlock::serial();
+        let d = |v: i64, a: i64| crate::player::Diag {
+            fed_v_pts: v * 1_000_000,
+            fed_a_pts: a * 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(skew(&d(10_700, 10_000)), "video fed 0.7 s ahead");
+        assert_eq!(skew(&d(10_000, 11_300)), "audio fed 1.3 s ahead");
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            let (video, audio) = (skew(&d(7_200_000, 0)), skew(&d(0, 7_200_000)));
+            assert_ne!(video, audio, "{}", language.tag());
+            for val in [video, audio] {
+                assert_eq!(crate::ui::widgets::value_lines(&val, FIELD_COL_W).len(), 1, "{}: {val} wraps", language.tag());
+            }
+        }
     }
 
     /// Before playback there is nothing to compare — the row must say so rather than print a
@@ -3147,18 +3164,24 @@ mod tests {
     /// between the last two — which is the whole reason the row has three stages.
     #[test]
     fn the_codec_chain_shows_the_server_transform_only_when_there_is_one() {
-        assert_eq!(chain("h264".into(), "h264".into(), "H264"), "h264 → H264");
-        assert_eq!(
-            chain("hevc".into(), "h264".into(), "H264"),
-            "hevc → h264 → H264"
-        );
-        // the bug shape: the server re-encoded to h264 and we told the decoder H265
-        assert_eq!(
-            chain("hevc".into(), "h264".into(), "H265"),
-            "hevc → h264 → H265"
-        );
-        // and nothing known yet must not render as blank gaps around arrows
-        assert_eq!(chain(String::new(), String::new(), "—"), "— → —");
+        for (src, sent, payload, line) in [
+            ("h264", "h264", "H264", "H.264"),
+            ("hevc", "h264", "H264", "HEVC → H.264"),
+            // the bug shape: the server re-encoded to h264 and we told the decoder H265
+            ("hevc", "h264", "H265", "HEVC → H.264 → HEVC"),
+            ("eac3", "eac3", "AC3 PLUS", "E-AC-3"),
+            ("dts", "eac3", "AC3 PLUS", "DTS → E-AC-3"),
+            ("truehd", "truehd", "AC3", "TrueHD → AC-3"),
+            // no Load yet, then nothing known at all: no blank gaps around arrows
+            ("hevc", "hevc", "—", "HEVC"),
+            ("", "", "—", "—"),
+        ] {
+            assert_eq!(chain(src.into(), sent.into(), payload), line);
+        }
+        // what is not a codec is not spelled like one, in any language
+        for other in ["NONE (needAudio:false)", "无（needAudio:false）", "GStreamer"] {
+            assert_eq!(chain("dts".into(), "dts".into(), other), format!("DTS → {other}"));
+        }
     }
 
     /// The Server row's three arms (issue #22's blind spot made visible). A free server is a FACT
@@ -3207,31 +3230,192 @@ mod tests {
         assert_ne!(row.tone, crate::ui::widgets::Tone::Fault);
     }
 
+    fn dovi(profile: i64, bl_compat: i64) -> crate::metadata::Dovi {
+        crate::metadata::Dovi { present: true, profile, bl_compat, el_present: profile == 7, ..crate::metadata::Dovi::NONE }
+    }
+
+    /// A playing HEVC file with transfer `trc` (16 PQ, 18 HLG, 1 BT.709), mastered to 1000 nits.
+    fn film(trc: i32, graded: bool) -> crate::player::Diag {
+        use crate::player::picture::{LightLevels, Picture};
+        let colour = crate::player::vp9_hdr::ContainerHdr { trc, pri: 9, mc: 9, mastering: None, cll: None };
+        let mut picture = Picture::of_container(crate::player::engine::LoadVideo::H265, 2, &[], colour);
+        if graded {
+            picture.light = LightLevels { peak: Some(1000), max_cll: Some(1000), max_fall: Some(400) };
+        }
+        crate::player::Diag { picture: Some(picture), load_v: 2, video_w: 3_840, video_h: 2_160, ..Default::default() }
+    }
+
+    /// The film with the container's own Dolby Vision record; the feed converts every Profile 7 it can.
+    fn with_record(mut d: crate::player::Diag, profile: u8, bl_compat: u8) -> crate::player::Diag {
+        d.picture.as_mut().unwrap().dovi =
+            Some(crate::player::picture::DoviRecord { profile, bl_compat, converted: (profile, bl_compat) == (7, 6) });
+        d
+    }
+
+    /// The Picture and Brightness rows of every kind of film: one shape each, whatever the file holds.
+    #[test]
+    fn the_picture_and_brightness_rows_have_one_shape_for_every_film() {
+        use nj_platform::devcaps::dv::DvCapability::{Supported, Unsupported};
+        const GRADED: &str = "mastering 1000 · MaxCLL 1000 · MaxFALL 400 nits";
+        let mut plus = film(16, true);
+        plus.picture.as_mut().unwrap().hdr10_plus = true;
+        let mut peak_only = film(16, true);
+        peak_only.picture.as_mut().unwrap().light.max_cll = None;
+        peak_only.picture.as_mut().unwrap().light.max_fall = None;
+        let none = crate::metadata::Dovi::NONE;
+        // What the app keeps of a record that the server calls invalid: Dolby Vision, and no numbers.
+        let invalid = dovi(0, 0);
+        for (d, dv, capability, range, brightness) in [
+            (crate::player::Diag::default(), none, Supported, "—", "—"),
+            (film(1, false), none, Supported, "SDR", "—"),
+            (film(16, false), none, Supported, "HDR10", "—"),
+            (film(16, true), none, Supported, "HDR10", GRADED),
+            (peak_only, none, Supported, "HDR10", "mastering 1000 · MaxCLL — · MaxFALL — nits"),
+            (plus, none, Supported, "HDR10+ → HDR10", GRADED),
+            (film(18, false), none, Supported, "HLG", "—"),
+            (with_record(film(2, false), 5, 0), dovi(5, 0), Supported, "Dolby Vision P5", "—"),
+            (with_record(film(16, true), 8, 1), dovi(8, 1), Supported, "Dolby Vision P8.1", GRADED),
+            (with_record(film(16, true), 8, 1), dovi(8, 1), Unsupported, "Dolby Vision P8.1 → HDR10", GRADED),
+            (with_record(film(18, false), 8, 4), dovi(8, 4), Unsupported, "Dolby Vision P8.4 → HLG", "—"),
+            (with_record(film(16, true), 7, 6), dovi(7, 6), Supported, "Dolby Vision P7.6 → Dolby Vision P8.1", GRADED),
+            (with_record(film(16, true), 7, 6), dovi(7, 6), Unsupported, "Dolby Vision P7.6 → HDR10", GRADED),
+            (with_record(film(16, true), 8, 6), invalid, Supported, "Dolby Vision P8.6 → HDR10", GRADED),
+            // Only the server speaks of Dolby Vision: the container has no record that names a profile.
+            (film(2, false), dovi(5, 0), Supported, "Dolby Vision P?", "—"),
+        ] {
+            let decision = crate::metadata::DvDecision { capability, presentation: dv.presentation_for_codec(true, capability, "hevc") };
+            assert_eq!((picture_line(&d, &dv, &decision).as_str(), brightness_line(&d).as_str()), (range, brightness));
+        }
+    }
+
+    /// The row follows the decision the route froze, not a capability read again later.
     #[test]
     fn playback_diagnostics_show_the_frozen_dv_presentation() {
+        use nj_platform::devcaps::dv::DvCapability::{Supported, Unsupported};
+        for (capability, line) in [(Supported, "Dolby Vision P8.1"), (Unsupported, "Dolby Vision P8.1 → HDR10")] {
+            let mut ps = crate::route::PlaybackSession::IDLE;
+            assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 23.976, dovi(8, 1), false, capability));
+            let picture = rows(&ps, &with_record(film(16, false), 8, 1), (0, 0, 0), 1_000).into_iter().find(|f| f.key == "Picture");
+            assert_eq!(picture.and_then(|f| f.val).as_deref(), Some(line));
+        }
+    }
+
+    /// The Video row: codec and profile once, the raster, and the frame rate, with a word on whose
+    /// number it is only while the file and the television do not agree.
+    #[test]
+    fn the_video_row_names_the_codec_once_and_explains_only_a_doubtful_frame_rate() {
         let mut ps = crate::route::PlaybackSession::IDLE;
-        let dovi = crate::metadata::Dovi {
-            present: true,
-            profile: 8,
-            bl_compat: 1,
-            el_present: false,
-            ..crate::metadata::Dovi::NONE
+        let none = crate::metadata::Dovi::NONE;
+        let supported = nj_platform::devcaps::dv::DvCapability::Supported;
+        let line = |ps: &crate::route::PlaybackSession, tv: i64| {
+            video_line(ps, &crate::player::Diag { video_fps_milli: tv, ..film(16, false) }).0
         };
-        assert!(crate::route::set_stream_declaration_for_test(
-            &mut ps,
-            "hevc",
-            "eac3",
-            23.976,
-            dovi,
-            false,
-            nj_platform::devcaps::dv::DvCapability::Supported,
-        ));
-        let video = rows(&ps, &crate::player::Diag::default(), (0, 0, 0), 1_000)
-            .into_iter()
-            .find(|field| field.key == "Video")
-            .and_then(|field| field.val)
-            .expect("Video row");
-        assert!(video.contains("declare (supported)"), "{video}");
+        assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 23.976, none, false, supported));
+        assert!(line(&ps, 23_976).ends_with("HEVC Main 10 · 3840×2160 · 23.976 fps"), "{}", line(&ps, 23_976));
+        assert!(line(&ps, 30_000).ends_with("3840×2160 · 30 fps (declared 23.976)"), "{}", line(&ps, 30_000));
+        assert!(line(&ps, 0).ends_with("3840×2160 · 23.976 fps (declared)"), "{}", line(&ps, 0));
+        assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 0.0, none, false, supported));
+        assert!(line(&ps, 24_000).ends_with("3840×2160 · 24 fps (pipeline says)"), "{}", line(&ps, 24_000));
+        let (unopened, fault) = video_line(&ps, &crate::player::Diag::default());
+        assert!(fault && unopened.ends_with("stream never opened"), "{unopened}");
+    }
+
+    /// A healthy row holds its value and nothing else; what is wrong still gets its words.
+    #[test]
+    fn a_healthy_row_is_only_its_value_and_a_fault_keeps_its_words() {
+        let ps = crate::route::PlaybackSession::IDLE;
+        let playing = || crate::player::Diag {
+            vp_mode: crate::player::VP_EXPORTED,
+            window_id: "_Window_Id_0".to_string(),
+            place_rv: 1,
+            placed_w: 3_840,
+            placed_h: 2_160,
+            load_completed: true,
+            cb_count: 234,
+            http_status: 200,
+            net_rx: 13_000_000,
+            pushed_any: true,
+            feed_state: 4,
+            fed_v: 12,
+            fed_a: 15,
+            ..film(16, true)
+        };
+        let row = |d: crate::player::Diag, key: &str| {
+            rows(&ps, &d, (0, 0, 500), 1_000).into_iter().find(|f| f.key == key).and_then(|f| f.val).unwrap()
+        };
+        for (key, line) in [
+            ("Video plane", "exported window"),
+            ("Transfer", "HTTP 200 · 12.4 MB"),
+            ("Load", "completed"),
+            ("Feed", "24 fps · 30/s · ~1.6 s ahead"),
+        ] {
+            assert_eq!(row(playing(), key), line, "{key}");
+        }
+        for (d, key, line) in [
+            (crate::player::Diag { window_id: String::new(), ..playing() }, "Video plane", "exported window · NO WINDOW"),
+            (crate::player::Diag { place_rv: 0, ..playing() }, "Video plane", "exported window · PLACE FAILED (rv=0)"),
+            (crate::player::Diag { place_rv: i32::MIN, ..playing() }, "Video plane", "exported window · not placed"),
+            // placed before the stream's own size was known, and never corrected
+            (crate::player::Diag { placed_w: 1_920, placed_h: 1_080, ..playing() }, "Video plane", "exported window · src 1920x1080 rv=1"),
+            (crate::player::Diag { load_completed: false, ..playing() }, "Load", "waiting · 234 callbacks"),
+            (crate::player::Diag { cb_count: 0, ..playing() }, "Load", "completed · no callbacks"),
+            (crate::player::Diag { load_failed: true, ..playing() }, "Load", "REFUSED · 234 callbacks"),
+            (crate::player::Diag { feed_state: 2, ..playing() }, "Feed", "24 fps · 30/s · sink full"),
+        ] {
+            assert_eq!(row(d, key), line, "{key}");
+        }
+    }
+
+    /// The widest value each row can take fits its column in every shipped language, at the widths of
+    /// the font the television draws.
+    #[test]
+    fn every_row_fits_its_column_in_every_language() {
+        let _serial = nj_base::testlock::serial();
+        use nj_machine::machine::Measure;
+        let measure = nj_base::fontcov::advances::ShippedMeasure;
+        let supported = nj_platform::devcaps::dv::DvCapability::Supported;
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        assert!(crate::route::set_stream_declaration_for_test(&mut ps, "hevc", "eac3", 23.976, dovi(7, 6), false, supported));
+        let mut avc = crate::route::PlaybackSession::IDLE;
+        assert!(crate::route::set_stream_declaration_for_test(&mut avc, "h264", "ac3", 23.976, crate::metadata::Dovi::NONE, false, supported));
+        let graded = || {
+            let mut d = with_record(film(16, true), 7, 6);
+            let p = d.picture.as_mut().unwrap();
+            p.light = crate::player::picture::LightLevels { peak: Some(4000), max_cll: Some(4000), max_fall: Some(1000) };
+            crate::player::Diag {
+                vp_mode: crate::player::VP_EXPORTED,
+                window_id: "_Window_Id_0".to_string(),
+                place_rv: 1,
+                placed_w: 1_920,
+                placed_h: 1_080,
+                video_fps_milli: 30_000,
+                http_status: 200,
+                net_rx: 60_000_000_000,
+                pushed_any: true,
+                feed_state: 4,
+                fed_v: 60,
+                fed_a: 1_500,
+                fed_v_pts: 3_600_000_000_000,
+                playable_buffer_ms: Some(12_345),
+                ..d
+            }
+        };
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            let mut lines: Vec<(&str, String)> = rows(&ps, &graded(), (0, 0, 500), 1_500)
+                .into_iter()
+                .filter_map(|f| Some((f.key, f.val?)))
+                .collect();
+            // The longest codec and profile, with a frame rate in doubt.
+            let mut h264 = graded();
+            h264.load_v = 1;
+            h264.picture = h264.picture.map(|p| crate::player::picture::Picture::of_container(crate::player::engine::LoadVideo::H264, 578, &[], p.colour));
+            lines.push(("H.264", video_line(&avc, &h264).0));
+            for (key, line) in lines {
+                let w = measure.width_str(&line, crate::ui::widgets::FIELD_VAL_SZ, false);
+                assert!(w <= crate::ui::widgets::FIELD_VAL_W * crate::ui::fit::HEADROOM, "{} {key}: {line} is {w}", language.tag());
+            }
+        }
     }
 
     /// Row keys are right-aligned into a [`FIELD_KEY_W`] gutter at the dense diagnostic size, so a
