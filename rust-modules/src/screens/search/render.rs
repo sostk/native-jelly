@@ -8,12 +8,10 @@ use crate::ui::label::{HAlign, Label, VAlign};
 use crate::ui::widgets::{Art, Button, StatusKind, StatusOverlay};
 use crate::ui::{theme, Env, Painter, View};
 use std::ffi::{CStr, CString};
-use std::os::raw::c_int;
 
 const CARET_W: f32 = 5.0;
 const CARET_GAP: f32 = 8.0;
 const GHOST_GAP: f32 = theme::size::BODY as f32;
-const COUNT_GAP: f32 = theme::space::SM;
 
 #[derive(Default)]
 pub(super) struct Resources {
@@ -153,22 +151,10 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
         }
         let slot = layout::ordinal(row.kind) as usize;
         let title = &screen.render.titles[slot];
-        let cap = f.cx.measure.cap_h(theme::size::HEADLINE);
-        heading_flow(
-            title,
-            &screen.render.counts[slot],
-            |run, dx, size, bold, ink| {
-                let mut label = Label::new(run.as_ptr(), size, ink).v(VAlign::Baseline);
-                if bold != 0 {
-                    label = label.bold();
-                }
-                label.draw(
-                    p,
-                    Rect::new(MARGIN_X + dx, top - row.motion.lift(), 0.0, cap),
-                );
-                f.cx.measure.width(run, size, bold != 0)
-            },
-        );
+        // `top` is where the title's capitals start, `draw_heading` takes the top of its line
+        let y = top - row.motion.lift() - nj_gfx::text::text_cap_band(theme::size::HEADLINE, 1).0;
+        let count = screen.render.counts[slot].to_string_lossy();
+        card_row::draw_heading(p, &title.to_string_lossy(), &count, MARGIN_X, y, f32::INFINITY, f.cx.measure);
         let focused =
             f.cx.focus
                 .current
@@ -605,25 +591,6 @@ fn no_results_line(q: &str) -> String {
     nj_platform::i18n::msg::browse_search_no_results(q)
 }
 
-fn heading_flow(
-    title: &CStr,
-    count: &CStr,
-    mut run: impl FnMut(&CStr, f32, c_int, c_int, [f32; 4]) -> f32,
-) -> f32 {
-    let mut dx = run(
-        title,
-        0.0,
-        theme::size::HEADLINE,
-        1,
-        theme::TEXT_HEADING,
-    );
-    if !count.is_empty() {
-        dx += COUNT_GAP;
-        dx += run(count, dx, theme::size::BODY, 0, theme::TEXT_TERTIARY);
-    }
-    dx
-}
-
 fn subtitle(kind: Kind, item: &Item, handle: &str) -> String {
     let mut parts = Vec::new();
     match item {
@@ -809,10 +776,6 @@ mod tests {
         source.live = false;
         source
     }
-    fn cs(s: &str) -> CString {
-        CString::new(s).expect("test literal")
-    }
-
     #[test]
     fn a_count_sits_under_its_own_kind_when_an_earlier_kind_found_nothing() {
         let shelf = |kind, n| crate::search::Shelf {
@@ -1214,30 +1177,6 @@ mod tests {
             "No results for \u{201C}wal…\u{201D}"
         );
         assert!(!no_results_line("q").contains('"'));
-    }
-
-    #[test]
-    fn the_heading_states_its_count() {
-        let w = |s: &str, sz: c_int| s.chars().count() as f32 * sz as f32 * 0.5;
-        type Run = (String, f32, c_int, c_int, [f32; 4]);
-        let runs = |title: &str, count: &str| {
-            let (t, c) = (cs(title), cs(count));
-            let mut out: Vec<Run> = Vec::new();
-            heading_flow(&t, &c, |run, dx, size, bold, ink| {
-                let text = run.to_str().unwrap_or_default().to_string();
-                out.push((text.clone(), dx, size, bold, ink));
-                w(&text, size)
-            });
-            out
-        };
-        let bare = runs("Movies", "12 results");
-        assert_eq!(bare.len(), 2);
-        assert_eq!((bare[0].2, bare[0].3), (theme::size::HEADLINE, 1));
-        assert_eq!(bare[0].4, theme::TEXT_HEADING);
-        assert_eq!((bare[1].2, bare[1].3), (theme::size::BODY, 0));
-        assert_eq!(bare[1].4, theme::TEXT_TERTIARY);
-        assert_eq!(bare[1].1, w("Movies", theme::size::HEADLINE) + COUNT_GAP);
-        assert_eq!(runs("Collections", "").len(), 1);
     }
 
     #[test]

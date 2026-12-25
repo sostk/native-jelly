@@ -352,8 +352,8 @@ machine name (`nas-home`) only in the Sources list and the failure read-out.
 - **B — the tab strip carries NOTHING new.** A pill is a **type**, always bare; it grows by missing
   types (a friend sharing Music you do not own), never by people, so it is 447px constant at any
   number of friends. The width-map flag is withdrawn — the strip never sees an annotation.
-- **C — source lives in the shelf heading**: `Recently Added in Film Club · friend`, one rung down,
-  regular against bold, tertiary, after a middot at .45. **Continue Watching merges across pinned
+- **C — source lives in the shelf heading**: `Recently Added in Film Club · friend`, in the
+  title's size, regular against bold, tertiary, after a middot at .45. **Continue Watching merges across pinned
   sources and carries no annotation at all** — a shelf drawn from three servers cannot be named by
   one of them. Nothing on the tile, ever. The hero needs nothing: it *is* the shelf's focused tile.
 - **D — a dead source is absent from Home** (no shelf, no spinner) and its borrowed items leave

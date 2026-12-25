@@ -607,6 +607,17 @@ pub(crate) fn heading_clearance(focused: Option<usize>, sty: &RowStyle, scroll: 
 /// The gap either side of the heading's separator dot.
 pub(crate) const HEADING_SOURCE_PAD: f32 = theme::space::XS;
 
+/// The blank half of a full-width closing bracket, for a `title` that ends with one: its ink stands in the
+/// left half of the character's square, so what follows would stand half a character too far. The class is the
+/// fullwidth closing punctuation of CSS Text 4, 8.6.3 (`text-spacing-trim`), which sets it half-width at the
+/// end of a line; JLREQ 3.1.9 allows the same. It does not have the full stop and the comma, which stand in the
+/// middle of the square in the Traditional Chinese faces, nor the quotation marks, which Inter draws at their
+/// own width.
+fn closing_air(title: &str, size: i32) -> f32 {
+    const CLOSING: &str = "〉》」』】〕〗〙〛〞〟）］｝｠";
+    let closes = title.chars().next_back().is_some_and(|last| CLOSING.contains(last));
+    if closes { size as f32 * 0.5 } else { 0.0 }
+}
 
 /// The shelf heading, flowed left→right from the heading origin: the hub's title, and — only when
 /// the row came from ANOTHER server — a quiet `· handle` naming that source ("Recently Added in
@@ -623,11 +634,14 @@ pub(crate) const HEADING_SOURCE_PAD: f32 = theme::space::XS;
 /// not a side effect — `TEXT_HEADING` is the shared section-heading ink that `detail.rs` and
 /// `person.rs` already use, and Home was the one screen still inking its headings as body text.
 ///
-/// Two runs and not one string because they are two SIZES, two weights and three inks, and
-/// `Painter::text` can express exactly one of each per call (`theme::TEXT_SEPARATOR`'s doc: a dot
-/// baked into a joined string is one run at one colour by construction). They are BASELINE-aligned
-/// via `text::baseline_y` — a `BODY` run top-aligned against a `HEADLINE` one reads as a
-/// superscript.
+/// The annotation is a source, a count or an order. It has the title's own SIZE, in the regular weight and a
+/// quieter ink: a number a rung smaller stood on the title's baseline, but beside Chinese characters, which
+/// reach above the capitals and under the baseline, it looked too small and too low.
+///
+/// Separate runs and not one string because they are two weights and three inks, and `Painter::text` can
+/// express exactly one of each per call (`theme::TEXT_SEPARATOR`'s doc: a dot baked into a joined string is
+/// one run at one colour by construction). What follows a title that ends with a full-width closing bracket
+/// starts at the bracket's ink ([`closing_air`]).
 ///
 /// `run(text, dx, sz, bold, ink) -> advance` is the seam: the draw passes a closure that paints and
 /// returns `Painter::text`'s advance, the host tests pass one that measures. The drawn flow and the
@@ -644,14 +658,15 @@ pub(crate) fn heading_flow(
     source: &str,
     mut run: impl FnMut(&str, f32, std::os::raw::c_int, std::os::raw::c_int, [f32; 4]) -> f32,
 ) -> f32 {
-    let mut dx = run(title, 0.0, theme::size::HEADLINE, 1, theme::TEXT_HEADING);
+    let size = theme::size::HEADLINE;
+    let mut dx = run(title, 0.0, size, 1, theme::TEXT_HEADING) - closing_air(title, size);
     if source.is_empty() {
         return dx; // one source: the heading is the title and nothing else
     }
     dx += HEADING_SOURCE_PAD;
-    dx += run("\u{b7}", dx, theme::size::BODY, 0, theme::TEXT_SEPARATOR);
+    dx += run("\u{b7}", dx, size, 0, theme::TEXT_SEPARATOR);
     dx += HEADING_SOURCE_PAD;
-    dx += run(source, dx, theme::size::BODY, 0, theme::TEXT_TERTIARY);
+    dx += run(source, dx, size, 0, theme::TEXT_TERTIARY);
     dx
 }
 
@@ -659,12 +674,10 @@ pub(crate) fn heading_flow(
 /// in, so the snap fade and the row's heading `lift` move the whole heading together — an
 /// annotation that detached from its title mid-scroll would read as two objects.
 ///
-/// Each run drops onto the TITLE's baseline (`text::baseline_y`, a no-op for the title itself,
-/// which is measured against its own tokens): the annotation is a rung down, and top-aligning a
-/// `BODY` run against a `HEADLINE` one would read as a superscript. That one line is the only part
-/// of this heading the host suite cannot grade — it opens no SDL_ttf, so there are no cap bands to
-/// measure (the same boundary `widgets`' anchor table works within); what the tests DO pin is the
-/// tokens it resolves from.
+/// Each run stands on the TITLE's baseline (`text::baseline_y`, a no-op for the title itself): the two
+/// weights are two faces. That one line is the only part of this heading the host suite cannot grade — it
+/// opens no SDL_ttf, so there are no cap bands to measure (the same boundary `widgets`' anchor table works
+/// within); what the tests DO pin is the tokens it resolves from.
 pub(crate) fn draw_heading(
     p: Painter,
     title: &str,

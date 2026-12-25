@@ -1003,8 +1003,8 @@ fn a_shared_source_extends_the_heading_past_the_title() {
     assert_eq!(
         annotated,
         bare + 2.0 * card_row::HEADING_SOURCE_PAD
-            + width_of("\u{b7}", theme::size::BODY, 0)
-            + width_of("friend", theme::size::BODY, 0),
+            + width_of("\u{b7}", theme::size::HEADLINE, 0)
+            + width_of("friend", theme::size::HEADLINE, 0),
         "the growth is exactly the dot, the handle and one pad either side of the dot"
     );
     assert_eq!(
@@ -1014,9 +1014,25 @@ fn a_shared_source_extends_the_heading_past_the_title() {
     );
     assert_eq!(
         runs[2].dx,
-        runs[1].dx + width_of("\u{b7}", theme::size::BODY, 0) + card_row::HEADING_SOURCE_PAD,
+        runs[1].dx + width_of("\u{b7}", theme::size::HEADLINE, 0) + card_row::HEADING_SOURCE_PAD,
         "the handle is one pad past the dot"
     );
+}
+
+/// Half of a full-width closing bracket is blank, whatever bracket it is: the dot stands as far from its ink
+/// as from a letter. A mark that has no blank half of its own is left alone.
+#[test]
+fn what_follows_a_full_width_closing_bracket_starts_at_its_ink() {
+    let air = |title: &str| {
+        let (_, runs) = heading_flow(title, "24");
+        width_of(title, theme::size::HEADLINE, 1) + card_row::HEADING_SOURCE_PAD - runs[1].dx
+    };
+    for title in ["灯塔（系列）", "【4K】", "『白帆』", "「小港」", "《灯塔》", "Films［a］"] {
+        assert_eq!(air(title), theme::size::HEADLINE as f32 * 0.5, "{title}");
+    }
+    for title in ["Recently Added", "Films (a)", "最近添加", "（系列）2", "ｶﾞｲﾄﾞ｣", "完。", "”", ""] {
+        assert_eq!(air(title), 0.0, "{title}");
+    }
 }
 
 #[test]
@@ -1035,8 +1051,8 @@ fn each_heading_run_carries_its_own_size_weight_and_ink() {
     assert_eq!(runs[1].text, "\u{b7}");
     assert_eq!(
         (runs[1].sz, runs[1].bold),
-        (theme::size::BODY, 0),
-        "the separator is measured at BODY regular"
+        (theme::size::HEADLINE, 0),
+        "the separator is the title's size, regular"
     );
     assert_eq!(
         runs[1].ink,
@@ -1046,15 +1062,15 @@ fn each_heading_run_carries_its_own_size_weight_and_ink() {
     assert_eq!(runs[2].text, "friend");
     assert_eq!(
         (runs[2].sz, runs[2].bold),
-        (theme::size::BODY, 0),
-        "the handle is BODY regular, not the title's"
+        (theme::size::HEADLINE, 0),
+        "the handle has the title's size in the regular weight"
     );
     assert_eq!(runs[2].ink, theme::TEXT_TERTIARY);
     assert!(
         (runs[1].sz, runs[1].bold) == (runs[2].sz, runs[2].bold),
-        "the dot and the handle are one annotation: same rung, same weight, so they drop onto the title's baseline together"
+        "the dot and the handle are one annotation: same size, same weight"
     );
-    assert!(runs[1].sz < runs[0].sz, "the annotation is a rung DOWN from the title — the drop is why it must be baseline-aligned");
+    assert_eq!(runs[1].sz, runs[0].sz, "one size, so that nothing stands higher or lower beside Chinese characters");
 }
 
 // Additional phase-8 ownership proofs: real engine movement, stable identity, effects and map.

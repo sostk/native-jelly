@@ -2011,8 +2011,8 @@ pub fn text_vcenter_y(sz: c_int, bold: c_int, cy: f32) -> f32 {
 /// text drawn at `on_y` — the one-line twin of [`text_vcenter_y`], for two runs of DIFFERENT sizes
 /// on the same line.
 ///
-/// Two such runs must align by baseline, never by top: a caption beside a number, a `·` and a
-/// handle beside a heading. Top-aligning them hangs the smaller run's whole cap band above the
+/// Two such runs must align by baseline, never by top: a caption beside a number, a score
+/// beside its label. Top-aligning them hangs the smaller run's whole cap band above the
 /// larger one's baseline, so it reads as a superscript; the design mocks say `align-items:baseline`
 /// for exactly this. The subtraction is the cap-band bottoms, which is a font metric and therefore
 /// string-independent (see [`text_cap_band`]).

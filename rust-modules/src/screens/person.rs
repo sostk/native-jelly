@@ -92,7 +92,6 @@ const META_GAP: f32 = theme::space::MD;
 // the bio highlight sits `--space-md` below the dates line) — and the box itself pads the prose by
 // `HL_PAD_Y` on every side, so the cap-to-prose gap this measures to has to carry both.
 const BIO_GAP: f32 = theme::space::MD + HL_PAD_Y;
-const SHELF_COUNT_GAP: f32 = theme::space::SM;
 const fn text_w_const(d: f32) -> f32 {
     SCR_W - MARGIN_X - (MARGIN_X + d + BAND_GAP)
 }
@@ -495,7 +494,7 @@ pub(crate) struct PersonScreen {
     /// rather than blank) — drawn through `widgets::dotted_run`, which owns the `·` ink itself, so
     /// this is never joined into one string the way `name_c`/the shelf-count runs are.
     life_parts: Vec<String>,
-    shelf_count_c: [CString; NSHELF],
+    shelf_count: [String; NSHELF],
     header: HeaderFlow,
     header_dirty: bool,
     links_c: Vec<Link>,
@@ -565,7 +564,7 @@ impl PersonScreen {
             spin_phase: nj_machine::motion::Phase::default(),
             name_c: CString::default(),
             life_parts: Vec::new(),
-            shelf_count_c: [CString::default(), CString::default()],
+            shelf_count: Default::default(),
             header: HeaderFlow::default(),
             header_dirty: true,
             links_c: Vec::new(),
@@ -706,9 +705,9 @@ impl PersonScreen {
         }
 
         for k in 0..NSHELF {
-            self.shelf_count_c[k] = match p.total(k) {
-                0 => CString::default(),
-                n => CString::new(nj_platform::i18n::current().number(n as i64)).unwrap_or_default(),
+            self.shelf_count[k] = match p.total(k) {
+                0 => String::new(),
+                n => nj_platform::i18n::current().number(n as i64),
             };
         }
     }
@@ -1165,33 +1164,9 @@ impl PersonScreen {
         let items = person.shelf(kind);
         let row = &self.shelves[kind];
         let cur_col = if focused { row.focus() } else { -1 };
-        let hy = -row.lift();
-        Label::new(
-            shelf_title()[kind].as_ptr(),
-            theme::size::HEADLINE,
-            theme::TEXT_HEADING,
-        )
-        .bold()
-        .v(VAlign::CapTop)
-        .draw(p, Rect::new(MARGIN_X, hy, SCR_W, 0.0));
-        if !self.shelf_count_c[kind].as_bytes().is_empty() {
-            let tw = measure.width(shelf_title()[kind], theme::size::HEADLINE, true);
-            Label::new(
-                self.shelf_count_c[kind].as_ptr(),
-                theme::size::CAPTION,
-                theme::TEXT_TERTIARY,
-            )
-            .v(VAlign::Baseline)
-            .draw(
-                p,
-                Rect::new(
-                    MARGIN_X + tw + SHELF_COUNT_GAP,
-                    hy,
-                    0.0,
-                    measure.cap_h(theme::size::HEADLINE),
-                ),
-            );
-        }
+        // the title's capitals start at the lift, `draw_heading` takes the top of its line
+        let y = -row.lift() - nj_gfx::text::text_cap_band(theme::size::HEADLINE, 1).0;
+        card_row::draw_heading(p, &shelf_title()[kind].to_string_lossy(), &self.shelf_count[kind], MARGIN_X, y, f32::INFINITY, measure);
         let pitch = SHELF_STYLE.w + SHELF_STYLE.gap;
         card_row::strip(
             p,

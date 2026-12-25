@@ -392,3 +392,10 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**The size of what follows a heading (25 December 2026):** the count beside a shelf of a person's page has the
+title's size and a dot before it, so the page asks for other measurements and `12-person-detail-return` was
+refused while the other two anchors stayed SAME. It was recorded afresh in the Linux simulator with
+`WSL_DISTRO_NAME=synthetic-recording` `SDL_VIDEODRIVER=x11`. The shape did not move, so it was imported with
+`tools/nativejelly-rec import` and marked `anchor: true` again. The flow contains 657 frames. All three anchors
+replayed SAME in Targets and Resolve on two consecutive runs of `tests/replay_fixtures.py`.
