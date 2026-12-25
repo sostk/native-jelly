@@ -657,6 +657,17 @@ impl Painter {
         let m = self.place(r);
         nj_gfx::gfx::draw_rrect(m.x, m.y, m.w, m.h, self.px(rl), self.px(rr), c.as_ptr());
     }
+    /// Clear a rounded window through everything drawn so far, onto the hardware video plane
+    /// ([`nj_gfx::gfx::clear_rrect`]). The cascade's opacity does not apply: a window is open or it
+    /// is not drawn.
+    pub(crate) fn window(self, r: Rect, rad: f32) {
+        if self.declare(r, 24, |data| {
+            use frame::backdrop::Value;
+            rad.record(data);
+        }) { return; }
+        let m = self.place(r);
+        nj_gfx::gfx::clear_rrect(m.x, m.y, m.w, m.h, self.px(rad));
+    }
     /// Bottom artwork gradient; false asks the widget to use its shader-failure fallback.
     pub(crate) fn art_scrim(self, r: Rect, rad: f32, h: f32, col: [f32; 4]) -> bool {
         if self.declare(r, 21, |data| {

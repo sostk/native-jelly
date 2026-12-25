@@ -38,7 +38,8 @@ pub const NEUTRAL_1000: [f32; 4] = rgb8(0x05, 0x05, 0x08);
 /// browsing screens clear to the Apple-TV gray, which is what makes a route change read as a
 /// seamless dip. Home overdraws it with `SURFACE_APP` (the identical gray). Two punches through to
 /// the hardware video plane use transparent black instead: the player route, and the detail page
-/// while a trailer preview has presented a frame (`gfx::frame_clear_through`).
+/// while a trailer preview has presented a frame (`gfx::frame_clear_through`). The Live TV tab keeps
+/// its ground and clears only its preview window (`gfx::clear_rrect`).
 pub const CLEAR_RGB: (f32, f32, f32) = (NEUTRAL_500[0], NEUTRAL_500[1], NEUTRAL_500[2]);
 
 /// Hero/scroll scrim ink; use via `theme::scrim`.

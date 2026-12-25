@@ -813,7 +813,8 @@ pub(crate) struct CardIdentity {
 
 /// A card page's stable item-key interning: which engine element each `(sid, rk)` card owns, and
 /// the next element to hand out. It maps identities to elements and never stores which one is
-/// focused. The Person and Collection pages share it; each page picks its own first element.
+/// focused. The Person and Collection pages share it, each from a first element of its own; the Live TV
+/// tab gives its channels their keys with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CardKeys {
     pub(crate) keys: Vec<CardIdentity>,
@@ -825,26 +826,19 @@ impl CardKeys {
         Self { keys: Vec::new(), next: first }
     }
 
-    /// The element `(sid, rk)` owns, interning a fresh one on first sight. `page` names the page
+    /// Intern every card in order and answer their elements, index for index: the one a card owns,
+    /// or a fresh one on first sight. Cards are found through one index built for the pass, so a page
+    /// landing costs O(cards + keys) rather than a scan of every key per card. `page` names the page
     /// in the exhaustion panic.
-    pub(crate) fn intern(&mut self, sid: crate::catalog::ServerId, rk: &str, page: &str) -> u32 {
-        if let Some(elem) = self.elem_for(sid, rk) { return elem; }
-        let elem = self.next;
-        self.next = elem.checked_add(1).unwrap_or_else(|| panic!("{page} element-key space exhausted"));
-        self.keys.push(CardIdentity { sid, rk: rk.to_string(), elem });
-        elem
-    }
-
-    /// Intern every card in order and answer their elements, index for index. Known cards are
-    /// found through one index built for the pass, so a page landing costs O(cards + keys)
-    /// rather than a scan of every key per card.
     pub(crate) fn intern_all<'a>(&mut self,
         cards: impl Iterator<Item = (crate::catalog::ServerId, &'a str)>, page: &str) -> Vec<u32> {
         let mut known: std::collections::HashMap<(crate::catalog::ServerId, String), u32> =
             self.keys.iter().map(|k| ((k.sid, k.rk.clone()), k.elem)).collect();
         cards.map(|(sid, rk)| {
             if let Some(&elem) = known.get(&(sid, rk.to_string())) { return elem; }
-            let elem = self.intern(sid, rk, page);
+            let elem = self.next;
+            self.next = elem.checked_add(1).unwrap_or_else(|| panic!("{page} element-key space exhausted"));
+            self.keys.push(CardIdentity { sid, rk: rk.to_string(), elem });
             known.insert((sid, rk.to_string()), elem);
             elem
         }).collect()

@@ -24,16 +24,19 @@
 //! ([`crate::jf::livetv::Programme`]); the screen keeps the tick it landed on to age them, and the
 //! wall-clock moment of the read only to label the axis on the TV's own clock.
 //!
-//! A cell is keyed by its channel and the MINUTE its programme starts, not by its position in the
-//! list, so a refresh that drops the programmes that have ended keeps the selection where it was.
+//! A row is keyed by its channel's id and a cell by that and the MINUTE its programme starts, not by
+//! their positions, so the selection and its preview stay on their channel when a refresh adds,
+//! removes or reorders channels, or drops the programmes that have ended. A channel that has gone
+//! hands the selection to its neighbour ([`LiveTvScreen::heirs`]).
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
 use crate::jf::livetv::{Channel, Error, Guide, Programme};
 use crate::appkit::channel_entry::{self, NumberEntry};
-use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab, PlayIntent};
+use crate::screens::registry::{tile_facts, AppFx, AppLike, CardKeys, ContentReq, HomeTab, PlayIntent};
 use crate::ui::card_row;
 use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
 use crate::ui::frame::Budget;
@@ -69,17 +72,19 @@ const SHOW_CHANNELS: u32 = 13;
 const SHOW_GUIDE: u32 = 14;
 /// The toolbar's filter to the favourite channels, offered once there is one.
 const SHOW_FAVOURITES: u32 = 15;
-/// A guide cell's element is `FIRST + (channel << SLOT_BITS | slot)`: the slot is the minute its
-/// programme starts (Unix minutes, wrapped to [`SLOT_SPAN`] — unique across a guide far shorter
-/// than the two years that takes to wrap), or [`WHOLE`] for a channel with no programmes. A channel
-/// list row is `FIRST + (channel << SLOT_BITS | ROW)`; no minute wraps onto either.
+/// A guide cell's element is `FIRST + (key << SLOT_BITS | slot)`: the key is its channel's
+/// ([`Row::key`]), the slot is the minute its programme starts (Unix minutes, wrapped to
+/// [`SLOT_SPAN`] — unique across a guide far shorter than the month and a half that takes to wrap),
+/// or [`WHOLE`] for a channel with no programmes. A channel list row is
+/// `FIRST + (key << SLOT_BITS | ROW)`; no minute wraps onto either.
 const FIRST: u32 = 32;
-const SLOT_BITS: u32 = 20;
+const SLOT_BITS: u32 = 16;
 const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 const WHOLE: u32 = SLOT_MASK;
 const ROW: u32 = SLOT_MASK - 1;
 const SLOT_SPAN: i64 = ROW as i64;
-/// Channels past this many have no element to key them by (the strip's namespace starts above).
+/// How many channel keys there are (the strip's namespace starts above); channels past this many
+/// are not listed.
 const MAX_CHANNELS: usize = ((crate::ui::dispatch::STRIP_BASE - FIRST) >> SLOT_BITS) as usize;
 
 const HEADER: f32 = widgets::TOP_BAR_BOTTOM + space::LG;
@@ -160,12 +165,14 @@ enum Show {
 }
 
 /// One channel as the tab holds it: the catalog row its logo draws and its play starts from, the
-/// guide's programmes, and where it stands in the whole lineup.
+/// guide's programmes, where it stands in the whole lineup, and the key it has for as long as the
+/// page lives, whatever its position ([`LiveTvScreen::keys`]).
 #[derive(Clone)]
 struct Row {
     movie: PmsMovie,
     channel: Channel,
     at: usize,
+    key: u32,
 }
 
 /// A cell of the guide: a channel, and one of its programmes or, with none left, the channel.
@@ -180,9 +187,13 @@ pub(crate) struct LiveTvScreen {
     sid: ServerId,
     /// Every channel, in the server's order.
     lineup: Vec<Row>,
-    /// The channels on show: the lineup, or its favourites while [`Self::favourites_only`]. Each
-    /// view keys its elements by a channel's index here.
+    /// The channels on show: the lineup, or its favourites while [`Self::favourites_only`].
     rows: Vec<Row>,
+    /// The key of every channel id seen.
+    keys: CardKeys,
+    /// For a channel no longer on show, by key: the next one that stayed when it went, or with none
+    /// after it, the one before.
+    heirs: HashMap<u32, u32>,
     favourites_only: bool,
     /// Favourite marks sent to the server, answered `(channel id, on, taken)`.
     marks: (mpsc::Sender<(String, bool, bool)>, Receiver<(String, bool, bool)>),
@@ -216,9 +227,9 @@ pub(crate) struct LiveTvScreen {
     hole: bool,
     /// A channel number being typed on the remote's number keys.
     typing: NumberEntry,
-    /// The channel the number typed reached: [`Focusable::reconcile`] moves the selection to it,
-    /// and the first frame that finds it there (or any key) lets go.
-    jump: Option<usize>,
+    /// The key of the channel the number typed reached: [`Focusable::reconcile`] moves the selection
+    /// to it, and the first frame that finds it there (or any key) lets go.
+    jump: Option<u32>,
 }
 
 /// The selected cell's readout, in the words the screen draws.
@@ -272,6 +283,14 @@ fn programme_at(programmes: &[Programme], at: i64, after: i64) -> Option<usize> 
         .or_else(|| programmes.iter().position(|p| live(p) && p.start_ms > at))
         .or_else(|| programmes.iter().rposition(live))
 }
+
+/// The channel key `elem` carries, when it is a row or a cell.
+fn key_of(elem: u32) -> Option<u32> {
+    (FIRST..crate::ui::dispatch::STRIP_BASE).contains(&elem).then(|| (elem - FIRST) >> SLOT_BITS)
+}
+
+/// Whether `elem` is a channel list row's.
+fn is_row(elem: u32) -> bool { key_of(elem).is_some() && (elem - FIRST) & SLOT_MASK == ROW }
 
 fn press_scale(scale: f32) -> f32 { if scale > 0.0 { scale } else { 1.0 } }
 
@@ -344,20 +363,10 @@ fn preview_step(previewing: Option<&str>, want: Option<&str>, occupied: bool, bl
     }
 }
 
-/// The screen less `hole`: the bands above and below it, and those either side of it.
-fn around(hole: Rect) -> impl Iterator<Item = Rect> {
-    let (x1, y1) = (hole.x + hole.w, hole.y + hole.h);
-    [
-        Rect::new(0.0, 0.0, SCR_W, hole.y),
-        Rect::new(0.0, y1, SCR_W, SCR_H - y1),
-        Rect::new(0.0, hole.y, hole.x, hole.h),
-        Rect::new(x1, hole.y, SCR_W - x1, hole.h),
-    ].into_iter().filter(|r| r.w > 0.0 && r.h > 0.0)
-}
-
 impl LiveTvScreen {
     pub(crate) fn new(entry: EntryId, sid: ServerId) -> Self {
-        Self { entry, sid, lineup: Vec::new(), rows: Vec::new(), favourites_only: false, marks: mpsc::channel(),
+        Self { entry, sid, lineup: Vec::new(), rows: Vec::new(), keys: CardKeys::new(0),
+            heirs: HashMap::new(), favourites_only: false, marks: mpsc::channel(),
             receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
@@ -387,7 +396,7 @@ impl LiveTvScreen {
             Some(i) => self.slot(&self.rows[cell.channel].channel.programmes[i]),
             None => WHOLE,
         };
-        FIRST + ((cell.channel as u32) << SLOT_BITS | slot)
+        FIRST + (self.rows[cell.channel].key << SLOT_BITS | slot)
     }
 
     /// `channel`'s cells on the guide now: its programmes yet to end, or the channel with none.
@@ -401,11 +410,21 @@ impl LiveTvScreen {
 
     /// The cell `elem` keys, while it is on the guide: a programme that has ended is not.
     fn cell(&self, elem: u32) -> Option<Cell> {
-        if elem >= crate::ui::dispatch::STRIP_BASE { return None; }
-        let key = elem.checked_sub(FIRST)?;
-        let channel = (key >> SLOT_BITS) as usize;
-        if channel >= self.rows.len() { return None; }
+        let channel = self.index(key_of(elem)?)?;
         self.cells(channel).into_iter().find(|c| self.elem(*c) == elem)
+    }
+
+    /// Where the channel `key` names is on show.
+    fn index(&self, key: u32) -> Option<usize> { self.rows.iter().position(|row| row.key == key) }
+
+    /// Where the selection on the channel `key` names stands: on it, or once it has gone, on the
+    /// neighbour that took over from it.
+    fn standing(&self, mut key: u32) -> Option<usize> {
+        // An heir was on show when its channel went, so it went later itself: this ends.
+        loop {
+            if let Some(at) = self.index(key) { return Some(at); }
+            key = *self.heirs.get(&key)?;
+        }
     }
 
     fn programme(&self, cell: Cell) -> Option<&Programme> {
@@ -426,7 +445,7 @@ impl LiveTvScreen {
     /// typing go. `true` when the key was number entry's.
     /// Number entry took the lineup's channel `at`: select it.
     fn take(&mut self, step: channel_entry::Step) {
-        if let channel_entry::Step::Take(at) = step { self.jump = self.reach(at); }
+        if let channel_entry::Step::Take(at) = step { self.jump = self.reach(at).map(|c| self.rows[c].key); }
     }
 
     fn number_key(&mut self, key: Key, sym: u32, edge: Edge, focus: &FocusRead<u32>) -> bool {
@@ -484,35 +503,30 @@ impl LiveTvScreen {
     /// The guide's selection: the focused cell, or while focus is up on the strip, the one the
     /// guide will seat on again — so the readout, the scroll and the window stay with it.
     fn selection(&self, focus: &FocusRead<u32>) -> Option<Cell> {
-        self.focused(focus.current).or_else(|| {
-            let elem = focus.remembered(GUIDE)?;
-            self.cell(elem).or_else(|| self.lapsed(elem))
-        })
+        let on = |elem| self.cell(elem).or_else(|| self.lapsed(elem));
+        focus.current.filter(|k| k.entry == self.entry).and_then(|k| on(k.elem))
+            .or_else(|| focus.remembered(GUIDE).and_then(on))
     }
 
-    /// The cell that takes over from `elem` once its programme has ended: what its channel airs
-    /// now.
+    /// The cell that takes over from `elem` once its programme has ended, or its channel has gone:
+    /// what the channel standing there airs now.
     fn lapsed(&self, elem: u32) -> Option<Cell> {
-        if !(FIRST..crate::ui::dispatch::STRIP_BASE).contains(&elem) { return None; }
-        let channel = ((elem - FIRST) >> SLOT_BITS) as usize;
-        (channel < self.rows.len()).then(|| self.landing(channel, self.age_ms()))
+        Some(self.landing(self.standing(key_of(elem)?)?, self.age_ms()))
     }
 
-    fn row_elem(channel: usize) -> u32 { FIRST + ((channel as u32) << SLOT_BITS | ROW) }
+    fn row_elem(&self, channel: usize) -> u32 { FIRST + (self.rows[channel].key << SLOT_BITS | ROW) }
 
     /// The channel whose list row `elem` keys.
     fn row_of(&self, elem: u32) -> Option<usize> {
-        if !(FIRST..crate::ui::dispatch::STRIP_BASE).contains(&elem) { return None; }
-        let key = elem - FIRST;
-        let channel = (key >> SLOT_BITS) as usize;
-        (key & SLOT_MASK == ROW && channel < self.rows.len()).then_some(channel)
+        is_row(elem).then(|| self.index(key_of(elem)?)).flatten()
     }
 
     /// The channel list's selection: the focused row, or while focus is elsewhere, the one the
-    /// list will seat on again.
+    /// list will seat on again; for a channel that has gone, its neighbour.
     fn list_selection(&self, focus: &FocusRead<u32>) -> Option<usize> {
-        focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.row_of(k.elem))
-            .or_else(|| focus.remembered(LIST).and_then(|elem| self.row_of(elem)))
+        let on = |elem| is_row(elem).then(|| self.standing(key_of(elem)?)).flatten();
+        focus.current.filter(|k| k.entry == self.entry).and_then(|k| on(k.elem))
+            .or_else(|| focus.remembered(LIST).and_then(on))
     }
 
     /// The channel selected in the view on show, if any is.
@@ -584,7 +598,16 @@ impl LiveTvScreen {
     fn show(&mut self) {
         if !self.lineup.iter().any(|row| row.channel.favourite) { self.favourites_only = false; }
         let only = self.favourites_only;
-        self.rows = self.lineup.iter().filter(|row| !only || row.channel.favourite).cloned().collect();
+        let rows = self.lineup.iter().filter(|row| !only || row.channel.favourite).cloned().collect();
+        let before: Vec<u32> = std::mem::replace(&mut self.rows, rows).iter().map(|row| row.key).collect();
+        let stayed: HashSet<u32> = self.rows.iter().map(|row| row.key).collect();
+        let mut nearest = None;
+        // Down the list for the one before, then up it for the next, which is preferred.
+        for &key in before.iter().chain(before.iter().rev()) {
+            if stayed.contains(&key) { nearest = Some(key); }
+            else if let Some(heir) = nearest { self.heirs.insert(key, heir); }
+            else { self.heirs.remove(&key); }
+        }
     }
 
     /// Show only the favourites (`on`) or every channel, each view starting on its first.
@@ -594,15 +617,24 @@ impl LiveTvScreen {
         self.scroll = crate::ui::Spring::at(0.0);
         self.pan = crate::ui::Spring::at(0.0);
         self.list_scroll = crate::ui::Spring::at(0.0);
-        if !self.rows.is_empty() {
-            fx.remember(LIST, Self::row_elem(0));
-            let cell = self.landing(0, self.age_ms());
+        if let Some(cell) = self.select_first(fx) {
             let (scroll, pan) = self.targets(Some(cell));
             self.scroll = crate::ui::Spring::at(scroll);
             self.pan = crate::ui::Spring::at(pan);
-            fx.remember(GUIDE, self.elem(cell));
         }
         fx.invalidate(Provenance::Input);
+    }
+
+    /// Select the first channel in the view on show ([`Self::switch`] hands it to the other), and
+    /// answer its cell.
+    fn select_first<H: AppLike>(&self, fx: &mut Effects<'_, H>) -> Option<Cell> {
+        if self.rows.is_empty() { return None; }
+        let cell = self.landing(0, self.age_ms());
+        match self.view {
+            Show::Channels => fx.remember(LIST, self.row_elem(0)),
+            Show::Guide => fx.remember(GUIDE, self.elem(cell)),
+        }
+        Some(cell)
     }
 
     /// Mark the lineup's channel `at` a favourite (`on`) or not, on show at once; the server is
@@ -658,7 +690,7 @@ impl LiveTvScreen {
             }
             Show::Channels => {
                 self.list_scroll = crate::ui::Spring::at(self.list_target(Some(channel)));
-                fx.remember(LIST, Self::row_elem(channel));
+                fx.remember(LIST, self.row_elem(channel));
             }
         }
         fx.invalidate(Provenance::Input);
@@ -672,7 +704,7 @@ impl LiveTvScreen {
         fx.invalidate(Provenance::Input);
     }
 
-    fn poll<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+    fn poll<H: AppLike>(&mut self, focus: &FocusRead<u32>, fx: &mut Effects<'_, H>) {
         let Some(receipt) = &self.receipt else { return };
         let result = match receipt.try_recv() {
             Ok(result) => result,
@@ -690,12 +722,12 @@ impl LiveTvScreen {
                 self.landed = Some(self.now);
                 self.read_unix_s = guide.read_unix_s;
                 self.offset_s = crate::ui::fmt::local_offset_s(guide.read_unix_s);
-                self.lineup = guide.channels.into_iter().take(MAX_CHANNELS).enumerate().map(|(at, channel)| Row {
-                    movie: crate::catalog_fetch::jf_row::row(&channel.item, self.sid, 0),
-                    channel,
-                    at,
-                }).collect();
-                self.show();
+                let sid = self.sid;
+                self.land(guide.channels.into_iter().take(MAX_CHANNELS)
+                    .map(|channel| (crate::catalog_fetch::jf_row::row(&channel.item, sid, 0), channel)).collect(), focus);
+                // The panel shows the first channel before anyone selects one: from here on it is that
+                // channel, not whichever comes first.
+                if self.selected_channel(focus).is_none() { self.select_first(fx); }
             }
             // A failed refresh keeps the guide it already had (still aged from its own read), and
             // is tried again a refresh later ([`Self::answered`]).
@@ -705,6 +737,28 @@ impl LiveTvScreen {
             }
         }
         fx.invalidate(Provenance::Input);
+    }
+
+    /// Take a guide's channels, each under the key its id has. When the selected channel has moved in
+    /// the list, the list shows it at once, instead of scrolling through to it.
+    fn land(&mut self, channels: Vec<(PmsMovie, Channel)>, focus: &FocusRead<u32>) {
+        // A server that names its channels anew at every read would run out of keys in the end: start
+        // again then, at the price of the selection.
+        if self.keys.len() + channels.len() > MAX_CHANNELS {
+            self.keys = CardKeys::new(0);
+            self.heirs.clear();
+        }
+        let sid = self.sid;
+        let keys = self.keys.intern_all(channels.iter().map(|(_, channel)| (sid, channel.item.id.as_str())), NAME);
+        let before = self.selected_channel(focus);
+        self.lineup = channels.into_iter().zip(keys).enumerate()
+            .map(|(at, ((movie, channel), key))| Row { movie, channel, at, key }).collect();
+        self.show();
+        let now = self.selected_channel(focus);
+        if now.is_some() && now != before {
+            self.scroll = crate::ui::Spring::at(self.targets(self.selection(focus)).0);
+            self.list_scroll = crate::ui::Spring::at(self.list_target(self.list_selection(focus)));
+        }
     }
 
     /// The read-out in place of the channels, `ms` into the wait.
@@ -750,7 +804,7 @@ impl LiveTvScreen {
             return self.key(if self.view == Show::Channels { SHOW_CHANNELS } else { SHOW_GUIDE });
         }
         match self.view {
-            Show::Channels => self.key(Self::row_elem(self.list_selection(&cx.focus).unwrap_or(0))),
+            Show::Channels => self.key(self.row_elem(self.list_selection(&cx.focus).unwrap_or(0))),
             Show::Guide => {
                 let cell = self.selection(&cx.focus).unwrap_or_else(|| self.landing(0, self.age_ms()));
                 self.key(self.elem(cell))
@@ -1143,7 +1197,7 @@ impl LiveTvScreen {
             let on = focused == Some(channel);
             let rect = self.draw_list_row(clipped, channel, on, if on { press } else { 1.0 }, f.measure);
             if f.records_stops() {
-                f.stop(clipped, Stop { key: self.key(Self::row_elem(channel)), rect,
+                f.stop(clipped, Stop { key: self.key(self.row_elem(channel)), rect,
                     rest_rect: self.list_rect(channel, self.list_scroll.pos), clip: LIST_CLIP, hover: Hover::Focus,
                     activate: Activate::Press });
             }
@@ -1208,7 +1262,7 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
             ScreenEvent::Tick(t) => {
                 let minute = self.age_ms() / MINUTE_MS;
                 self.now = t.ms;
-                self.poll(fx);
+                self.poll(&cx.focus, fx);
                 self.wait.tick(self.receipt.is_some() && self.rows.is_empty(), *t, &mut fx.present());
                 if self.landed.is_some() && t.ms.wrapping_sub(self.answered) >= REFRESH_MS { self.request(fx); }
                 // The clock moves the "now" rule and ends programmes: the page redraws each minute.
@@ -1219,7 +1273,7 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 let list = self.list_target(self.list_selection(&cx.focus));
                 self.list_scroll.step(list, STYLE.k_scroll, t.dt());
                 self.preview_tick(t.dt(), &cx.focus, fx);
-                if self.jump.is_some_and(|at| self.focused_channel(&cx.focus) == Some(at)) { self.jump = None; }
+                if self.jump.is_some_and(|key| self.focused_channel(&cx.focus) == self.index(key)) { self.jump = None; }
                 let open = self.typing.open();
                 let step = self.typing.tick(t.ms, numbers(&self.lineup));
                 self.take(step);
@@ -1299,7 +1353,7 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
                 Dir::Down => (channel + 1 < self.rows.len()).then_some(channel + 1),
                 _ => None,
             };
-            return next.map_or(Step::Edge, |c| Step::Move(self.key(Self::row_elem(c))));
+            return next.map_or(Step::Edge, |c| Step::Move(self.key(self.row_elem(c))));
         }
         let Some(cell) = self.cell(key.elem) else { return Step::Edge };
         let age = self.age_ms();
@@ -1338,14 +1392,14 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
         } else { None }
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
-        if let Some(at) = self.jump.filter(|&at| at < self.rows.len()) {
+        if let Some(at) = self.jump.and_then(|key| self.index(key)) {
             return self.key(match self.view {
-                Show::Channels => Self::row_elem(at),
+                Show::Channels => self.row_elem(at),
                 Show::Guide => self.elem(self.landing(at, self.age_ms())),
             });
         }
         if self.group(want.elem).is_some() { return want; }
-        // The selected programme has ended: what its channel airs now takes its place.
+        // The selected programme has ended, or its channel has gone: what airs there now takes its place.
         match (self.view, self.lapsed(want.elem)) {
             (Show::Guide, Some(cell)) => self.key(self.elem(cell)),
             _ => self.seat_key(self.content(), cx),
@@ -1379,19 +1433,11 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }
     fn prepare(&mut self, _: &mut Budget, _: &Cx<'_, H>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        self.ground.draw_default(f.painter);
+        // The preview's picture is on the video plane UNDER this surface: open the window onto it, in
+        // the shape of the box that stands there without a picture.
         self.hole = self.picture();
-        if self.hole {
-            // The preview's picture is on the video plane UNDER this surface: clear the surface
-            // transparent and lay the ground everywhere but the window (`gfx::frame_clear_through`).
-            nj_gfx::gfx::frame_clear_through();
-            let p = f.painter;
-            for band in around(VIDEO) {
-                let _scope = f.clip(p, band);
-                self.ground.draw_default(p.clipped(band));
-            }
-        } else {
-            self.ground.draw_default(f.painter);
-        }
+        if self.hole { f.painter.window(VIDEO, LIST_RADIUS); }
         self.ground_ready = f.page_alpha >= 0.995;
         self.draw_page(f);
         if self.typing.open() {
@@ -1418,7 +1464,7 @@ impl LogicalState for LiveTvScreen {
         c.f32(self.scroll.pos).f32(self.scroll.vel).f32(self.pan.pos).f32(self.pan.vel)
             .f32(self.list_scroll.pos).f32(self.list_scroll.vel);
         c.bool(self.favourites_only);
-        c.str(self.typing.typed()).option(self.jump, |c, at| { c.u32(at as u32); });
+        c.str(self.typing.typed()).option(self.jump, |c, key| { c.u32(key); });
     }
     fn probe(&self, out: &mut String) {
         let programmes: usize = self.rows.iter().map(|r| r.channel.programmes.len()).sum();
@@ -1532,23 +1578,29 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_16_by_9_beside_the_list_and_the_ground_covers_the_rest() {
+    fn the_window_is_16_by_9_beside_the_list() {
         assert!(VIDEO.x >= MARGIN_X + LIST_W && VIDEO.x + VIDEO.w <= SCR_W - MARGIN_X + 0.5);
         assert!((VIDEO.w / VIDEO.h - 16.0 / 9.0).abs() < 0.01, "{VIDEO:?}");
-        let area: f32 = around(VIDEO).map(|r| r.w * r.h).sum();
-        assert!((area + VIDEO.w * VIDEO.h - SCR_W * SCR_H).abs() < 1.0, "the bands and the hole tile the screen");
-        for band in around(VIDEO) {
-            assert!(band.intersect(VIDEO).w <= 0.0 || band.intersect(VIDEO).h <= 0.0, "{band:?} covers the window");
-        }
     }
 
+    /// A page showing `channels`; one without an id gets its position as one.
     fn guide(read_unix_s: i64, channels: Vec<Channel>) -> LiveTvScreen {
         let mut screen = LiveTvScreen::new(EntryId(7), ServerId::UNSET);
         screen.landed = Some(0);
         screen.read_unix_s = read_unix_s;
-        screen.lineup = channels.into_iter().enumerate().map(|(at, channel)| Row { movie: PmsMovie::default(), channel, at }).collect();
-        screen.show();
+        land(&mut screen, channels.into_iter().enumerate().map(|(at, mut channel)| {
+            if channel.item.id.is_empty() { channel.item.id = at.to_string(); }
+            channel
+        }).collect(), &FocusRead::default());
         screen
+    }
+
+    fn land(screen: &mut LiveTvScreen, channels: Vec<Channel>, focus: &FocusRead<u32>) {
+        screen.land(channels.into_iter().map(|channel| (PmsMovie::default(), channel)).collect(), focus);
+    }
+
+    fn on(elem: u32) -> FocusRead<u32> {
+        FocusRead { current: Some(FocusKey { entry: EntryId(7), elem }), ..Default::default() }
     }
 
     /// Every cell on the guide is found again from the element that keys it — the round trip focus,
@@ -1576,7 +1628,7 @@ mod tests {
         for read in [1_765_092_600, 1_765_000_000, (SLOT_SPAN - 1) * 60, SLOT_SPAN * 60 - 30 * 60] {
             let screen = guide(read, vec![channel(), empty.clone(), channel()]);
             for c in 0..screen.rows.len() {
-                let row = LiveTvScreen::row_elem(c);
+                let row = screen.row_elem(c);
                 assert!(row < crate::ui::dispatch::STRIP_BASE);
                 assert_eq!(screen.row_of(row), Some(c));
                 assert_eq!(screen.cell(row), None, "read {read}: row {c} reads as a cell");
@@ -1584,7 +1636,7 @@ mod tests {
                     assert_eq!(screen.row_of(screen.elem(cell)), None, "read {read}: {cell:?} reads as a row");
                 }
             }
-            assert_eq!(screen.row_of(LiveTvScreen::row_elem(3)), None);
+            assert_eq!(screen.row_of(FIRST + (3 << SLOT_BITS | ROW)), None);
         }
     }
 
@@ -1612,13 +1664,13 @@ mod tests {
         assert_eq!(screen.view, Show::Channels);
         assert_eq!(screen.tools(), &[SHOW_CHANNELS, SHOW_GUIDE]);
         assert!(screen.tool_checked(SHOW_CHANNELS) && !screen.tool_checked(SHOW_GUIDE));
-        assert_eq!(screen.group(LiveTvScreen::row_elem(1)), Some(LIST));
+        assert_eq!(screen.group(screen.row_elem(1)), Some(LIST));
         let cell = screen.landing(1, 0);
         assert_eq!(screen.group(screen.elem(cell)), None);
         let mut guide_view = guide(1_765_092_600, vec![channel(), channel()]);
         guide_view.view = Show::Guide;
         assert_eq!(guide_view.group(guide_view.elem(cell)), Some(GUIDE));
-        assert_eq!(guide_view.group(LiveTvScreen::row_elem(1)), None);
+        assert_eq!(guide_view.group(guide_view.row_elem(1)), None);
         assert!(guide_view.tool_checked(SHOW_GUIDE));
         // No channels: no switches, and the read-out's Try again.
         let none = guide(1_765_092_600, vec![]);
@@ -1652,8 +1704,7 @@ mod tests {
     fn typing_a_number_selects_its_channel() {
         let numbered = |n: &str| Channel { number: n.into(), ..channel() };
         let mut screen = guide(1_765_092_600, vec![numbered("1"), numbered("12"), numbered("3")]);
-        let on = |elem| FocusRead { current: Some(FocusKey { entry: EntryId(7), elem }), ..Default::default() };
-        let row = on(LiveTvScreen::row_elem(2));
+        let row = on(screen.row_elem(2));
         let digit = |d: char| d as u32;
         assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
         assert_eq!(screen.jump, None, "1 may still be 12");
@@ -1682,12 +1733,17 @@ mod tests {
         type Memory = ();
     }
 
-    /// Runs `f` with an `Effects` for [`TestHost`] and answers the favourite marks it sent.
-    fn marks_sent(f: impl FnOnce(&mut Effects<'_, TestHost>)) -> Vec<(String, bool)> {
+    /// Runs `f` with an `Effects` for [`TestHost`] and answers what it pushed.
+    fn pushed(f: impl FnOnce(&mut Effects<'_, TestHost>)) -> Vec<Fx<TestHost>> {
         let mut out = Vec::new();
         let mut present = nj_machine::present::Present::new();
         f(&mut Effects::new(&mut out, nj_machine::machine::MachineId::Session, &mut present));
-        out.into_iter().filter_map(|e| match e.fx {
+        out.into_iter().map(|e| e.fx).collect()
+    }
+
+    /// The favourite marks `f` sent.
+    fn marks_sent(f: impl FnOnce(&mut Effects<'_, TestHost>)) -> Vec<(String, bool)> {
+        pushed(f).into_iter().filter_map(|fx| match fx {
             Fx::App(AppFx::Favourite { id, on, .. }) => Some((id, on)),
             _ => None,
         }).collect()
@@ -1736,12 +1792,81 @@ mod tests {
         let mut screen = guide(1_765_092_600, vec![named("a", "1", false), named("b", "2", true)]);
         marks_sent(|fx| screen.filter(true, fx));
         assert_eq!(ids(&screen), ["b"]);
-        let row = FocusRead { current: Some(FocusKey { entry: EntryId(7), elem: LiveTvScreen::row_elem(0) }),
-            ..Default::default() };
+        let row = on(screen.row_elem(0));
         assert!(screen.number_key(Key::Other, '1' as u32, Edge::Down, &row));
         assert!(!screen.favourites_only);
         assert_eq!(screen.jump, Some(0));
         assert_eq!(ids(&screen), ["a", "b"]);
+    }
+
+    /// A refresh that adds, removes and reorders channels leaves the selection on its channel, in both
+    /// views, and shows it without a scroll.
+    #[test]
+    fn a_reordered_guide_keeps_the_selection_on_its_channel() {
+        let lineup = |ids: &[&str]| -> Vec<Channel> { ids.iter().map(|id| named(id, "", false)).collect() };
+        let long: Vec<String> = (0..20).map(|i| format!("more{i}")).collect();
+        let mut later = vec!["new", "e", "d", "b"];
+        later.extend(long.iter().map(String::as_str));
+        let mut screen = guide(1_765_092_600, lineup(&["a", "b", "c", "d", "e"]));
+        let row = on(screen.row_elem(3));
+        let cell = on(screen.elem(screen.landing(3, 0)));
+        land(&mut screen, lineup(&later), &row);
+        assert_eq!(screen.list_selection(&row), Some(2), "d is third now");
+        assert_eq!(screen.row_of(screen.row_elem(2)), Some(2));
+        assert_eq!(screen.list_scroll.pos, LIST_PITCH, "its row is second from the top at once, without a scroll");
+        screen.view = Show::Guide;
+        assert_eq!(screen.selection(&cell).map(|c| c.channel), Some(2));
+        assert_eq!(screen.focused(cell.current).map(|c| c.channel), Some(2), "on the same programme");
+        later.reverse();
+        land(&mut screen, lineup(&later), &cell);
+        assert_eq!(screen.selection(&cell).map(|c| c.channel), Some(21));
+        assert_eq!(screen.scroll.pos, (later.len() - ROWS) as f32 * ROW_PITCH, "the guide's rows end there");
+    }
+
+    /// Before anyone moves onto the channels, the panel and its preview are on the first one, and a
+    /// refresh that puts another first leaves them there; so it is with any channel while the focus is
+    /// on the toolbar or the tabs.
+    #[test]
+    fn a_selection_without_the_focus_stays_on_its_channel() {
+        let read = |screen: &mut LiveTvScreen, ids: &[u8], focus: &FocusRead<u32>| -> Vec<(GroupId, u32)> {
+            let channels = ids.iter().map(|n| named(&format!("{n:032x}"), "", false)).collect();
+            let (reply, receipt) = mpsc::channel();
+            reply.send(Ok(Guide { channels, ..Default::default() })).unwrap();
+            screen.receipt = Some(receipt);
+            pushed(|fx| screen.poll(focus, fx)).into_iter().filter_map(|fx| match fx {
+                Fx::Remember { group, elem } => Some((group, elem)),
+                _ => None,
+            }).collect()
+        };
+        for (view, group) in [(Show::Channels, LIST), (Show::Guide, GUIDE)] {
+            let mut screen = LiveTvScreen::new(EntryId(7), ServerId::UNSET);
+            screen.view = view;
+            let first = read(&mut screen, &[1, 2], &FocusRead::default());
+            assert_eq!(first.iter().map(|(group, _)| *group).collect::<Vec<_>>(), [group]);
+            let focus = FocusRead { remembered: first.into(), ..Default::default() };
+            assert!(read(&mut screen, &[3, 2, 1], &focus).is_empty(), "it is selected already");
+            assert_eq!(screen.selected_channel(&focus), Some(2), "{view:?}");
+        }
+    }
+
+    /// A channel that has gone hands the selection to the next one that stayed, else to the one
+    /// before; when that goes too, on from there. Back in the guide, it has it again.
+    #[test]
+    fn a_channel_that_has_gone_leaves_the_selection_with_its_neighbour() {
+        let lineup = |ids: &[&str]| -> Vec<Channel> { ids.iter().map(|id| named(id, "", false)).collect() };
+        let mut screen = guide(1_765_092_600, lineup(&["a", "b", "c", "d", "e"]));
+        let (b, e) = (on(screen.row_elem(1)), on(screen.row_elem(4)));
+        let at = |screen: &LiveTvScreen, focus| screen.list_selection(focus).map(|c| screen.rows[c].channel.item.id.clone());
+        land(&mut screen, lineup(&["d", "a"]), &b);
+        assert_eq!(screen.row_of(b.current.unwrap().elem), None, "its row is no longer one to focus");
+        assert_eq!(at(&screen, &b).as_deref(), Some("d"), "the next that stayed, wherever it stands now");
+        assert_eq!(at(&screen, &e).as_deref(), Some("d"), "none after it: the one before");
+        land(&mut screen, lineup(&["x", "a"]), &b);
+        assert_eq!(at(&screen, &b).as_deref(), Some("a"));
+        land(&mut screen, lineup(&["a", "x", "b"]), &b);
+        assert_eq!(at(&screen, &b).as_deref(), Some("b"));
+        land(&mut screen, Vec::new(), &b);
+        assert_eq!(at(&screen, &b), None);
     }
 
     /// The star rasterizes at the size the tab draws it, with full ink and a clear border.

@@ -116,6 +116,44 @@ fn warming_a_texture_preserves_window_and_redirected_page_pixels() {
     }
 }
 
+/// A window onto the video plane is transparent inside, leaves the page around it and in the corners
+/// its radius cuts off, and hands back the blend every other draw relies on.
+#[test]
+#[ignore = "requires a real SDL/OpenGL context; run with xvfb-run on Linux"]
+fn a_cleared_window_has_round_corners_and_leaves_the_page_around_it() {
+    let _serial = nj_base::testlock::serial();
+    unsafe {
+        let _context = Context::new();
+        // A target of its own: a window's framebuffer may have no alpha channel to read back.
+        let (_, fbo) = fbo_target(1920, 1080, "cleared window").expect("complete page target");
+        let _page = nj_base::surface::PageTarget::enter(fbo);
+        assert_eq!(nj_base::surface::viewport(), (0, 0, 1920, 1080), "one pixel of the canvas is one of the target");
+        frame_clear(0.2, 0.4, 0.6);
+        let page = [51, 102, 153, 255];
+        clear_rrect(600.0, 300.0, 400.0, 200.0, 40.0);
+        let at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = ((1079 - y) * 1920 + x) * 4; // rows count up from the bottom
+            pixels[i..i + 4].try_into().unwrap()
+        };
+        let cleared = pixels();
+        for (x, y) in [(800, 400), (605, 400), (995, 400), (800, 305), (800, 495)] {
+            assert_eq!(at(&cleared, x, y), [0; 4], "inside at {x},{y}");
+        }
+        for (x, y) in [(602, 302), (997, 302), (602, 497), (997, 497), (590, 400), (800, 290)] {
+            assert_eq!(at(&cleared, x, y), page, "outside at {x},{y}");
+        }
+        draw_rrect(700.0, 350.0, 100.0, 100.0, 0.0, 0.0, [1.0f32, 0.0, 0.0, 1.0].as_ptr());
+        assert_eq!(at(&pixels(), 750, 400), [255, 0, 0, 255], "the next draw paints again");
+        // Half-transparent red over nothing, and again over itself: with an opaque colour a wrong factor
+        // for the alpha would not show.
+        for want in [128u8, 191] {
+            draw_rrect(850.0, 350.0, 100.0, 100.0, 0.0, 0.0, [1.0f32, 0.0, 0.0, 0.5].as_ptr());
+            let got = at(&pixels(), 900, 400);
+            assert!([got[0], got[3]].iter().all(|v| v.abs_diff(want) <= 1), "half red over the window: {got:?}, not {want}");
+        }
+    }
+}
+
 /// Compare actual GLES pixels, not only the pure route/partition helpers. Explicitly exercise
 /// the optional-program fallback and keep the caller's clip across the multi-draw card path.
 #[test]

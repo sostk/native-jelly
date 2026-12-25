@@ -194,6 +194,7 @@ const GL_TRIANGLE_STRIP: c_uint = 0x0005;
 const GL_TRIANGLES: c_uint = 0x0004;
 const GL_BLEND: c_uint = 0x0BE2;
 const GL_DITHER: c_uint = 0x0BD0;
+const GL_ZERO: c_uint = 0;
 const GL_ONE: c_uint = 0x0001;
 const GL_SRC_ALPHA: c_uint = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
@@ -1750,6 +1751,16 @@ pub fn draw_rrect(x: f32, y: f32, w: f32, h: f32, rad_l: f32, rad_r: f32, col: *
         pill_off();
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
+}
+
+/// **Clear a rounded rect of this surface to transparent**, whatever is drawn there: a window onto the
+/// hardware video plane in a page that paints its own ground. The surface holds premultiplied colour
+/// over what the compositor lays beneath it, so all four channels scale by the shape's coverage and
+/// the edge comes out as smooth as [`draw_rrect`]'s. Restores the app's blend.
+pub fn clear_rrect(x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    unsafe { glBlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA); }
+    draw_rrect(x, y, w, h, radius, radius, [0.0f32, 0.0, 0.0, 1.0].as_ptr());
+    unsafe { glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
 }
 
 /// [`draw_rrect`] with the focus edge-sheen baked in (flat fill + `rimw`-px inset rim in `rimcol`).
