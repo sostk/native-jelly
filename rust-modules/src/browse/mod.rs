@@ -3742,6 +3742,11 @@ pub(crate) fn prepare_page_for_owner_test(state: &mut BrowseState, sid: ServerId
     section.fetch = SecFetch::Loading;
     section.total = -1;
     section.items.clear();
+    // Only the page is to be fetched: a Library frame after it lands asks for any value list still
+    // loading, and that answer can land, with its own notice, inside the same frame.
+    for dim in FilterDim::ALL {
+        section.dims[dim].fetch = SecFetch::Ready;
+    }
 }
 
 #[cfg(test)]

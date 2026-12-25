@@ -157,7 +157,7 @@
       text: "Connect the receiver by <b>HDMI eARC</b> and pick it in <i>Settings › Sound › Sound Out</i>. Then set <i>Advanced Settings › Digital Sound Output</i> to <b>Pass Through</b>.",
       actions: on ? [{ id: "seen4", label: "Done, next", primary: !seen(4) }] : null });
     out.push({ state: !on ? "waiting" : seen(5) ? "done" : seen(4) ? "current" : "ready",
-      text: "In Native Jelly open <i>Settings › Video &amp; playback</i> and turn on <b>DTS to receiver</b>, <b>Dolby TrueHD to receiver</b> or both. Native Jelly then uses HBR by itself.",
+      text: "In Native Jelly open <i>Settings › Video &amp; playback › Audio output</i> and set <b>Dolby TrueHD</b>, <b>DTS-HD</b> or both to <b>liblxa + HBR Plugin</b>.",
       actions: on ? [{ id: "seen5", label: seen(5) ? "All set" : "Finish", primary: !seen(5) }] : null });
 
     return { steps: out, root: root, conflict: conflict, ready: ready, active: active, installed: installed, kernel: kernel };

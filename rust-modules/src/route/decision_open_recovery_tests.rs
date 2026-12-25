@@ -71,7 +71,7 @@ fn a_refused_native_opus_is_converted_keeping_track_position_and_copied_video() 
     assert_eq!(cur_audio_sid(&ps), 3, "the session still carries the viewer's track");
     assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("h264", "aac"));
     assert!(!attempt_caps(&ps).audio_has("opus"), "the attempt no longer offers the refused audio");
-    assert!(!audio_track_direct_plays(&ps, "opus", 2), "nor does a later track switch of this request");
+    assert!(!audio_track_direct_plays(&ps, "opus", false, 2), "nor does a later track switch of this request");
     assert_eq!(*nj_platform::devcaps::caps(), boot, "the boot snapshot is untouched");
 
     assert_eq!(ps.open_recovery.converting(), Some(&audio));

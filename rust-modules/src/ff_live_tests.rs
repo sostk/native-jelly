@@ -139,7 +139,8 @@ impl LiveRun {
         );
         let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
         let thread = std::thread::spawn(move || {
-            demux(origin, "/LiveTv/LiveStreamFiles/0123/stream.ts".into(), "aac".into(), 2, false, false, 0, None, None, vp, ap, hp)
+            demux(origin, "/LiveTv/LiveStreamFiles/0123/stream.ts".into(), "aac".into(), 2, 0, false, 0, None, None, vp, ap, hp, false,
+                audio_convert::ConvertPlan::default())
         });
         LiveRun { video, audio, hs, thread: Some(thread) }
     }
