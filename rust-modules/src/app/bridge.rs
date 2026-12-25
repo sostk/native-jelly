@@ -2531,26 +2531,7 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
         // A sign-out followed by a fresh sign-in can replace the session without restarting the
         // process. Re-read only at this one credentials handoff so the old account's in-memory
         // preference cannot leak into the new session.
-        let saved = crate::catalog::session::peek();
-        crate::route::restore_quality(
-            crate::dev::playback_quality_override().unwrap_or_else(|| saved.playback_quality()),
-        );
-        crate::route::restore_direct_play_mode(saved.direct_play_mode());
-        crate::route::restore_subtitle_size(saved.subtitle_size());
-        crate::route::restore_subtitle_position(saved.subtitle_position());
-        crate::player::sub_font::restore(saved.subtitle_font());
-        crate::player::title_art::restore(saved.player_title());
-        crate::route::restore_next_episode_mode(saved.next_episode_mode());
-        crate::route::restore_still_watching(saved.still_watching());
-        crate::route::restore_skip_interval(saved.skip_interval());
-        crate::route::restore_root_back(saved.root_back());
-        crate::route::restore_instant_dpad_seeking(saved.instant_dpad_seeking());
-        crate::route::restore_back_hides_controls(saved.back_hides_controls());
-        crate::route::restore_dts_passthrough(saved.dts_passthrough());
-        crate::route::restore_truehd_passthrough(saved.truehd_passthrough());
-        crate::route::restore_episode_navigation(saved.episode_navigation());
-        crate::player::restore_subtitle_tone(saved.subtitle_tone());
-        crate::player::restore_audio_enhancements(saved.audio_enhancements());
+        super::preferences::restore_saved(&crate::catalog::session::peek(), true);
         let endpoints = super::boot::install_pms_owned(bridge, &c.origin,
             &c.address, &c.token, c.tier, c.pin.as_ref(), &c.install);
         execute_endpoint_outcomes(pages, endpoints);

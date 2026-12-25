@@ -61,6 +61,8 @@ mod sys {
             dst_w: c_int,
             dst_h: c_int,
         ) -> c_int;
+        pub(super) fn vp_can_crop() -> c_int;
+        pub(super) fn vp_crop(org_w: c_int, org_h: c_int, src_x: c_int, src_y: c_int, src_w: c_int, src_h: c_int, dst_x: c_int, dst_y: c_int, dst_w: c_int, dst_h: c_int) -> c_int;
         pub(super) fn vp_destroy_window();
 
         pub(super) fn acb_create(app_id: *const c_char, player_type: c_int) -> c_long;
@@ -169,6 +171,13 @@ impl nj_platform::tv::sink::VideoSink for StarfishSink {
         sys::sf_quarantine()
     }
 
+    /// Memoized like [`Self::window_mode`]; any thread.
+    #[inline]
+    fn can_crop(&self) -> bool {
+        // SAFETY: resolves symbols once and reads two pointers; no other state.
+        unsafe { sys::vp_can_crop() != 0 }
+    }
+
     /// Resolved once inside the seam and cached there, so this is cheap to call repeatedly. Takes no
     /// token: it only reads a memoized int and touches no pipeline state.
     #[inline]
@@ -206,6 +215,11 @@ impl nj_platform::tv::sink::VideoSink for StarfishSink {
         dst_h: c_int,
     ) -> c_int {
         sys::vp_place(src_w, src_h, dst_x, dst_y, dst_w, dst_h)
+    }
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn crop_window(&self, _: &MainThread, org_w: c_int, org_h: c_int, src_x: c_int, src_y: c_int, src_w: c_int, src_h: c_int, dst_x: c_int, dst_y: c_int, dst_w: c_int, dst_h: c_int) -> c_int {
+        sys::vp_crop(org_w, org_h, src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h)
     }
     #[inline]
     unsafe fn destroy_window(&self, _: &MainThread) {

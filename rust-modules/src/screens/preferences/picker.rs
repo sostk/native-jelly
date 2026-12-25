@@ -11,7 +11,7 @@
 //! loads one when there is none), asks the Direct Play *Forced* question before persisting it, and
 //! asks for permission before *Download and install* fetches and loads the HBR kernel module,
 //! submits through the same `AppFx::Preferences` paths, and pops on a DURABLE receipt. Choosing the
-//! checked option pops without a write — except Size and Position,
+//! checked option pops without a write — except Size, Position, Font and Playback title,
 //! which publish their live value before the write lands: there the checked row must also match the
 //! STORED value, so OK on it after a failed write retries instead of popping over an unsaved pick. A failed write keeps the
 //! page, shows the status and — for the account fields — a Retry row. BACK is held while an account
@@ -156,8 +156,8 @@ impl PickerPage {
     fn current(&self) -> Value {
         resolve_value(self.state.field, self.state.quality, self.state.direct_play, self.txn.prefs())
     }
-    /// Whether the STORED setting already is `value`. Only Size and Position can differ from
-    /// [`Self::current`]: they publish the live value before the write lands, so after a failed
+    /// Whether the STORED setting already is `value`. Only Size, Position, Font and Playback title
+    /// can differ from [`Self::current`]: they publish the live value before the write lands, so after a failed
     /// write the checked row is live but not on disk, and OK on it must retry rather than pop.
     fn durable(&self, value: &Value) -> bool {
         match value {
@@ -165,7 +165,10 @@ impl PickerPage {
             Value::SubtitlePosition(v) => crate::catalog::session::peek().subtitle_position() == *v,
             Value::SubtitleFont(v) => crate::catalog::session::peek().subtitle_font() == v,
             Value::PlayerTitle(v) => crate::catalog::session::peek().player_title() == *v,
-            _ => true,
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_)
+            | Value::SkipInterval(_) | Value::EpisodeNavigation(_) | Value::InstantDpadSeeking(_)
+            | Value::BackHidesControls(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_)
+            | Value::HbrSupport(_) | Value::Language(_) | Value::Mode(_) | Value::DefaultTrack(_) => true,
         }
     }
     fn view(&self) -> TableScreen<'_> {
