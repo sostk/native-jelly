@@ -76,7 +76,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         scroll_target: 0.0, free: false, episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None), tab_scroll: Spring::at(0.0),
         about_card_lift: crate::ui::text_lift::TextLift::new(),
         about_lang_lift: crate::ui::text_lift::TextLift::new(),
-        related: CardRow::new(), collection: CardRow::new(),
+        related: CardRow::new(), collection: CardRow::new(), heading: Open::at(0.0),
         extras: CardRow::new(),
         cast: CardRow::new(), tabs: TabStrip::new(), season_pop: CtlPop::new(),
         ctl_pop: CtlPop::new(), disc_unfurl: [Spring::at(0.0); hero::DISC_SLOTS], favourite: Default::default(), row_compact: false, pointer_focus: false,

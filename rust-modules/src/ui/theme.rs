@@ -1201,16 +1201,7 @@ pub const CARD_RING_RAD: f32 = 14.0;
 
 // ── Episode filmstrip focus treatment ───────────────────────────────────────────────────────────
 // The episode filmstrip's labels sit BELOW the tile, so a focus change has to read from the text as
-// well as the still: the still lifts and grows, and the label block gets a `ui::text_lift` plate.
-
-/// The episode still's focus pop. Its own constant rather than [`crate::ui::widgets::CARD_FOCUS_SCALE`]
-/// (1.07): on a 420×236 still that overlaps the neighbouring slot, and 1.04 reads as a lift rather
-/// than a zoom.
-pub const EP_CARD_FOCUS_SCALE: f32 = 1.04;
-
-/// How far the focused episode still rises, in px, at full focus — with [`EP_CARD_FOCUS_SCALE`] it
-/// separates the focused card from the row instead of merely enlarging it in place.
-pub const EP_CARD_FOCUS_LIFT: f32 = 6.0;
+// well as the still: the still pops like every card, and the label block gets a `ui::text_lift` plate.
 
 /// The episode label block's inks. They never change with focus (Apple dims nothing, and the
 /// dimmed variants were rejected on the TV); focus is marked by the `ui::text_lift` plate instead.

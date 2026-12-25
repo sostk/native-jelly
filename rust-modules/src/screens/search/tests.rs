@@ -306,7 +306,7 @@ fn a_vertical_step_between_shelves_keeps_the_visual_column() {
     fixture.query("column").shelves(vec![shelf(Kind::Movie, "a", 20), shelf(Kind::Show, "b", 20)]);
     let mut screen = fixture.screen();
     let style = layout::style(Kind::Movie);
-    screen.rows[0].motion.restore_scroll(4.0 * (style.w + style.gap), 20, &style);
+    screen.rows[0].motion.restore_scroll(4.0 * style.pitch(), 20, &style);
     let mut engine = FocusEngine::new();
     let sixth = screen.key(screen.rows[0].elems[6]);
     engine.set(OWNER, sixth, Some(screen.rows[0].group), By::Restore);
@@ -413,8 +413,25 @@ fn an_empty_result_set_is_not_a_card() {
     let mut groups = Vec::new();
     <SearchScreen as Focusable<HostFixture>>::groups(&screen, &cx, &mut groups);
     assert_eq!(groups.iter().find(|g| g.id == screen.rows[0].group).map(|g| g.elem), Some(ElemKind::Card));
-    assert_eq!(groups.iter().find(|g| g.id == screen.rows[1].group).map(|g| g.elem), Some(ElemKind::Bare),
-        "a person is not a press-and-hold card either");
+    assert_eq!(groups.iter().find(|g| g.id == screen.rows[1].group).map(|g| g.elem), Some(ElemKind::Card),
+        "a person dips under a press like every card");
+}
+
+/// A person has no item menu: past the time of a tap nothing else would come of the press, so the hold
+/// opens the page itself.
+#[test]
+fn a_hold_on_a_person_opens_their_page() {
+    let _serial = nj_base::testlock::serial();
+    let mut fixture = Fixture::new();
+    fixture.query("people");
+    let person = crate::search::TagHit { id: "7".into(), name: "A Person".into(), ..Default::default() };
+    fixture.shelves(vec![Shelf { kind: Kind::Person, items: vec![crate::search::Item::Tag(person)] }]);
+    let mut screen = fixture.screen();
+    let person = Some(screen.key(screen.rows[0].elems[0]));
+    let hold = ScreenEvent::PressHold(nj_machine::machine::PressId(1));
+    let (handled, out, _) = deliver(&mut screen, &fixture, person, hold);
+    assert_eq!(handled, Handled::Yes);
+    assert!(out.iter().any(|effect| matches!(&effect.fx, Fx::App(AppFx::Search(SearchReq::Person { key, .. })) if key == "7")));
 }
 
 /// Legacy `the_recents_cursor_stops_on_the_clear_control`: ▼ walks the terms that are DRAWN and
@@ -439,7 +456,7 @@ fn the_recents_cursor_stops_on_the_clear_control() {
     let clear = <SearchScreen as Focusable<HostFixture>>::place(&screen, &CLEAR, &cx, At::Drawn).unwrap();
     let last = <SearchScreen as Focusable<HostFixture>>::place(&screen, &screen.recents[2], &cx, At::Drawn).unwrap();
     assert!(clear.rect.y >= last.rect.y + last.rect.h, "Clear sits below the last DRAWN term");
-    assert_eq!(clear.rect.y, layout::clear(3, 0.0, &fixture.measure).y);
+    assert_eq!(clear.rect.y, layout::clear(3, 0.0, crate::ui::widgets::Pops::REST, &fixture.measure).rest(0).y);
     assert!(step_dir(&mut screen, &fixture, &mut engine, Dir::Up).is_some_and(|k| k.elem == screen.recents[2]),
         "…and ▲ returns to the list rather than to the field");
 
@@ -471,7 +488,7 @@ fn a_tile_scrolled_under_the_chrome_is_not_a_pointer_target() {
     let mut screen = fixture.screen();
     let elem = screen.rows[0].elems[0];
     let floor = crate::ui::widgets::TOP_BAR_BOTTOM;
-    let rest = screen.row_rect(0, 0, At::Drawn);
+    let rest = screen.cards(0, At::Drawn, None, 1.0).at(0).rest;
 
     // Fully on screen: hit anywhere inside it.
     assert_eq!(hit(&screen, &fixture, &[elem], rest.cx(), rest.cy()), Some(elem));
@@ -888,7 +905,7 @@ fn the_edge_glide_moves_the_results_by_poster_rows_and_a_wheel_notch_by_a_table_
     let wheel = |dy: f32| ScreenEvent::Input(InputEvent { at: tick(0), source: Source::Script, kind: InputKind::Wheel { dy } });
     for _ in 0..10 { deliver(&mut screen, &fixture, engine.current(OWNER), wheel(-0.03)); }
     let glided = screen.scroll_target;
-    assert!((glided - 0.3 * crate::ui::card_row::ROW_PITCH_FIXED).abs() < 0.01, "the glide moves by poster rows: {glided}");
+    assert!((glided - 0.3 * crate::ui::consts::ROW_PITCH).abs() < 0.01, "the glide moves by poster rows: {glided}");
     deliver(&mut screen, &fixture, engine.current(OWNER), wheel(-1.0));
     assert!((screen.scroll_target - glided - crate::ui::table::ROW_H).abs() < 0.01,
         "a wheel notch moves one table row: {} -> {}", glided, screen.scroll_target);

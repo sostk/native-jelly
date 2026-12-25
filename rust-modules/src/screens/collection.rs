@@ -8,9 +8,10 @@ use crate::collection::{Collection, CollectionOrder, CollectionStatus, Collectio
 use crate::catalog::collections::CollectionRef;
 use crate::catalog_fetch::PmsMovie;
 use crate::stores::collection::CollectionCmd;
-use crate::ui::card_row::{self, TileLabel};
+use crate::ui::card_row::{self, Face, TileLabel};
 use crate::ui::consts::*;
 use crate::ui::label::{Label, VAlign};
+use crate::ui::poster_grid::{Wall, COLS, STYLE};
 use nj_machine::machine::{Canon, Cx, Edge, Effects, EntryId, GroupId, Handled, InputEvent,
     InputKind, Key, LogicalState, Machine, Tick};
 use nj_machine::present::{PresentEvent, Provenance};
@@ -34,10 +35,10 @@ const STATUS_GROUP: GroupId = GroupId(2);
 
 // ── The page's geometry: `Collections.dc.html` C1, measured from its DOM (a 1920×1080 stage).
 
-/// The page's content edge: the header's top, and the line a scrolled row snaps to (C2). The
-/// mock's `left:96px; top:96px` — the page reads inside the same 96 on every side.
-const CONTENT_TOP: f32 = MARGIN_X;
-const HEADER_TOP: f32 = CONTENT_TOP;
+/// The header's top: the page has no top bar, so its content starts at the safe area's edge.
+const HEADER_TOP: f32 = MARGIN_Y;
+/// The line a scrolled row snaps to (C2): its focused poster stands at the same edge.
+const CONTENT_TOP: f32 = MARGIN_Y + POSTER_POP;
 /// `.tl { width:200px; height:300px }` — the collection's art, a 2:3 tile.
 const ART_W: f32 = 200.0;
 const ART_H: f32 = 300.0;
@@ -47,23 +48,22 @@ const HEADER_GAP: f32 = theme::space::XL;
 const COL_X: f32 = MARGIN_X + ART_W + HEADER_GAP;
 /// `width:1344px`.
 const TEXT_W: f32 = 1344.0;
-/// Cap tops below the title's (which is `HEADER_TOP`): the LABEL meta line's box sits 16px under
-/// the DISPLAY title's, and the BODY summary's 24px under the meta's — C1's CSS resolved to the
-/// shipped face's cap bands (meta cap top 161, summary cap top 221).
-const META_DY: f32 = 65.0;
-const SUMMARY_DY: f32 = 125.0;
+/// Cap tops below the title's (which is `HEADER_TOP`): each line `space::MD` under the baseline of
+/// the one above it, a DISPLAY title 36px tall and a LABEL line 20.
+const META_DY: f32 = 36.0 + theme::space::MD;
+const SUMMARY_DY: f32 = META_DY + 20.0 + theme::space::MD;
 const SUMMARY_LINES: usize = 3;
 /// `line-height:40px` — person.rs's biography, whose reading block this is.
 const SUMMARY_LEAD: f32 = 40.0;
 const MORE_GAP: f32 = theme::space::LG;
-/// The "Items · Release order" heading's cap top (`.hd { top:443px }`, a HEADLINE run).
-const ITEMS_HEADING_Y: f32 = 447.0;
-/// The first row's poster top (`.tl { top:520px }`).
-const GRID_TOP: f32 = 520.0;
-/// C4a: the quiet read-outs' region, where the grid would be (`left:96; right:96; top:460;
-/// height:475`), its copy centred in it.
-const STATUS_FRAME: Rect = Rect { x: MARGIN_X, y: 460.0, w: SCR_W - 2.0 * MARGIN_X, h: 475.0 };
-const LOAD_AHEAD: usize = crate::ui::poster_grid::COLS * 2;
+/// The "Items · Release order" heading's cap top: the header's art, then a section's gap.
+const ITEMS_HEADING_Y: f32 = HEADER_TOP + ART_H + theme::space::LG;
+/// The first row's poster top. The heading stays where it is, so its distance is kept from the
+/// focused poster.
+const GRID_TOP: f32 = ITEMS_HEADING_Y + TITLE_DY + CARD_DY + POSTER_POP;
+/// C4a: the quiet read-outs' region, where the grid would be, its copy centred in it.
+const STATUS_FRAME: Rect = Rect { x: MARGIN_X, y: GRID_TOP - 60.0, w: SCR_W - 2.0 * MARGIN_X, h: 475.0 };
+const LOAD_AHEAD: usize = COLS * 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Located { Header, Retry, Card(usize) }
@@ -160,10 +160,6 @@ pub(crate) struct CollectionScreen {
     /// `(items, summary bytes)` the last [`Self::sync`] saw — derived, not logical state. The
     /// frame tick re-syncs only when either moved; `StoreChanged` always re-syncs.
     synced: Option<(usize, usize)>,
-    /// The focused row's caption band and the rows still closing behind it — the Library grid's
-    /// motion (`ui::poster_grid::GridBands`), so a focused member's caption opens room under its
-    /// row rather than drawing over the posters below. Presentation, not logical state.
-    bands: crate::ui::poster_grid::GridBands,
     /// The members' focus pop, as every wall's. Presentation, not logical state.
     pops: crate::ui::poster_grid::CardPops,
     /// The header summary's focus lift ([`Self::summary_marked`]). Presentation, not logical state.
@@ -192,7 +188,7 @@ impl CollectionScreen {
             elems: Vec::new(), labels: Vec::new(), meta: ((0, true), CString::default()),
             wait: Default::default(), scroll: Spring::default(), scroll_target: 0.0, ground: PageGround::new(),
             ground_seeded: false, summary_more: false, links_c: Vec::new(), synced: None,
-            bands: crate::ui::poster_grid::GridBands::new(), pops: crate::ui::poster_grid::CardPops::new(),
+            pops: crate::ui::poster_grid::CardPops::new(),
             summary_lift: crate::ui::text_lift::TextLift::new() }
     }
 
@@ -274,25 +270,12 @@ impl CollectionScreen {
             elem: self.elem_at(collection, index).unwrap_or(HEADER_ELEM) }
     }
 
-    fn card_scale(&self, index: usize, focused: bool, press: f32) -> f32 {
-        self.pops.scale(self.elems.get(index).copied(), index, focused, press, &crate::ui::poster_grid::STYLE)
-    }
-
-    fn card_rect(&self, index: usize, focused: bool, press: f32) -> Rect {
-        self.cell(index).scaled(self.card_scale(index, focused, press))
-    }
-
-    /// Member `index`'s resting cell at the live scroll and live caption bands — the ONE rect
-    /// draw, hit stops and focus placement all read.
-    fn cell(&self, index: usize) -> Rect {
-        crate::ui::poster_grid::cell(index, GRID_TOP, self.scroll.pos, &self.bands.geometry())
-    }
-
-    /// The row whose caption band is open: the focused member's, while focus is on a member.
-    fn focused_row<H: CollectionLike>(&self, collection: &Collection, cx: &Cx<'_, H>) -> Option<usize> {
-        cx.focus.current.filter(|key| key.entry == self.entry)
-            .and_then(|key| self.item_index(collection, key.elem))
-            .map(|index| index / crate::ui::poster_grid::COLS)
+    /// The wall while `focus` holds focus.
+    fn wall(&self, collection: &Collection, focus: Option<nj_machine::machine::FocusKey<u32>>, press: f32) -> Wall<'_> {
+        let focus = focus.filter(|key| key.entry == self.entry)
+            .and_then(|key| self.item_index(collection, key.elem).map(|index| (key.elem, index)));
+        Wall { sty: STYLE, cols: COLS, n: collection.items.len(), y: GRID_TOP - self.scroll.pos,
+            pops: &self.pops, focus, press, centred: false }
     }
 
     fn status_frame() -> Rect { STATUS_FRAME }
@@ -335,8 +318,8 @@ impl CollectionScreen {
     fn status_overlay<'a>(collection: Option<&Collection>, tick: u32,
         measure: &dyn nj_machine::machine::Measure) -> StatusOverlay<'a> {
         if let Some(c) = collection.filter(|c| Self::members_missing(c)) {
-            let cell = crate::ui::poster_grid::cell(0, GRID_TOP, 0.0, &[]);
-            let tiles = StatusTiles::row(cell, crate::ui::poster_grid::GAP, crate::ui::poster_grid::COLS);
+            let cell = Rect::new(STYLE.margin_x, GRID_TOP, STYLE.w, STYLE.h);
+            let tiles = StatusTiles::row(cell, STYLE.gap(), COLS);
             let kind = if c.status == CollectionStatus::Failed { StatusKind::Failed } else { StatusKind::Working };
             let overlay = StatusOverlay::new(Self::status_frame(), nj_platform::i18n::msg::browse_home_failed_c(), kind)
                 .block(crate::appkit::unread::GLYPH, tiles).phase(tick);
@@ -394,16 +377,12 @@ impl CollectionScreen {
         if let Some(index) = cx.focus.current.filter(|key| key.entry == self.entry)
             .and_then(|key| self.item_index(collection, key.elem)) {
             self.scroll_target = crate::ui::poster_grid::snap_row(self.scroll.pos,
-                index / crate::ui::poster_grid::COLS, collection.items.len(), GRID_TOP, CONTENT_TOP);
+                index / COLS, &STYLE, GRID_TOP, CONTENT_TOP);
         } else { self.scroll_target = 0.0; }
-        // A focus the reader did not move (a restore, a landing) adopts its band and its card's size
-        // settled; a D-pad move starts both from `FocusMoved`, as the Library grid does.
-        self.bands.focus(self.focused_row(collection, cx), false);
-        self.bands.tick(crate::ui::poster_grid::STYLE.k_scroll, t.dt());
         let card = cx.focus.current.filter(|key| key.entry == self.entry)
             .and_then(|key| self.item_index(collection, key.elem).map(|index| (key.elem, index)));
         self.follow_cards();
-        self.pops.tick(card, &crate::ui::poster_grid::STYLE, t.dt());
+        self.pops.tick(card, COLS, &STYLE, t.dt());
         self.scroll.step(self.scroll_target, K_SCROLL, t.dt());
         let header_focused = cx.focus.current
             .is_some_and(|key| key.entry == self.entry && key.elem == HEADER_ELEM);
@@ -431,11 +410,7 @@ impl CollectionScreen {
     pub(crate) fn redraw_focused<H: ContentLike + CollectionLike>(&self,
         f: &mut DrawFrame<'_, '_, H>, focus: Option<nj_machine::machine::FocusKey<u32>>) {
         let Some(collection) = self.collection(f.cx) else { return };
-        let Some(index) = focus.filter(|key| key.entry == self.entry)
-            .and_then(|key| self.item_index(collection, key.elem)) else { return };
-        let Some(item) = collection.items.get(index) else { return };
-        let label = self.label_at(collection, index, item);
-        self.draw_card(f.painter.alpha(f.page_alpha), item, &label, index, true, f.press.scale, f.measure);
+        self.draw_cards(f, collection, focus, true);
     }
 
     /// The header's focus rect — its text column — scrolled with the document: the header is the
@@ -487,8 +462,7 @@ impl CollectionScreen {
         let h = view.measure_h(TEXT_W);
         let plate = Rect::new(COL_X - theme::space::SM, summary_y - theme::space::SM,
             TEXT_W + 2.0 * theme::space::SM, h + 2.0 * theme::space::SM);
-        crate::ui::text_lift::draw_focused(p, plate, widgets::TEXT_BLOCK_HL_RAD, &self.summary_lift,
-            crate::ui::text_lift::CENTRE, |p| {
+        crate::ui::text_lift::draw_in_place(p, plate, widgets::TEXT_BLOCK_HL_RAD, &self.summary_lift, |p| {
                 view.draw(p, Rect::new(COL_X, summary_y, TEXT_W, h));
                 if self.summary_more {
                     view.draw_more(p, COL_X, summary_y, TEXT_W, h, self.summary_marked(focused));
@@ -505,62 +479,45 @@ impl CollectionScreen {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_card(&self, p: Painter, item: &PmsMovie, persistent: &str, index: usize, focused: bool,
-        press: f32, measure: &dyn nj_machine::machine::Measure) {
-        let rect = self.card_rect(index, focused, press);
-        let scale = self.card_scale(index, focused, press);
-        if !card_row::paint_visible(p, rect, scale, focused) { return; }
-        let resume = item.resume_frac();
-        if focused {
-            let row = index / crate::ui::poster_grid::COLS;
-            let open = self.bands.geometry().iter().find(|band| band.row == row).map_or(0.0, |band| band.expansion);
-            let label = member_caption(item).revealed(card_row::band_reveal(open));
-            card_row::draw_focused(p, Art::Poster(Some(tile_facts::of(item))), rect, scale,
-                &crate::ui::poster_grid::STYLE, resume, &label, measure);
-        } else {
-            card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(item))), rect, scale,
-                &crate::ui::poster_grid::STYLE, resume);
-        }
-        if !persistent.is_empty() {
-            widgets::poster_label(p, rect,
-                crate::ui::poster_grid::STYLE.tile_radius(rect, scale), persistent, measure);
-            if let Some(frac) = resume {
-                card_row::resume_bar(p, rect, frac,
-                    crate::ui::poster_grid::STYLE.tile_radius(rect, scale));
-            }
-        }
+    /// Whether a card at `rest` rests wholly above the content edge: the row over the one a snapped
+    /// scroll put on the edge (C2), which would otherwise show its last few pixels there.
+    fn above_edge(rest: Rect) -> bool {
+        rest.y + CARD_H <= CONTENT_TOP - GAP + 0.5
     }
 
-    /// Whether member `index`'s row rests wholly above the content edge — the row over the one a
-    /// snapped scroll put on the edge (C2), which would otherwise show its last few pixels there.
-    fn above_edge(&self, index: usize) -> bool {
-        self.cell(index).y + CARD_H <= CONTENT_TOP - (crate::ui::poster_grid::ROW_PITCH - CARD_H) + 0.5
+    /// The cards on screen, or the focused card `alone`.
+    fn draw_cards<H: ContentLike + CollectionLike>(&self, f: &DrawFrame<'_, '_, H>, collection: &Collection,
+        focus: Option<nj_machine::machine::FocusKey<u32>>, alone: bool) {
+        let wall = self.wall(collection, focus, f.press.scale);
+        let focus = wall.focus.map(|(_, index)| index);
+        let face = |index| {
+            let focused = focus == Some(index);
+            if !focused && Self::above_edge(wall.at(index).rest) { return None; }
+            let item = collection.items.get(index)?;
+            Some(Face { art: Art::Poster(Some(tile_facts::of(item))), resume: item.resume_frac() })
+        };
+        let label = |index: usize| member_caption(&collection.items[index]);
+        let over = |p, index, at: &card_row::CardAt, _| {
+            let item: &PmsMovie = &collection.items[index];
+            let persistent = self.label_at(collection, index, item);
+            if persistent.is_empty() { return; }
+            let (rect, radius) = (at.rect(), STYLE.tile_radius(at.rect(), at.scale));
+            widgets::poster_label(p, rect, radius, &persistent, f.measure);
+            if let Some(frac) = item.resume_frac() { card_row::resume_bar(p, rect, frac, radius); }
+        };
+        let p = f.painter.alpha(f.page_alpha);
+        if alone { wall.draw_focused(p, f.measure, face, label, over); } else { wall.draw(p, f.measure, face, label, over); }
     }
 
     fn draw_grid<H: ContentLike + CollectionLike>(&self, f: &mut DrawFrame<'_, '_, H>, collection: &Collection) {
-        let focus = f.focus.current.filter(|key| key.entry == self.entry);
-        let current = focus.and_then(|key| self.item_index(collection, key.elem));
-        let p = f.painter.alpha(f.page_alpha);
-        for index in crate::ui::poster_grid::visible(collection.items.len(), GRID_TOP, self.scroll.pos) {
-            if current == Some(index) || self.above_edge(index) { continue; }
-            if let Some(item) = collection.items.get(index) {
-                self.draw_card(p, item, &self.label_at(collection, index, item), index, false, 1.0, f.measure);
-            }
-        }
-        if let Some(index) = current {
-            if let Some(item) = collection.items.get(index) {
-                self.draw_card(p, item, &self.label_at(collection, index, item), index, true, f.press.scale, f.measure);
-            }
-        }
-        let visible = if f.records_stops() { crate::ui::poster_grid::visible(collection.items.len(), GRID_TOP, self.scroll.pos) } else { 0..0 };
-        for index in visible {
+        self.draw_cards(f, collection, f.focus.current, false);
+        let wall = self.wall(collection, f.focus.current, f.press.scale);
+        if !f.records_stops() { return; }
+        for index in wall.each() {
             let Some(elem) = self.elem_at(collection, index) else { continue };
-            let focused = current == Some(index);
-            let rect = self.card_rect(index, focused, if focused { f.press.scale } else { 1.0 });
+            let Placed { rect, rest_rect, clip, .. } = wall.placed(index, At::Drawn, Rect::FULL);
             f.stop(f.painter, Stop { key: nj_machine::machine::FocusKey { entry: self.entry, elem },
-                rect, rest_rect: self.cell(index),
-                clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Press });
+                rect, rest_rect, clip, hover: Hover::Focus, activate: Activate::Press });
         }
     }
 }
@@ -570,7 +527,7 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
         let Some(collection) = self.collection(cx) else { return };
         if !collection.items.is_empty() {
             out.push(GroupSpec { id: GRID_GROUP,
-                kind: GroupKind::Grid { cols: crate::ui::poster_grid::COLS, holes: &[] },
+                kind: GroupKind::Grid { cols: COLS, holes: &[] },
                 seat: Seat::Remembered, reachable: AxisMask::BOTH,
                 edge: [EdgeRule::Geometric; 4],
                 extent: Rect::new(MARGIN_X, GRID_TOP - self.scroll.pos,
@@ -600,12 +557,11 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
     fn neighbour(&self, key: nj_machine::machine::FocusKey<u32>, dir: Dir, cx: &Cx<'_, H>) -> Step<u32> {
         let Some(collection) = self.collection(cx) else { return Step::Edge };
         let Some(index) = self.item_index(collection, key.elem) else { return Step::Edge };
-        let next = crate::ui::poster_grid::neighbour(index, collection.items.len(),
-            crate::ui::poster_grid::COLS, dir);
+        let next = crate::ui::poster_grid::neighbour(index, collection.items.len(), COLS, dir);
         next.map(|index| Step::Move(self.key_at(collection, index))).unwrap_or(Step::Edge)
     }
 
-    fn place(&self, key: &u32, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let collection = self.collection(cx)?;
         match self.locate(collection, *key)? {
             Located::Header => {
@@ -616,11 +572,7 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
                 let rect = Self::status_overlay(Some(collection), self.wait.ms(), cx.measure).action_frame_measured(cx.measure)?;
                 Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) })
             }
-            Located::Card(index) => {
-                let rect = self.cell(index);
-                Some(Placed { rect: rect.scaled(crate::ui::poster_grid::STYLE.focus_scale),
-                    rest_rect: rect, clip: Rect::FULL, index: Some(index as u32) })
-            }
+            Located::Card(index) => Some(self.wall(collection, cx.focus.current, cx.press.scale).placed(index, at, Rect::FULL)),
         }
     }
 
@@ -640,11 +592,7 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
         let Some(collection) = self.collection(cx) else { return nj_machine::machine::FocusKey { entry: self.entry, elem: HEADER_ELEM } };
         if group == HEADER_GROUP { return nj_machine::machine::FocusKey { entry: self.entry, elem: HEADER_ELEM }; }
         if group == STATUS_GROUP { return nj_machine::machine::FocusKey { entry: self.entry, elem: RETRY_ELEM }; }
-        let col = (0..crate::ui::poster_grid::COLS).min_by(|&a, &b| {
-            let d = |c: usize| (self.cell(c).cx() - from.rect.cx()).abs();
-            d(a).total_cmp(&d(b))
-        }).unwrap_or(0);
-        self.key_at(collection, col.min(collection.items.len().saturating_sub(1)))
+        self.key_at(collection, self.wall(collection, cx.focus.current, 1.0).nearest(&from))
     }
 }
 
@@ -663,7 +611,6 @@ impl<H: ContentLike + CollectionLike> Machine<H> for CollectionScreen {
                 if let Some(collection) = self.collection(cx) {
                     let index = self.item_index(collection, to.elem);
                     let moved = matches!(by, By::Dir | By::Pointer);
-                    self.bands.focus(index.map(|index| index / crate::ui::poster_grid::COLS), moved);
                     if let Some(index) = index {
                         if moved { self.follow_cards(); self.pops.lift(to.elem, index); }
                         self.maybe_page(collection, index, fx);
@@ -898,23 +845,24 @@ mod tests {
     #[test]
     fn a_focused_member_grows_and_a_restored_one_is_whole() {
         let (store, mut screen) = seeded();
-        let full = crate::ui::poster_grid::STYLE.focus_scale;
+        let full = crate::ui::widgets::CARD_FOCUS_SCALE;
+        let at = |screen: &CollectionScreen, index, on| screen.wall(store.view().current().unwrap(), Some(on), 1.0).at(index);
         let key = |index| screen_key(&screen, &store, index);
         let (a, b) = (key(0), key(1));
         let frame = Tick { ms: 0, dt_us: 16_667 };
         step(&mut screen, ScreenEvent::FocusMoved { from: None, to: a, by: By::Restore }, &cx(store.view(), Some(a)));
-        assert_eq!(screen.card_rect(0, true, 1.0).w, CARD_W * full, "before its first frame");
+        assert_eq!(at(&screen, 0, a).rect().w, CARD_W * full, "before its first frame");
         step(&mut screen, ScreenEvent::Tick(frame), &cx(store.view(), Some(a)));
-        assert_eq!(screen.card_rect(0, true, 1.0).w, CARD_W * full, "and after it");
+        assert_eq!(at(&screen, 0, a).rect().w, CARD_W * full, "and after it");
 
         step(&mut screen, ScreenEvent::FocusMoved { from: Some(a), to: b, by: By::Dir }, &cx(store.view(), Some(b)));
         step(&mut screen, ScreenEvent::Tick(frame), &cx(store.view(), Some(b)));
-        let (old, new) = (screen.card_scale(0, false, 1.0), screen.card_scale(1, true, 1.0));
+        let (old, new) = (at(&screen, 0, b).scale, at(&screen, 1, b).scale);
         assert!(old > 1.0 && old < full, "the old member lets go: {old}");
         assert!(new > 1.0 && new < full, "the new one grows: {new}");
         for _ in 0..180 { step(&mut screen, ScreenEvent::Tick(frame), &cx(store.view(), Some(b))); }
-        assert_eq!(screen.card_scale(0, false, 1.0), 1.0);
-        assert!((screen.card_scale(1, true, 1.0) - full).abs() < 0.001);
+        assert_eq!(at(&screen, 0, b).scale, 1.0);
+        assert!((at(&screen, 1, b).scale - full).abs() < 0.001);
     }
 
     fn screen_key(screen: &CollectionScreen, store: &crate::stores::collection::CollectionStore, index: usize)
@@ -940,7 +888,7 @@ mod tests {
         store.edit_for_test(|c| { c.items.clear(); c.status = CollectionStatus::Loading; c.summary = "A long collection summary that runs on. ".repeat(40); });
         let c = store.view().current().unwrap();
         let loading = CollectionScreen::status_overlay(Some(c), 0, &FixtureMeasure);
-        assert_eq!((loading.kind, loading.tiles.map(|t| t.first.y)), (StatusKind::Working, Some(screen.cell(0).y)));
+        assert_eq!((loading.kind, loading.tiles.map(|t| t.first.y)), (StatusKind::Working, Some(screen.wall(c, None, 1.0).at(0).rest.y)));
 
         store.edit_for_test(|c| c.status = CollectionStatus::Failed);
         let c = store.view().current().unwrap();
@@ -983,7 +931,7 @@ mod tests {
         assert!(CollectionScreen::shows_head(c));
         let overlay = CollectionScreen::status_overlay(Some(c), 0, &FixtureMeasure);
         let f = overlay.frame;
-        assert_eq!((f.x, f.y, f.w, f.h), (96.0, 460.0, 1728.0, 475.0));
+        assert_eq!((f.x, f.y, f.w, f.h), (96.0, GRID_TOP - 60.0, 1728.0, 475.0));
         assert_eq!(overlay.caption, nj_platform::i18n::msg::browse_collection_empty_c());
     }
 
@@ -1002,18 +950,20 @@ mod tests {
         assert!(overlay.reason.is_some() && overlay.action.is_none());
     }
 
-    /// C1: the header art is the mock's 200×300 tile at the content edge, the text column starts
-    /// at 360, and the first grid row's posters start at 520 under the "Items" heading.
+    /// C1: the header art is the mock's 200×300 tile at the safe area's edge, the text column starts
+    /// at 360, and the first grid row's focused poster stands one step under the "Items" heading.
     #[test]
-    fn the_header_and_grid_sit_on_the_mocks_lines() {
+    fn the_header_and_grid_sit_on_their_lines() {
         let (store, mut screen) = seeded();
         screen.sync(store.view().current().unwrap(), &FixtureMeasure);
         let art = screen.art_rect();
-        assert_eq!((art.x, art.y, art.w, art.h), (96.0, 96.0, 200.0, 300.0));
+        assert_eq!((art.x, art.y, art.w, art.h), (96.0, 54.0, 200.0, 300.0));
         let column = screen.header_rect();
-        assert_eq!((column.x, column.y, column.w), (360.0, 96.0, 1344.0));
-        assert_eq!(screen.cell(0).y, 520.0);
-        assert_eq!(screen.cell(0).x, MARGIN_X);
+        assert_eq!((column.x, column.y, column.w), (360.0, 54.0, 1344.0));
+        let first = screen.wall(store.view().current().unwrap(), None, 1.0).at(0).rest;
+        assert_eq!(first.y - POSTER_POP, ITEMS_HEADING_Y + TITLE_DY + theme::space::MD);
+        assert_eq!(ITEMS_HEADING_Y - (art.y + art.h), theme::space::LG);
+        assert_eq!(first.x, MARGIN_X);
         assert!(ITEMS_HEADING_Y + theme::size::HEADLINE as f32 <= GRID_TOP);
     }
 
@@ -1024,13 +974,14 @@ mod tests {
         let (mut store, mut screen) = seeded();
         store.edit_for_test(|c| c.items = (0..30).map(|i| item(&format!("m{i}"))).collect());
         screen.sync(store.view().current().unwrap(), &FixtureMeasure);
-        let cols = crate::ui::poster_grid::COLS;
-        let scroll = crate::ui::poster_grid::snap_row(0.0, 2, 30, GRID_TOP, CONTENT_TOP);
+        let scroll = crate::ui::poster_grid::snap_row(0.0, 2, &STYLE, GRID_TOP, CONTENT_TOP);
         assert!(scroll > 0.0);
         screen.scroll.pos = scroll;
-        let rows: Vec<f32> = (0..30).step_by(cols).filter(|&i| !screen.above_edge(i))
-            .map(|i| screen.cell(i).y).collect();
-        assert!((rows[0] - CONTENT_TOP).abs() < 0.5, "first drawn row at {}", rows[0]);
+        let focus = screen_key(&screen, &store, 2 * COLS);
+        let wall = screen.wall(store.view().current().unwrap(), Some(focus), 1.0);
+        let rows: Vec<f32> = (0..30).step_by(COLS).map(|i| wall.at(i).rest)
+            .filter(|&rest| !CollectionScreen::above_edge(rest)).map(|rest| rest.y).collect();
+        assert!((rows[0] - (CONTENT_TOP - POSTER_POP)).abs() < 0.5, "first drawn row at {}", rows[0]);
         assert_eq!(head_alpha(scroll), 0.0, "no remnant of the header");
         assert_eq!(head_alpha(0.0), 1.0);
     }

@@ -13,7 +13,6 @@ pub(crate) struct Playlist {
     pub id: String,
     pub name: String,
     pub thumb: String,
-    pub overview: String,
     pub count: Option<u32>,
 }
 
@@ -23,7 +22,6 @@ pub(crate) struct Entry {
     pub name: String,
     pub rating_key: String,
     pub thumb: String,
-    pub overview: String,
     pub year: Option<i32>,
     pub runtime_ms: Option<i64>,
     pub rating: Option<f64>,
@@ -151,7 +149,6 @@ impl From<BaseItemDto> for Playlist {
         Self {
             thumb: images::primary(&item),
             count: item.child_count.and_then(|n| u32::try_from(n).ok()),
-            overview: item.overview.unwrap_or_default(),
             id: item.id,
             name: item.name,
         }
@@ -181,7 +178,6 @@ impl From<BaseItemDto> for Entry {
             name,
             rating_key,
             thumb,
-            overview: item.overview.unwrap_or_default(),
             year: item.production_year.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0),
             runtime_ms: item.run_time_ticks.map(ticks::to_ms).filter(|n| *n > 0),
             rating: item.community_rating.filter(|n| (0.0..=10.0).contains(n)),
@@ -299,7 +295,7 @@ impl Request {
                     .s("SortBy", "SortName")
                     .s("SortOrder", "Ascending")
                     .build();
-                let lists = read_pages(&path, user, "ChildCount,Overview", |item| {
+                let lists = read_pages(&path, user, "ChildCount", |item| {
                     (item.media_type.as_deref() != Some("Audio")).then(|| Playlist::from(item))
                 }, send)?;
                 unique_ids(lists.iter().map(|p| p.id.as_str()))?;
@@ -307,7 +303,7 @@ impl Request {
             }
             Self::Entries { playlist } => {
                 let path = format!("{}/Items", playlist_path(&playlist)?);
-                let rows = read_pages(&path, user, "Overview,Genres", |item| {
+                let rows = read_pages(&path, user, "Genres", |item| {
                     Some((item.id.clone(), Entry::from(item)))
                 }, send)?;
                 Ok(Reply::Entries(entries(rows)))
@@ -560,10 +556,10 @@ mod tests {
     fn playlist_covers_and_movie_details_use_the_library_image_paths() {
         let film = "12222222222222222222222222222222";
         let entry_rows = Request::Entries { playlist: "p".into() }.run("viewer", &mut |_, path, _| {
-            assert!(path.contains("EnableImages=true") && path.contains("Genres") && path.contains("Overview"));
+            assert!(path.contains("EnableImages=true") && path.contains("Genres"));
             Ok(json!({"TotalRecordCount":1,"Items":[{"Id":film,"Name":"Dusk","Type":"Movie",
                 "PlaylistItemId":"occurrence","ImageTags":{"Primary":"p1"},"ProductionYear":2024,
-                "Overview":"Across the mountains.","RunTimeTicks":54000000000i64,
+                "RunTimeTicks":54000000000i64,
                 "CommunityRating":7.7,"OfficialRating":"PG","Genres":["Drama","Mystery"]}]}).to_string().into_bytes())
         });
         let Reply::Entries(rows) = entry_rows.unwrap() else { panic!("expected entries") };
@@ -571,17 +567,15 @@ mod tests {
         assert_eq!(movie.id, "occurrence");
         assert_eq!(movie.rating_key, ids::rating_key(film));
         assert_eq!(movie.thumb, images::art_path(film, "thumb", Some("p1")));
-        assert_eq!(movie.overview, "Across the mountains.");
         assert_eq!((movie.year, movie.runtime_ms, movie.rating), (Some(2024), Some(5_400_000), Some(7.7)));
         assert_eq!(movie.certificate, "PG");
         assert_eq!(movie.genres, ["Drama", "Mystery"]);
 
         let dto: BaseItemDto = serde_json::from_value(json!({"Id":film,"Name":"Weekend","ChildCount":2,
-            "Overview":"Our favourites","ImageTags":{"Primary":"cover"}})).unwrap();
+            "ImageTags":{"Primary":"cover"}})).unwrap();
         let playlist = Playlist::from(dto);
         assert_eq!(playlist.thumb, images::art_path(film, "thumb", Some("cover")));
         assert_eq!(playlist.count, Some(2));
-        assert_eq!(playlist.overview, "Our favourites");
     }
 
     #[test]
@@ -595,7 +589,6 @@ mod tests {
         assert_eq!((entry.year, entry.runtime_ms, entry.rating), (None, None, None));
         assert!(entry.genres.is_empty());
         assert!(entry.certificate.is_empty());
-        assert!(entry.overview.is_empty());
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! timer are one object rather than a button beside a rail.
 //!
 //! **Two buttons, and they are deliberately not equals** (the design's own note): *Next Episode*
-//! takes the [`ctrl_slot`](crate::appkit::player_hud::ctrl_slot) width — the floor that keeps the row
+//! takes the [`ctrl_slot_w`](crate::appkit::player_hud::ctrl_slot_w) width — the floor that keeps the row
 //! from visibly shrinking when it appears — while *Watch Credits* takes only its own label's, since
 //! a second full-width capsule would read as a pair of equals when one continues watching and the
 //! other does nothing at all. They are laid out in that spatial order, so LEFT reaches Watch
@@ -33,6 +33,7 @@
 //! exist: `continuous=1` is per-show, and a final episode returns `totalCount=1`, so the queue
 //! never hands us a different show. Sourcing it from Continue Watching is the owner's call.)*
 #![allow(dead_code)]
+use crate::appkit::player_hud::{ctrl_slot_w, RowLine, TransportRow};
 use crate::route::UpNext;
 use crate::ui::label::{HAlign, Label};
 use crate::ui::theme;
@@ -193,13 +194,7 @@ const CAP_GAP: f32 = theme::space::XS;
 /// …and the buttons are separate actionable objects, so they get more air. Unequal gaps are what
 /// create the grouping; an earlier 8/8 left the caption belonging to neither.
 const BTN_GAP: f32 = theme::space::MD;
-/// between the two buttons — the design's `--space-sm`, tighter than the gap to the caption above
-/// so the pair reads as one row before it reads as two controls
-const PILL_GAP: f32 = theme::space::SM;
 const CAPTION_H: f32 = 30.0;
-
-
-
 
 /// The caption is RIGHT-ALIGNED text, so it may run wider than the still/button column without
 /// breaking it — the column's edges are the two solid rectangles, and a text run has no left edge
@@ -207,21 +202,19 @@ const CAPTION_H: f32 = 30.0;
 /// NAME, which is the one thing the caption is for.
 const CAPTION_W: f32 = 460.0;
 
-/// The tile's four frames, in draw order up the column.
+/// What stands above the two buttons. The buttons themselves are the control row's line
+/// ([`ControlSlot::line`](crate::appkit::player_hud::ControlSlot::line)).
 pub(crate) struct Layout {
     pub(crate) still: Rect,
     pub(crate) caption: Rect,
-    pub(crate) credits: Rect,
-    pub(crate) next: Rect,
 }
 
-/// PURE — the whole column from the two MEASURED pill widths, so the draw and the pointer hit-test
-/// are one arrangement and the arrangement is host-testable. Measuring is the impure half and lives
-/// in [`layout`]: `text_width` is `TTF_SizeUTF8`, which the host suite cannot even link against.
-pub(crate) fn layout_of(next_w: f32, credits_w: f32) -> Layout {
-    use crate::appkit::player_hud::{CTRL_H, CTRL_RIGHT, CTRL_Y};
-    let next = Rect::new(CTRL_RIGHT - next_w, CTRL_Y, next_w, CTRL_H);
-    let credits = Rect::new(next.x - PILL_GAP - credits_w, next.y, credits_w, next.h);
+/// PURE — the column above the buttons, from the primary's width. Only the two BUTTONS are pointer
+/// targets: the still and its caption are not, since with two actions in the row a click on the
+/// artwork has no single obvious meaning, and guessing one is how a stray click starts an episode
+/// the user did not ask for.
+pub(crate) fn layout_of(next_w: f32) -> Layout {
+    use crate::appkit::player_hud::{CTRL_RIGHT, CTRL_Y};
     let caption = Rect::new(
         CTRL_RIGHT - CAPTION_W,
         CTRL_Y - BTN_GAP - CAPTION_H,
@@ -235,36 +228,20 @@ pub(crate) fn layout_of(next_w: f32, credits_w: f32) -> Layout {
         next_w,
         still_h,
     );
-    Layout {
-        still,
-        caption,
-        credits,
-        next,
+    Layout { still, caption }
+}
+
+/// Button `i`'s width. The primary takes the same control-row slot the Subtitles/Audio pair occupies
+/// — never narrower than the pair it replaces, so the row does not visibly shrink when it appears —
+/// while *Watch Credits* takes only its own label's width: deliberately NOT a second slot, because
+/// that floor exists to hold the row's right edge steady, which is the primary's job, and two equal
+/// capsules would say the two choices are equivalent.
+pub(crate) fn width(row: &TransportRow, i: c_int, measure: &dyn nj_machine::machine::Measure) -> f32 {
+    if i == BTN_NEXT {
+        ctrl_slot_w(row, nj_platform::i18n::msg::widgets_next_episode(), measure)
+    } else {
+        Button::pill_w_measured(nj_platform::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure)
     }
-}
-
-/// [`layout_of`] over the two measured widths. The primary takes the same control-row slot the
-/// Subtitles/Audio pair occupies — never narrower than the pair it replaces, so the row does not
-/// visibly shrink when it appears — while *Watch Credits* takes only its own label's width:
-/// deliberately NOT a second `ctrl_slot`, because that floor exists to hold the row's right edge
-/// steady, which is the primary's job, and two equal capsules would say the two choices are
-/// equivalent.
-pub(crate) fn layout(row: &mut crate::appkit::player_hud::TransportRow, measure: &dyn nj_machine::machine::Measure) -> Layout {
-    layout_of(
-        crate::appkit::player_hud::ctrl_slot(row, nj_platform::i18n::msg::widgets_next_episode(), measure).w,
-        crate::ui::widgets::Button::pill_w_measured(nj_platform::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
-    )
-}
-
-/// [`layout`] without writing the row's width memo — what `ControlSlot::item_rect` places the two
-/// buttons at. Only the two BUTTONS are pointer targets: the still and its caption are not, since
-/// with two actions in the row a click on the artwork has no single obvious meaning, and guessing
-/// one is how a stray click starts an episode the user did not ask for.
-pub(crate) fn layout_peek(row: &crate::appkit::player_hud::TransportRow, measure: &dyn nj_machine::machine::Measure) -> Layout {
-    layout_of(
-        crate::appkit::player_hud::ctrl_slot_w(row, nj_platform::i18n::msg::widgets_next_episode(), measure),
-        crate::ui::widgets::Button::pill_w_measured(nj_platform::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
-    )
 }
 
 /// The caption — `"Up Next · S2, E4 · Laura"`. PRIMARY and bold, not secondary: it sits at y≈760
@@ -282,7 +259,7 @@ fn caption(u: &UpNext) -> String {
 
 pub(crate) fn draw(
     ps: &crate::route::PlaybackSession,
-    row: &mut crate::appkit::player_hud::TransportRow,
+    line: &RowLine,
     up: &Countdown,
     p: Painter,
     focused: bool,
@@ -293,8 +270,7 @@ pub(crate) fn draw(
     let Some(u) = crate::route::up_next(ps) else {
         return;
     };
-    let l = layout(row, measure);
-    let (pop_credits, pop_next) = (row.scale(BTN_CREDITS), row.scale(BTN_NEXT));
+    let l = layout_of(line.rest(BTN_NEXT as usize).w);
     // NOT scaled: `CARD_FOCUS_SCALE` is the terminal value of a focus spring the shelves drive, and
     // passing it as a constant drew the still permanently 7% oversized — overhanging the column on
     // both sides. The still is decoration on a focusable row, not a focusable tile itself, so it
@@ -322,15 +298,14 @@ pub(crate) fn draw(
 
     let e = Env::inert();
     // The focus pop is the CONTROL ROW's, not this card's: these two stand in the transport's own
-    // slot and share its cursor, so they share its springs (`TransportRow::scale`).
-    Button::new(nj_platform::i18n::msg::widgets_next_credits_c().as_ptr(), theme::size::BODY, l.credits)
+    // slot and share its cursor, so they share its springs.
+    line.button(BTN_CREDITS as usize, nj_platform::i18n::msg::widgets_next_credits_c())
         .focused(focused && btn == BTN_CREDITS)
         // Both buttons on this card stand on LIVE CREDITS — the video plane, under this card's own
         // scrim — so both take the unkeyed ground (`ControlGround`). It is what the app's
         // `ControlStyle::Keyline` was hand-rolling for exactly this surface, and the right way
         // round: a light film over the scrim rather than a darker plate cut into the picture.
         .ground(ControlGround::Unkeyed)
-        .scale(pop_credits)
         .draw(&e, p);
 
     // The primary IS the countdown — its fill sweeps left→right and, at the far edge, the episode
@@ -340,10 +315,9 @@ pub(crate) fn draw(
     let Ok(label) = CString::new(nj_platform::i18n::msg::widgets_next_episode()) else {
         return;
     };
-    let mut b = Button::new(label.as_ptr(), theme::size::BODY, l.next)
+    let mut b = line.button(BTN_NEXT as usize, &label)
         .focused(focused && btn == BTN_NEXT)
-        .ground(ControlGround::Unkeyed)
-        .scale(pop_next);
+        .ground(ControlGround::Unkeyed);
     if up.armed() {
         // It animates from a CLOCK, so `nj_machine::idle`'s spring instrumentation cannot see it — the trap
         // `Xfade::tick` and `Spinner::draw` both shipped frozen in. The player route bypasses the
@@ -416,12 +390,14 @@ mod tests {
     /// the host suite cannot link SDL2_ttf at all.
     #[test]
     fn the_column_is_right_anchored_on_one_edge() {
-        // the real orders of magnitude: `ctrl_slot`'s floor is 236, and "Watch Credits" measures a
-        // little under it — which is the asymmetry the design is making a point of
-        let l = layout_of(243.0, 226.0);
-        let (n, c, t, cap) = (l.next, l.credits, l.still, l.caption);
+        let marker = crate::metadata::Marker { kind: crate::metadata::MarkerKind::Credits, start_ms: 1_000, end_ms: 2_000, final_seg: true };
+        let line = crate::appkit::player_hud::ControlSlot::UpNext(marker)
+            .line(&TransportRow::new(), &crate::ui::fixture::FixtureMeasure);
+        let (c, n) = (line.rest(0), line.rest(1));
+        let l = layout_of(n.w);
+        let (t, cap) = (l.still, l.caption);
         let right = crate::appkit::player_hud::CTRL_RIGHT;
-        assert_eq!(n.x + n.w, right, "the primary holds the row's right edge");
+        assert!((n.x + n.w - right).abs() < 0.01, "the primary holds the row's right edge");
         assert_eq!(t.x + t.w, right, "…and the still shares it");
         assert_eq!(
             cap.x + cap.w,
@@ -438,7 +414,7 @@ mod tests {
             c.x + c.w < n.x,
             "Watch Credits is drawn LEFT of the primary, so LEFT reaches it"
         );
-        assert_eq!(n.x - (c.x + c.w), PILL_GAP);
+        assert!((n.x - (c.x + c.w) - crate::ui::widgets::CTRL_GAP).abs() < 0.01);
         assert_eq!(c.y, n.y, "the pair shares a baseline");
         assert_eq!(c.h, n.h);
         // stacked bottom-up with the unequal gaps that do the grouping

@@ -109,8 +109,8 @@ impl LibraryScreen {
                 .detail
                 .index_of(elem)
                 .expect("a published bookmark target");
-            // The remembered row owns its full caption before clamping the saved viewport.
-            // Clamping against an all-collapsed document loses the last row's 74px on return.
+            // The remembered row has its room before the saved viewport is clamped: a document
+            // without a focused row is shorter by it, and would lose the end of the last row.
             self.relayout(Some(self.key(elem)));
             let scroll = if index == slot {
                 cursor.scroll

@@ -6,10 +6,9 @@
 
 use crate::metadata::{CollectionShelf, Detail};
 use crate::catalog_fetch::PmsMovie;
-use crate::ui::card_row::CardRow;
 use crate::ui::linked_heading::LinkedHeading;
 use nj_machine::machine::{GroupId, Measure};
-use crate::ui::{Painter, Rect};
+use crate::ui::Rect;
 
 use super::related;
 
@@ -69,60 +68,12 @@ pub(crate) fn heading(c: &CollectionShelf) -> LinkedHeading<'_> {
     LinkedHeading::heading(&c.title).total(c.count)
 }
 
-/// The heading's face at `top` (the section's top on the caller's scroll basis), `lift` being the
-/// row's live label lift — 0 on a settled basis.
-pub(crate) fn heading_rect(
-    c: &CollectionShelf,
-    top: f32,
-    lift: f32,
-    focused: bool,
-    measure: &dyn Measure,
-) -> Rect {
+/// The heading's face with its capitals from `y` down, `open` as far as that; the pointer and the focus
+/// take the heading to be the whole face, at 1.
+pub(crate) fn heading_rect(c: &CollectionShelf, y: f32, open: f32, measure: &dyn Measure) -> Rect {
     let h = heading(c);
     let m = h.measure(measure);
-    h.face_rect(crate::ui::consts::MARGIN_X, top - lift, f32::from(focused), &m)
-}
-
-pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rect {
-    related::rect(row, index, top, at_drawn)
-}
-
-pub(crate) fn block_h(band: f32) -> f32 {
-    related::block_h(band)
-}
-
-pub(crate) fn draw(
-    p: Painter,
-    d: &Detail,
-    row: &CardRow,
-    top: f32,
-    focused: Option<usize>,
-    heading_focused: bool,
-    measure: &dyn Measure,
-) {
-    let Some(c) = d.collection.as_ref() else { return };
-    let h = heading(c);
-    let m = h.measure(measure);
-    h.draw(
-        p,
-        crate::ui::consts::MARGIN_X,
-        top - row.lift(),
-        f32::from(heading_focused),
-        &m,
-    );
-    related::draw_strip(p, &c.members, row, top, focused, measure);
-}
-
-pub(crate) fn draw_focused(
-    p: Painter,
-    d: &Detail,
-    row: &CardRow,
-    index: usize,
-    top: f32,
-    press: f32,
-    measure: &dyn Measure,
-) {
-    related::draw_focused_in(p, members(d), row, index, top, press, measure);
+    h.face_rect(crate::ui::consts::MARGIN_X, y, open, &m)
 }
 
 #[cfg(test)]

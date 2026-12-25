@@ -172,6 +172,8 @@ pub(crate) struct PlayerScreen {
     /// `player_hud::FailureReadout::actions`, reset to the primary each time a failure takes the
     /// frame. The screen owns it the way `HudNav` owns the transport's highlight.
     failure_sel: usize,
+    /// The focus pop of the read-out's row.
+    failure_pop: crate::ui::widgets::CtlPop<{ crate::ui::widgets::STATUS_ROW_MAX }>,
     /// Did a failure own the frame at the last Tick — the edge that resets `failure_sel`.
     failure_up: bool,
     /// The transport clocks' prewarm memo — a render resource, not logical state (`prepare`).
@@ -216,6 +218,7 @@ impl PlayerScreen {
             },
             repair_scroll: 0,
             failure_sel: 0,
+            failure_pop: crate::ui::widgets::CtlPop::new(),
             failure_up: false,
             clock_warm: Default::default(),
             channel_entry: ChannelEntry::default(),
@@ -636,6 +639,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                     self.failure_sel = 0;
                 }
                 self.failure_up = failed;
+                self.failure_pop.step(failed.then_some(self.failure_sel), tick.dt());
                 let stale = !H::session(cx).jail_load_blocked && !self.still_watching.asking();
                 if self.repair_alert.visible() && stale { self.repair_alert.close(); }
                 if self.still_watching.open(tick.ms) {
@@ -838,11 +842,6 @@ impl PlayerScreen {
         if confirm { Self::ask(fx, PlayerReq::RepairSandbox); }
         Self::repair_focus(fx, GROUP_FAILURE);
     }
-    fn repair_rect(&self, confirm: bool, measure: &dyn nj_machine::machine::Measure) -> Rect {
-        let (cancel, repair) = self.repair_alert.frames(measure);
-        if confirm { repair } else { cancel }
-    }
-
     /// One registered click's element resolves to an action — the pointer twin of `handle_key`'s
     /// `Ok`/`Left`/`Right` arms.
     ///
@@ -1389,9 +1388,9 @@ impl PlayerScreen {
 impl<H: PlayerLike + crate::screens::registry::MetadataLike> Focusable<H> for PlayerScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         if self.repair_alert.visible() {
-            let len = match self.repair_alert.answers() { crate::ui::decision_alert::Answers::One => 1, _ => 2 };
+            let row = self.repair_alert.row(cx.measure);
             out.push(GroupSpec { id: GROUP_REPAIR, kind: GroupKind::Row { wrap: false }, seat: Seat::First,
-                reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.repair_rect(false, cx.measure).union(self.repair_rect(true, cx.measure)), len, elem: crate::ui::screen::ElemKind::Control });
+                reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: row.reach(), len: row.n, elem: crate::ui::screen::ElemKind::Control });
             return;
         }
         out.push(GroupSpec {
@@ -1405,7 +1404,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Focusable<H> for Pl
             elem: crate::ui::screen::ElemKind::Control,
         });
         // Every item of whatever occupies the row — the Up Next PAIR included, which is two
-        // controls the D-pad walks and so two stops (`ControlSlot::item_rect`).
+        // controls the D-pad walks and so two stops (`ControlSlot::line`).
         let row_len = self.slot.items().max(1) as usize;
         out.push(GroupSpec {
             id: GROUP_ROW,
@@ -1432,7 +1431,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Focusable<H> for Pl
             self.busy,
             crate::appkit::player_hud::Busy::Readout(crate::ui::widgets::StatusKind::Failed, _)
         ) {
-            let frames = player_hud::FailureReadout::now(H::session(cx)).frames(cx.measure);
+            let frames = player_hud::FailureReadout::now(H::session(cx)).frames(crate::ui::widgets::Pops::REST, cx.measure);
             let extent = frames.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or(Rect::FULL);
             out.push(GroupSpec {
                 id: GROUP_FAILURE,
@@ -1471,18 +1470,19 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Focusable<H> for Pl
         }
         Step::Edge
     }
-    fn place(&self, key: &u32, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         use player_hud::{ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_ROW_BASE, ELEM_SCRUB, ELEM_TAB_BASE};
         if self.repair_alert.visible() {
             if !matches!(*key, REPAIR_CANCEL | REPAIR_CONFIRM) { return None; }
-            let rect = self.repair_rect(*key == REPAIR_CONFIRM, cx.measure);
-            return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: None });
+            return Some(self.repair_alert.row(cx.measure).placed((*key == REPAIR_CONFIRM) as usize, at, Rect::FULL));
         }
         let rect = match *key {
             e if e == ELEM_SCRUB => player_hud::scrub_hit_rect(),
             e if (ELEM_ROW_BASE..ELEM_TAB_BASE).contains(&e) => {
-                if !self.slot.enabled((e - ELEM_ROW_BASE) as i32) { return None; }
-                self.slot.item_rect(&self.row, (e - ELEM_ROW_BASE) as i32, cx.measure)?
+                let i = (e - ELEM_ROW_BASE) as i32;
+                if !self.slot.enabled(i) { return None; }
+                let placed = self.slot.line(&self.row, cx.measure).placed(self.slot.place_of(i)?, at, Rect::FULL);
+                return Some(Placed { index: None, ..placed });
             }
             e if (ELEM_TAB_BASE..ELEM_FAILURE_BASE).contains(&e) => player_hud::tab_hit_rect(
                 (e - ELEM_TAB_BASE) as i32,
@@ -1490,7 +1490,13 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Focusable<H> for Pl
                 cx.measure,
             )?,
             e if (ELEM_FAILURE_BASE..ELEM_FAILURE_END).contains(&e) => {
-                player_hud::FailureReadout::now(H::session(cx)).frames(cx.measure)[(e - ELEM_FAILURE_BASE) as usize]?
+                let (readout, i) = (player_hud::FailureReadout::now(H::session(cx)), (e - ELEM_FAILURE_BASE) as usize);
+                let rest_rect = readout.frames(crate::ui::widgets::Pops::REST, cx.measure)[i]?;
+                let rect = match at {
+                    At::Drawn => readout.frames(self.failure_pop.pops(0.0), cx.measure)[i]?,
+                    At::SpringTarget => rest_rect,
+                };
+                return Some(Placed { rect, rest_rect, clip: Rect::FULL, index: None });
             }
             _ => return None,
         };
@@ -1622,7 +1628,8 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Screen<H> for Playe
         // terminal `Error` (which is not `is_busy()`, so it does not pin the HUD) keeps its message
         // instead of vanishing with the 4.5 s linger. AFTER the transport, so it is never dimmed by
         // the scrim; BEFORE the overlay panels, which the container draws above this page.
-        crate::appkit::player_hud::draw_readout(ps, self.busy, now, self.failure_sel, f.measure);
+        crate::appkit::player_hud::draw_readout(ps, self.busy, now, self.failure_sel,
+            self.failure_pop.pops(crate::ui::press::scale()), f.measure);
         if self.channel_entry.open() {
             let reach = self.channel_entry.best(channel_numbers(ps)).and_then(|at| crate::route::channel_lineup(ps).get(at))
                 .map(|row| row.title.as_str());
@@ -2958,7 +2965,7 @@ mod scrub_ownership_tests {
         let y = |page: &mut PlayerScreen| {
             if let Some(alone) = page.skip_on_screen(ps, 1_000) { page.row.settle_skip(alone); }
             let hit = Focusable::<TestHost>::place(page, &player_hud::ELEM_ROW_BASE, &cx, At::Drawn).unwrap().rect;
-            let drawn = crate::appkit::skip_pill::rect(&mut page.row, pr, cx.measure);
+            let drawn = ControlSlot::Skip(pr).drawn_line(&mut page.row, cx.measure).face(0);
             assert_eq!((hit.x, hit.y, hit.w, hit.h), (drawn.x, drawn.y, drawn.w, drawn.h), "clickable where drawn");
             hit.y
         };
@@ -3007,6 +3014,37 @@ mod scrub_ownership_tests {
             page.hud.nav.btn = 0;
             key(&mut page, consts::SDLK_LEFT, Edge::Down, 1_100);
             assert_eq!(page.hud.nav.btn, if next { 4 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn a_popped_row_is_placed_and_pointed_at_on_its_faces() {
+        use crate::metadata::{Marker, MarkerKind};
+        let _g = nj_base::testlock::serial();
+        let _f = Fixture::new(false);
+        let cx = cx();
+        let marker = |kind| Marker { kind, start_ms: 1_000, end_ms: 2_000, final_seg: true };
+        let offer = |kind, has_next| player_hud::slot_for(Some(marker(kind)), has_next, crate::route::NextEpisodeMode::Countdown);
+        for slot in [ControlSlot::Discs(player_hud::Controls::for_item(true, true, true, false)),
+            offer(MarkerKind::Intro, false), offer(MarkerKind::Credits, true)]
+        {
+            let mut page = page_on_the_bar();
+            page.slot = slot;
+            page.transport = true;
+            for _ in 0..30 { page.row.step(slot, 1, slot.primary_btn(), 1.0 / 60.0, 1_000); }
+            let mut f = DrawFrame::new(&cx, crate::ui::Painter::root());
+            page.record_stops(&mut f, true);
+            let stops = f.into_stops();
+            let line = slot.line(&page.row, cx.measure);
+            for i in 0..slot.items() {
+                let elem = player_hud::ELEM_ROW_BASE + i as u32;
+                let want = line.face(slot.place_of(i).unwrap());
+                let placed = Focusable::<TestHost>::place(&page, &elem, &cx, At::Drawn).unwrap().rect;
+                let stop = stops.iter().find(|s| s.key.elem == elem).unwrap().rect;
+                for got in [placed, stop] {
+                    assert_eq!((got.x, got.y, got.w, got.h), (want.x, want.y, want.w, want.h), "item {i}");
+                }
+            }
         }
     }
 

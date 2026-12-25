@@ -107,7 +107,7 @@ fn page_memory_shares_1200_keys_and_preserves_older_snapshots() {
 }
 
 #[test]
-fn all_grid_caption_band_restores_with_the_saved_viewport() {
+fn the_open_row_of_the_wall_restores_with_the_saved_viewport() {
     let _guard = nj_base::testlock::serial();
     let fixture = Fixture::new();
     let mut page = fixture.screen();
@@ -122,8 +122,7 @@ fn all_grid_caption_band_restores_with_the_saved_viewport() {
     restored.restore(&memory);
     restored.sync(&fixture.cx(Some(key)));
     let after = restored.place(&key.elem, &fixture.cx(Some(key)), At::Drawn).unwrap();
-    assert_eq!(restored.layout.row_expansion(5), 1.0);
-    assert_eq!(restored.layout.row_expansion(4), 0.0);
+    assert_eq!([4, 5].map(|row| restored.pair.detail.row_open(row, Some(key))), [0.0, 1.0]);
     assert_eq!(restored.scroll.pos, page.scroll.pos);
     assert_eq!([after.rect.x, after.rect.y, after.rect.w, after.rect.h],
         [before.rect.x, before.rect.y, before.rect.w, before.rect.h]);
@@ -144,13 +143,11 @@ fn saved_last_all_row_opens_before_the_bookmark_scroll_is_clamped() {
     assert!(page.seed_cursor(&fixture.cx(None),
         &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present)));
     assert_eq!(page.scroll.pos, saved_scroll);
-    assert_eq!(page.target_layout.row_expansion(5), 1.0);
-    assert_eq!(page.layout.row_expansion(5), 1.0);
     assert_eq!(page.restore_scroll, Some(saved_scroll));
 }
 
 #[test]
-fn all_grid_moves_open_only_the_destination_band_and_use_settled_reveal() {
+fn all_grid_moves_open_only_the_destination_row_and_use_settled_reveal() {
     let _guard = nj_base::testlock::serial();
     let fixture = Fixture::new();
     let mut page = fixture.screen();
@@ -159,13 +156,12 @@ fn all_grid_moves_open_only_the_destination_band_and_use_settled_reveal() {
     let first = page.key(page.pair.detail.elem_at(12).unwrap());
     page.relayout(Some(first));
     engine.set(OWNER, first, Some(page.pair.groups_config().detail), By::Restore);
+    page.pair.detail.tick(Some(12), 1.0 / 60.0);
     direction(&mut page, &mut engine, &fixture, Dir::Down);
     let next = engine.current(OWNER).unwrap();
     assert_eq!(page.grid_position(Some(next)), Some((3, 0)));
-    assert_eq!(page.layout.row_expansion(2), 1.0, "outgoing row starts closing from its live size");
-    assert_eq!(page.layout.row_expansion(3), 0.0, "incoming row starts compact");
-    assert_eq!(page.target_layout.row_expansion(2), 0.0);
-    assert_eq!(page.target_layout.row_expansion(3), 1.0);
+    assert_eq!([2, 3].map(|row| page.pair.detail.row_open(row, Some(next))), [1.0, 0.0],
+        "the row it left closes from its live size and the next one opens from rest");
     assert_eq!(page.scroll_target, page.target_layout.row_reveal(3));
     let target = page.place(&next.elem, &fixture.cx(Some(next)), At::SpringTarget).unwrap();
     assert_eq!(target.rest_rect.cy(), page.target_layout.row_y(3, page.scroll_target)
@@ -383,14 +379,16 @@ fn rail_eligibility_and_last_producer_hold_over_a_long_shelf() {
     let rail = page.key(page.pair.master.elems[0]);
     let placed = page.place(&rail.elem, &cx, At::Drawn).unwrap();
     assert!(placed.clip.h > 0.0);
+    // near the rail's left edge, where a shelf's card reaches under it
+    let (x, y) = (placed.rect.x + 8.0, placed.rect.cy());
     let mut draw = DrawFrame::new(&cx, crate::ui::Painter::root());
     page.record_stops(&mut draw);
     let stops = draw.into_stops();
     assert!(stops.iter().any(|stop| region_of_elem(stop.key.elem) == Some(KeyRegion::Shelf)
-        && stop.rect.intersect(stop.clip).contains(placed.rect.cx(), placed.rect.cy())), "the producer-order assertion needs actual overlap");
+        && stop.rect.intersect(stop.clip).contains(x, y)), "the producer-order assertion needs actual overlap");
     let mut hit = crate::ui::hit::HitMap::new();
     hit.fill(stops); hit.swap();
-    assert_eq!(hit.top_at(placed.rect.cx(), placed.rect.cy()).map(|stop| stop.key), Some(rail),
+    assert_eq!(hit.top_at(x, y).map(|stop| stop.key), Some(rail),
         "the eligible rail must paint and register after the document's wide shelf");
 }
 
@@ -1050,9 +1048,11 @@ fn a_listing_still_being_read_says_so_under_its_last_row() {
     fixture.listing = whole.clone().with_more(true);
     page.sync(&fixture.cx(None));
     assert!(page.target_layout.max_scroll() > end);
-    page.reveal(page.key(page.pair.detail.elem_at(last).unwrap()), By::Dir, &fixture.cx(None));
+    let key = page.key(page.pair.detail.elem_at(last).unwrap());
+    page.reveal(key, By::Dir, &fixture.cx(None));
     page.scroll.jump(page.scroll_target);
-    let (band, kind) = page.more_status(&fixture.cx(None)).unwrap();
+    page.relayout(Some(key));
+    let (band, kind) = page.more_status(&fixture.cx(Some(key))).unwrap();
     assert_eq!(kind, StatusKind::Working);
     assert!(band.y >= page.layout.row_y(last / page.layout.cols(), page.scroll.pos) + page.layout.card_h());
     assert!(band.y + band.h <= SCR_H, "on screen with focus on the last row: {band:?}");
@@ -1338,7 +1338,7 @@ fn favorite_library_row_uses_shared_strip_geometry_and_incoming_type() {
         MARGIN_X + crate::ui::widgets::STRIP_PAD, crate::ui::theme::size::BODY,
         crate::ui::widgets::STRIP_GAP_WIDE, cx.measure);
     for (i, lay) in lays.iter().enumerate() {
-        let expected = crate::ui::widgets::strip_pill_rect(lay, CONTENT_TOP, crate::ui::widgets::StatusOverlay::CTRL_H);
+        let expected = crate::ui::widgets::strip_pill_rect(lay, layout::LIBRARY_ROW_Y, crate::ui::widgets::StatusOverlay::CTRL_H);
         let actual = page.library_rect(i, &cx);
         assert_eq!([actual.x, actual.y, actual.w, actual.h], [expected.x, expected.y, expected.w, expected.h]);
     }
@@ -1413,8 +1413,8 @@ fn shelf_publication_request_distinguishes_page_fade_from_grid_fade_and_head_foc
 /// read-out" while the glyph box sat fixed at 216..328, anchor 372) whenever a failed section's
 /// page still carried other, populated tabs; the natural box now starts
 /// clear of the strip with room to spare. `status_overlay` still passes `glyph_ceiling` at the tab strip's
-/// bottom (`CONTENT_TOP..CONTENT_TOP+CTRL_H` = library/layout's `CONTENT_TOP` =
-/// `ui::consts::GRID_TOP_Y` = 194, height `StatusOverlay::CTRL_H` = 60, so screen y 194..254)
+/// bottom (library/layout's `LIBRARY_ROW_Y` = 154, height `StatusOverlay::CTRL_H` = 60, so screen
+/// y 154..214)
 /// whenever `self.libraries` — the tabs — is non-empty, and `StatusOverlay::glyph_rect` would shrink
 /// the glyph box to clear it rather than let the two overlap. At this anchor it never has to: with
 /// or without a live strip the glyph draws at its natural, unshrunk box.
@@ -1422,8 +1422,8 @@ fn shelf_publication_request_distinguishes_page_fade_from_grid_fade_and_head_foc
 fn the_page_glyph_and_the_librarys_live_tab_strip_never_overlap() {
     use crate::ui::widgets::StatusOverlay;
     let _guard = nj_base::testlock::serial();
-    let tab_strip_bottom = CONTENT_TOP + StatusOverlay::CTRL_H;
-    assert_eq!(tab_strip_bottom, 254.0, "the tab strip band moved — re-measure the fix against it");
+    let tab_strip_bottom = layout::LIBRARY_ROW_Y + StatusOverlay::CTRL_H;
+    assert_eq!(tab_strip_bottom, 214.0, "the tab strip band moved — re-measure the fix against it");
 
     // A live strip: two pinned sections of the current kind. `favorite_sections_for` only
     // populates `self.libraries` for 2+ candidates (see
@@ -1807,4 +1807,32 @@ fn value_lists_are_preloaded_once_the_grid_has_settled() {
     fixture.listing = loaded.with_library_type(crate::browse::LibraryType::Collections);
     let mut page = fixture.screen();
     assert!((0..60).all(|_| !asks(&mut page, &fixture)), "collections have no value filters");
+}
+
+#[test]
+fn the_library_pills_are_placed_at_the_faces_of_their_strip() {
+    let _guard = nj_base::testlock::serial();
+    let mut fixture = Fixture::new();
+    let sid = crate::catalog::ServerId::from_raw(0);
+    fixture.directory = crate::browse::view::DirectorySnapshot::fixture(1, 0, ["Films", "A much longer library name", "Kids"]
+        .iter().enumerate().map(|(i, title)| crate::browse::view::SectionView { sid: Some(sid), key: i as i64 + 1,
+            kind: SecKind::Movie,
+            row: crate::browse::SrcRow { section: i, title: (*title).into(), pinned: true, current: i == 0,
+                ..Default::default() } }).collect());
+    let mut page = fixture.screen();
+    let cx = fixture.cx(None);
+    let rest: Vec<Rect> = (0..page.libraries.len()).map(|i| page.library_rect(i, &cx)).collect();
+    assert_eq!(rest.len(), 3);
+    for _ in 0..80 {
+        page.library_capsules.update(0, 1, |i| rest.get(i).map(|r| (r.x, r.w)), crate::ui::widgets::SelMark::Travels, 1.0 / 60.0);
+        page.library_pop.step(Some(0), 1.0 / 60.0);
+    }
+    let (grown, mut end) = (page.library_pop.scale_with(0, 0.0), 0.0);
+    for (i, (key, _)) in page.libraries.iter().enumerate() {
+        let drawn = Focusable::<HostFixture>::place(&page, key, &cx, At::Drawn).unwrap().rect;
+        assert_eq!(drawn, page.library_capsules.face(&page.library_lays(&cx), i, rest[i], grown));
+        assert_eq!(i == 1, (drawn.cx() - rest[i].cx()).abs() < 0.01, "the pills beside the focused one give way, and it stands");
+        if i > 0 { assert!(drawn.x - end >= rest[i].x - rest[i - 1].x - rest[i - 1].w - 0.05); }
+        end = drawn.x + drawn.w;
+    }
 }

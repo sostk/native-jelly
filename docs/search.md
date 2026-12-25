@@ -64,7 +64,7 @@ The TV's own panel covers the bottom **324px**, MEASURED off four device capture
 (`screens/search/layout.rs`'s `KEYBOARD_H`; it was a 380px guess until 2026-08-15). The rule the
 numbers come from: **with the keyboard raised, nothing the app owns hides behind it.** The field,
 the first shelf's heading and that shelf's full row of posters are sized to land above its top edge
-— `CONTENT_TOP` 300 + `HEAD_TO_ROW` 60 + a 375-tall poster = 735, against a panel edge at 756.
+— `CONTENT_TOP` 300 + `consts::HEADING_H` 48 + a 375-tall poster = 723, against a panel edge at 756.
 
 Both of those numbers have moved since this section was first written, and in opposite directions:
 the keyboard turned out to be 56px shorter than the guess, and `CONTENT_TOP` moved down twice — once

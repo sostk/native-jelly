@@ -18,12 +18,12 @@ use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
 use crate::jf::favourites::{Favourites, Person};
 use crate::screens::registry::{hold_card, tile_facts, AppFx, AppLike, ContentArg, ContentReq, HomeTab};
-use crate::ui::card_row::{self, CardRow, RowStyle, TileLabel};
-use crate::ui::consts::{CARD_H, CARD_W, MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
+use crate::ui::card_row::{self, CardRow, Face, RowStyle, Shelf, TileLabel};
+use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W, HEADING_H, TITLE_DY};
 use crate::ui::frame::Budget;
 use crate::ui::screen::{Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, Focusable, GroupKind,
     GroupSpec, Hover, Link, Placed, RenderStrategy, Screen, ScreenEvent, Seat, Step, Stop};
-use crate::ui::theme::{self, space};
+use crate::ui::theme;
 use crate::ui::widgets::{self, Art, PageGround, StatusKind, StatusOverlay};
 use crate::ui::{Env, Painter, Rect, Spring};
 use nj_machine::machine::{Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind, Key,
@@ -35,12 +35,12 @@ pub(crate) const NAME: &str = "favourites";
 pub(crate) const SHAPE: &str = "Favourites{sid:u32,busy:bool,landed:bool,failed:bool,next_elem:u32,keys:[{kind:u32,id:str,elem:u32,slot:u64}],rows:[{kind:u32,elems:[u32],motion:CardRow}],scroll:f32,velocity:f32,scroll_target:f32,ground:PageGround}";
 
 /// Where the first shelf's heading sits: under the tab strip.
-const CONTENT_TOP: f32 = widgets::TOP_BAR_BOTTOM + space::LG;
-/// From a shelf's heading to its row of cards, as on Search.
-const HEAD_TO_ROW: f32 = 60.0;
+const CONTENT_TOP: f32 = crate::ui::consts::GRID_TOP_Y - TITLE_DY;
 /// The *Try again* control of a page that could not be read, and its group.
 const RETRY_ELEM: u32 = 1;
 const STATUS_GROUP: GroupId = GroupId(0x4641_5610);
+/// Where a card can be pressed: under the bar.
+const CLIP: Rect = Rect::new(0.0, widgets::TOP_BAR_BOTTOM, SCR_W, SCR_H - widgets::TOP_BAR_BOTTOM);
 /// The first card's element; the tab strip's namespace starts far above.
 const FIRST_ELEM: u32 = 32;
 
@@ -62,16 +62,11 @@ impl Kind {
     }
     /// Search's typed shelves: posters, 16:9 stills for episodes, round headshots for people.
     fn style(self) -> RowStyle {
-        let (w, h, circular) = match self {
-            Kind::Episode => (420.0, 236.0, false),
-            Kind::Person => (250.0, 250.0, true),
-            _ => (CARD_W, CARD_H, false),
-        };
-        RowStyle { w, h, circular, ..RowStyle::HOME }
-    }
-    /// A person has no poster to press into: their page opens at once, as on Search.
-    fn elem_kind(self) -> ElemKind {
-        if self == Kind::Person { ElemKind::Bare } else { ElemKind::Card }
+        match self {
+            Kind::Episode => RowStyle::EPISODE,
+            Kind::Person => RowStyle::CAST,
+            _ => RowStyle::HOME,
+        }
     }
 }
 
@@ -103,25 +98,19 @@ struct KeyEntry {
     slot: usize,
 }
 
-fn block_h(kind: Kind, expansion: f32) -> f32 {
-    HEAD_TO_ROW + kind.style().h + crate::ui::consts::UNDER_LABEL_AIR + card_row::under_band(expansion)
-}
-
-/// The top of shelf `index` among `kinds`, each shelf as tall as its own block.
-fn top(kinds: &[Kind], index: usize, expansion: impl Fn(usize) -> f32) -> f32 {
-    CONTENT_TOP + kinds.iter().take(index).enumerate().map(|(i, kind)| block_h(*kind, expansion(i))).sum::<f32>()
+/// The top of shelf `index` among `kinds`, `open` as far as the closure says.
+fn top(kinds: &[Kind], index: usize, open: impl Fn(usize) -> f32) -> f32 {
+    CONTENT_TOP + card_row::row_top(index, kinds.iter().enumerate().map(|(i, kind)| (kind.style(), open(i))))
 }
 
 /// The page scroll that shows shelf `focused` whole, moving no further than it must.
 fn reveal(scroll: f32, kinds: &[Kind], focused: usize) -> f32 {
-    if focused >= kinds.len() {
-        return 0.0;
-    }
-    let expansion = |i| if i == focused { 1.0 } else { 0.0 };
-    let origin = top(kinds, focused, expansion);
-    let content = top(kinds, kinds.len(), expansion) + MARGIN_Y;
-    card_row::reveal(scroll, origin + block_h(kinds[focused], 1.0) - (SCR_H - MARGIN_Y), origin - CONTENT_TOP,
-        (content - SCR_H).max(0.0))
+    let Some(kind) = kinds.get(focused) else { return 0.0 };
+    let open = |i| f32::from(i == focused);
+    let (origin, style) = (top(kinds, focused, open), kind.style());
+    let content = top(kinds, kinds.len(), open) + MARGIN_Y;
+    let bottom = origin + HEADING_H + style.bottom(1.0);
+    card_row::reveal(scroll, bottom - (SCR_H - MARGIN_Y), origin - CONTENT_TOP, (content - SCR_H).max(0.0))
 }
 
 pub(crate) struct FavouritesScreen {
@@ -223,7 +212,7 @@ impl FavouritesScreen {
 
     fn max_scroll(&self) -> f32 {
         let kinds = self.kinds();
-        (top(&kinds, kinds.len(), |i| self.rows[i].motion.band_expand()) + MARGIN_Y - SCR_H).max(0.0)
+        (top(&kinds, kinds.len(), |i| self.rows[i].motion.open()) + MARGIN_Y - SCR_H).max(0.0)
     }
 
     /// Where element `elem` is: its shelf and column.
@@ -232,14 +221,12 @@ impl FavouritesScreen {
             .find_map(|(row, model)| model.elems.iter().position(|e| *e == elem).map(|col| (row, col)))
     }
 
-    fn rect(&self, row: usize, col: usize, at: At) -> Rect {
-        let kinds = self.kinds();
+    fn cards(&self, row: usize, at: At, focus: Option<(usize, usize)>, press: f32) -> Shelf<'_> {
         let shelf = &self.rows[row];
-        let style = shelf.kind.style();
         let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
-        let origin = top(&kinds, row, |i| self.rows[i].motion.band_expand());
-        card_row::tile_rect(col, style.margin_x, style.w + style.gap, shelf.motion.scroll_x(),
-            origin + HEAD_TO_ROW - scroll, (style.w, style.h))
+        let origin = top(&self.kinds(), row, |i| self.rows[i].motion.open());
+        let focus = focus.filter(|(r, _)| *r == row).map(|(_, col)| col);
+        Shelf::new(&shelf.motion, shelf.kind.style(), shelf.elems.len(), origin + HEADING_H - scroll, focus, press)
     }
 
     fn reveal(&mut self, key: FocusKey<u32>) {
@@ -330,48 +317,51 @@ impl FavouritesScreen {
         self.failed.then(|| self.status_overlay(0).action_frame_measured(measure)).flatten()
     }
 
-    fn tile<H: AppLike>(&self, row: usize, col: usize, focused: bool, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
+    fn face(&self, row: usize, col: usize) -> Option<Face<'_>> {
         let model = &self.rows[row];
-        let style = model.kind.style();
-        let rest = self.rect(row, col, At::Drawn);
-        let press = if focused && f.press.scale > 0.0 { f.press.scale } else { 1.0 };
-        let scale = model.motion.scale(col) * press;
-        let rect = rest.scaled(scale);
-        if crate::ui::on_axis(rect.x, rect.w, SCR_W, 32.0) {
-            let settle = model.motion.settle_lag(model.elems.len(), col, &style);
-            let reveal = model.motion.band_reveal();
-            match &model.cards[col] {
-                Card::Media(m) => {
-                    let still = model.kind == Kind::Episode;
-                    let art = |m| if still { Art::Still(Some(tile_facts::of(m))) } else { Art::Poster(Some(tile_facts::of(m))) };
-                    let resume = if still { None } else { m.resume_frac() };
-                    if focused {
-                        let label = card_row::poster_label(&tile_facts::of(m)).revealed(reveal).settling(settle);
-                        card_row::draw_focused(p, art(m), rect, scale, &style, resume, &label, f.measure);
-                    } else {
-                        card_row::draw_tile(p, art(m), rect, scale, &style, resume);
-                    }
-                    if still {
-                        widgets::still_overlay(p, &tile_facts::of(m), rect, style.tile_radius(rect, scale), false, f.measure);
-                    }
-                }
-                Card::Person(person) => {
-                    let art = Art::Person { sid: self.sid.raw(), key: &person.thumb, res: (300, 300) };
-                    if focused {
-                        let label = TileLabel::title(&person.name).revealed(reveal).settling(settle);
-                        card_row::draw_focused(p, art, rect, scale, &style, None, &label, f.measure);
-                    } else {
-                        card_row::draw_tile(p, art, rect, scale, &style, None);
-                    }
-                }
+        Some(match model.cards.get(col)? {
+            Card::Media(m) => {
+                let facts = tile_facts::of(m);
+                let (art, resume) = if model.kind == Kind::Episode { (Art::Still(Some(facts)), None) }
+                    else { (Art::Poster(Some(facts)), m.resume_frac()) };
+                Face { art, resume }
             }
-        }
+            Card::Person(person) => Face {
+                art: Art::Person { sid: self.sid.raw(), key: &person.thumb, res: (300, 300) },
+                resume: None,
+            },
+        })
+    }
+
+    fn draw_row<H: AppLike>(&self, row: usize, alone: bool, focus: Option<(usize, usize)>, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
+        let model = &self.rows[row];
+        let shelf = self.cards(row, At::Drawn, focus, f.press.scale);
+        let label = |col: usize| match &model.cards[col] {
+            Card::Media(m) => card_row::poster_label(&tile_facts::of(m)),
+            // The name is always there.
+            Card::Person(_) => TileLabel::default(),
+        };
+        let over = |p, col: usize, at: &card_row::CardAt, focused| {
+            match &model.cards[col] {
+                Card::Media(m) if model.kind == Kind::Episode => widgets::still_overlay(p, &tile_facts::of(m), at.rect(),
+                    shelf.sty.tile_radius(at.rect(), at.scale), false, f.measure),
+                Card::Media(_) => {}
+                Card::Person(person) => card_row::draw_name_under(p, &person.name, at, &shelf.sty, theme::size::LABEL,
+                    focused, f.measure),
+            }
+        };
+        let face = |col| self.face(row, col);
+        if alone { return shelf.draw_focused(p, f.measure, face, label, over); }
+        shelf.draw(p, f.measure, face, label, over);
         if !f.records_stops() { return; }
-        let elem = model.elems[col];
-        let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) else { return };
-        f.stop(p, Stop { key: self.key(elem), rect: placed.rect, rest_rect: placed.rest_rect, clip: placed.clip,
-            hover: Hover::Focus,
-            activate: if model.kind.elem_kind() == ElemKind::Bare { Activate::Immediate } else { Activate::Press } });
+        let targets = Shelf { press: 1.0, ..shelf };
+        for col in (0..shelf.n).filter(|&col| Some(col) != shelf.focus).chain(shelf.focus) {
+            let elem = model.elems[col];
+            let placed = targets.placed(col, At::Drawn, CLIP);
+            f.stop(p, Stop { key: self.key(elem), rect: placed.rect, rest_rect: placed.rest_rect, clip: placed.clip,
+                hover: Hover::Focus,
+                activate: Activate::Press });
+        }
     }
 }
 
@@ -392,7 +382,13 @@ impl<H: AppLike> Machine<H> for FavouritesScreen {
                     self.activate(key.elem, fx);
                 }
             }
-            ScreenEvent::PressHold(_) => return hold_card(self, self.held(cx.focus.current), cx, fx),
+            // A person has no item menu, so a hold opens the page too, as on Search.
+            ScreenEvent::PressHold(_) => {
+                let person = cx.focus.current.filter(|k| k.entry == self.entry)
+                    .filter(|k| matches!(self.target(k.elem), Some(ContentArg::Person { .. })));
+                let Some(key) = person else { return hold_card(self, self.held(cx.focus.current), cx, fx) };
+                self.activate(key.elem, fx);
+            }
             ScreenEvent::FocusMoved { to, .. } => {
                 self.reveal(*to);
                 fx.invalidate(Provenance::Input);
@@ -419,7 +415,7 @@ impl<H: AppLike> Focusable<H> for FavouritesScreen {
             out.push(GroupSpec { id: row.kind.group(), kind: GroupKind::Row { wrap: false }, seat: Seat::Projected,
                 reachable: AxisMask::BOTH,
                 edge: [EdgeRule::Geometric, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
-                extent: self.rect(i, 0, At::SpringTarget), len: row.elems.len(), elem: row.kind.elem_kind() });
+                extent: self.cards(i, At::SpringTarget, None, 1.0).settled(0).rect(), len: row.elems.len(), elem: ElemKind::Card });
         }
     }
     fn group_of(&self, key: &u32, _: &Cx<'_, H>) -> Option<GroupId> {
@@ -441,12 +437,8 @@ impl<H: AppLike> Focusable<H> for FavouritesScreen {
             return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) });
         }
         let (row, col) = self.locate(*key)?;
-        let rect = self.rect(row, col, at);
-        let painted = if at == At::Drawn { rect.scaled(self.rows[row].motion.scale(col)) } else { rect };
-        // The page paints beneath the glass, but the standing strip owns those hits.
-        let floor = widgets::TOP_BAR_BOTTOM;
-        Some(Placed { rect: painted, rest_rect: rect, clip: Rect::new(0.0, floor, SCR_W, SCR_H - floor),
-            index: Some(col as u32) })
+        let focus = cx.focus.current.filter(|key| key.entry == self.entry).and_then(|key| self.locate(key.elem));
+        Some(self.cards(row, at, focus, 1.0).placed(col, at, CLIP))
     }
     fn reconcile(&self, want: FocusKey<u32>, _: &Cx<'_, H>) -> FocusKey<u32> {
         if want.entry == self.entry && self.locate(want.elem).is_some() { return want; }
@@ -467,9 +459,7 @@ impl<H: AppLike> Focusable<H> for FavouritesScreen {
         let Some(row) = self.rows.iter().find(|row| row.kind.group() == group) else {
             return self.key(HomeTab::Favourites.strip_elem());
         };
-        let style = row.kind.style();
-        let col = card_row::column_near_x(from.rect.cx(), style.margin_x, style.w + style.gap, style.w,
-            row.motion.scroll_x(), row.elems.len(), from.index.unwrap_or(0) as usize);
+        let col = Shelf::new(&row.motion, row.kind.style(), row.elems.len(), 0.0, None, 1.0).nearest(&from);
         self.key(row.elems[col.min(row.elems.len() - 1)])
     }
 }
@@ -496,24 +486,19 @@ impl<H: AppLike> Screen<H> for FavouritesScreen {
         let kinds = self.kinds();
         let focus = f.focus.current.filter(|key| key.entry == self.entry).and_then(|key| self.locate(key.elem));
         for (i, row) in self.rows.iter().enumerate() {
-            let shelf = top(&kinds, i, |j| self.rows[j].motion.band_expand()) - self.scroll.pos;
-            if !crate::ui::on_axis(shelf, block_h(row.kind, row.motion.band_expand()), SCR_H, 0.0) { continue; }
-            card_row::draw_heading(p, row.kind.title(), "", MARGIN_X, shelf - row.motion.lift(), f32::INFINITY,
+            let shelf = top(&kinds, i, |j| self.rows[j].motion.open()) - self.scroll.pos;
+            let (up, down) = row.kind.style().room(row.motion.open());
+            if !crate::ui::on_axis(shelf - up, up + row.kind.style().row_h() + down, SCR_H, 0.0) { continue; }
+            card_row::draw_heading(p, row.kind.title(), "", MARGIN_X, shelf - up, f32::INFINITY,
                 f.measure);
-            let focused = focus.filter(|(r, _)| *r == i).map(|(_, col)| col);
-            for col in (0..row.elems.len()).filter(|col| Some(*col) != focused) {
-                self.tile(i, col, false, f, p);
-            }
-            if let Some(col) = focused {
-                self.tile(i, col, true, f, p);
-            }
+            self.draw_row(i, false, focus, f, p);
         }
     }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
     fn redraw_focused(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
         let Some((row, col)) = focus.filter(|key| key.entry == self.entry).and_then(|key| self.locate(key.elem)) else { return };
         let p = f.painter.alpha(f.page_alpha);
-        self.tile(row, col, true, f, p);
+        self.draw_row(row, true, Some((row, col)), f, p);
     }
     fn links(&self, out: &mut Vec<Link>) {
         use crate::ui::containers::tabs::STRIP;
@@ -623,9 +608,9 @@ mod tests {
         assert_eq!(s.kinds(), [Kind::Movie, Kind::Episode, Kind::Person]);
         assert_eq!(s.rows[1].elems.len(), 2);
         // Each shelf stacks one block below the last, and the episodes are landscape stills.
-        let tops: Vec<f32> = (0..3).map(|i| s.rect(i, 0, At::SpringTarget).y).collect();
+        let tops: Vec<f32> = (0..3).map(|i| s.cards(i, At::SpringTarget, None, 1.0).settled(0).rest.y).collect();
         assert!(tops[0] < tops[1] && tops[1] < tops[2]);
-        assert!(s.rect(1, 0, At::SpringTarget).w > s.rect(1, 0, At::SpringTarget).h);
+        assert!(s.cards(1, At::SpringTarget, None, 1.0).settled(0).rest.w > s.cards(1, At::SpringTarget, None, 1.0).settled(0).rest.h);
         assert!(s.rows[2].kind.style().circular);
     }
 
@@ -766,9 +751,9 @@ mod tests {
         (handled, sent)
     }
 
-    /// Holding OK on a title sends its menu, beside the card; a person has none.
+    /// Holding OK on a title sends its menu, beside the card; a person has none, and their page opens.
     #[test]
-    fn holding_a_title_sends_its_menu_and_a_person_has_none() {
+    fn holding_a_title_sends_its_menu_and_a_person_opens_their_page() {
         let _lock = nj_base::testlock::serial();
         let mut s = screen();
         s.land(Favourites { movies: Some(vec![item("Movie", 1, "Alien"), item("Movie", 2, "Brazil")]),
@@ -784,7 +769,8 @@ mod tests {
         assert_eq!(arg.anchor, [at.x, at.y, at.w, at.h].map(f32::to_bits));
         let ada = elem(&s, Kind::Person, 0);
         let (handled, sent) = stepped(&mut s, hold(), Some(ada));
-        assert!(handled == Handled::No && sent.is_empty());
+        assert_eq!(handled, Handled::Yes);
+        assert!(matches!(&sent[..], [AppFx::Content(ContentReq::Push(ContentArg::Person { key, .. }))] if key == "9"));
     }
 
     /// A mark set from the menu is written after the menu has closed, and a favourite is unmarked while a
@@ -847,7 +833,7 @@ mod tests {
         let want = reveal(0.0, &all, 3);
         assert!(want > 0.0);
         let shelf = top(&all, 3, |i| if i == 3 { 1.0 } else { 0.0 });
-        assert!(shelf + block_h(Kind::Person, 1.0) - want <= SCR_H);
+        assert!(shelf + HEADING_H + Kind::Person.style().bottom(1.0) - want <= SCR_H);
         assert!(shelf - want >= CONTENT_TOP);
     }
 }

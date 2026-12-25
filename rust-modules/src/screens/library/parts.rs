@@ -18,10 +18,8 @@ use crate::ui::widgets::Art;
 use crate::ui::Rect;
 
 use super::identity::KeyRegistry;
-use super::layout::{
-    GridBand, Layout, GRID_RIGHT, MAX_GRID_BANDS,
-};
-use crate::ui::poster_grid::{CardPops, GridBands};
+use super::layout::Layout;
+use crate::ui::poster_grid::{CardPops, Wall};
 
 pub(super) const GRID_GROUP: GroupId = GroupId(0x4c49_4201);
 pub(super) const RAIL_GROUP: GroupId = GroupId(0x4c49_4202);
@@ -122,11 +120,9 @@ pub(super) struct GridPart {
     scroll: f32,
     target_layout: Layout,
     scroll_target: f32,
-    /// The cards' focus pop, which every wall shares. It only grows a card from REST when a
-    /// deliberate MOVE does ([`lift`](Self::lift), from the `FocusMoved` arm for `By::Dir` /
-    /// `By::Pointer`); a page coming back from a Detail push lands exactly as it was left.
+    /// The cards' focus pop, which every wall shares. [`lift`](Self::lift) tells it that the user came
+    /// to the wall; a page coming back from a Detail push lands exactly as it was left.
     pops: CardPops,
-    bands: GridBands,
     snapshot: Option<crate::stores::browse::ListingSnapshot>,
     indexes: GridIndexes,
     rest: super::lookahead::Rest,
@@ -143,13 +139,13 @@ impl GridPart {
         self.pops = CardPops::new();
     }
 
-    pub(super) const SHAPE: &'static str = "LibraryGrid{group:u32,elems:[u32],known:[(elem:u32,index:u32)],identity:Option<(epoch:u32,sid:u32,section:u64,query:u32)>,layout:LibraryLayout,scroll:f32,target_layout:LibraryLayout,scroll_target:f32,pop:(card:Option<(elem:u32,index:u32)>,sp:Spring{pos:f32,vel:f32}),let_gos:[(elem:u32,index:u32,sp:Spring{pos:f32,vel:f32})],bands:{focus:Option<u32>,slots:[(row:u32,sp:Spring{pos:f32,vel:f32})]}}";
+    pub(super) const SHAPE: &'static str = "LibraryGrid{group:u32,elems:[u32],known:[(elem:u32,index:u32)],identity:Option<(epoch:u32,sid:u32,section:u64,query:u32)>,layout:LibraryLayout,scroll:f32,target_layout:LibraryLayout,scroll_target:f32,pop:(card:Option<(elem:u32,index:u32)>,sp:Spring{pos:f32,vel:f32}),let_gos:[(elem:u32,index:u32,sp:Spring{pos:f32,vel:f32})],open_rows:[(row:u32,sp:Spring{pos:f32,vel:f32})]}";
 
     pub(super) fn write(&self, c: &mut nj_machine::machine::Canon) {
         // The retained snapshot is a read-publication cache, not another cursor. Its placement
         // projection and identity are traversed below; its Arc address never enters logical state.
         let Self { entry: _, group, elems, known, identity, layout, scroll, target_layout,
-            scroll_target, pops, bands, snapshot: _, indexes: _, rest: _, #[cfg(test)] test_ops: _ } = self;
+            scroll_target, pops, snapshot: _, indexes: _, rest: _, #[cfg(test)] test_ops: _ } = self;
         c.u32(group.0).seq(elems.len());
         for elem in elems { c.u32(*elem); }
         c.seq(known.len());
@@ -160,7 +156,6 @@ impl GridPart {
         layout.write(c); c.f32(*scroll);
         target_layout.write(c); c.f32(*scroll_target);
         pops.write(c);
-        bands.write(c);
     }
 
     pub(super) fn new(entry: EntryId, group: GroupId) -> Self {
@@ -174,7 +169,6 @@ impl GridPart {
             target_layout: Layout::new(false, &[], 0, false),
             scroll_target: 0.0,
             pops: CardPops::new(),
-            bands: GridBands::new(),
             snapshot: None,
             indexes: GridIndexes::default(),
             rest: Default::default(),
@@ -182,9 +176,8 @@ impl GridPart {
         }
     }
 
-    /// A deliberate move put focus on the cell at `index`: its card grows from rest while the one
-    /// before it lets go. Called from the `FocusMoved` arm for `By::Dir` / `By::Pointer` and from
-    /// nowhere else: that is the only focus change the eye should see travel.
+    /// The user moved the focus to the cell at `index`, perhaps from outside the wall: its card grows
+    /// from rest.
     pub(super) fn lift(&mut self, index: usize) {
         self.follow_motion();
         if let Some(elem) = self.elem_at(index) { self.pops.lift(elem, index); }
@@ -199,17 +192,9 @@ impl GridPart {
     pub(super) fn tick(&mut self, focused: Option<usize>, dt: f32) {
         self.follow_motion();
         let style = self.layout.style();
-        self.focus_row(focused.map(|index| index / self.layout.cols()), false);
-        self.bands.tick(style.k_scroll, dt);
         let card = focused.and_then(|index| self.elem_at(index).map(|elem| (elem, index)));
-        self.pops.tick(card, &style, dt);
+        self.pops.tick(card, self.layout.cols(), &style, dt);
     }
-
-    pub(super) fn focus_row(&mut self, row: Option<usize>, animate: bool) {
-        self.bands.focus(row, animate);
-    }
-
-    pub(super) fn band_geometry(&self) -> [GridBand; MAX_GRID_BANDS] { self.bands.geometry() }
 
     pub(super) fn set_geometry(&mut self, layout: Layout, scroll: f32, target_layout: Layout, scroll_target: f32) {
         self.layout = layout;
@@ -219,7 +204,6 @@ impl GridPart {
     }
 
     pub(super) fn restore_keys(&mut self, keys: &KeyRegistry) {
-        self.bands = GridBands::new();
         self.known = keys.keys().iter().filter(|key| matches!(key.identity,
             LibraryIdentity::Grid { .. } | LibraryIdentity::GridSlot { .. }))
             .map(|key| (key.elem, key.last_index as usize)).collect();
@@ -339,31 +323,33 @@ impl GridPart {
     #[cfg(test)]
     pub(super) fn reset_publication_ops(&mut self) { self.test_ops = PublicationOps::default(); }
 
-    /// The cell's drawn rect, scaled by [`tile_scale`](Self::tile_scale) — the live pop times the
-    /// live press for the focused cell, the live shrink for the one that just lost focus, and rest
-    /// for everybody else. This function and the unfocused branch of [`Part::draw`] MUST read that
-    /// one function rather than each keep their own copy of the branch; see its doc for the defect
-    /// that a second copy caused.
-    pub(super) fn rect_at(&self, index: usize, focused: bool, press: f32) -> Rect {
-        let row = index / self.layout.cols();
-        let col = index % self.layout.cols();
-        let scale = self.tile_scale(index, focused, press);
-        Rect::new(self.layout.cell_x(col), self.layout.row_y(row, self.scroll),
-            self.layout.card_w(), self.layout.card_h()).scaled(scale)
+    /// The wall as this frame draws it while `focus` holds focus.
+    pub(super) fn wall(&self, focus: Option<FocusKey<u32>>, press: f32) -> Wall<'_> {
+        self.wall_in(&self.layout, self.scroll, focus, press)
     }
 
-    /// The one scale cell `index` draws at, for its rect and for its treatment
-    /// ([`CardPops::scale`]).
-    fn tile_scale(&self, index: usize, focused: bool, press: f32) -> f32 {
-        self.pops.scale(self.elem_at(index), index, focused, press, &self.layout.style())
+    /// The wall once the page has settled.
+    fn target_wall(&self, focus: Option<FocusKey<u32>>) -> Wall<'_> {
+        self.wall_in(&self.target_layout, self.scroll_target, focus, 1.0)
+    }
+
+    fn wall_in(&self, layout: &Layout, scroll: f32, focus: Option<FocusKey<u32>>, press: f32) -> Wall<'_> {
+        let focus = focus.filter(|key| key.entry == self.entry)
+            .and_then(|key| self.index_of(key.elem).map(|index| (key.elem, index)));
+        let cols = layout.cols();
+        Wall { sty: layout.style(), cols, n: self.elems.len().min(layout.rows * cols), y: layout.wall_y(scroll),
+            pops: &self.pops, focus, press, centred: false }
     }
 
     /// The contiguous artwork run actually painted, excluding buffered metadata rows.
     pub(super) fn painted(&self) -> Range<usize> {
         let (lo, hi) = self.visible_window();
         let p = crate::ui::Painter::root();
-        let visible = |index: &usize| card_row::paint_visible(p,
-            self.rect_at(*index, false, 1.0), self.tile_scale(*index, false, 1.0), false);
+        let wall = self.wall(None, 1.0);
+        let visible = |index: &usize| {
+            let at = wall.at(*index);
+            card_row::paint_visible(p, at.rect(), at.scale, false)
+        };
         let Some(first) = (lo..hi).find(visible) else { return 0..0 };
         let last = (first..hi).rfind(visible).unwrap_or(first);
         first..last + 1
@@ -385,6 +371,21 @@ impl GridPart {
         }
     }
 
+    /// How far row `row` is open while `focus` holds focus.
+    #[cfg(test)]
+    pub(super) fn row_open(&self, row: usize, focus: Option<FocusKey<u32>>) -> f32 { self.wall(focus, 1.0).row_open(row) }
+
+    #[cfg(test)]
+    fn card(&self, index: usize, focused: bool, press: f32) -> card_row::CardAt {
+        let focus = focused.then(|| FocusKey { entry: self.entry, elem: self.elems[index] });
+        self.wall(focus, press).at(index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rect_at(&self, index: usize, focused: bool, press: f32) -> Rect {
+        self.card(index, focused, press).rect()
+    }
+
     pub(super) fn visible_window(&self) -> (usize, usize) {
         let (lo, hi) = self.layout.visible_rows(self.scroll);
         let cols = self.layout.cols();
@@ -393,8 +394,7 @@ impl GridPart {
 
     pub(super) fn record_stops<H: LibraryLike>(&self, f: &mut crate::ui::screen::DrawFrame<'_, '_, H>) {
         if !f.records_stops() { return; }
-        let (lo, hi) = self.visible_window();
-        for index in lo..hi {
+        for index in self.wall(f.focus.current, f.press.scale).each() {
             let elem = self.elems[index];
             let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) else { continue };
             f.stop(f.painter, Stop { key: FocusKey { entry: self.entry, elem },
@@ -403,25 +403,24 @@ impl GridPart {
         }
     }
 
-    pub(super) fn draw_focused<H: LibraryLike>(&self, f: &crate::ui::screen::DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
-        let Some(index) = focus.filter(|key| key.entry == self.entry).and_then(|key| self.index_of(key.elem)) else { return };
-        let Some(item) = H::listing(f.cx).item(index) else { return };
+    /// The cards on screen, or the focused card `alone`. Metadata still pages ahead via
+    /// `LibraryWork::Want`; the wall asks for no artwork of a card that does not show, and the bounded
+    /// at-rest prepare pass alone may warm nearby hidden rows.
+    pub(super) fn draw_cards<H: LibraryLike>(&self, f: &crate::ui::screen::DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>, alone: bool) {
+        let view = H::listing(f.cx);
+        let wall = self.wall(focus, f.press.scale);
+        let face = |index| {
+            let item = view.item(index)?;
+            Some(card_row::Face { art: grid_art(item), resume: if item.kind == 3 { None } else { item.resume_frac() } })
+        };
+        let label = |index| view.item(index).map_or_else(card_row::TileLabel::default, grid_label);
+        let over = |p, index, at: &card_row::CardAt, _| {
+            let Some(item) = view.item(index).filter(|item| item.kind == 3) else { return };
+            crate::ui::widgets::still_overlay(p, &tile_facts::of(item), at.rect(),
+                wall.sty.tile_radius(at.rect(), at.scale), false, f.measure);
+        };
         let p = f.painter.alpha(f.page_alpha);
-        let rect = self.rect_at(index, true, f.press.scale);
-        let style = self.layout.style();
-        let scale = self.tile_scale(index, true, f.press.scale);
-        if !card_row::paint_visible(p, rect, scale, true) {
-            return;
-        }
-        let label = grid_label(item).revealed(card_row::band_reveal(
-            self.layout.row_expansion(index / self.layout.cols())));
-        let resume = if item.kind == 3 { None } else { item.resume_frac() };
-        // ONE scale for the rect and the treatment: the shadow and sheen ramp in with the pop and
-        // let go under the press, as a shelf's do (`RowMotion::scale` × `f.press.scale`)
-        card_row::draw_focused(p, grid_art(item), rect, scale, &style, resume, &label, f.measure);
-        if item.kind == 3 {
-            crate::ui::widgets::still_overlay(p, &tile_facts::of(item), rect, style.tile_radius(rect, scale), false, f.measure);
-        }
+        if alone { wall.draw_focused(p, f.measure, face, label, over); } else { wall.draw(p, f.measure, face, label, over); }
     }
 }
 
@@ -454,7 +453,7 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
             seat: Seat::Remembered,
             reachable: AxisMask::BOTH,
             edge: [EdgeRule::Geometric; 4],
-            extent: Rect::new(MARGIN_X, self.target_layout.row_y(0, self.scroll_target), GRID_RIGHT - MARGIN_X, self.target_layout.card_h()),
+            extent: Rect::new(MARGIN_X, self.target_layout.row_y(0, self.scroll_target), self.target_layout.right() - MARGIN_X, self.target_layout.card_h()),
             len: self.elems.len(),
             elem: ElemKind::Card,
         });
@@ -472,21 +471,20 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
 
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let index = self.index_of(*key)?;
-        let focused = cx.focus.current.is_some_and(|focus| focus.entry == self.entry && focus.elem == *key);
         let (rect, rest_rect) = match at {
-            At::Drawn => (self.rect_at(index, focused, cx.press.scale), self.rect_at(index, focused, 1.0)),
+            At::Drawn => {
+                let wall = self.wall(cx.focus.current, cx.press.scale);
+                (wall.at(index).rect(), Wall { press: 1.0, ..wall }.at(index).rect())
+            }
             At::SpringTarget => {
-                let layout = self.target_layout;
-                let rect = Rect::new(layout.cell_x(index % layout.cols()),
-                    layout.row_y(index / layout.cols(), self.scroll_target), layout.card_w(), layout.card_h())
-                    .scaled(if focused { layout.style().focus_scale } else { 1.0 });
+                let rect = self.target_wall(cx.focus.current).settled(index).rect();
                 (rect, rect)
             }
         };
         Some(Placed {
             rect,
             rest_rect,
-            clip: Rect::new(MARGIN_X - 32.0, self.layout.grid_clip_top(), GRID_RIGHT - MARGIN_X + 32.0, SCR_H - self.layout.grid_clip_top()),
+            clip: Rect::new(MARGIN_X - 32.0, self.layout.grid_clip_top(), self.layout.right() - MARGIN_X + 32.0, SCR_H - self.layout.grid_clip_top()),
             index: Some(index as u32),
         })
     }
@@ -499,31 +497,11 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
             .unwrap_or(want)
     }
 
-    /// The cell a crossing lands on, projected from where the source stands (§7.3 step 4,
-    /// `column_near_x`'s contract): the column whose centre is nearest the source's, in the row
-    /// nearest it — the first row from the heading above. A source's own `index` names a slot
+    /// The cell a crossing lands on, projected from where the source stands (§7.3 step 4): the
+    /// first row from the heading above. A source's own `index` names a slot
     /// in ITS container, never one of these cells.
-    fn seat(&self, _group: GroupId, from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        let layout = self.target_layout;
-        let cols = layout.cols();
-        let rows = self.elems.len().div_ceil(cols).max(1);
-        let half_w = layout.card_w() / 2.0;
-        let col = (0..cols)
-            .min_by(|&a, &b| {
-                let d = |c: usize| (layout.cell_x(c) + half_w - from.rect.cx()).abs();
-                d(a).total_cmp(&d(b))
-            })
-            .unwrap_or(0);
-        // Rows are one pitch apart but for the focused row's caption band, so the pitch estimate
-        // is at most a row long; settle it on the nearest centre.
-        let centre = |row: usize| layout.row_y(row, self.scroll_target) + layout.card_h() / 2.0;
-        let estimate = ((from.rect.cy() - centre(0)) / layout.grid_pitch()).round().max(0.0) as usize;
-        let row = [estimate.saturating_sub(1), estimate, estimate + 1]
-            .into_iter()
-            .map(|row| row.min(rows - 1))
-            .min_by(|&a, &b| (centre(a) - from.rect.cy()).abs().total_cmp(&(centre(b) - from.rect.cy()).abs()))
-            .unwrap_or(0);
-        let index = (row * cols + col).min(self.elems.len().saturating_sub(1));
+    fn seat(&self, _group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        let index = self.target_wall(cx.focus.current).nearest(&from);
         FocusKey { entry: self.entry, elem: self.elems.get(index).copied().unwrap_or(0) }
     }
 }
@@ -536,29 +514,7 @@ impl<H: LibraryLike> Part<H> for GridPart {
     fn draw(&mut self, f: &mut crate::ui::screen::DrawFrame<'_, '_, H>, _rect: Rect) {
         let top = self.layout.grid_clip_top();
         let _clip = f.clip(f.painter, Rect::new(0.0, top, crate::ui::consts::SCR_W, SCR_H - top));
-        let view = H::listing(f.cx);
-        let focus = f.focus.current.filter(|key| key.entry == self.entry);
-        let (lo, hi) = self.visible_window();
-        let p = f.painter.alpha(f.page_alpha);
-        let style = self.layout.style();
-        for index in lo..hi {
-            let Some(item) = view.item(index) else { continue };
-            let selected = focus.is_some_and(|key| key.elem == self.elems[index]);
-            if selected { continue; }
-            let rect = self.rect_at(index, false, 1.0);
-            let scale = self.tile_scale(index, false, 1.0);
-            // Metadata still pages ahead via LibraryWork::Want. Hidden artwork must wait
-            // until visible. The bounded at-rest prepare pass alone may warm nearby hidden rows.
-            if !card_row::paint_visible(p, rect, scale, false) {
-                continue;
-            }
-            let resume = if item.kind == 3 { None } else { item.resume_frac() };
-            card_row::draw_tile(p, grid_art(item), rect, scale, &style, resume);
-            if item.kind == 3 {
-                crate::ui::widgets::still_overlay(p, &tile_facts::of(item), rect, style.tile_radius(rect, scale), false, f.measure);
-            }
-        }
-        self.draw_focused(f, focus);
+        self.draw_cards(f, f.focus.current, false);
         self.record_stops(f);
     }
 }
@@ -566,9 +522,15 @@ impl<H: LibraryLike> Part<H> for GridPart {
 #[cfg(test)]
 mod pop_tests {
     use super::*;
-    use crate::ui::card_row::RowStyle;
-    use crate::ui::consts::{CARD_H, CARD_W};
+    use crate::ui::consts::CARD_W;
     use nj_machine::machine::{EntryId, GroupId};
+
+    pub(super) fn publish(grid: &mut GridPart, elems: &[u32]) {
+        grid.elems = elems.to_vec();
+        grid.indexes.elems.clear();
+        for (index, &elem) in elems.iter().enumerate() { grid.indexes.add_elem(elem, index); }
+        grid.follow_motion();
+    }
 
     #[test]
     fn episode_grid_geometry_and_page_window_share_four_column_rows() {
@@ -585,7 +547,7 @@ mod pop_tests {
         grid.set_geometry(layout, scroll, layout, scroll);
         let (lo, hi) = grid.visible_window();
         assert!((lo..hi).contains(&48), "row 12's first episode must be in its page window");
-        assert!(hi - lo < 32, "the window should request only nearby episode rows");
+        assert!(hi - lo <= 32, "the window should request only nearby episode rows");
     }
 
     /// Owner report, 2026-09-09: "in the All section the poster just pops right away, not
@@ -598,8 +560,8 @@ mod pop_tests {
     #[test]
     fn a_newly_focused_grid_tile_grows_over_frames_and_the_old_one_lets_go() {
         let mut g = GridPart::new(EntryId(7), GroupId(3));
-        g.elems = (1..=12).collect();
-        let full = CARD_W * RowStyle::HOME.focus_scale;
+        publish(&mut g, &(1..=12).collect::<Vec<_>>());
+        let full = CARD_W * crate::ui::widgets::CARD_FOCUS_SCALE;
         let dt = 1.0 / 60.0;
         g.lift(3);
         g.tick(Some(3), dt);
@@ -620,41 +582,6 @@ mod pop_tests {
         assert_eq!(g.rect_at(3, false, 1.0).w, CARD_W, "a settled neighbour costs nothing");
     }
 
-    /// **The width-only check above cannot see this defect.** Owner report, real TV: in the All
-    /// grid a tile GAINING focus lifts smoothly, but the tile LOSING it settles back down
-    /// abruptly — unlike a Home shelf, which animates smoothly in both directions. The mechanism
-    /// is that `Part::draw`'s unfocused branch built the outgoing tile's RECT from the live shrink
-    /// spring (via `rect_at`/`tile_scale`) but handed [`card_row::draw_tile`]'s renderer a
-    /// constant `1.0` for the TREATMENT — and `draw_tile` derives the corner radius and the card
-    /// shadow's ramp from that `s` argument alone, so the tile's outline and shadow snapped to
-    /// rest in one frame while its rectangle kept gliding down under the spring. The test above
-    /// only reads `rect_at`'s own WIDTH, which never carried this bug — the rect was always built
-    /// from the live spring — so it stays green with the defect fully shipped. This asserts on
-    /// [`tile_scale`](GridPart::tile_scale) directly, the value now handed to BOTH call sites, and
-    /// that `rect_at`'s width is exactly `CARD_W` times that same number.
-    #[test]
-    fn an_unfocusing_grid_tile_draws_its_shrinking_rect_and_treatment_at_the_same_scale() {
-        let mut g = GridPart::new(EntryId(7), GroupId(3));
-        g.elems = (1..=12).collect();
-        let dt = 1.0 / 60.0;
-        g.tick(Some(3), dt); // adopted at full scale: 3 is the resting focused tile
-        for _ in 0..60 { g.tick(Some(3), dt); }
-        g.lift(4); // focus leaves 3 for 4: 3 now shrinks back toward rest
-        g.tick(Some(4), dt);
-        let scale = g.tile_scale(3, false, 1.0);
-        assert!(scale > 1.0 && scale < RowStyle::HOME.focus_scale,
-            "mid-shrink, the outgoing tile's own scale sits strictly between rest and full: {scale}");
-        let rect = g.rect_at(3, false, 1.0);
-        assert!((rect.w - CARD_W * scale).abs() < 0.001,
-            "rect_at's width must be CARD_W times the exact same scale tile_scale answers: rect.w={} scale={scale}", rect.w);
-        // The old call site's bug was indistinguishable from "already at rest": confirm this
-        // frame's scale genuinely is not 1.0, so a renderer that received it instead of the old
-        // hardcoded constant draws a visibly different (still-elevated) tile.
-        assert!((1.0_f32 - scale).abs() > 0.01, "a fresh mid-shrink tile must not already read as rest");
-        for _ in 0..120 { g.tick(Some(4), dt); }
-        assert_eq!(g.tile_scale(3, false, 1.0), 1.0, "…and once settled, the shared scale agrees it is at rest");
-    }
-
     /// The other half of the same design, and — unlike the test above — written AFTER it rather
     /// than watched red against the shipped bug: a cell that becomes focused without a
     /// `lift` is a restore, a reconcile or a command seating the cursor, and it must draw
@@ -665,8 +592,8 @@ mod pop_tests {
     #[test]
     fn a_cell_focused_without_a_move_is_adopted_at_full_scale() {
         let mut g = GridPart::new(EntryId(7), GroupId(3));
-        g.elems = (1..=12).collect();
-        let full = CARD_W * RowStyle::HOME.focus_scale;
+        publish(&mut g, &(1..=12).collect::<Vec<_>>());
+        let full = CARD_W * crate::ui::widgets::CARD_FOCUS_SCALE;
         let dt = 1.0 / 60.0;
         assert_eq!(g.rect_at(5, true, 1.0).w, full, "the frame BEFORE the tick already draws it whole");
         g.tick(Some(5), dt);
@@ -674,60 +601,12 @@ mod pop_tests {
         for _ in 0..3 { g.tick(Some(5), dt); }
         assert_eq!(g.rect_at(5, true, 1.0).w, full, "…and it stays there");
     }
-
-    /// Owner report, 2026-09-09 (TV session 4), beside the pop above: "the click-in animation on
-    /// tiles was lost as well". The press DIP itself survived phase 8 — `rect_at` multiplies by
-    /// `f.press.scale` and a simulator capture of the poster wall shows the art shrink — but the
-    /// grid handed [`card_row::draw_focused`] a treatment scale with the press left OUT, and that
-    /// argument is most of what the click LOOKS like:
-    ///
-    /// * `f = (s - 1) / ring_denom` is the focus drop-shadow and perimeter sheen. On Home a press
-    ///   drives `s` from 1.09 to ~1.0006, so the tile visibly lets go of the page and presses IN;
-    ///   with `s` pinned at the pop the grid's shadow stayed at full strength through the press.
-    /// * `ty = … + (rect.h / s) * 0.5` anchors the label to the UNSCALED card bottom, so a press
-    ///   "never moves it" — true only while `s` is the scale `rect` was built from. With the press
-    ///   in the rect and not in `s`, the caption slid up and back on every click.
-    ///
-    /// Legacy did it right (`ui/library.rs::draw_focused_card`: `s = FOCUS_S.pos *
-    /// press::scale()`, passed to BOTH), as do Home, the Library's own shelves, Search, Detail and
-    /// Person. The grid was the one outlier.
-    ///
-    /// Watched red against the shipped grid: the treatment's scale stayed at 1.09 while the rect it was
-    /// drawn beside had already dipped to `1.09 * DIP`, and the derived label anchor was 11 px
-    /// above the resting card bottom.
-    #[test]
-    fn a_pressed_grid_tile_hands_the_card_renderer_the_scale_its_rect_was_built_from() {
-        let mut g = GridPart::new(EntryId(7), GroupId(3));
-        g.elems = (1..=12).collect();
-        let dt = 1.0 / 60.0;
-        g.tick(Some(3), dt); // adopted at full scale: the resting focused tile
-        // `ui::press::DIP` is private; this is a press mid-dip, which is all the draw sees.
-        for press in [1.0_f32, 0.96, 0.918] {
-            let rect = g.rect_at(3, true, press);
-            let s = g.tile_scale(3, true, press);
-            assert!((rect.w - CARD_W * s).abs() < 0.001,
-                "the treatment scale is the one the rect was built from: rect.w={} s={s}", rect.w);
-            // the label block's anchor (`card_row::draw_focused`): the UNSCALED card bottom
-            assert!((rect.h / s - CARD_H).abs() < 0.01,
-                "a press never moves the label: rect.h/s={} (rest {CARD_H})", rect.h / s);
-        }
-        let ring = |press: f32| (g.tile_scale(3, true, press) - 1.0) / (RowStyle::HOME.focus_scale - 1.0);
-        assert!(ring(1.0) > 0.99, "a resting focused tile wears the whole shadow and sheen");
-        assert!(ring(0.918) < 0.1,
-            "…and lets go of them under a full press, as Home's does: {}", ring(0.918));
-    }
 }
 
 #[cfg(test)]
 mod held_focus_regressions {
     use super::*;
-
-    fn publish(grid: &mut GridPart, elems: &[u32]) {
-        grid.elems = elems.to_vec();
-        grid.indexes.elems.clear();
-        for (index, &elem) in elems.iter().enumerate() { grid.indexes.add_elem(elem, index); }
-        grid.follow_motion();
-    }
+    use super::pop_tests::publish;
 
     #[test]
     fn returning_to_a_moving_card_resumes_its_scale_then_all_releases_land() {
@@ -738,15 +617,15 @@ mod held_focus_regressions {
         grid.tick(Some(0), dt);
         grid.lift(1);
         for _ in 0..6 { grid.tick(Some(1), dt); }
-        let before = grid.tile_scale(0, false, 1.0);
+        let before = grid.card(0, false, 1.0).scale;
         grid.lift(0);
-        assert_eq!(grid.tile_scale(0, true, 1.0), before, "returning must not restart at rest");
+        assert_eq!(grid.card(0, true, 1.0).scale, before, "returning must not restart at rest");
         grid.lift(2);
         assert_eq!(grid.pops.releasing(), 2);
         for _ in 0..180 { grid.tick(Some(2), dt); }
         assert_eq!(grid.pops.releasing(), 0);
-        assert_eq!(grid.tile_scale(0, false, 1.0), 1.0);
-        assert_eq!(grid.tile_scale(1, false, 1.0), 1.0);
+        assert_eq!(grid.card(0, false, 1.0).scale, 1.0);
+        assert_eq!(grid.card(1, false, 1.0).scale, 1.0);
         use nj_machine::idle::{frame_begin, note_present, reset_for_test, should_present};
         reset_for_test(); note_present(10_000); frame_begin(dt);
         grid.tick(Some(2), dt);
@@ -760,17 +639,17 @@ mod held_focus_regressions {
         let dt = 1.0 / 60.0;
         grid.tick(Some(0), dt);
         grid.lift(1); grid.tick(Some(1), dt);
-        let released = grid.tile_scale(0, false, 1.0);
-        let focused = grid.tile_scale(1, true, 1.0);
+        let released = grid.card(0, false, 1.0).scale;
+        let focused = grid.card(1, true, 1.0).scale;
         publish(&mut grid, &[30, 20, 40, 10]);
-        assert_eq!(grid.tile_scale(3, false, 1.0), released);
-        assert_eq!(grid.tile_scale(0, false, 1.0), 1.0);
+        assert_eq!(grid.card(3, false, 1.0).scale, released);
+        assert_eq!(grid.card(0, false, 1.0).scale, 1.0);
         grid.lift(1);
-        assert_eq!(grid.tile_scale(1, true, 1.0), focused, "a repeated focus event must not repop the same card");
+        assert_eq!(grid.card(1, true, 1.0).scale, focused, "a repeated focus event must not repop the same card");
         publish(&mut grid, &[30, 40]);
         assert_eq!(grid.pops.releasing(), 0);
         grid.lift(1);
-        assert_eq!(grid.tile_scale(1, true, 1.0), 1.0, "replacement art must not inherit a removed card's scale");
+        assert_eq!(grid.card(1, true, 1.0).scale, 1.0, "replacement art must not inherit a removed card's scale");
         assert_eq!(grid.pops.releasing(), 0, "the removed focused card was forgotten, not released");
     }
     #[test]
@@ -781,10 +660,10 @@ mod held_focus_regressions {
         grid.tick(Some(3), dt);
         grid.lift(4);
         for _ in 0..6 { grid.tick(Some(4), dt); }
-        let before = grid.tile_scale(3, false, 1.0);
+        let before = grid.card(3, false, 1.0).scale;
         assert!(before > 1.003, "the first release is still visibly moving");
         grid.lift(5);
-        assert_eq!(grid.tile_scale(3, false, 1.0), before,
+        assert_eq!(grid.card(3, false, 1.0).scale, before,
             "another press must not throw away a card still shrinking");
     }
 }

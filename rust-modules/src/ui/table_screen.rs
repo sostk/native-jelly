@@ -45,7 +45,8 @@ use super::screen::{
     DrawFrame, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec, Hover, Part, Placed, Seat,
     Step, Stop,
 };
-use super::widgets::ControlPalette;
+use super::control_line::{ControlLine, Way};
+use super::widgets::{ControlPalette, Pops};
 use super::table::TableView;
 use super::{theme, Painter, Rect};
 
@@ -280,8 +281,8 @@ pub struct BandPart<'a> {
     pub entry: EntryId,
     /// Rule 9's guard, on the band's leading edge.
     pub uncommitted: bool,
-    /// The focus pop scale per control (the page's `CtlPop`), read at draw.
-    pub scales: [f32; 2],
+    /// The page's focus pop on this frame.
+    pub(crate) pops: Pops<2>,
     pub palette: ControlPalette,
     /// The one control drawn in the danger face (an alert's destructive answer), if any.
     pub danger: Option<usize>,
@@ -293,22 +294,23 @@ pub fn pill_w(m: &dyn Measure, label: &CStr, sz: std::os::raw::c_int) -> f32 {
 }
 
 impl BandPart<'_> {
-    /// Where each control sits: one pill at the band's leading edge, or the shared pair rule.
-    pub fn rects(&self, m: &dyn Measure) -> Vec<Rect> {
-        let a = self.layout.action;
-        match self.labels {
-            [] => Vec::new(),
-            [one] => {
-                let w = pill_w(m, one, theme::size::BODY).min(a.w);
-                vec![Rect::new(a.x, a.y, w, a.h)]
-            }
-            [l, t, ..] => {
-                let (lr, tr) = self
-                    .layout
-                    .action_pair(pill_w(m, l, theme::size::BODY), pill_w(m, t, theme::size::BODY));
-                vec![lr, tr]
-            }
+    /// The band's controls: one pill at its leading edge, or the shared pair rule.
+    pub(crate) fn line(&self, m: &dyn Measure) -> ControlLine<2> {
+        let mut widths = [0.0; 2];
+        for (w, label) in widths.iter_mut().zip(self.labels) {
+            *w = pill_w(m, label, theme::size::BODY);
         }
+        let n = self.labels.len().min(2);
+        if n == 1 {
+            widths[0] = widths[0].min(self.layout.action.w);
+        }
+        self.layout.action_line(widths, n, self.pops)
+    }
+
+    /// Where each control rests.
+    pub fn rects(&self, m: &dyn Measure) -> Vec<Rect> {
+        let line = self.line(m);
+        (0..line.n).map(|i| line.rest(i)).collect()
     }
 
     /// The band's actual occupied region, including a second row when labels reflow.
@@ -317,8 +319,7 @@ impl BandPart<'_> {
     }
 
     fn stacked(&self, measure: &dyn Measure) -> bool {
-        let rects = self.rects(measure);
-        rects.len() > 1 && rects[0].y != rects[1].y
+        self.line(measure).way == Way::Column
     }
 
     fn key<H: Host>(&self, i: usize) -> FocusKey<H::Elem>
@@ -382,15 +383,10 @@ where
             _ => Step::Edge,
         }
     }
-    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let i = key.index()?.checked_sub(BAND_BASE)? as usize;
-        let r = *self.rects(cx.measure).get(i)?;
-        Some(Placed {
-            rect: r,
-            rest_rect: r,
-            clip: Rect::FULL,
-            index: Some(i as u32),
-        })
+        let line = self.line(cx.measure);
+        (i < line.n).then(|| line.placed(i, at, Rect::FULL))
     }
     fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
         let i = want.elem.index().and_then(|i| i.checked_sub(BAND_BASE)).unwrap_or(0) as usize;
@@ -409,28 +405,17 @@ where
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>, _rect: Rect) {
         let p = f.painter;
         let focused = f.focus.current.and_then(|k| k.elem.index()).and_then(|e| e.checked_sub(BAND_BASE));
-        let rects = self.rects(f.measure);
+        let line = self.line(f.measure);
         let env = super::Env::inert();
-        for (i, (label, r)) in self.labels.iter().zip(rects.iter()).enumerate() {
-            let mut b = super::widgets::Button::new(label.as_ptr(), theme::size::BODY, *r)
+        for (i, label) in self.labels.iter().take(line.n).enumerate() {
+            let mut b = line.button(i, label)
                 .focused(focused == Some(i as u32))
-                .scale(self.scales.get(i).copied().unwrap_or(1.0))
                 .palette(self.palette);
             if self.danger == Some(i) {
                 b = b.style(super::widgets::ControlStyle::Danger);
             }
             b.draw(&env, p);
-            f.stop(
-                p,
-                Stop {
-                    key: self.key::<H>(i),
-                    rect: *r,
-                    rest_rect: *r,
-                    clip: Rect::FULL,
-                    hover: Hover::Focus,
-                    activate: Activate::Press,
-                },
-            );
+            f.stop(p, line.stop(i, self.key::<H>(i), Activate::Press, Rect::FULL));
         }
     }
 }
@@ -774,6 +759,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::widgets::CtlPop;
     use crate::ui::fixture::{FixtureHost, FixtureMeasure, FixtureView, FixtureViews};
     use nj_machine::machine::{FocusRead, InputOwner, PressRead, Tick};
     use crate::ui::screen::{GroupKind, Seat};
@@ -1066,6 +1052,22 @@ mod tests {
         assert!(matches!(Focusable::<FixtureHost>::neighbour(&ts.table, k(1), Dir::Left, &cx), Step::Edge), "LEFT is an edge: the rule is on the group");
     }
 
+    #[test]
+    fn the_band_answers_are_placed_and_pointed_at_through_their_line() {
+        let labels = [c"Share", c"Do not share"];
+        let mut pop = CtlPop::<2>::new();
+        for _ in 0..60 { pop.step(Some(0), 1.0 / 60.0); }
+        let band = BandPart { layout: RouteLayout::screen(), labels: &labels, group: G, entry: E, uncommitted: false,
+            pops: pop.pops(0.0), palette: ControlPalette::default(), danger: None };
+        let view = FixtureView::default();
+        let cx = cx(&FixtureMeasure, &view);
+        let line = band.line(&FixtureMeasure);
+        for i in 0..labels.len() {
+            let key = band.key::<FixtureHost>(i).elem;
+            assert_eq!(Focusable::<FixtureHost>::place(&band, &key, &cx, At::Drawn).unwrap().rect, line.face(i));
+        }
+    }
+
     /// Spec §10: a document screen is one `Document` group that scrolls inside and leaves at its
     /// ends, its LEFT edge BACK, hanging from the title anchor.
     #[test]
@@ -1104,7 +1106,7 @@ mod tests {
         let labels = [c"Адпраўляць справаздачы", c"Не адпраўляць"];
         let layout = RouteLayout::screen();
         let band = BandPart { layout, labels: &labels, group: G, entry: E,
-            uncommitted: false, scales: [1.0; 2], palette: ControlPalette::default(), danger: None };
+            uncommitted: false, pops: Pops::REST, palette: ControlPalette::default(), danger: None };
         let (measure, view) = (CyrillicMeasure, FixtureView::default());
         let cx = cx(&measure, &view);
         let rects = band.rects(&measure);

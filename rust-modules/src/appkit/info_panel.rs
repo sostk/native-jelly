@@ -5,17 +5,18 @@
 #![allow(dead_code)]
 use crate::metadata;
 use crate::ui::consts::{SCR_H, SCR_W};
+use crate::ui::control_line::{ControlLine, Edge, Way};
 use crate::ui::frame::Budget;
 use crate::ui::geom::IndexElem;
 use crate::ui::icons::Icon;
 use nj_machine::machine::{Cx, EntryId, FocusKey, GroupId, Host};
 use crate::ui::screen::{
     Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec,
-    Hover, Part, Placed, Seat, Step, Stop,
+    Part, Placed, Seat, Step,
 };
 use crate::ui::text_view::TextView;
 use crate::ui::theme;
-use crate::ui::widgets::{badge, badge_w, resolve_tex_wh_on, BadgeStyle};
+use crate::ui::widgets::{badge, badge_w, resolve_tex_wh_on, BadgeStyle, CTRL_GAP};
 use crate::ui::{Painter, Rect, View};
 use std::ffi::CString;
 use std::os::raw::c_int;
@@ -106,6 +107,21 @@ impl InfoPanelState {
         usize::try_from(self.focus)
             .ok()
             .filter(|&i| i < N_ACTIONS)
+    }
+
+    /// The action column at the card's right side, wide enough for the longest translated label.
+    fn buttons(&self, measure: &dyn nj_machine::machine::Measure) -> ControlLine<N_ACTIONS> {
+        let (card, pad) = card_geometry();
+        let labels = [
+            nj_platform::i18n::msg::widgets_info_from_beginning_c(),
+            nj_platform::i18n::msg::widgets_info_go_show_c(),
+            nj_platform::i18n::msg::widgets_info_go_movie_c(),
+        ];
+        let w = labels.iter().map(|label| {
+            crate::ui::widgets::Button::pill_w_measured(label, theme::size::BODY, true, false, measure)
+        }).fold(352.0f32, f32::max);
+        ControlLine { way: Way::Column, x: Edge::Before(card.x + card.w, pad), y: Edge::Middle(card.cy()), gap: CTRL_GAP,
+            widest: 0.0, sizes: [(w, 70.0); N_ACTIONS], n: N_ACTIONS, pops: self.ctl_pop.pops(crate::ui::press::scale()) }
     }
 
     pub(crate) fn update(&mut self, dt: f32) {
@@ -226,6 +242,7 @@ impl InfoPanelState {
         // action buttons (right column)
         let acts = actions(meta);
         let focus = self.focus;
+        let line = self.buttons(measure);
         let env = crate::ui::Env::inert();
         for (i, label) in acts.iter().enumerate() {
             let icon = if i == 0 {
@@ -234,10 +251,9 @@ impl InfoPanelState {
                 Icon::Info
             };
             if let Ok(cs) = CString::new(*label) {
-                crate::ui::widgets::Button::new(cs.as_ptr(), theme::size::BODY, button_rect(i, measure))
+                line.button(i, &cs)
                     .icon(icon)
                     .focused(i as c_int == focus)
-                    .scale(self.ctl_pop.scale(i))
                     .draw(&env, p);
             }
         }
@@ -245,7 +261,7 @@ impl InfoPanelState {
         // text block (between the still and the buttons): title + synopsis + tags, cap-band centred as a
         // group. Title is the playing leaf's own name (episode name / movie title) — the show-title +
         // SxEy treatment lives on the transport HUD under the playbar, not this card.
-        let bx = button_rect(0, measure).x; // the action column's own left edge, every row shares it
+        let bx = line.reach().x;
         let tx = sx + sw + 34.0;
         let tright = bx - 34.0;
         let tw = tright - tx;
@@ -531,18 +547,12 @@ where
             _ => Step::Edge,
         }
     }
-    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let i = key.index()? as usize;
         if i >= N_ACTIONS {
             return None;
         }
-        let r = button_rect(i, cx.measure);
-        Some(Placed {
-            rect: r,
-            rest_rect: r,
-            clip: card_geometry().0,
-            index: Some(i as u32),
-        })
+        Some(self.state.buttons(cx.measure).placed(i, at, card_geometry().0))
     }
     fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
         let i = (want.elem.index().unwrap_or(0) as usize).min(N_ACTIONS.saturating_sub(1));
@@ -564,23 +574,10 @@ where
     /// Registers each action button's stop (§7.6); the card's own paint happens directly on the
     /// owned `InfoPanelState` from `PlayerOverlayScreen::draw` (see the struct doc above).
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>, _rect: Rect) {
-        let p = Painter::root();
+        let line = self.state.buttons(f.measure);
         for i in 0..N_ACTIONS {
-            let r = button_rect(i, f.measure);
-            f.stop(
-                p,
-                Stop {
-                    key: FocusKey {
-                        entry: self.entry,
-                        elem: H::Elem::of_index(i as u32),
-                    },
-                    rect: r,
-                    rest_rect: r,
-                    clip: card_geometry().0,
-                    hover: Hover::Focus,
-                    activate: Activate::Immediate,
-                },
-            );
+            let key = FocusKey { entry: self.entry, elem: H::Elem::of_index(i as u32) };
+            f.stop(Painter::root(), line.stop(i, key, Activate::Immediate, card_geometry().0));
         }
     }
 }
@@ -611,7 +608,7 @@ fn actions(meta: metadata::MetadataView<'_>) -> [&'static str; 2] {
 
 /// The card's own rect and its side padding — **pure**, since every input is a fixed layout
 /// constant (`SCR_W`/`SCR_H` alone). Shared by [`InfoPanelState::draw`] (the still/title/synopsis
-/// layout) and [`button_rect`] (the action column), so the two formulas can never drift apart —
+/// layout) and [`InfoPanelState::buttons`] (the action column), so the two formulas can never drift apart —
 /// they used to be two copies of the same five numbers, seven lines apart.
 fn card_geometry() -> (Rect, f32) {
     let cx = 80.0f32;
@@ -619,27 +616,6 @@ fn card_geometry() -> (Rect, f32) {
     let ch = 236.0f32;
     let cyt = SCR_H - 176.0 - ch; // sit just above the Info/Chapters tabs (tabs at SCR_H-128)
     (Rect::new(cx, cyt, cw, ch), 28.0f32)
-}
-
-/// The `i`-th action button's rect, widened for the longest translated action label. The same
-/// measured formula [`InfoPanelPart::place`] answers the focus engine with, so a stop built from it lands
-/// on the pixel the button was drawn at.
-fn button_rect(i: usize, measure: &dyn nj_machine::machine::Measure) -> Rect {
-    let (card, pad) = card_geometry();
-    let labels = [
-        nj_platform::i18n::msg::widgets_info_from_beginning_c(),
-        nj_platform::i18n::msg::widgets_info_go_show_c(),
-        nj_platform::i18n::msg::widgets_info_go_movie_c(),
-    ];
-    let bw = labels.iter().map(|label| {
-        crate::ui::widgets::Button::pill_w_measured(label, theme::size::BODY, true, false, measure)
-    }).fold(352.0f32, f32::max);
-    let bh = 70.0f32;
-    let bx = card.x + card.w - pad - bw;
-    let n = N_ACTIONS;
-    let total_bh = n as f32 * bh + n.saturating_sub(1) as f32 * 16.0;
-    let by0 = card.y + (card.h - total_bh) * 0.5;
-    Rect::new(bx, by0 + i as f32 * (bh + 16.0), bw, bh)
 }
 
 // ---- helpers ----
@@ -1073,7 +1049,7 @@ mod focus_tests {
             for i in 0..N_ACTIONS as u32 {
                 let placed = <InfoPanelPart as Focusable<HostFixture>>::place(&part, &i, cx, At::Drawn)
                     .expect("both buttons are placeable");
-                let want = button_rect(i as usize, cx.measure);
+                let want = st.buttons(cx.measure).face(i as usize);
                 assert_eq!(
                     (placed.rect.x, placed.rect.y, placed.rect.w, placed.rect.h),
                     (want.x, want.y, want.w, want.h)
@@ -1087,7 +1063,8 @@ mod focus_tests {
     #[test]
     fn the_two_buttons_share_a_column_and_stack_in_draw_order() {
         let measure = crate::ui::fixture::FixtureMeasure;
-        let (a, b) = (button_rect(0, &measure), button_rect(1, &measure));
+        let line = InfoPanelState::new().buttons(&measure);
+        let (a, b) = (line.rest(0), line.rest(1));
         assert_eq!(a.x, b.x);
         assert_eq!(a.w, b.w);
         assert!(a.y < b.y, "From Beginning sits above the second action");

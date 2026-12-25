@@ -1,8 +1,10 @@
 //! Search's document geometry. Both engine placement and rendering use these expressions.
 use crate::search::Kind;
 use crate::ui::card_row::{self, RowStyle};
-use crate::ui::consts::{CARD_H, CARD_W, MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
+use crate::ui::consts::{HEADING_H, MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
 use nj_machine::machine::GroupId;
+use crate::ui::control_line::{ControlLine, Edge, Way};
+use crate::ui::widgets::Pops;
 use crate::ui::Rect;
 
 /// `pub(crate)`, alongside this module itself (`screens/search/mod.rs`'s `pub(crate) mod layout`)
@@ -18,7 +20,6 @@ pub(super) const SCOPE_Y: f32 = FIELD.y + FIELD.h + 12.0;
 /// See [`FIELD`]'s doc: also reachable as `crate::screens::search::CONTENT_TOP`. Value pinned at
 /// 300.0 — the overscan audit and `top()`'s own layering both depend on it.
 pub(crate) const CONTENT_TOP: f32 = 300.0;
-pub(super) const HEAD_TO_ROW: f32 = 60.0;
 pub(super) const KEYBOARD_H: f32 = 324.0;
 pub(super) const SCOPE_H: f32 = crate::ui::theme::size::CAPTION as f32 * 1.35;
 pub(super) const CLEAR_H: f32 = 60.0;
@@ -37,47 +38,23 @@ pub(super) fn group(kind: Kind) -> GroupId {
     GroupId(0x5345_4200 + ordinal(kind))
 }
 pub(super) fn style(kind: Kind) -> RowStyle {
-    let (w, h, circular) = match kind {
-        Kind::Episode => (420.0, 236.0, false),
-        Kind::Person => (250.0, 250.0, true),
-        _ => (CARD_W, CARD_H, false),
-    };
-    RowStyle {
-        w,
-        h,
-        circular,
-        ..RowStyle::HOME
+    match kind {
+        Kind::Episode => RowStyle::EPISODE,
+        Kind::Person => RowStyle::CAST,
+        _ => RowStyle::HOME,
     }
 }
-pub(super) fn block_h(kind: Kind, expansion: f32) -> f32 {
-    HEAD_TO_ROW + style(kind).h + caption_band(expansion)
-}
-pub(super) fn caption_band(expansion: f32) -> f32 {
-    crate::ui::consts::UNDER_LABEL_AIR + card_row::under_band(expansion)
-}
-pub(super) fn top(kinds: &[Kind], index: usize, expansion: impl Fn(usize) -> f32) -> f32 {
-    CONTENT_TOP
-        + kinds
-            .iter()
-            .take(index)
-            .enumerate()
-            .map(|(i, kind)| block_h(*kind, expansion(i)))
-            .sum::<f32>()
+/// The top of shelf `index` among `kinds`, `open` as far as the closure says.
+pub(super) fn top(kinds: &[Kind], index: usize, open: impl Fn(usize) -> f32) -> f32 {
+    CONTENT_TOP + card_row::row_top(index, kinds.iter().enumerate().map(|(i, kind)| (style(*kind), open(i))))
 }
 pub(super) fn reveal(scroll: f32, kinds: &[Kind], focused: usize) -> f32 {
-    if focused >= kinds.len() {
-        return 0.0;
-    }
-    let expansion = |i| if i == focused { 1.0 } else { 0.0 };
-    let origin = top(kinds, focused, expansion);
-    let height = block_h(kinds[focused], 1.0);
-    let content = top(kinds, kinds.len(), expansion) + MARGIN_Y;
-    card_row::reveal(
-        scroll,
-        origin + height - (SCR_H - MARGIN_Y),
-        origin - CONTENT_TOP,
-        (content - SCR_H).max(0.0),
-    )
+    let Some(kind) = kinds.get(focused) else { return 0.0 };
+    let open = |i| f32::from(i == focused);
+    let (origin, style) = (top(kinds, focused, open), style(*kind));
+    let content = top(kinds, kinds.len(), open) + MARGIN_Y;
+    let bottom = origin + HEADING_H + style.bottom(1.0);
+    card_row::reveal(scroll, bottom - (SCR_H - MARGIN_Y), origin - CONTENT_TOP, (content - SCR_H).max(0.0))
 }
 pub(super) fn recent(slot: usize, scroll: f32) -> Rect {
     Rect::new(
@@ -87,7 +64,8 @@ pub(super) fn recent(slot: usize, scroll: f32) -> Rect {
         crate::ui::table::ROW_H,
     )
 }
-pub(super) fn clear(terms: usize, scroll: f32, measure: &dyn nj_machine::machine::Measure) -> Rect {
+/// The one control under the recent terms, as the line it is.
+pub(super) fn clear(terms: usize, scroll: f32, pops: Pops<1>, measure: &dyn nj_machine::machine::Measure) -> ControlLine<1> {
     let width = crate::ui::widgets::Button::pill_w_measured(
         nj_platform::i18n::msg::browse_search_clear_c(),
         crate::ui::theme::size::BODY,
@@ -95,12 +73,15 @@ pub(super) fn clear(terms: usize, scroll: f32, measure: &dyn nj_machine::machine
         false,
         measure,
     );
-    Rect::new(
-        MARGIN_X + crate::ui::table::CONTENT_X,
-        recent_block_bottom(terms, scroll) - CLEAR_H,
-        width,
-        CLEAR_H,
-    )
+    ControlLine {
+        way: Way::Row,
+        x: Edge::Start(MARGIN_X + crate::ui::table::CONTENT_X),
+        y: Edge::Start(recent_block_bottom(terms, scroll) - CLEAR_H),
+        gap: 0.0,
+        widest: 0.0, sizes: [(width, CLEAR_H)],
+        n: 1,
+        pops,
+    }
 }
 
 pub(super) fn recent_block_bottom(terms: usize, scroll: f32) -> f32 {
@@ -115,6 +96,7 @@ pub(super) fn empty_band(editing: bool) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::consts::CARD_H;
 
     struct Measure;
     impl nj_machine::machine::Measure for Measure {
@@ -132,69 +114,47 @@ mod tests {
     #[test]
     fn clear_geometry_stays_at_the_recents_cap() {
         let measure = Measure;
-        let capped = clear(RECENT_CAP, 0.0, &measure);
-        let overlong = clear(RECENT_CAP + 1, 0.0, &measure);
+        let capped = clear(RECENT_CAP, 0.0, Pops::REST, &measure).rest(0);
+        let overlong = clear(RECENT_CAP + 1, 0.0, Pops::REST, &measure).rest(0);
         assert_eq!(overlong.y, capped.y);
     }
 
-    const OPEN: fn(usize) -> f32 = |_| 1.0;
+    const OPEN: fn(usize) -> f32 = |i| if i == 0 { 1.0 } else { 0.0 };
     const ALL: [Kind; 5] = crate::search::KINDS;
 
-    #[test]
-    fn the_reserved_caption_band_holds_the_block_the_shared_component_draws() {
-        let drawn = crate::ui::card_row::TileLabel::height(true);
-        assert!(
-            drawn <= caption_band(1.0),
-            "the label block draws {drawn}px into a band of {}px",
-            caption_band(1.0)
-        );
-    }
 
     #[test]
-    fn shelves_stack_by_their_own_block_heights_from_the_content_top() {
-        assert_eq!(top(&ALL, 0, OPEN), CONTENT_TOP);
+    fn shelves_stack_by_their_own_heights_from_the_content_top() {
+        let rest = |_| 0.0;
+        assert_eq!(top(&ALL, 0, rest), CONTENT_TOP);
         for i in 1..ALL.len() {
-            assert_eq!(
-                top(&ALL, i, OPEN) - top(&ALL, i - 1, OPEN),
-                block_h(ALL[i - 1], 1.0),
-                "shelf {i} did not start one block below shelf {}",
-                i - 1
-            );
+            assert!((top(&ALL, i, rest) - top(&ALL, i - 1, rest) - style(ALL[i - 1]).row_h()).abs() < 0.001);
         }
-        assert_eq!(block_h(Kind::Movie, 1.0), crate::ui::consts::ROW_PITCH);
-        assert_eq!(block_h(Kind::Show, 1.0), crate::ui::consts::ROW_PITCH);
-        assert_eq!(block_h(Kind::Collection, 1.0), crate::ui::consts::ROW_PITCH);
-        assert_eq!(
-            block_h(Kind::Episode, 1.0),
-            HEAD_TO_ROW + 236.0 + caption_band(1.0)
-        );
-        assert_eq!(
-            block_h(Kind::Person, 1.0),
-            HEAD_TO_ROW + 250.0 + caption_band(1.0)
-        );
-        assert_eq!(
-            block_h(Kind::Movie, 1.0) - block_h(Kind::Episode, 1.0),
-            CARD_H - 236.0
-        );
-        assert_eq!(
-            top(&[Kind::Episode, Kind::Movie], 1, OPEN),
-            CONTENT_TOP + block_h(Kind::Episode, 1.0)
-        );
-        assert_eq!(top(&[], 99, OPEN), CONTENT_TOP);
-        assert_eq!(top(&ALL, 99, OPEN), top(&ALL, ALL.len(), OPEN));
+        assert_eq!(top(&[], 99, rest), CONTENT_TOP);
+        assert_eq!(top(&ALL, 99, rest), top(&ALL, ALL.len(), rest));
+    }
+
+    /// Their names are always there, so the row after them keeps its distance from the names.
+    #[test]
+    fn people_are_the_portraits_of_a_title_page() {
+        let people = style(Kind::Person);
+        assert_eq!((people.w, people.cell_w, people.circular), (RowStyle::CAST.w, RowStyle::CAST.cell_w, true));
+        let next = top(&[Kind::Person, Kind::Movie], 1, |_| 0.0);
+        let name_end = top(&[Kind::Person], 0, |_| 0.0) + HEADING_H + people.bottom(0.0);
+        assert!((next - name_end - crate::ui::consts::ROW_GAP).abs() < 0.001);
     }
 
     #[test]
     fn the_first_shelfs_whole_row_clears_the_raised_keyboard() {
         let floor = SCR_H - KEYBOARD_H;
         for kind in ALL {
-            let bottom = top(&[kind], 0, OPEN) + HEAD_TO_ROW + style(kind).h;
+            let bottom = top(&[kind], 0, OPEN) + HEADING_H + style(kind).h;
             assert!(
                 bottom <= floor,
                 "{kind:?}: the first row ends at {bottom}, under the keyboard at {floor}"
             );
         }
-        assert_eq!(top(&[Kind::Movie], 0, OPEN) + HEAD_TO_ROW + CARD_H, 735.0);
+        assert_eq!(top(&[Kind::Movie], 0, OPEN) + HEADING_H + CARD_H, 723.0);
         assert_eq!(floor, 756.0);
     }
 
@@ -213,7 +173,7 @@ mod tests {
         let e = |i| (i == 2) as i32 as f32;
         let shelf_top = top(&ALL, 2, e);
         assert!(
-            shelf_top + block_h(ALL[2], 1.0) - want <= SCR_H,
+            shelf_top + HEADING_H + style(ALL[2]).h + style(ALL[2]).room(1.0).1 - want <= SCR_H,
             "its block bottom is still off screen"
         );
         assert!(
@@ -222,22 +182,17 @@ mod tests {
         );
         assert_eq!(reveal(want, &ALL, 2), want);
         let one = reveal(0.0, &ALL, 1);
+        let bottom = |i: usize| HEADING_H + style(ALL[i]).h + style(ALL[i]).room(1.0).1;
         let one_top = top(&ALL, 1, |i| (i == 1) as i32 as f32);
         assert!(
             one < one_top - CONTENT_TOP,
             "the reveal must undercut the pin, or it IS the pin"
         );
-        assert_eq!(one, one_top + block_h(ALL[1], 1.0) - (SCR_H - MARGIN_Y));
+        assert_eq!(one, one_top + bottom(1) - (SCR_H - MARGIN_Y));
         let last = ALL.len() - 1;
         let end = reveal(0.0, &ALL, last);
         let last_top = top(&ALL, last, |i| (i == last) as i32 as f32);
-        let content = last_top + block_h(ALL[last], 1.0) + MARGIN_Y;
-        assert_eq!(
-            content - end,
-            SCR_H,
-            "the last block rests one panel above the flow's end"
-        );
-        assert_eq!(last_top + block_h(ALL[last], 1.0) - end, SCR_H - MARGIN_Y);
+        assert!((last_top + bottom(last) - end - (SCR_H - MARGIN_Y)).abs() < 0.01, "the last shelf rests on the safe line");
         assert_eq!(
             reveal(0.0, &ALL, 99),
             0.0,

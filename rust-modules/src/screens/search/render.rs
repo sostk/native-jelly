@@ -2,10 +2,10 @@
 use super::*;
 use crate::screens::registry::tile_facts;
 use crate::search::scope::{ScopeSource, SourceScopeSnapshot};
-use crate::ui::card_row::{self, TileLabel};
-use crate::ui::consts::{MARGIN_X, SCR_H, SCR_W};
+use crate::ui::card_row::{CardAt, Face, TileLabel};
+use crate::ui::consts::{MARGIN_X, SCR_H};
 use crate::ui::label::{HAlign, Label, VAlign};
-use crate::ui::widgets::{Art, Button, StatusKind, StatusOverlay};
+use crate::ui::widgets::{Art, StatusKind, StatusOverlay};
 use crate::ui::{theme, Env, Painter, View};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
@@ -141,14 +141,11 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
     }
     for (i, row) in screen.rows.iter().enumerate() {
         let (kinds, n) = screen.kinds();
-        let top = layout::top(&kinds[..n], i, |j| screen.rows[j].motion.band_expand())
+        let top = layout::top(&kinds[..n], i, |j| screen.rows[j].motion.open())
             - screen.scroll.pos;
-        if !crate::ui::on_axis(
-            top,
-            layout::block_h(row.kind, row.motion.band_expand()),
-            SCR_H,
-            0.0,
-        ) {
+        let style = layout::style(row.kind);
+        let (up, down) = style.room(row.motion.open());
+        if !crate::ui::on_axis(top - up, up + style.row_h() + down, SCR_H, 0.0) {
             continue;
         }
         let slot = layout::ordinal(row.kind) as usize;
@@ -164,23 +161,12 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
                 }
                 label.draw(
                     p,
-                    Rect::new(MARGIN_X + dx, top - row.motion.lift(), 0.0, cap),
+                    Rect::new(MARGIN_X + dx, top - up, 0.0, cap),
                 );
                 f.cx.measure.width(run, size, bold != 0)
             },
         );
-        let focused =
-            f.cx.focus
-                .current
-                .and_then(|key| row.elems.iter().position(|elem| *elem == key.elem));
-        for col in 0..row.elems.len() {
-            if focused != Some(col) {
-                tile(screen, i, col, false, f, p);
-            }
-        }
-        if let Some(col) = focused {
-            tile(screen, i, col, true, f, p);
-        }
+        results(screen, i, false, f, p);
     }
 }
 
@@ -317,8 +303,8 @@ fn recents<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p
         );
         stop(screen, *elem, ElemKind::Bare, f, p);
     }
-    let rect = layout::clear(shown, screen.scroll.pos, f.cx.measure);
-    Button::new(nj_platform::i18n::msg::browse_search_clear_c().as_ptr(), theme::size::BODY, rect)
+    layout::clear(shown, screen.scroll.pos, screen.clear_pop.pops(f.press.scale), f.cx.measure)
+        .button(0, nj_platform::i18n::msg::browse_search_clear_c())
         .focused(f.cx.focus.current == Some(screen.key(CLEAR)))
         .draw(&env, p);
     stop(screen, CLEAR, ElemKind::Control, f, p);
@@ -384,82 +370,47 @@ fn empty<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: 
         );
 }
 
-pub(super) fn tile<H: SearchLike>(
-    screen: &SearchScreen,
-    row: usize,
-    col: usize,
-    focused: bool,
-    f: &mut DrawFrame<'_, '_, H>,
-    p: Painter,
-) {
+/// One row of results: its cards and the pointer targets over them, or its focused card `alone`.
+pub(super) fn results<H: SearchLike>(screen: &SearchScreen, row: usize, alone: bool, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
     let view = H::search(f.cx);
-    let Some(shelf) = view.shelves().get(row) else {
-        return;
-    };
-    let Some(item) = shelf.items.get(col) else {
-        return;
-    };
+    let Some(found) = view.shelves().get(row) else { return };
     let model = &screen.rows[row];
-    let style = layout::style(model.kind);
-    let rest = screen.row_rect(row, col, At::Drawn);
-    let pop = model.motion.scale(col);
-    let press = if focused && f.press.scale > 0.0 {
-        f.press.scale
-    } else {
-        1.0
+    let shelf = screen.cards(row, At::Drawn, f.cx.focus.current.map(|key| key.elem), f.press.scale);
+    let face = |i: usize| {
+        let item = found.items.get(i)?;
+        let resume = match item {
+            Item::Media(media) if model.kind != Kind::Episode => media.resume_frac(),
+            _ => None,
+        };
+        Some(Face { art: tile_art(model.kind, item), resume })
     };
-    let scale = pop * press;
-    let rect = rest.scaled(scale);
-    if !crate::ui::on_axis(rect.x, rect.w, SCR_W, 32.0) {
-        return;
-    }
-    let art = tile_art(model.kind, item);
-    let resume = match item {
-        Item::Media(media) if model.kind != Kind::Episode => media.resume_frac(),
-        _ => None,
-    };
-    if focused {
+    let label = |i: usize| {
+        let item = &found.items[i];
+        // A person's name is always there.
+        if model.kind == Kind::Person { return TileLabel::default(); }
         let sid = match item {
             Item::Media(media) => media.sid,
             Item::Tag(tag) => tag.sid,
             Item::Collection(hit) => hit.item.sid,
         };
-        let handle = view
-            .scope()
-            .sources()
-            .iter()
-            .find(|source| source.sid == sid && !source.household)
+        let handle = view.scope().sources().iter().find(|source| source.sid == sid && !source.household)
             .map_or("", |source| source.handle.as_str());
-        let fact = subtitle(model.kind, item, handle);
-        card_row::draw_focused(
-            p,
-            art,
-            rect,
-            scale,
-            &style,
-            resume,
-            &TileLabel::titled(item.title(), &fact)
-                .revealed(model.motion.band_reveal())
-                .settling(model.motion.settle_lag(model.elems.len(), col, &style)),
-            f.measure,
-        );
-    } else {
-        card_row::draw_tile(p, art, rect, scale, &style, resume);
+        TileLabel::titled(item.title(), &subtitle(model.kind, item, handle))
+    };
+    let over = |p, i: usize, at: &CardAt, focused| match (model.kind, &found.items[i]) {
+        (Kind::Episode, Item::Media(media)) => {
+            let radius = shelf.sty.tile_radius(at.rect(), at.scale);
+            crate::ui::widgets::still_overlay(p, &tile_facts::of(media), at.rect(), radius, false, f.measure);
+        }
+        (Kind::Person, item) => crate::ui::card_row::draw_name_under(p, item.title(), at, &shelf.sty, theme::size::LABEL,
+            focused, f.measure),
+        _ => {}
+    };
+    if alone { return shelf.draw_focused(p, f.measure, face, label, over); }
+    shelf.draw(p, f.measure, face, label, over);
+    for i in shelf.on_screen().filter(|&i| Some(i) != shelf.focus).chain(shelf.focus) {
+        stop(screen, model.elems[i], ElemKind::Card, f, p);
     }
-    if let (Kind::Episode, Item::Media(media)) = (model.kind, item) {
-        crate::ui::widgets::still_overlay(p, &tile_facts::of(media), rect, style.tile_radius(rect, scale), false, f.measure);
-    }
-    stop(
-        screen,
-        model.elems[col],
-        if matches!(model.kind, Kind::Movie | Kind::Show | Kind::Episode) {
-            ElemKind::Card
-        } else {
-            ElemKind::Bare
-        },
-        f,
-        p,
-    );
 }
 
 /// What a result tile draws. A collection always draws through `Art::Poster` with its row, so the

@@ -265,3 +265,36 @@ fn a_stale_pill_index_clamps_instead_of_panicking() {
     );
     assert_eq!(tab_scroll_target(&[], 0, 12.0), 0.0);
 }
+
+/// **A move of the focus capsule moves only the two pills it is between and what stands between them**, one
+/// way each, and no two pills come closer than at rest.
+#[test]
+fn a_move_of_the_capsule_leaves_the_pills_outside_it_where_they_are() {
+    let widths = [90.0, 40.0, 260.0, 120.0, 60.0];
+    let mut next = widths.into_iter();
+    let lays = strip_layout_by((0..5).map(|i| format!("{i}")), 96.0, STRIP_GAP, |_| next.next().unwrap());
+    let span = |i: usize| { let r = strip_pill_rect(&lays[i], 0.0, 60.0); (r.x, r.w) };
+    for from in 0..5 {
+        for to in (0..5).filter(|&to| to != from) {
+            let mut strip = TabStrip::new();
+            let step = |strip: &mut TabStrip, focus: usize| strip.update(0, focus as c_int, |i| Some(span(i)), SelMark::Travels, 1.0 / 60.0);
+            for _ in 0..200 { step(&mut strip, from); }
+            let aside = |strip: &TabStrip| -> Vec<f32> { (0..5).map(|i| strip.aside(&lays, i, CTRL_FOCUS_SCALE)).collect() };
+            let (first, mut last) = (aside(&strip), aside(&strip));
+            for frame in 0..90 {
+                step(&mut strip, to);
+                let now = aside(&strip);
+                for i in 0..5 {
+                    let what = format!("pill {i}, from {from} to {to}, frame {frame}");
+                    if i < from.min(to) || i > from.max(to) {
+                        assert!((now[i] - first[i]).abs() < 0.05, "{what}: {} to {}", first[i], now[i]);
+                    } else {
+                        assert!((now[i] - last[i]) * (to as f32 - from as f32) < 0.05, "{what} turns back: {} to {}", last[i], now[i]);
+                    }
+                    if i > 0 { assert!(now[i] >= now[i - 1] - 0.01, "{what}: closer to the one before it"); }
+                }
+                last = now;
+            }
+        }
+    }
+}

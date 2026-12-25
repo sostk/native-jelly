@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::metadata::Detail;
 use nj_machine::machine::{GroupId, Measure};
-use crate::ui::widgets::{self, SelMark, StripLay, TabGround, TabStrip};
+use crate::ui::widgets::{self, Pops, SelMark, StripLay, TabGround, TabStrip};
 use crate::ui::{theme, Painter, Rect};
 
 pub(crate) const SEASON_ELEM_RANGE_START: u32 = 64;
@@ -122,7 +122,7 @@ pub(crate) fn draw(
     selected: usize,
     focused: Option<usize>,
     scroll: f32,
-    pop: f32,
+    pop: Pops<1>,
 ) {
     widgets::draw_strip(p, &tabs, metrics.lays(), 0.0, ROW_H, scroll, TabGround::Plated { pop });
     let _ = (selected, focused);

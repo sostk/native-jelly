@@ -10,13 +10,13 @@
 //! report cards retain their disclosures on the alert, so the body-free test separately guards
 //! that simpler geometry. The body is held on the ALERT
 //! rather than passed to [`DecisionAlert::draw`] because it moves the controls, and
-//! [`DecisionAlert::frames`] — the geometry an owning Engine screen registers its own hit stops
+//! [`DecisionAlert::row`] — the geometry an owning Engine screen registers its own hit stops
 //! from — has to measure the same retained content the draw consumes.
 //!
 //! **Focus and hit-testing are the owning screen's, not this type's** (restructure phase 12):
 //! `DecisionAlert` used to carry its own `move_focus`/`press_at` ladder, driven by a caller that
 //! translated a raw key or pointer event into a call here. Engine screens register the alert's
-//! answers as ordinary focus-group elements through [`DecisionAlert::frames`] and move this
+//! answers as ordinary focus-group elements through [`DecisionAlert::row`] and move this
 //! type's selection with [`DecisionAlert::set_choice`], as with any other control. The old
 //! two SDL-keysym-shaped methods had no caller left and are gone.
 //!
@@ -53,7 +53,8 @@ use crate::ui::consts::{K_SCROLL, SAFE};
 use nj_machine::machine::Measure;
 use crate::ui::popover::Popover;
 use crate::ui::text_view::TextView;
-use crate::ui::widgets::{Button, ControlStyle, CtlPop, StatusOverlay};
+use crate::ui::control_line::{ControlLine, Edge, Way};
+use crate::ui::widgets::{ControlStyle, CtlPop, Pops, StatusOverlay, CTRL_GAP};
 use crate::ui::{theme, Env, Rect, Spring, View};
 
 const PANEL_W: f32 = 660.0;
@@ -71,7 +72,6 @@ const PARA_GAP: f32 = theme::space::XS;
 /// reaching into the layout.
 pub(crate) const BODY_W: f32 = PANEL_W - 2.0 * PAD_X;
 pub(crate) const BUTTON_W: f32 = 260.0;
-const BUTTON_GAP: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Choice {
@@ -111,8 +111,7 @@ pub(crate) struct Layout {
     /// Zero-height when the alert has no body, in which case every other rect is exactly what it
     /// was before bodies existed — see `no_body_leaves_the_geometry_untouched`.
     pub(crate) body: Rect,
-    pub(crate) cancel: Rect,
-    pub(crate) destructive: Rect,
+    pub(crate) answers: ControlLine<2>,
     pub(crate) text_viewport: Rect,
     pub(crate) scroll_max: f32,
 }
@@ -124,9 +123,7 @@ pub(crate) fn layout(question_h: f32, body_h: f32) -> Layout {
     layout_with(question_h, body_h, Answers::Two)
 }
 
-/// [`layout`] for either answer count. With [`Answers::One`] the cancel slot is centred on the
-/// panel and the destructive rect is the zero-width point at the row's centre — nothing draws
-/// there and nothing registers it.
+/// [`layout`] for either answer count. The one of [`Answers::One`] is centred on the panel.
 pub(crate) fn layout_with(question_h: f32, body_h: f32, answers: Answers) -> Layout {
     let body_block = if body_h > 0.0 { BODY_GAP + body_h } else { 0.0 };
     let text_h = question_h + body_block;
@@ -136,25 +133,14 @@ pub(crate) fn layout_with(question_h: f32, body_h: f32, answers: Answers) -> Lay
     let viewport_h = text_h.min(SAFE.h - fixed_h);
     let h = fixed_h + viewport_h;
     let panel = Rect::new((Rect::FULL.w - PANEL_W) * 0.5, (Rect::FULL.h - h) * 0.5, PANEL_W, h);
-    let row_w = BUTTON_W * 2.0 + BUTTON_GAP;
-    let x = panel.cx() - row_w * 0.5;
-    let by = panel.y + PAD_TOP + viewport_h + QUESTION_GAP;
-    let (cancel, destructive) = if answers == Answers::None {
-        let none = Rect::new(panel.cx(), panel.y + h, 0.0, 0.0);
-        (none, none)
-    } else if answers == Answers::One {
-        (Rect::new(panel.cx() - BUTTON_W * 0.5, by, BUTTON_W, StatusOverlay::CTRL_H),
-         Rect::new(panel.cx(), by, 0.0, StatusOverlay::CTRL_H))
-    } else {
-        (Rect::new(x, by, BUTTON_W, StatusOverlay::CTRL_H),
-         Rect::new(x + BUTTON_W + BUTTON_GAP, by, BUTTON_W, StatusOverlay::CTRL_H))
-    };
+    let answers = ControlLine { way: Way::Row, x: Edge::Middle(panel.cx()),
+        y: Edge::Start(panel.y + PAD_TOP + viewport_h + QUESTION_GAP), gap: CTRL_GAP,
+        widest: 0.0, sizes: [(BUTTON_W, StatusOverlay::CTRL_H); 2], n: match answers { Answers::None => 0, Answers::One => 1, Answers::Two => 2 }, pops: Pops::REST };
     Layout {
         panel,
         question: Rect::new(panel.x + PAD_X, panel.y + PAD_TOP, BODY_W, question_h),
         body: Rect::new(panel.x + PAD_X, panel.y + PAD_TOP + question_h + BODY_GAP, BODY_W, body_h),
-        cancel,
-        destructive,
+        answers,
         text_viewport: Rect::new(panel.x + PAD_X, panel.y + PAD_TOP, BODY_W, viewport_h),
         scroll_max: if overflow { text_h + theme::space::XS - viewport_h } else { 0.0 },
     }
@@ -310,12 +296,13 @@ impl DecisionAlert {
         let qh = Self::question_view(self.question).with_measure(measure).measure_h(BODY_W);
         let heights: Vec<f32> = self.body.iter()
             .map(|body| Self::body_view(body).with_measure(measure).measure_h(BODY_W)).collect();
-        layout_with(qh, body_h(&heights), self.answers)
+        let mut l = layout_with(qh, body_h(&heights), self.answers);
+        l.answers.pops = self.controls.pops(crate::ui::press::scale());
+        l
     }
-    /// Final answer frames, measured exactly as drawing without depending on a previous paint.
-    pub(crate) fn frames(&self, measure: &dyn Measure) -> (Rect, Rect) {
-        let l = self.measured(measure);
-        (l.cancel, l.destructive)
+    /// The answers, measured exactly as drawing without depending on a previous paint.
+    pub(crate) fn row(&self, measure: &dyn Measure) -> ControlLine<2> {
+        self.measured(measure).answers
     }
     /// Vertical input reads the disclosure while horizontal focus retains the answer.
     /// Return canonical target bits for the owner's logical state.
@@ -440,9 +427,8 @@ impl DecisionAlert {
         }
         let env = Env::inert();
         crate::ui::profile::phase("da.ctl", || {
-        Button::new(cancel.as_ptr(), theme::size::BODY, l.cancel)
+        l.answers.button(0, &cancel)
             .focused(self.choice == Choice::Cancel)
-            .scale(self.controls.scale(0))
             .draw(&env, p);
         if self.answers == Answers::One {
             return;
@@ -451,10 +437,9 @@ impl DecisionAlert {
             Tone::Destructive => ControlStyle::Danger,
             Tone::Neutral => ControlStyle::Accent,
         };
-        Button::new(destructive.as_ptr(), theme::size::BODY, l.destructive)
+        l.answers.button(1, &destructive)
             .style(destructive_style)
             .focused(self.choice == Choice::Destructive)
-            .scale(self.controls.scale(1))
             .draw(&env, p);
         });
     }
@@ -506,8 +491,8 @@ mod tests {
         assert_eq!(l.question.x - l.panel.x, 48.0);
         assert_eq!(l.body.h, body_view.measure_h(BODY_W));
         assert_eq!(l.scroll_max, 0.0, "the real translation fits without hiding any scope");
-        let (cancel, destructive) = alert.frames(&measure);
-        assert_eq!((cancel.x, cancel.y, cancel.w, cancel.h), (l.cancel.x, l.cancel.y, l.cancel.w, l.cancel.h));
+        let row = alert.row(&measure);
+        let (cancel, destructive) = (row.face(0), row.face(1));
         assert_eq!(cancel.w, destructive.w);
         assert!(l.body.y + l.body.h < cancel.y);
         assert!(l.panel.y >= SAFE.y && l.panel.y + l.panel.h <= SAFE.y + SAFE.h);
@@ -524,9 +509,9 @@ mod tests {
         let l = alert.measured(&measure);
         assert!(l.scroll_max > 0.0);
         assert_eq!(l.panel.h, SAFE.h);
-        assert!(l.cancel.y >= l.text_viewport.y + l.text_viewport.h);
-        assert!(l.cancel.y + l.cancel.h <= SAFE.y + SAFE.h);
-        assert_eq!(l.cancel.w, l.destructive.w);
+        assert!(l.answers.rest(0).y >= l.text_viewport.y + l.text_viewport.h);
+        assert!(l.answers.rest(0).y + l.answers.rest(0).h <= SAFE.y + SAFE.h);
+        assert_eq!(l.answers.rest(0).w, l.answers.rest(1).w);
         assert_ne!(alert.scroll_by(&measure, 1), 0);
         alert.scroll_by(&measure, i32::MAX);
         assert_eq!(alert.scroll_target, l.scroll_max);
@@ -575,9 +560,9 @@ mod tests {
             "Final retained receipt and support details.".into(),
         ], Answers::One);
         let l = alert.measured(&measure);
-        let frames = alert.frames(&measure);
-        assert_eq!(frames.1.w, 0.0);
-        assert_eq!(frames.0.cx(), l.panel.cx());
+        let row = alert.row(&measure);
+        assert_eq!(row.n, 1);
+        assert_eq!(row.face(0).cx(), l.panel.cx());
         assert_eq!(l.panel.h, SAFE.h);
         alert.scroll_by(&measure, i32::MAX);
         assert_eq!(f32::from_bits(alert.scroll_target_bits()), l.scroll_max);
@@ -607,8 +592,8 @@ mod tests {
         assert_eq!(plain.panel.y, (Rect::FULL.h - legacy_h) * 0.5);
         assert_eq!(plain.question.y, plain.panel.y + PAD_TOP);
         assert_eq!(plain.question.h, 40.0);
-        assert_eq!(plain.cancel.y, plain.panel.y + PAD_TOP + 40.0 + QUESTION_GAP);
-        assert_eq!(plain.destructive.y, plain.cancel.y);
+        assert_eq!(plain.answers.rest(0).y, plain.panel.y + PAD_TOP + 40.0 + QUESTION_GAP);
+        assert_eq!(plain.answers.rest(1).y, plain.answers.rest(0).y);
     }
 
     /// A body grows the panel and pushes the controls down by exactly its own height plus its gap,
@@ -625,12 +610,12 @@ mod tests {
         assert_eq!(with.question.h, plain.question.h);
         // …and the controls move by exactly the body block, measured against the no-body layout.
         assert_eq!(
-            with.cancel.y - with.panel.y,
-            (plain.cancel.y - plain.panel.y) + BODY_GAP + 90.0
+            with.answers.rest(0).y - with.panel.y,
+            (plain.answers.rest(0).y - plain.panel.y) + BODY_GAP + 90.0
         );
-        assert_eq!(with.cancel.y - with.body.y, 90.0 + QUESTION_GAP);
+        assert_eq!(with.answers.rest(0).y - with.body.y, 90.0 + QUESTION_GAP);
         assert!(with.body.y > with.question.y);
-        assert!(with.cancel.y > with.body.y + with.body.h);
+        assert!(with.answers.rest(0).y > with.body.y + with.body.h);
     }
 
     /// **The tone defaults to `Destructive`**, so a caller that never touches it — every alert
@@ -646,10 +631,10 @@ mod tests {
     #[test]
     fn two_actions_share_one_measured_row_and_cancel_is_first() {
         let l = layout(40.0, 0.0);
-        assert_eq!(l.cancel.w, l.destructive.w);
-        assert_eq!(l.cancel.y, l.destructive.y);
-        assert!(l.cancel.x < l.destructive.x);
-        assert!(l.question.y + l.question.h < l.cancel.y);
+        assert_eq!(l.answers.rest(0).w, l.answers.rest(1).w);
+        assert_eq!(l.answers.rest(0).y, l.answers.rest(1).y);
+        assert!(l.answers.rest(0).x < l.answers.rest(1).x);
+        assert!(l.question.y + l.question.h < l.answers.rest(0).y);
     }
 
     #[test]
@@ -662,7 +647,7 @@ mod tests {
         let growth = long.question.h - short.question.h;
         assert_eq!(long.panel.h - short.panel.h, growth);
         assert_eq!(
-            (long.cancel.y - long.panel.y) - (short.cancel.y - short.panel.y),
+            (long.answers.rest(0).y - long.panel.y) - (short.answers.rest(0).y - short.panel.y),
             growth,
             "draw and pointer hit rectangles move by the measured wrap height"
         );
@@ -687,10 +672,10 @@ mod tests {
         let two = layout(40.0, 90.0);
         let one = layout_with(40.0, 90.0, Answers::One);
         assert_eq!((one.panel.y, one.panel.h), (two.panel.y, two.panel.h));
-        assert_eq!(one.cancel.w, BUTTON_W);
-        assert!((one.cancel.cx() - one.panel.cx()).abs() < 1e-3);
-        assert_eq!(one.cancel.y, two.cancel.y);
-        assert_eq!(one.destructive.w, 0.0);
+        assert_eq!(one.answers.rest(0).w, BUTTON_W);
+        assert!((one.answers.rest(0).cx() - one.panel.cx()).abs() < 1e-3);
+        assert_eq!(one.answers.rest(0).y, two.answers.rest(0).y);
+        assert_eq!(one.answers.n, 1);
         let _serial = nj_base::testlock::serial();
         let mut alert = DecisionAlert::new();
         alert.open_card(c"Details", vec!["A".into(), "B".into()], Answers::One);

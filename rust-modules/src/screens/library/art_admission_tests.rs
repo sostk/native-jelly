@@ -49,16 +49,18 @@ fn scrolled_grid_admits_only_visible_art_and_never_rewarms_hidden_rows() {
         let scroll = layout.row_reveal(20);
         page.pair.detail.set_geometry(layout, scroll, layout, scroll);
         let (lo, hi) = page.pair.detail.visible_window();
-        let visible: Vec<_> = (lo..hi).filter(|&i| crate::ui::card_row::paint_visible(
-            painter, page.pair.detail.rect_at(i, false, 1.0), 1.0, false)).collect();
-        assert!(lo > 0 && !visible.is_empty() && visible.len() < hi - lo,
-            "the fixture needs both actually visible cards and culled buffered cards");
         // The focused card can also be outside the viewport (e.g. while a retained page is
         // translated). Exercise its separate paint path, as well as the ordinary grid loop.
         let hidden_focus = page.key(page.pair.detail.elem_at(0).unwrap());
         for focus in [None, Some(hidden_focus)] {
             ART_REQUESTS.with(|calls| *calls.borrow_mut() = Default::default());
             let cx = fixture.cx(focus);
+            // The rows after a focused card leave it room, so what shows depends on the focus.
+            let wall = page.pair.detail.wall(focus, 1.0);
+            let visible: Vec<_> = (lo..hi).filter(|&i| crate::ui::card_row::paint_visible(
+                painter, wall.at(i).rect(), 1.0, false)).collect();
+            assert!(lo > 0 && !visible.is_empty() && visible.len() < hi - lo,
+                "the fixture needs both actually visible cards and culled buffered cards");
             {
                 let _discovery = crate::ui::frame::backdrop::discover(
                     std::rc::Rc::new(RefCell::new(Default::default())));

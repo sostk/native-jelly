@@ -9,9 +9,10 @@ pub(crate) use seek_jump::SeekBurst;
 
 use nj_gfx::gfx::{delete_tex, upload_rgba};
 use crate::ui::consts::{SCR_H, SCR_W};
+use crate::ui::control_line::{ControlLine, Edge, Way};
 use crate::ui::theme;
 use crate::ui::widgets::{
-    ControlGround, Spinner, StatusKind, StatusOverlay, TabPill, TransportButton,
+    ControlGround, Pops, Spinner, StatusKind, StatusOverlay, TabPill, TransportButton, CTRL_GAP, STATUS_ROW_MAX,
 };
 use crate::catalog::session::PlayerTitle;
 use crate::ui::hero_logo::LogoRung;
@@ -537,7 +538,7 @@ const BTN_N: i32 = 3;
 /// pill and the Up Next pair are the same row at the same right edge, only ever one at a time, and
 /// the cursor walking them is `hud_nav.btn` for all three ([`ControlSlot::items`]) — so the pop is a
 /// property of that row and not of whichever module happens to draw it this frame. Five springs
-/// cover the episode pair plus the three ordinary discs. `up_next` and `skip_pill` read theirs through [`row_pop`].
+/// cover the episode pair plus the three ordinary discs. Every occupant takes its pops through [`ControlSlot::line`].
 ///
 /// A field of [`TransportRow`], which the player's instance owns: the HUD keeps no view struct
 /// — it is drawn entirely from the caller's arguments — so this and the resume clock beside it are
@@ -648,12 +649,6 @@ impl TransportRow {
         self.pop.step(f, dt);
     }
 
-    /// Control `i`'s focus pop this frame — the read half of the row's springs, for the two
-    /// stand-ins that draw into this row from their own modules (`up_next`, `skip_pill`).
-    pub(crate) fn scale(&self, i: c_int) -> f32 {
-        self.pop.scale(i.max(0) as usize)
-    }
-
     /// Stamp the resume edge directly. `note_transport` derives it from `player::TX`, which is
     /// process-wide and moved by every playback test in the crate; a test about THIS clock must
     /// not be able to fail because another one flipped `started` between two of its lines.
@@ -710,30 +705,20 @@ pub(crate) const BTN_MORE: i32 = BTN_N - 1;
 /// width the disc row occupies, the floor for anything replacing it
 pub(crate) const CTRL_ROW_W: f32 = 3.0 * BTN_S + 2.0 * BTN_GAP;
 
-/// The shared control-row slot for anything that STANDS IN for the disc pair: right-aligned to the
-/// discs' own edge, and never narrower than the pair it replaces so the row does not visibly shrink
-/// when it appears. ONE geometry for both stand-ins and for the pointer hit-test.
-///
-/// The measured width is memoised per label, avoiding repeated capability calls and string
-/// preparation for fixed labels in addition to the native font-metric cache.
-pub(crate) fn ctrl_slot(row: &mut TransportRow, label: &str, measure: &dyn nj_machine::machine::Measure) -> Rect {
-    let memo = &mut row.widths;
-    let w = match memo.iter().find(|(l, _)| l == label) {
-        Some((_, w)) => *w,
-        None => {
-            let measured = ctrl_slot_measure(label, measure);
-            // `text_width` reads 0 until `init_text` has run — don't cache a pre-init measurement
-            if measured > CTRL_ROW_W {
-                memo.push((label.to_string(), measured));
-            }
-            measured
+/// Memoise the width of anything that STANDS IN for the disc pair, once per draw: avoids repeated
+/// capability calls and string preparation for fixed labels in addition to the native font-metric cache.
+pub(crate) fn ctrl_slot(row: &mut TransportRow, label: &str, measure: &dyn nj_machine::machine::Measure) {
+    if row.widths.iter().all(|(l, _)| l != label) {
+        let measured = ctrl_slot_measure(label, measure);
+        // `text_width` reads 0 until `init_text` has run — don't cache a pre-init measurement
+        if measured > CTRL_ROW_W {
+            row.widths.push((label.to_string(), measured));
         }
-    };
-    Rect::new(CTRL_RIGHT - w, CTRL_Y, w, CTRL_H)
+    }
 }
 
-/// [`ctrl_slot`]'s width without writing the memo — the cached width when the draw has measured
-/// `label`, else the same measurement it would cache.
+/// A stand-in's width, never narrower than the disc pair it replaces so the row does not visibly
+/// shrink: the cached width when a draw has measured `label`, else the same measurement it would cache.
 pub(crate) fn ctrl_slot_w(row: &TransportRow, label: &str, measure: &dyn nj_machine::machine::Measure) -> f32 {
     row.widths.iter().find(|(l, _)| l == label).map_or_else(|| ctrl_slot_measure(label, measure), |(_, w)| *w)
 }
@@ -774,7 +759,7 @@ pub(crate) const BTN_NEXT: i32 = 4;
 ///
 /// This is the one concept the skip / Up Next feature introduces, and it exists as a TYPE because
 /// the alternative — re-deriving the three-way choice at each of the draw, the OK handler, the
-/// pointer handler, the LEFT/RIGHT pin and `icon_hit` — encodes its precedence in the order of five
+/// pointer handler, the LEFT/RIGHT pin and the hit test — encodes its precedence in the order of five
 /// separate if-chains, with nothing to keep them agreeing and nothing to test.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlSlot {
@@ -847,30 +832,62 @@ impl ControlSlot {
             ControlSlot::UpNext(m) => Some((m.kind, m.start_ms)),
         }
     }
-    /// **Item `idx` of whatever occupies the row, at the rect it is DRAWN at** — the one
-    /// geometry `PlayerScreen`'s `Focusable::place` answers with, and therefore the rect its stop
-    /// is registered at, for all three occupants and every item of each (`0..items()`). `None`
-    /// past the occupant's last item.
+    /// The row's items from left to right. `None` is an empty place of no width, which doubles the
+    /// gap between the episode pair and the discs.
+    fn order(self) -> &'static [Option<i32>] {
+        match self {
+            ControlSlot::Discs(c) if c.visible => &[Some(BTN_PREVIOUS), Some(BTN_NEXT), None, Some(0), Some(1), Some(2)],
+            ControlSlot::Discs(_) => &[Some(0), Some(1), Some(2)],
+            ControlSlot::UpNext(_) => &[Some(0), Some(1)],
+            ControlSlot::Skip(_) => &[Some(0)],
+        }
+    }
+    /// Where item `idx` stands on [`line`](Self::line). `None` when the row does not have it.
+    pub(crate) fn place_of(self, idx: c_int) -> Option<usize> {
+        self.order().iter().position(|&i| i == Some(idx))
+    }
+    /// **The row on this frame**, for all three occupants: its draw, `PlayerScreen`'s
+    /// `Focusable::place` (and so its stops) and the title's reserve all take it from here.
     ///
     /// Read-only over `row`'s label-width memo ([`ctrl_slot_w`]): `place` is `&self`, and a width
     /// the draw has not cached yet is measured the same way the draw measures it.
-    pub(crate) fn item_rect(self, row: &TransportRow, idx: c_int, measure: &dyn nj_machine::machine::Measure) -> Option<Rect> {
-        if idx < 0 || idx >= self.items() {
-            return None;
+    pub(crate) fn line(self, row: &TransportRow, measure: &dyn nj_machine::machine::Measure) -> RowLine {
+        let order = self.order();
+        let item = |k: usize| order.get(k).copied().flatten();
+        let width = |i: i32| match self {
+            ControlSlot::Discs(_) => BTN_S,
+            ControlSlot::Skip(pr) => ctrl_slot_w(row, pr.label(), measure),
+            ControlSlot::UpNext(_) => crate::appkit::up_next::width(row, i, measure),
+        };
+        let (top, gap) = match self {
+            ControlSlot::Discs(_) => (CTRL_Y, BTN_GAP),
+            ControlSlot::Skip(_) => (row.skip_y(), CTRL_GAP),
+            ControlSlot::UpNext(_) => (CTRL_Y, CTRL_GAP),
+        };
+        let pops = row.pop.pops::<5>(crate::ui::press::scale());
+        ControlLine {
+            way: Way::Row, x: Edge::End(CTRL_RIGHT), y: Edge::Start(top), gap,
+            widest: 0.0, sizes: std::array::from_fn(|k| (item(k).map_or(0.0, width), CTRL_H)),
+            n: order.len(),
+            pops: Pops {
+                grown: std::array::from_fn(|k| item(k).map_or(1.0, |i| pops.grown[i as usize])),
+                scale: std::array::from_fn(|k| item(k).map_or(1.0, |i| pops.scale[i as usize])),
+            },
         }
-        Some(match self {
-            ControlSlot::Discs(_) => disc_hit_rect(idx),
-            ControlSlot::Skip(pr) => {
-                let w = ctrl_slot_w(row, pr.label(), measure);
-                Rect::new(CTRL_RIGHT - w, row.skip_y(), w, CTRL_H)
-            }
-            ControlSlot::UpNext(_) => {
-                let l = crate::appkit::up_next::layout_peek(row, measure);
-                if idx == crate::appkit::up_next::BTN_NEXT { l.next } else { l.credits }
-            }
-        })
+    }
+    /// [`line`](Self::line) for a draw, which memoises a stand-in's measured width first.
+    pub(crate) fn drawn_line(self, row: &mut TransportRow, measure: &dyn nj_machine::machine::Measure) -> RowLine {
+        match self {
+            ControlSlot::Skip(pr) => ctrl_slot(row, pr.label(), measure),
+            ControlSlot::UpNext(_) => ctrl_slot(row, nj_platform::i18n::msg::widgets_next_episode(), measure),
+            ControlSlot::Discs(_) => {}
+        }
+        self.line(row, measure)
     }
 }
+
+/// The control row as a line: at most the episode pair, the empty place and the three discs.
+pub(crate) type RowLine = ControlLine<6>;
 
 /// PURE precedence: given the segment under the playhead and whether the queue has a successor,
 /// which control owns the row. Host-testable, and the ONLY place the ordering is written down.
@@ -1172,6 +1189,7 @@ pub(crate) fn draw_readout(
     busy: Busy,
     now: u32,
     failure_focus: usize,
+    failure_pops: Pops<STATUS_ROW_MAX>,
     measure: &dyn nj_machine::machine::Measure,
 ) {
     let Busy::Readout(kind, caption) = busy else {
@@ -1182,7 +1200,7 @@ pub(crate) fn draw_readout(
         // constant verdict, one reason, a row of controls. The caption is not drawn here: the
         // verdict line is constant by design, so a viewer who has seen it once recognises it
         // before reading, and the caption's suffix is re-derived as the reason.
-        draw_failed_readout(ps, Painter::root(), failure_focus, measure);
+        draw_failed_readout(ps, Painter::root(), failure_focus, failure_pops, measure);
         return;
     }
     StatusOverlay::new(readout_frame(), caption, kind)
@@ -1336,13 +1354,14 @@ impl FailureReadout {
         self.footer.to_str().unwrap_or("")
     }
 
-    fn overlay(&self, labels: &[&'static std::ffi::CStr], focus: Option<usize>) -> StatusOverlay<'_> {
+    fn overlay(&self, labels: &[&'static std::ffi::CStr], focus: Option<usize>, pops: Pops<STATUS_ROW_MAX>) -> StatusOverlay<'_> {
         StatusOverlay::new(Rect::FULL, nj_platform::i18n::msg::widgets_status_failed_c(), StatusKind::Failed)
             .page(self.glyph)
             .reason(&self.reason)
             .row(labels)
             .note(self.note.as_deref())
             .focus(focus)
+            .pops(pops)
     }
 
     fn labels(&self) -> Vec<&'static std::ffi::CStr> {
@@ -1350,14 +1369,14 @@ impl FailureReadout {
     }
 
     /// Each control's rect, by row index — the geometry the draw uses.
-    pub(crate) fn frames(&self, measure: &dyn nj_machine::machine::Measure) -> [Option<Rect>; crate::ui::widgets::STATUS_ROW_MAX] {
+    pub(crate) fn frames(&self, pops: Pops<STATUS_ROW_MAX>, measure: &dyn nj_machine::machine::Measure) -> [Option<Rect>; STATUS_ROW_MAX] {
         let labels = self.labels();
-        self.overlay(&labels, None).row_frames_measured(measure)
+        self.overlay(&labels, None, pops).row_frames_measured(measure)
     }
 
-    fn draw(&self, p: Painter, focus: usize, measure: &dyn nj_machine::machine::Measure) {
+    fn draw(&self, p: Painter, focus: usize, pops: Pops<STATUS_ROW_MAX>, measure: &dyn nj_machine::machine::Measure) {
         let labels = self.labels();
-        self.overlay(&labels, Some(focus.min(labels.len().saturating_sub(1))))
+        self.overlay(&labels, Some(focus.min(labels.len().saturating_sub(1))), pops)
             .draw_measured(&hud_env(), p, measure);
         crate::ui::text_view::TextView::new(self.footer.to_str().unwrap_or(""), theme::size::CAPTION, theme::TEXT_TERTIARY)
             .h(crate::ui::label::HAlign::Center)
@@ -1371,17 +1390,12 @@ impl FailureReadout {
 // ---- element addresses for the Engine's hit map / `Focusable` groups (restructure phase 12) --
 //
 // `PlayerScreen` (`screens/player/mod.rs`) registers one `ui::screen::Stop` per element of its
-// `Focusable` groups (`record_stops`, in z-order, at `place`'s rect), keyed on these addresses, instead of the
-// old `app/run.rs` ladder calling `icon_hit`/`scrub_hit` on the raw pointer position by hand. The
-// GEOMETRY those functions describe is unchanged — only how a caller LEARNS it: a registered `Stop`
-// (and its mirror in `PlayerScreen`'s own `Focusable::place`) rather than a bare function the
-// frame loop had to know to call. `scrub_hit` is GONE for that reason (phase 12); `icon_hit`
-// survives as the geometry its own tests grade. Kept as plain `u32` constants,
-// not an enum, so `PlayerScreen` can address a control-row/tab-row ITEM by `BASE + index` exactly
-// as `icon_hit`'s `0..BTN_N` scan already did.
+// `Focusable` groups (`record_stops`, in z-order, at `place`'s rect), keyed on these addresses, so
+// the frame loop hit-tests nothing by hand. Kept as plain `u32` constants, not an enum, so
+// `PlayerScreen` can address a control-row/tab-row ITEM by `BASE + index`.
 pub(crate) const ELEM_SCRUB: u32 = 0;
 /// `+ 0..items()` for whatever occupies the row — the discs, the Skip pill, or both Up Next
-/// buttons, each at its own rect ([`ControlSlot::item_rect`]).
+/// buttons, each at its own face on [`ControlSlot::line`].
 pub(crate) const ELEM_ROW_BASE: u32 = 10;
 /// `+ 0..=1` — Info, then Chapters when the item has any.
 pub(crate) const ELEM_TAB_BASE: u32 = 20;
@@ -1390,7 +1404,7 @@ pub(crate) const ELEM_TAB_BASE: u32 = 20;
 /// FAILED playback draws.
 pub(crate) const ELEM_FAILURE_BASE: u32 = 30;
 /// One past the failure row's last possible element.
-pub(crate) const ELEM_FAILURE_END: u32 = ELEM_FAILURE_BASE + crate::ui::widgets::STATUS_ROW_MAX as u32;
+pub(crate) const ELEM_FAILURE_END: u32 = ELEM_FAILURE_BASE + STATUS_ROW_MAX as u32;
 
 /// The scrubber's GRAB band — deliberately much taller than the bar itself, because it is a
 /// pointer grab zone. Placed by `PlayerScreen::place` and registered from it as the LOWEST stop, so
@@ -1400,16 +1414,11 @@ pub(crate) fn scrub_hit_rect() -> Rect {
     Rect::new(SB_X, SCR_H - 270.0, sb_w(), 160.0)
 }
 
-/// One disc's rect — [`icon_hit`]'s own per-button geometry, exposed for registration.
-pub(crate) fn disc_hit_rect(idx: i32) -> Rect {
-    Rect::new(btn_x(idx), BTN_Y, BTN_S, BTN_S)
-}
-
 /// **The control row's band at its floor width** ([`CTRL_ROW_W`]) — the row GROUP's extent only.
 ///
 /// It is not any item's hit region: every item of whatever occupies the row — a disc, the Skip
-/// pill, either Up Next button — is placed and registered at its own drawn rect by
-/// [`ControlSlot::item_rect`]. This one region used to BE the stand-ins' registered stop, which
+/// pill, either Up Next button — is placed and registered at its own face on
+/// [`ControlSlot::line`]. This one region used to BE the stand-ins' registered stop, which
 /// left *Watch Credits* (drawn left of it) unclickable and made a click on *Next Episode* land on
 /// item 0, *Watch Credits* (issue #162's audit).
 pub(crate) fn ctrl_row_hit_rect() -> Rect {
@@ -1463,6 +1472,7 @@ fn draw_failed_readout(
     ps: &crate::route::PlaybackSession,
     p: Painter,
     focus: usize,
+    pops: Pops<STATUS_ROW_MAX>,
     measure: &dyn nj_machine::machine::Measure,
 ) {
     // The GROUND, first: a full-bleed opaque black, one quad. Without it the read-out stood on
@@ -1472,39 +1482,10 @@ fn draw_failed_readout(
     // Error to Failed for BOTH values of `seen_frame`, i.e. a mid-playback failure over a held
     // frame is a state the code contemplates.
     p.rrect(Rect::FULL, 0.0, 0.0, theme::scrim_black(1.0));
-    FailureReadout::now(ps).draw(p, focus, measure);
+    FailureReadout::now(ps).draw(p, focus, pops, measure);
 }
 
-/// x of control button `idx`, left to right: 0 = Subtitles, 1 = Audio, 2 = More.
-///
-/// The row is RIGHT-anchored — the LAST disc's edge is `CTRL_RIGHT` — so adding a button pushes
-/// the existing ones left instead of moving the row's right margin, which is what keeps the discs
-/// and every stand-in (`ctrl_slot`) sharing one edge.
-fn btn_x(idx: i32) -> f32 {
-    match idx {
-        BTN_PREVIOUS => btn_x(0) - 2.0 * BTN_S - 3.0 * BTN_GAP,
-        BTN_NEXT => btn_x(0) - BTN_S - 2.0 * BTN_GAP,
-        _ => CTRL_RIGHT - BTN_S - (BTN_N - 1 - idx) as f32 * (BTN_S + BTN_GAP),
-    }
-}
-
-/// which control button a pointer at (cx,cy) is over: 0 = Subtitles, 1 = Audio, 2 = More, or None.
-/// The single source of truth for the button rects, shared with draw_hud.
-///
-/// `slot` is passed in rather than re-derived: while a stand-in owns the row the discs are not on
-/// screen, and a click in that band must not open a track menu the user cannot see.
-pub(crate) fn icon_hit(slot: ControlSlot, cx: f32, cy: f32) -> Option<i32> {
-    if !slot.is_discs() || cy < BTN_Y || cy > BTN_Y + BTN_S {
-        return None;
-    }
-    (0..slot.items()).find(|&idx| {
-        let x = btn_x(idx);
-        slot.enabled(idx) && cx >= x && cx <= x + BTN_S
-    })
-}
-
-// (`scrub_hit` stood here — the scrub band's own `(cx,cy) -> Option<frac>` predicate, `icon_hit`'s
-// twin for the bar. Restructure phase 12 (PX-PLAYER) retired it: the band is a registered `Stop`
+// (`scrub_hit` stood here — the scrub band's own `(cx,cy) -> Option<frac>` predicate. Restructure phase 12 (PX-PLAYER) retired it: the band is a registered `Stop`
 // now ([`scrub_hit_rect`], the SAME rectangle it tested), so the shared hit map answers "is the
 // pointer on the bar" and the screen asks only "where along it" — which is `scrub_frac_x` below,
 // the half that was always x-only. Deleting it is also what makes `ci/check-deps.sh`'s `hittest`
@@ -1754,17 +1735,13 @@ fn draw_player_title(
     p.text(fitted.as_ptr(), SB_X, SCR_H - 278.0, HUD_TITLE_SZ, theme::TEXT_PRIMARY, 0, 1);
 }
 
-/// The control/focus geometry is also the title's boundary. Reserve at least the settled
-/// focus scale, so walking the ring does not make the available reading width breathe.
+/// The control row is also the title's boundary: all it covers with the focus on any item, so
+/// walking the ring does not make the available reading width breathe.
 fn title_right(slot: ControlSlot, row: &TransportRow, measure: &dyn nj_machine::machine::Measure) -> f32 {
-    let mut left = CTRL_RIGHT;
-    for i in 0..slot.items() {
-        if let Some(rect) = slot.item_rect(row, i, measure) {
-            left = left.min(rect.scaled(row.scale(i).max(crate::ui::widgets::CTRL_FOCUS_SCALE)).x);
-        }
-    }
+    let line = slot.line(row, measure);
+    let mut left = line.reach().x;
     if matches!(slot, ControlSlot::UpNext(_)) {
-        let layout = crate::appkit::up_next::layout_peek(row, measure);
+        let layout = crate::appkit::up_next::layout_of(line.rest(crate::appkit::up_next::BTN_NEXT as usize).w);
         left = left.min(layout.still.x).min(layout.caption.x);
     }
     (left - theme::space::MD).max(SB_X)
@@ -2134,17 +2111,18 @@ pub(crate) fn draw_hud(
 
         // The right control row, from the slot the CALLER resolved — so what is drawn and what a
         // keypress activates are the same value, not two derivations of it.
+        let line = slot.drawn_line(row, measure);
         match slot {
             ControlSlot::UpNext(_) => {
-                crate::appkit::up_next::draw(ps, row, up, p, focus == 1, btn, now, measure);
+                crate::appkit::up_next::draw(ps, &line, up, p, focus == 1, btn, now, measure);
             }
             ControlSlot::Skip(pr) => {
-                crate::appkit::skip_pill::draw(row, p, pr, focus == 1, measure);
+                crate::appkit::skip_pill::draw(&line, p, pr, focus == 1);
             }
             ControlSlot::Discs(_) => {
                 for i in 0..slot.items() {
-                    let pop = row.scale(i);
-                    TransportButton::new(i, Rect::new(btn_x(i), BTN_Y, BTN_S, BTN_S))
+                    let Some(k) = slot.place_of(i) else { continue };
+                    TransportButton::new(i, line.stands(k))
                         .focused(slot.enabled(i) && focus == 1 && btn == i)
                         .enabled(slot.enabled(i))
                         // The whole control row stands on the VIDEO PLANE — see `ControlGround`. It is
@@ -2152,7 +2130,7 @@ pub(crate) fn draw_hud(
                         // unkeyed face legal: the picture is unreadable, but the ground under these
                         // discs is known to be dark.
                         .ground(ControlGround::Unkeyed)
-                        .scale(pop)
+                        .scale(line.scale(k))
                         .draw(&e, p);
                 }
             }
@@ -2416,7 +2394,21 @@ mod tests {
     const SW: f32 = 1000.0;
     const DUR: i64 = 1_000;
 
-    /// The disc row's geometry and its hit-test are ONE definition (`icon_hit` is documented as the
+    fn line_of(slot: ControlSlot) -> RowLine {
+        slot.line(&TransportRow::new(), &crate::ui::fixture::FixtureMeasure)
+    }
+    /// The item whose face holds the point, as its stop is registered.
+    fn hit(slot: ControlSlot, cx: f32, cy: f32) -> Option<i32> {
+        (0..slot.items()).find(|&i| {
+            let r = line_of(slot).face(slot.place_of(i).unwrap());
+            slot.enabled(i) && cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h
+        })
+    }
+    fn disc_x(i: i32) -> f32 {
+        line_of(ControlSlot::Discs(Controls::NONE)).rest(i as usize).x
+    }
+
+    /// The disc row's geometry and its hit-test are ONE definition (the stops are the
     /// single source of the rects, shared with the draw), so the property worth asserting is that
     /// they agree: every disc's own centre must hit-test back to that disc. Added when the row grew
     /// a third disc — the `…` overflow — because the previous shape hard-coded two positions and a
@@ -2426,9 +2418,9 @@ mod tests {
     fn every_disc_hit_tests_back_to_itself() {
         let cy = BTN_Y + BTN_S * 0.5;
         for i in 0..BTN_N {
-            let cx = btn_x(i) + BTN_S * 0.5;
+            let cx = disc_x(i) + BTN_S * 0.5;
             assert_eq!(
-                icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, cy),
+                hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, cy),
                 Some(i),
                 "disc {i} centre"
             );
@@ -2442,19 +2434,19 @@ mod tests {
     #[test]
     fn the_disc_row_is_right_anchored_and_spans_ctrl_row_w() {
         assert_eq!(
-            btn_x(BTN_N - 1) + BTN_S,
+            disc_x(BTN_N - 1) + BTN_S,
             CTRL_RIGHT,
             "last disc must end at the row's edge"
         );
         for i in 1..BTN_N {
             assert_eq!(
-                btn_x(i) - (btn_x(i - 1) + BTN_S),
+                disc_x(i) - (disc_x(i - 1) + BTN_S),
                 BTN_GAP,
                 "gap before disc {i}"
             );
         }
         assert_eq!(
-            CTRL_RIGHT - btn_x(0),
+            CTRL_RIGHT - disc_x(0),
             CTRL_ROW_W,
             "drawn span vs the stand-in floor"
         );
@@ -2467,55 +2459,51 @@ mod tests {
     fn gaps_and_the_row_ends_belong_to_no_disc() {
         let cy = BTN_Y + BTN_S * 0.5;
         assert_eq!(
-            icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), btn_x(0) - 1.0, cy),
+            hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), disc_x(0) - 1.0, cy),
             None,
             "left of the row"
         );
         assert_eq!(
-            icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), CTRL_RIGHT + 1.0, cy),
+            hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), CTRL_RIGHT + 1.0, cy),
             None,
             "right of the row"
         );
         for i in 1..BTN_N {
-            let mid = btn_x(i) - BTN_GAP * 0.5;
+            let mid = disc_x(i) - BTN_GAP * 0.5;
             assert_eq!(
-                icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), mid, cy),
+                hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), mid, cy),
                 None,
                 "gap before disc {i}"
             );
         }
         // and the band itself is bounded vertically
-        let cx = btn_x(0) + BTN_S * 0.5;
+        let cx = disc_x(0) + BTN_S * 0.5;
         assert_eq!(
-            icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, BTN_Y - 1.0),
+            hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, BTN_Y - 1.0),
             None,
             "above the row"
         );
         assert_eq!(
-            icon_hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, BTN_Y + BTN_S + 1.0),
+            hit(ControlSlot::Discs(crate::appkit::player_hud::Controls::NONE), cx, BTN_Y + BTN_S + 1.0),
             None,
             "below the row"
         );
     }
 
     /// While a stand-in owns the row the discs are not on screen, so nothing in that band may
-    /// report a disc — the rule `icon_hit`'s `slot` parameter exists for.
+    /// report a disc — its line holds only itself.
     #[test]
     fn a_stand_in_owning_the_row_hides_every_disc_from_the_hit_test() {
         let cy = BTN_Y + BTN_S * 0.5;
         let slot = slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown);
-        for i in 0..BTN_N {
-            assert_eq!(
-                icon_hit(slot, btn_x(i) + BTN_S * 0.5, cy),
-                None,
-                "disc {i} under a stand-in"
-            );
-        }
+        let line = line_of(slot);
+        assert_eq!(line.n, 1, "a stand-in's row holds the pill and no disc");
+        assert_eq!(hit(slot, line.rest(0).x - 1.0, cy), None, "left of the pill");
     }
 
     /// The control row's precedence, which used to live in the ORDER of five separate if-chains
     /// across `player_hud` and `app.rs` — the draw, the OK handler, the pointer handler, the
-    /// LEFT/RIGHT clamp and `icon_hit` — with nothing keeping them in step and nothing to test.
+    /// LEFT/RIGHT clamp and the hit test — with nothing keeping them in step and nothing to test.
     #[test]
     fn the_control_row_picks_the_most_specific_occupant() {
         // no segment under the playhead → the ordinary Subtitles + Audio pair
@@ -2946,7 +2934,7 @@ mod tests {
         assert_eq!(r.actions(), &[A::PlayAutomatically, A::Back]);
         assert_eq!(r.footer(), "0.7.0 · webOS 4.5 · code");
         let log = crate::ui::draw_census::capture(|| {
-            r.draw(crate::ui::Painter::recording(), 0, &crate::ui::fixture::FixtureMeasure);
+            r.draw(crate::ui::Painter::recording(), 0, Pops::REST, &crate::ui::fixture::FixtureMeasure);
         });
         let texts: Vec<Rect> = log.iter().filter(|(tag, _)| *tag == 100).map(|(_, r)| *r).collect();
         assert!(texts.iter().any(|t| (t.y - FOOTER_TOP).abs() < theme::size::CAPTION as f32 * 2.0),
@@ -2961,7 +2949,7 @@ mod tests {
         let verdict = crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video).text().to_owned();
         let e = crate::player::failtest_policy_shape_for_test(&verdict);
         let r = readout_of(&e);
-        let row_bottom = r.frames(&ShippedMeasure).iter().flatten().map(|f| f.y + f.h).fold(0.0, f32::max);
+        let row_bottom = r.frames(Pops::REST, &ShippedMeasure).iter().flatten().map(|f| f.y + f.h).fold(0.0, f32::max);
         assert!(row_bottom > 0.0, "the row was laid out");
         // a two-line CAPTION note sits between them, with room to spare
         let note_box = theme::size::CAPTION as f32 * 1.5 * 2.0;

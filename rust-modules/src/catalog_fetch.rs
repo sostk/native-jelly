@@ -338,7 +338,7 @@ pub(crate) fn parse_item(it: &crate::catalog::Metadata, sid: ServerId) -> PmsMov
     m.thumb = clean(thumb);
     // …and the item's OWN thumb, unsubstituted. The line above is right for a POSTER shelf and
     // wrong for a landscape one, and both exist: an episode's own thumb is a 16:9 still, so Home's
-    // portrait cards want the show poster, while a 420x236 tile wants the still — with the
+    // portrait cards want the show poster, while a landscape tile wants the still — with the
     // substitution applied, a search for a show drew the same fanart on every episode in the row.
     //
     // Kept as a second field rather than resolved per caller because `parse_item` runs on a worker

@@ -25,7 +25,7 @@ use nj_platform::i18n::msg;
 
 pub(crate) const NAME: &str = "playlists";
 pub(crate) const ADD_NAME: &str = "playlist_add";
-pub(crate) const SHAPE: &str = "Playlists{sid:u32,item:str,page:u8,list:str,entry:str,editing:bool,draft:str,caret:u32,notice:u8,busy:u8,lists:[{id:str,name:str,thumb:str,member_thumb:?str,overview:str,count:?u32}],entries:[{id:str,name:str,rk:str,thumb:str,overview:str,year:?u32,runtime:?u64,rating:?u64,certificate:str,genres:[str]}],sel:u32,scroll:f32,velocity:f32,keys:[(page:u8,id:str)],known:[(elem:u32,index:u32)]}";
+pub(crate) const SHAPE: &str = "Playlists{sid:u32,item:str,page:u8,list:str,entry:str,editing:bool,draft:str,caret:u32,notice:u8,busy:u8,lists:[{id:str,name:str,thumb:str,member_thumb:?str,count:?u32}],entries:[{id:str,name:str,rk:str,thumb:str,year:?u32,runtime:?u64,rating:?u64,certificate:str,genres:[str]}],sel:u32,scroll:f32,velocity:f32,keys:[(page:u8,id:str)],known:[(elem:u32,index:u32)]}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page { Lists, Entries, Actions, ConfirmRemove, Create, Rename, Added, Edit, QuickRemove }
@@ -83,6 +83,8 @@ pub(crate) struct PlaylistsScreen {
     /// The cards' focus pop, as every wall's. Presentation, not logical state.
     pops: crate::ui::poster_grid::CardPops,
     wait: crate::ui::widgets::PageWait,
+    /// The toolbar button's focus pop. Presentation, not logical state.
+    ctl_pop: crate::ui::widgets::CtlPop<1>,
     preview: Option<browse::Preview>,
     /// The grid's stable element keys: each playlist's and entry's id, interned in the order it
     /// first appeared, so focus follows the item rather than its position.
@@ -114,7 +116,8 @@ impl PlaylistsScreen {
             entries: Vec::new(), selected: None, draft: TextBuffer::new(String::new(), 0),
             editing: false, notice: Notice::None, pending: None,
             form: FormTable::new(BAND), built: None, edit_scroll: 0.0, ground: RouteGround::new(), ground_ready: false,
-            scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
+            scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(),
+            ctl_pop: crate::ui::widgets::CtlPop::new(), preview: None, keys: browse::GridKeys::default() }
     }
 
     /// An item's element key; [`Self::form_rows`] interned every item before building the rows.
@@ -716,11 +719,11 @@ impl LogicalState for PlaylistsScreen {
         for p in &self.lists {
             c.str(&p.id).str(&p.name).str(&p.thumb)
                 .option(self.member_covers.get(&p.id), |c, path| { c.str(path); })
-                .str(&p.overview).option(p.count, |c, n| { c.u32(n); });
+                .option(p.count, |c, n| { c.u32(n); });
         }
         c.u32(self.entries.len() as u32);
         for e in &self.entries {
-            c.str(&e.id).str(&e.name).str(&e.rating_key).str(&e.thumb).str(&e.overview)
+            c.str(&e.id).str(&e.name).str(&e.rating_key).str(&e.thumb)
                 .option(e.year, |c, n| { c.u32(n as u32); })
                 .option(e.runtime_ms, |c, n| { c.u64(n as u64); })
                 .option(e.rating, |c, n| { c.u64(n.to_bits()); }).str(&e.certificate).seq(e.genres.len());
@@ -1259,7 +1262,7 @@ mod tests {
         assert_eq!(page.narrative_top(false), browse::HEADER, "title on the poster header's anchor");
         assert_eq!(page.sectioned_table().y + crate::ui::table::FIRST_HEADER_CAP_OFFSET, browse::HEADER,
             "first section label on the same anchor");
-        assert!(page.narrative_top(false) >= crate::ui::widgets::TOP_BAR_BOTTOM + crate::ui::theme::space::LG);
+        assert!(page.narrative_top(false) >= crate::ui::widgets::TOP_BAR_BOTTOM + crate::ui::theme::space::MD);
         s.item = Some("movie".into());
         assert_eq!(s.layout().narrative_top(false), RouteLayout::screen().narrative_top(false),
             "the picker has no tab bar and keeps the route frame");
@@ -1287,7 +1290,7 @@ mod tests {
         let _lock = nj_base::testlock::serial();
         let mut s = screen();
         install(&mut s, Page::Entries);
-        let full = crate::ui::poster_grid::STYLE.focus_scale;
+        let full = crate::ui::widgets::CARD_FOCUS_SCALE;
         let (a, b) = (s.elem(0).unwrap(), s.elem(1).unwrap());
         let run = |s: &mut PlaylistsScreen, ev: ScreenEvent<InnerHost>, on: u32| {
             let cx = Cx {
@@ -1302,18 +1305,38 @@ mod tests {
         };
         let frame = nj_machine::machine::Tick { ms: 0, dt_us: 16_667 };
         run(&mut s, ScreenEvent::Tick(frame), a);
-        assert_eq!(s.card_scale(0, true, 1.0), full, "a focus nobody moved is whole at once");
+        assert_eq!(s.card_scale(0, a), full, "a focus nobody moved is whole at once");
 
         let to = s.key(b);
         run(&mut s, ScreenEvent::FocusMoved { from: None, to, by: By::Dir }, b);
         run(&mut s, ScreenEvent::Tick(frame), b);
-        let (old, new) = (s.card_scale(0, false, 1.0), s.card_scale(1, true, 1.0));
+        let (old, new) = (s.card_scale(0, b), s.card_scale(1, b));
         assert!(old > 1.0 && old < full, "the old card lets go: {old}");
         assert!(new > 1.0 && new < full, "the new one grows: {new}");
 
         s.entries.reverse();
         run(&mut s, ScreenEvent::Tick(frame), b);
-        assert!(s.card_scale(2, false, 1.0) > 1.0, "the entry that lets go is last now");
-        assert_eq!(s.card_scale(0, false, 1.0), 1.0, "and the one in its old place is at rest");
+        assert!(s.card_scale(2, b) > 1.0, "the entry that lets go is last now");
+        assert_eq!(s.card_scale(0, b), 1.0, "and the one in its old place is at rest");
+    }
+
+    #[test]
+    fn a_toolbar_button_places_where_its_line_shows_it() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        install(&mut s, Page::Entries);
+        s.ctl_pop.step(Some(0), 0.1);
+        let cx = Cx {
+            views: crate::stores::browse::DirectoryView::empty_for_test(),
+            tick: Default::default(),
+            measure: &crate::ui::fixture::FixtureMeasure,
+            press: Default::default(),
+            focus: Default::default(),
+            owner: nj_machine::machine::InputOwner::Entry(EntryId(3)),
+        };
+        let line = s.toolbar(0.0, cx.measure);
+        let placed = Focusable::<InnerHost>::place(&s, &browse::EDIT, &cx, At::Drawn).unwrap();
+        assert_eq!(placed.rect, line.face(0));
+        assert!(placed.rect.w > line.rest(0).w);
     }
 }

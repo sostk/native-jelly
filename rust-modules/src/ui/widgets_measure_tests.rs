@@ -222,7 +222,7 @@ fn the_librarys_real_ceiling_shrinks_the_glyph_to_a_size_that_rasterizes_1to1() 
          texture and the draw rect disagree and the icon is rescaled");
 }
 
-/// A read-out that offers two things to press lays them out as ONE centred run, `CONTROL_GAP`
+/// A read-out that offers two things to press lays them out as ONE centred run, `CTRL_GAP`
 /// apart, on the lone action's own row — and the primary is still slot 0.
 #[test]
 fn measured_status_row_centres_every_pill_on_the_primarys_row() {
@@ -237,7 +237,7 @@ fn measured_status_row_centres_every_pill_on_the_primarys_row() {
     let w = 96.0 + BTN_PILL_AIR;
     assert_eq!((a.w, b.w), (w, w));
     assert_eq!((a.y, b.y), (one.y, one.y), "the row is the lone action's row");
-    assert_eq!(b.x - (a.x + a.w), CONTROL_GAP);
+    assert_eq!(b.x - (a.x + a.w), CTRL_GAP);
     assert!(((a.x + b.x + b.w) * 0.5 - frame.cx()).abs() < 0.001, "the row is centred");
     // A secondary does not exist without a primary.
     let orphan = StatusOverlay::new(frame, c"Failed", StatusKind::Failed).secondary(Some(c"Details"));
@@ -461,4 +461,25 @@ fn every_failure_fits_the_screen_in_every_language() {
         }
     }
     assert!(out.is_empty(), "{}", out.join("\n"));
+}
+
+/// The buttons of a read-out's row grow and give way as every row of controls does; a lone one stands still.
+#[test]
+fn a_row_of_a_read_out_gives_way_to_its_grown_button_and_a_lone_one_does_not_grow() {
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let mut pop = CtlPop::<STATUS_ROW_MAX>::new();
+    for _ in 0..60 { pop.step(Some(1), 1.0 / 60.0); }
+    let row = |labels: &[&'static core::ffi::CStr], pops| StatusOverlay::new(Rect::FULL, c"Failed", StatusKind::Failed)
+        .row(labels).pops(pops).row_frames_measured(&measure);
+    let labels = [c"Try again", c"Change quality", c"Back"];
+    let (rest, grown) = (row(&labels, Pops::REST), row(&labels, pop.pops(0.0)));
+    assert!((grown[1].unwrap().w - rest[1].unwrap().w * CTRL_FOCUS_SCALE).abs() < 0.1);
+    for i in 0..2 {
+        let (a, b) = (grown[i].unwrap(), grown[i + 1].unwrap());
+        assert!((b.x - a.x - a.w - CTRL_GAP).abs() < 0.01, "{i}");
+    }
+    assert_eq!(grown[3], None);
+    let mut lone = CtlPop::<STATUS_ROW_MAX>::new();
+    lone.step(Some(0), 0.1);
+    assert_eq!(row(&labels[..1], lone.pops(0.0)), row(&labels[..1], Pops::REST));
 }

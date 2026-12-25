@@ -38,7 +38,7 @@ use crate::screens::registry::{
 };
 use crate::stores::{StoreCmd, StoreId, StoreWork};
 use crate::stores::browse::{BrowseCmd, LibraryWork, SectionAddress};
-use crate::ui::card_row::{CardRow, RowStyle};
+use crate::ui::card_row::{CardRow, RowStyle, Shelf as CardShelf};
 use crate::ui::consts::{MARGIN_X, SCR_W, SCR_H, K_SCROLL, CARD_DY};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{
@@ -476,9 +476,8 @@ impl LibraryScreen {
         let had_more = self.layout.more;
         let grid_focus = focus.filter(|key| key.entry == self.entry)
             .and_then(|key| self.pair.detail.index_of(key.elem));
-        self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()), false);
-        let pitches: Vec<_> = self.shelves.iter().map(|row| layout::shelf_pitch(row.landscape, row.motion.band_expand())).collect();
-        let targets: Vec<_> = self.shelves.iter().map(|row| layout::shelf_pitch(row.landscape,
+        let shelves: Vec<_> = self.shelves.iter().map(|row| (row.landscape, row.motion.open())).collect();
+        let targets: Vec<_> = self.shelves.iter().map(|row| (row.landscape,
             f32::from(focus.is_some_and(|key| row.elems.contains(&key.elem))))).collect();
         let rows = self.pair.detail.elems.len().div_ceil(self.layout.cols());
         // A grid transaction's commit empties the store (`browse::requery`) while the grid is
@@ -500,9 +499,8 @@ impl LibraryScreen {
             || (self.section.is_some() && self.wanted_kind.is_none() && self.readout == Readout::Empty);
         let episodes = self.layout.is_episodes();
         self.layout = if failed && !part {
-            Layout::failed(!self.libraries.is_empty(), &pitches)
-        } else { Layout::new(!self.libraries.is_empty(), &pitches, rows, grid_head) }.with_episodes(episodes)
-            .with_grid_bands(self.pair.detail.band_geometry());
+            Layout::failed(!self.libraries.is_empty(), &shelves)
+        } else { Layout::new(!self.libraries.is_empty(), &shelves, rows, grid_head) }.with_episodes(episodes);
         self.target_layout = Layout::new(!self.libraries.is_empty(), &targets, rows, grid_head).with_episodes(episodes)
             .with_grid_focus(grid_focus.map(|index| index / self.layout.cols()));
         if self.grid_reset_pending {
@@ -1004,9 +1002,6 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                 }
             }
             ScreenEvent::FocusMoved { from, to, by } => {
-                let grid_focus = Some(*to).filter(|key| key.entry == self.entry)
-                    .and_then(|key| self.pair.detail.index_of(key.elem));
-                self.pair.detail.focus_row(grid_focus.map(|index| index / self.layout.cols()), matches!(by, By::Dir | By::Pointer));
                 // A key's move along a shelf brings it back to its focus; a hover does not.
                 if *by != By::Pointer {
                     for shelf in &mut self.shelves {
@@ -1016,10 +1011,9 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                 if matches!(by, By::Dir | By::Pointer) {
                     self.initial = false;
                     self.provisional = None;
-                    // A deliberate move is the only focus change the poster wall animates: the
-                    // tile grows from rest over the frames after this, as a shelf's does. A
-                    // restore or a reconcile is left to `GridPart::tick`, which adopts its cell
-                    // at full scale so a page returning from a Detail push lands as it was left.
+                    // A card the user comes to grows from rest over the frames after this, as a
+                    // shelf's does. A restore is left to `GridPart::tick`, which takes it over at
+                    // full scale, so a page returning from a Detail push lands as it was left.
                     if let Some(index) = Some(*to).filter(|key| key.entry == self.entry)
                         .and_then(|key| self.pair.detail.index_of(key.elem)) {
                         self.pair.detail.lift(index);
@@ -1263,7 +1257,7 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
 impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         if !self.libraries.is_empty() {
-            out.push(row_group(LIBRARY_GROUP, self.libraries.len(), Rect::new(MARGIN_X, CONTENT_TOP - self.scroll_target, layout::GRID_RIGHT - MARGIN_X, 52.0), ElemKind::Control));
+            out.push(row_group(LIBRARY_GROUP, self.libraries.len(), Rect::new(MARGIN_X, layout::LIBRARY_ROW_Y - self.scroll_target, layout::GRID_RIGHT - MARGIN_X, 52.0), ElemKind::Control));
         }
         for (index, row) in self.shelves.iter().enumerate() {
             let shelf = row_group(row.group, row.elems.len(), Rect::new(MARGIN_X, self.target_layout.shelf_y(index, self.scroll_target) + CARD_DY, SCR_W - 2.0 * MARGIN_X, row_style(row).h), ElemKind::Card);
@@ -1309,11 +1303,22 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
         }
         let mut rest_rect = None;
         let rect = if let Some(index) = self.libraries.iter().position(|(key, _)| key == elem) {
-            self.library_rect(index, cx)
+            let plate = self.library_rect(index, cx);
+            rest_rect = Some(plate);
+            if at == At::Drawn {
+                self.library_capsules.face(&self.library_lays(cx), index, plate, self.library_pop.scale_with(0, 0.0))
+            } else {
+                plate
+            }
         } else if let Some((row, col)) = self.shelves.iter().enumerate().find_map(|(row, shelf)|
             shelf.elems.iter().position(|key| key == elem).map(|col| (row, col))) {
-            if at == At::Drawn { rest_rect = Some(self.shelf_rect(row, col)); }
-            self.shelf_rect_at(row, col, cx, at)
+            let shelf = self.shelf_cards(row, cx.focus.current.filter(|key| key.entry == self.entry).map(|key| key.elem), cx.press.scale);
+            if at == At::Drawn {
+                rest_rect = Some(CardShelf { press: 1.0, ..shelf }.at(col).rect());
+                shelf.at(col).rect()
+            } else {
+                shelf.arrived(self.target_layout.shelf_y(row, self.scroll_target) + CARD_DY).settled(col).rect()
+            }
         } else if self.toolbar_elems().contains(elem) && self.toolbar_shown() { self.toolbar_chip_rect(*elem, cx, at) }
         else if self.status_elem() == Some(*elem) { self.status_rect(cx)? }
         else { return None };
@@ -1381,30 +1386,14 @@ impl LibraryScreen {
             None => Vec::new(),
         }
     }
-    fn shelf_rect(&self, index: usize, col: usize) -> Rect {
+    fn shelf_cards(&self, index: usize, focus: Option<u32>, press: f32) -> CardShelf<'_> {
         let row = &self.shelves[index];
-        let style = row_style(row);
-        crate::ui::card_row::tile_rect(col, MARGIN_X, style.w + style.gap, row.motion.scroll_x(),
-            self.layout.shelf_y(index, self.scroll.pos) + CARD_DY, (style.w, style.h)).scaled(row.motion.scale(col))
-    }
-    fn shelf_rect_at<H: LibraryLike>(&self, index: usize, col: usize, cx: &Cx<'_, H>, at: At) -> Rect {
-        if at == At::Drawn {
-            let rect = self.shelf_rect(index, col);
-            return if cx.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == self.shelves[index].elems[col])
-                && cx.press.scale > 0.0 { rect.scaled(cx.press.scale) } else { rect };
-        }
-        let row = &self.shelves[index];
-        let style = row_style(row);
-        let focused = cx.focus.current.filter(|key| key.entry == self.entry)
-            .and_then(|key| row.elems.iter().position(|elem| *elem == key.elem));
-        let x = focused.map(|col| crate::ui::card_row::scroll_into_view(row.motion.scroll_x(), col,
-            row.elems.len(), style.w, style.gap, SCR_W - 2.0 * MARGIN_X)).unwrap_or(row.motion.scroll_x());
-        crate::ui::card_row::tile_rect(col, MARGIN_X, style.w + style.gap, x,
-            self.target_layout.shelf_y(index, self.scroll_target) + CARD_DY, (style.w, style.h))
-            .scaled(if focused == Some(col) { style.focus_scale } else { 1.0 })
+        let focus = focus.and_then(|key| row.elems.iter().position(|elem| *elem == key));
+        CardShelf::new(&row.motion, row_style(row), row.elems.len(), self.layout.shelf_y(index, self.scroll.pos) + CARD_DY,
+            focus, press)
     }
     fn library_rect<H: LibraryLike>(&self, index: usize, cx: &Cx<'_, H>) -> Rect {
-        let y = CONTENT_TOP - self.scroll.pos - self.shelves.first().map_or(0.0, |row| row.motion.lift());
+        let y = layout::LIBRARY_ROW_Y - self.scroll.pos;
         // Geometry always comes from the shared pill strip now: a singleton never reaches this
         // (`self.libraries` is empty), so there is no separate chip-width branch to keep in sync.
         self.library_lays(cx).get(index).map(|lay|
@@ -1412,7 +1401,7 @@ impl LibraryScreen {
             .unwrap_or(Rect::new(MARGIN_X, y, 0.0, 0.0))
     }
 }
-fn row_style(row: &Shelf) -> &'static RowStyle { if row.landscape { &RowStyle::EPISODE } else { &RowStyle::HOME } }
+fn row_style(row: &Shelf) -> RowStyle { layout::shelf_style(row.landscape) }
 fn row_group(id: GroupId, len: usize, extent: Rect, elem: ElemKind) -> GroupSpec {
     GroupSpec { id, kind: GroupKind::Row { wrap: false }, seat: Seat::Remembered,
         reachable: AxisMask::VERTICAL, edge: [EdgeRule::Geometric, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop], extent, len, elem }

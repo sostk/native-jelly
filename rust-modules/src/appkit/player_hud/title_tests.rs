@@ -28,8 +28,8 @@ fn long_hud_titles_fit_before_the_control_row() {
                     row.pop.step(Some(focused as usize), 1.0 / 60.0);
                     let right = title_right(slot, &row, measure);
                     for i in 0..slot.items() {
-                        let r = slot.item_rect(&row, i, measure).unwrap();
-                        assert!(right + theme::space::MD <= r.scaled(row.scale(i)).x + 0.001);
+                        let (line, k) = (slot.line(&row, measure), slot.place_of(i).unwrap());
+                        assert!(right + theme::space::MD <= line.stands(k).scaled(line.scale(k)).x + 0.001);
                     }
                     for kicker in [Kicker::Episode(long.as_ptr()), Kicker::Context(long.as_ptr())] {
                         let drawn = runs(kicker, &long, right, measure, false, &row.title_clock);

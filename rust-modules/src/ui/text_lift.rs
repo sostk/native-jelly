@@ -1,7 +1,9 @@
 //! `TextLift` — the ONE animated focus treatment for a block of prose that is a focus stop but not
 //! a card: the About synopsis and Languages columns, a person's bio, a collection's blurb, an
 //! episode's title+summary block. While focused the block grows to [`TEXT_LIFT_SCALE`] over a
-//! translucent plate with a soft shadow, the mockup's `textLift` component.
+//! translucent plate with a soft shadow, the mockup's `textLift` component. The bio and the blurb show the
+//! plate alone ([`draw_in_place`]): they are nearly as wide as the page and stand beside a picture, so there
+//! is nowhere to grow to.
 //!
 //! **Scoped, so it cannot leak.** [`draw`] hands its `content` closure a painter that zooms every
 //! primitive about the block's origin ([`Painter::zoomed`]); that painter exists only inside the
@@ -15,8 +17,8 @@
 
 use super::{theme, Painter, Rect, Spring, Zoom};
 
-/// The block's pop at full focus — the mockup's flat `scale(1.05)`. Distinct from
-/// [`theme::EP_CARD_FOCUS_SCALE`], which is the episode STILL's own pop.
+/// The block's pop at full focus — the mockup's flat `scale(1.05)`. A card's own
+/// pop is `widgets::CARD_FOCUS_SCALE`.
 pub(crate) const TEXT_LIFT_SCALE: f32 = 1.05;
 
 /// Grow from the centre of the block.
@@ -102,13 +104,24 @@ pub(crate) fn draw(
         return content(p);
     }
     let z = p.zoomed(Zoom::about(r, origin, scale));
+    ground(z, r, radius, factor, plate_factor);
+    content(z);
+}
+
+/// The shadow and the plate under a block.
+fn ground(p: Painter, r: Rect, radius: f32, factor: f32, plate_factor: f32) {
     if factor > 0.0 {
-        z.focus_shadow_outside(r, radius, factor);
+        p.focus_shadow_outside(r, radius, factor);
     }
     if plate_factor > 0.0 {
-        z.rrect(r, radius, radius, plate_colour(plate_factor));
+        p.rrect(r, radius, radius, plate_colour(plate_factor));
     }
-    content(z);
+}
+
+/// [`draw_focused`] for a block that has no room to grow: the plate and the shadow, at its own size.
+pub(crate) fn draw_in_place(p: Painter, r: Rect, radius: f32, lift: &TextLift, content: impl FnOnce(Painter)) {
+    ground(p, r, radius, lift.factor(), lift.factor());
+    content(p);
 }
 
 /// [`draw`] for the common case: one [`TextLift`] drives the scale, plate and shadow together.
@@ -189,6 +202,17 @@ mod tests {
         assert!((plate.cx() - R.cx()).abs() < 1e-3 && (plate.cy() - R.cy()).abs() < 1e-3);
         assert!(plate.w > R.w && plate.h > R.h);
         assert!(text.x < 120.0, "left of the centre, so it moves left with the block: {text:?}");
+    }
+
+    #[test]
+    fn a_block_without_room_shows_its_plate_and_keeps_its_size() {
+        let _g = testlock::serial();
+        let mut lift = TextLift::new();
+        settle(&mut lift, true);
+        let census = draw_census::capture(|| draw_in_place(Painter::recording(), R, 12.0, &lift, |_| {}));
+        assert_eq!(census.iter().find(|(tag, _)| *tag == 2).expect("a plate").1, R);
+        settle(&mut lift, false);
+        assert!(draw_census::capture(|| draw_in_place(Painter::recording(), R, 12.0, &lift, |_| {})).is_empty());
     }
 
     #[test]

@@ -388,7 +388,7 @@ impl Focusable<InnerHost> for PickerPage {
         }
     }
     fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, at: At) -> Option<Placed> {
-        match self.alert.place(*key, cx.measure) {
+        match self.alert.place(*key, cx.measure, at) {
             Some(placed) => placed,
             None => Focusable::<InnerHost>::place(&self.view(), key, cx, at),
         }

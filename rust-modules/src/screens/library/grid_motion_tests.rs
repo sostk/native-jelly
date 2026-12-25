@@ -14,7 +14,7 @@ fn settle(page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, fixture: &Fix
 fn strictly_between(v: f32, a: f32, b: f32) -> bool { v > a.min(b) + 1.0e-3 && v < a.max(b) - 1.0e-3 }
 
 /// Owner report items 4, 5 and 7: the tile losing focus returns to rest over frames, and the
-/// rows open and close their caption band over frames — sideways, down, and out of the grid.
+/// rows open and close over frames — sideways, down, and out of the grid.
 #[test]
 fn an_all_grid_tile_and_its_rows_animate_back_when_focus_leaves() {
     let _guard = nj_base::testlock::serial();
@@ -37,19 +37,20 @@ fn an_all_grid_tile_and_its_rows_animate_back_when_focus_leaves() {
     settle(&mut page, &mut engine, &fixture, 2016);
     assert_eq!(page.pair.detail.rect_at(12, false, 1.0).w, rest);
 
-    let below = page.layout.row_y(4, page.scroll.pos);
+    let top = |page: &LibraryScreen, engine: &FocusEngine<u32>| page.pair.detail.wall(engine.current(OWNER), 1.0).row_top(4);
+    let below = top(&page, &engine);
     direction(&mut page, &mut engine, &fixture, Dir::Down);
     frame(&mut page, &mut engine, &fixture, 5000);
-    assert!(strictly_between(page.layout.row_expansion(2), 0.0, 1.0), "row 2 closes over frames");
-    assert!(strictly_between(page.layout.row_expansion(3), 0.0, 1.0), "row 3 opens over frames");
+    assert!(strictly_between(page.pair.detail.row_open(2, engine.current(OWNER)), 0.0, 1.0), "row 2 closes over frames");
+    assert!(strictly_between(page.pair.detail.row_open(3, engine.current(OWNER)), 0.0, 1.0), "row 3 opens over frames");
     settle(&mut page, &mut engine, &fixture, 5016);
-    assert!(page.layout.row_y(4, page.scroll.pos) != below, "the settled layout moved row 4");
+    assert!(top(&page, &engine) != below, "the settled layout moved row 4");
 
     for _ in 0..4 { direction(&mut page, &mut engine, &fixture, Dir::Up); }
     assert!(engine.current(OWNER).is_some_and(|key| page.pair.detail.index_of(key.elem).is_none()),
         "focus left the grid for its heading");
     frame(&mut page, &mut engine, &fixture, 9000);
-    assert!(strictly_between(page.layout.row_expansion(3), 0.0, 1.0), "leaving the grid closes its band over frames");
+    assert!(strictly_between(page.pair.detail.row_open(3, engine.current(OWNER)), 0.0, 1.0), "leaving the grid closes its row over frames");
 }
 
 /// Owner report items 8 and 9: switching TYPE (Shows / Seasons / Episodes) in an All grid

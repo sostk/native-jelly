@@ -28,12 +28,12 @@ use nj_machine::machine::{
 use crate::ui::route_screen::RouteLayout;
 use crate::ui::screen::{
     Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, FocusSource, FocusTarget,
-    Focusable, GroupKind, GroupSpec, HitSource, Hover, Part, Placed, RenderStrategy, Screen,
-    ScreenEvent, Seat, Step, Stop,
+    Focusable, GroupKind, GroupSpec, HitSource, Part, Placed, RenderStrategy, Screen,
+    ScreenEvent, Seat, Step,
 };
 use crate::ui::table::{Row, TableView};
 use crate::ui::table_screen::{BandPart, DocumentFocus, DocumentScreen, Header, TableScreen};
-use crate::ui::widgets::CtlPop;
+use crate::ui::widgets::{CtlPop, Pops};
 use crate::ui::{theme, Rect};
 
 use super::family::{form_activate, form_focus, form_right_target, palette, InnerHost, SettingsPage, ALERT_GROUP, BAND_GROUP, TABLE_GROUP};
@@ -134,8 +134,6 @@ pub(crate) struct ConsentPage {
     draft: (bool, bool),
     base: (bool, bool),
     alert: DecisionAlert,
-    /// The alert's two answers as drawn last (the map is the last DRAWN frame's, §7.6).
-    alert_frames: std::cell::Cell<Option<(Rect, Rect)>>,
     pop: CtlPop<2>,
     disclosure: DocumentReader,
     /// Measured at mount through Cx, so focus and draw use identical, replayable columns.
@@ -268,7 +266,6 @@ impl ConsentPage {
             draft: base,
             base,
             alert: DecisionAlert::new(),
-            alert_frames: std::cell::Cell::new(None),
             pop: CtlPop::new(),
             disclosure: DocumentReader::new().with_size(theme::size::BODY),
             layout: RouteLayout::screen(),
@@ -349,7 +346,7 @@ impl ConsentPage {
         labels: &[&std::ffi::CStr], measure: &dyn nj_machine::machine::Measure) -> RouteLayout {
         let action_w = labels.iter().map(|label|
             crate::ui::table_screen::pill_w(measure, label, theme::size::BODY)).sum::<f32>()
-            + crate::ui::widgets::CONTROL_GAP;
+            + crate::ui::widgets::CTRL_GAP;
         let action_w = action_w.ceil();
         let reader = DocumentReader::new().with_size(theme::size::BODY);
         RouteLayout::screen_for_reading(action_w, table.measured_width(measure), |layout| {
@@ -379,9 +376,9 @@ impl ConsentPage {
             has_crumb: self.crumb().is_some(),
             entry: self.entry,
             labels,
-            scales: [self.pop.scale(0), self.pop.scale(1)],
+            pops: self.pop.pops(crate::ui::press::scale()),
             alert_open: self.alert.is_open(),
-            alert_frames: self.alert_frames.get(),
+            alert: &self.alert,
             alert_choice: self.alert.choice(),
             uncommitted: self.uncommitted(),
         }
@@ -507,9 +504,9 @@ struct ConsentView<'a> {
     labels: Vec<&'static std::ffi::CStr>,
     title: &'static str,
     has_crumb: bool,
-    scales: [f32; 2],
+    pops: Pops<2>,
     alert_open: bool,
-    alert_frames: Option<(Rect, Rect)>,
+    alert: &'a DecisionAlert,
     /// The alert's own current answer (Cancel or Destructive), read alongside `alert_open` so
     /// `reconcile` can bounce a stray focus key back to wherever the alert ALREADY stood rather
     /// than to a hardcoded default — see that method's doc for the bug this closes.
@@ -533,7 +530,7 @@ impl<'a> ConsentView<'a> {
             group: BAND_GROUP,
             entry: self.entry,
             uncommitted: self.uncommitted,
-            scales: self.scales,
+            pops: self.pops,
             palette: palette(),
             danger: None,
         })
@@ -548,13 +545,6 @@ impl<'a> ConsentView<'a> {
             elem: ALERT + i as u32,
         }
     }
-    fn alert_rect(&self, i: usize) -> Rect {
-        match (self.alert_frames, i) {
-            (Some((c, _)), 0) => c,
-            (Some((_, d)), _) => d,
-            (None, _) => Rect::new(0.0, 0.0, 0.0, 0.0),
-        }
-    }
 }
 
 impl Focusable<InnerHost> for ConsentView<'_> {
@@ -566,7 +556,7 @@ impl Focusable<InnerHost> for ConsentView<'_> {
                 seat: Seat::First,
                 reachable: AxisMask::BOTH,
                 edge: [EdgeRule::Stop; 4],
-                extent: self.alert_rect(0).union(self.alert_rect(1)),
+                extent: self.alert.row(cx.measure).reach(),
                 len: 2,
                 elem: ElemKind::Control,
             });
@@ -593,13 +583,7 @@ impl Focusable<InnerHost> for ConsentView<'_> {
     fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, at: At) -> Option<Placed> {
         if self.alert_open {
             let i = alert_index(*key)?;
-            let r = self.alert_rect(i);
-            return Some(Placed {
-                rect: r,
-                rest_rect: r,
-                clip: Rect::FULL,
-                index: Some(i as u32),
-            });
+            return Some(self.alert.row(cx.measure).placed(i, at, Rect::FULL));
         }
         Focusable::<InnerHost>::place(&self.screen(), key, cx, at)
     }
@@ -899,7 +883,7 @@ impl Screen<InnerHost> for ConsentPage {
                     group: BAND_GROUP,
                     entry: self.entry,
                     uncommitted,
-                    scales: [self.pop.scale(0), self.pop.scale(1)],
+                    pops: self.pop.pops(crate::ui::press::scale()),
                     palette: palette(),
                     danger: None,
                 });
@@ -914,10 +898,8 @@ impl Screen<InnerHost> for ConsentPage {
         if self.alert.visible() {
             self.alert.draw_scrim();
             self.alert.draw(nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_delete_c(), f.measure);
-            let frames = self.alert.frames(f.measure);
-            self.alert_frames.set(Some(frames));
             // **Register the two hit stops only once the entrance spring has actually arrived.**
-            // `frames()` is the FINAL layout — the panel `settled()` documents itself as reaching
+            // `row()` is the FINAL layout — the panel `settled()` documents itself as reaching
             // — but `self.alert.draw` above paints it through the popover's own appear spring, so
             // for the first several frames after `open_with_body` the panel drawn on screen is
             // still displaced and nearly transparent. Registering a stop at the final rect on
@@ -925,21 +907,10 @@ impl Screen<InnerHost> for ConsentPage {
             // has not visually arrived yet — `ui::decision_alert`'s own doc names this as rule 11
             // and says every pointer caller gates on it; this is that gate, applied here.
             if alert_open && self.alert.settled() && !self.deleting() {
-                for (i, r) in [frames.0, frames.1].into_iter().enumerate() {
-                    f.stop(
-                        crate::ui::Painter::root(),
-                        Stop {
-                            key: FocusKey {
-                                entry: self.entry,
-                                elem: ALERT + i as u32,
-                            },
-                            rect: r,
-                            rest_rect: r,
-                            clip: Rect::FULL,
-                            hover: Hover::Focus,
-                            activate: Activate::Press,
-                        },
-                    );
+                let row = self.alert.row(f.measure);
+                for i in 0..2 {
+                    let key = FocusKey { entry: self.entry, elem: ALERT + i as u32 };
+                    f.stop(crate::ui::Painter::root(), row.stop(i, key, Activate::Press, Rect::FULL));
                 }
             }
         }

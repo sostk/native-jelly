@@ -392,3 +392,11 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**Cards that give way (25 December 2026):** a row of cards records how far it is open in place of its
+heading's lift and its band, and the library's wall the same for its rows, so the shape moves. The anchors
+were captured afresh against the seed-1 mock server in the Linux simulator (Xvfb, software GL; Settings and
+Flow 12 with `WSL_DISTRO_NAME=1` `SDL_VIDEODRIVER=x11`), outbound network denied, and imported
+with `tools/nativejelly-rec rerecord` (shape `5702851558509959791` to `14569017033227110793`), anchors preserved.
+The Home, Settings and Filmography flows contain 540, 1352 and 948 frames. All three replayed SAME in Targets
+and Resolve on two consecutive runs of `tests/replay_fixtures.py`. Nothing was hand-edited.

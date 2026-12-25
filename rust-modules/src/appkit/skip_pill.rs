@@ -11,10 +11,10 @@
 //! the length of the segment. A segment beginning does not raise the HUD (`HudState::offer_began`):
 //! over a hidden transport the button appears alone, and skipping from there leaves the film bare.
 #![allow(dead_code)]
+use crate::appkit::player_hud::{ControlSlot, RowLine, TransportRow};
 use crate::metadata::{self, MarkerKind};
-use crate::ui::theme;
-use crate::ui::widgets::{Button, ControlGround};
-use crate::ui::{Env, Painter, Rect, View};
+use crate::ui::widgets::ControlGround;
+use crate::ui::{Env, Painter, View};
 use std::ffi::CString;
 
 /// What pressing the button does. The distinction is the `final` flag on a credits marker: an
@@ -72,39 +72,26 @@ pub(crate) fn prompt_for(m: metadata::Marker) -> Prompt {
     }
 }
 
-/// The button's rect — the SHARED control-row slot, so it and Up Next cannot drift apart, at the
-/// height the button's own travel has reached (`TransportRow::skip_y`).
-///
-/// `row` is the player instance's own [`crate::appkit::player_hud::TransportRow`] (restructure phase
-/// 9): it carries both the label-width memo this measurement is cached in and the control row's
-/// focus springs. It was a module `static mut` on the other side of `ctrl_slot` until then.
-pub(crate) fn rect(row: &mut crate::appkit::player_hud::TransportRow, pr: Prompt, measure: &dyn nj_machine::machine::Measure) -> Rect {
-    let slot = crate::appkit::player_hud::ctrl_slot(row, pr.label(), measure);
-    Rect { y: row.skip_y(), ..slot }
-}
-
 /// Draw the button ALONE over the bare video, lower than the control-row slot it holds while the
 /// transport is up (`player_hud::SKIP_LOW_DY`). Always focused: with
 /// the transport down it is the one control on screen and the one OK presses
 /// (`PlayerScreen::skip_alone`). The focused `Unkeyed` face is a flat accent fill with a white
 /// rim, legible on the picture without the transport's ramp behind it.
-pub(crate) fn draw_alone(row: &mut crate::appkit::player_hud::TransportRow, pr: Prompt, measure: &dyn nj_machine::machine::Measure) {
-    draw(row, crate::ui::Painter::root(), pr, true, measure);
+pub(crate) fn draw_alone(row: &mut TransportRow, pr: Prompt, measure: &dyn nj_machine::machine::Measure) {
+    let line = ControlSlot::Skip(pr).drawn_line(row, measure);
+    draw(&line, Painter::root(), pr, true);
 }
 
-/// Draw the button in the control row. Called by `player_hud` INSTEAD of the two discs.
-pub(crate) fn draw(row: &mut crate::appkit::player_hud::TransportRow, p: Painter, pr: Prompt, focused: bool, measure: &dyn nj_machine::machine::Measure) {
+/// Draw the button in the control row. Called by `player_hud` INSTEAD of the two discs. `line` is
+/// the row's ([`ControlSlot::line`]), so it and Up Next cannot drift apart, at the height the
+/// button's own travel has reached (`TransportRow::skip_y`).
+pub(crate) fn draw(line: &RowLine, p: Painter, pr: Prompt, focused: bool) {
     let Ok(label) = CString::new(pr.label()) else {
         return;
     };
     // No leading icon: the label alone carries it, and a chevron on a control that does not
     // navigate anywhere was reading as "more" rather than "skip".
-    // Its slot's only item, so index 0 — the pop is the control ROW's (`TransportRow::scale`),
-    // shared with the transport discs this pill stands in for.
-    let slot = rect(row, pr, measure);
-    let pop = row.scale(0);
-    Button::new(label.as_ptr(), theme::size::BODY, slot)
-        .scale(pop)
+    line.button(0, &label)
         .focused(focused)
         // It stands in the transport discs' own slot, over the video plane and on the HUD's ramp,
         // so it wears their ground as well as their pop — see `ControlGround`.

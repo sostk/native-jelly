@@ -2388,11 +2388,12 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0xdedfd8e1404ef63b.
 // Search no longer records a source annotation beside a shelf heading.
 // Previous pin: 0x3973d05f2696b226.
-// A content page no longer waits for its data on the way back, so it records neither that wait nor
-// what it was to restore; the detail page records the season and episode it is to be opened at, and
-// whether another page was on top.
-// Previous pin: 0x4634c5009fe21e42.
-const SCREEN_SHAPES_PIN: u64 = 0x50c61dd10460e53d;
+// The Library's layout records how far each shelf is open and which row of the wall has the focus, in
+// place of heights and caption bands. A row of cards holds how far it is open, in place of its heading's
+// lift and its band, and so do the rows of the library's wall. A playlist and its entries no longer record
+// a synopsis.
+// Previous pin: 0x50c61dd10460e53d.
+const SCREEN_SHAPES_PIN: u64 = 0xeb5d54ec3834b0fb;
 
 #[cfg(test)]
 mod arg_tests {

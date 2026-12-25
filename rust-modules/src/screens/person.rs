@@ -17,7 +17,7 @@ use crate::person::{Person, NSHELF};
 use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
 use crate::stores::person::PersonCmd;
-use crate::ui::card_row::{self, CardRow, RowStyle};
+use crate::ui::card_row::{self, CardRow, Face, RowStyle, Shelf, TileLabel};
 use crate::ui::consts::*;
 use crate::ui::label::{Label, VAlign};
 use crate::ui::linked_heading::LinkedHeading;
@@ -36,7 +36,8 @@ use crate::ui::screen::Enter;
 use crate::ui::text_view::TextView;
 use crate::ui::theme;
 use crate::ui::icons::Icon;
-use crate::ui::widgets::{Art, PageGround, StatusKind, StatusOverlay, StatusTiles};
+use crate::ui::control_line::{ControlLine, Edge as LineEdge, Way};
+use crate::ui::widgets::{Art, CtlPop, PageGround, StatusKind, StatusOverlay, StatusTiles};
 use crate::ui::{Column, Env, Painter, Rect, ScrollColumn, View};
 
 use super::registry::{
@@ -102,12 +103,8 @@ const BIO_LEAD: f32 = 40.0;
 const HL_PAD_X: f32 = 26.0;
 const HL_PAD_Y: f32 = 24.0;
 const BIO_MORE_GAP: f32 = theme::space::LG;
-// The owner's reference mock, 2026-09-19: the action pill sits one rung under the shelf heading
-// below it, not the full `XL` region gap the band and its first shelf shipped with — the pill is
-// part of the header's own block, not a separate section.
-const BAND_GAP_TO_SHELF: f32 = theme::space::MD;
-const SHELF_GAP: f32 = UNDER_LABEL_AIR;
-const SHELF_LABEL_H: f32 = TITLE_DY + CARD_DY;
+// A page's header to its first section.
+const BAND_GAP_TO_SHELF: f32 = theme::space::LG;
 const SHELF_STYLE: RowStyle = RowStyle::HOME;
 const TOP_MARGIN: f32 = HEADER_TOP;
 const BOTTOM_PAD: f32 = crate::ui::consts::MARGIN_Y;
@@ -236,10 +233,6 @@ fn cstr_elide(s: &str, w: f32, sz: std::os::raw::c_int, bold: std::os::raw::c_in
     CString::new(elided).unwrap_or_default()
 }
 
-fn shelf_block_h_at(band: f32) -> f32 {
-    SHELF_LABEL_H + CARD_H + band
-}
-
 fn reveal_block(cur: f32, top: f32, h: f32, content: f32) -> f32 {
     let lo = top + h - (SCR_H - BOTTOM_PAD);
     let hi = top - TOP_MARGIN;
@@ -251,11 +244,9 @@ fn reveal_block(cur: f32, top: f32, h: f32, content: f32) -> f32 {
 // is the engine's rather than a `Scene` field (module doc)
 // -------------------------------------------------------------------------------------------
 
-/// Flow child 0 = the band (header + action line); 1.. = the present shelves, or with none the
-/// place of the first one ([`PersonScreen::shelf_state`]) — mirrors
-/// `ui/person.rs`'s `impl Column for Scene`, with the live-vs-destination band split retained as
-/// the `settled` flag (`Settled` there, folded into one type here since the only thing that ever
-/// differed between them was which `under_band` a shelf reports).
+/// Flow child 0 = the band (header + action line); 1.. = the present shelves, each at its resting
+/// height, or with none the place of the first one ([`PersonScreen::shelf_state`]). What the focused
+/// shelf takes above and below moves the children around it ([`PersonScreen::aside`]).
 struct Flow<'a> {
     screen: &'a PersonScreen,
     person: &'a Person,
@@ -265,10 +256,6 @@ struct Flow<'a> {
     /// The engine's current element, kept only in this stack-lived draw view so the band can tell
     /// its header and Favourite controls apart without storing a cursor on the screen.
     focus_elem: Option<u32>,
-    /// `true` measures every shelf's band at its DESTINATION (open on the focused shelf, closed on
-    /// the rest) rather than wherever its spring has it — what a scroll TARGET must be computed
-    /// against (`ui/person.rs`'s `Settled`/`scroll_target` doc has the full argument).
-    settled: bool,
 }
 
 impl Column for Flow<'_> {
@@ -279,32 +266,20 @@ impl Column for Flow<'_> {
         if i == 0 {
             return self.screen.header.exp_h;
         }
-        let band = if self.settled {
-            card_row::under_band((self.focus_child == Some(i)) as i32 as f32)
-        } else {
-            let (kinds, n) = present(self.person);
-            match kinds[..n].get(i - 1) {
-                Some(&kind) => self.screen.shelves[kind].under_band(),
-                None => 0.0,
-            }
-        };
-        shelf_block_h_at(band)
+        HEADING_H + SHELF_STYLE.bottom(0.0)
     }
     fn gap_before(&self, i: usize) -> f32 {
         if i == 1 {
             BAND_GAP_TO_SHELF
         } else {
-            SHELF_GAP
+            ROW_GAP
         }
     }
     fn focus_child(&self) -> Option<usize> {
         self.focus_child
     }
     fn draw_child(&self, i: usize, env: &Env, p: Painter, measure: &dyn nj_machine::machine::Measure) {
-        debug_assert!(
-            !self.settled,
-            "the settled flow is a measurement, never a draw"
-        );
+        let p = p.translate(0.0, self.screen.aside(self.person, i));
         if i == 0 {
             self.screen.draw_header(p, self.person, self.focus_elem, measure);
             return;
@@ -322,139 +297,33 @@ fn content_h(col: &ScrollColumn, c: &impl Column) -> f32 {
     col.child_top(c, last) + c.height(last) + BOTTOM_PAD
 }
 
-fn scroll_target(col: &ScrollColumn, live: &Flow<'_>, settled: &Flow<'_>) -> f32 {
-    let Some(fi) = live.focus_child else {
+fn scroll_target(col: &ScrollColumn, flow: &Flow<'_>) -> f32 {
+    let Some(fi) = flow.focus_child else {
         return 0.0;
     };
-    reveal_block(
-        col.scroll.pos,
-        col.child_top(settled, fi),
-        settled.height(fi),
-        content_h(col, settled),
-    )
-}
-
-// -------------------------------------------------------------------------------------------
-// the stable-key shelf `Focusable`
-// -------------------------------------------------------------------------------------------
-
-/// One shelf's `Focusable` geometry. `keys[col]` is stable for the catalog item's identity, so a
-/// landing may move an item between shelves without moving the engine cursor off that item.
-struct OffsetShelf<'a> {
-    row: &'a CardRow,
-    keys: Vec<u32>,
-    row_y: f32,
-    group: GroupId,
-    entry: EntryId,
-    extent: Rect,
-}
-
-impl<'a> OffsetShelf<'a> {
-    fn col_of(&self, elem: u32) -> Option<usize> {
-        self.keys.iter().position(|&key| key == elem)
-    }
-}
-
-impl<H: ContentLike> Focusable<H> for OffsetShelf<'_> {
-    fn groups(&self, _cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        out.push(GroupSpec {
-            id: self.group,
-            kind: GroupKind::Row { wrap: false },
-            seat: Seat::Remembered,
-            reachable: AxisMask::BOTH,
-            edge: [EdgeRule::Geometric; 4],
-            extent: self.extent,
-            len: self.keys.len(),
-            elem: ElemKind::Card,
-        });
-    }
-    fn group_of(&self, key: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        self.col_of(*key).map(|_| self.group)
-    }
-    fn neighbour(
-        &self,
-        key: nj_machine::machine::FocusKey<u32>,
-        dir: Dir,
-        _cx: &Cx<'_, H>,
-    ) -> Step<u32> {
-        let Some(i) = self.col_of(key.elem) else {
-            return Step::Edge;
-        };
-        match dir {
-            Dir::Left if i > 0 => Step::Move(shelf_key_from(self, i - 1)),
-            Dir::Right if i + 1 < self.keys.len() => Step::Move(shelf_key_from(self, i + 1)),
-            _ => Step::Edge,
-        }
-    }
-    fn place(&self, key: &u32, _cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let i = self.col_of(*key)?;
-        let pitch = SHELF_STYLE.w + SHELF_STYLE.gap;
-        let rest = card_row::tile_rect(
-            i,
-            SHELF_STYLE.margin_x,
-            pitch,
-            self.row.scroll_x(),
-            self.row_y,
-            (SHELF_STYLE.w, SHELF_STYLE.h),
-        );
-        let s = match at {
-            At::Drawn => self.row.scale(i),
-            At::SpringTarget => {
-                if self.row.focus() == i as i32 {
-                    SHELF_STYLE.focus_scale
-                } else {
-                    1.0
-                }
-            }
-        };
-        Some(Placed {
-            rect: rest.scaled(s),
-            rest_rect: rest,
-            clip: self.extent,
-            index: Some(i as u32),
-        })
-    }
-    fn reconcile(
-        &self,
-        want: nj_machine::machine::FocusKey<u32>,
-        _cx: &Cx<'_, H>,
-    ) -> nj_machine::machine::FocusKey<u32> {
-        let i = self.col_of(want.elem).unwrap_or(0);
-        shelf_key_from(self, i.min(self.keys.len().saturating_sub(1)))
-    }
-    fn seat(
-        &self,
-        _g: GroupId,
-        from: Placed,
-        _cx: &Cx<'_, H>,
-    ) -> nj_machine::machine::FocusKey<u32> {
-        let pitch = SHELF_STYLE.w + SHELF_STYLE.gap;
-        let cx_ = from.rect.x + from.rect.w * 0.5;
-        let guess = ((cx_ - SHELF_STYLE.margin_x + self.row.scroll_x()) / pitch).max(0.0) as usize;
-        let from_i = from.index.map_or(guess, |i| i as usize);
-        let i = card_row::column_near_x(
-            cx_,
-            SHELF_STYLE.margin_x,
-            pitch,
-            SHELF_STYLE.w,
-            self.row.scroll_x(),
-            self.keys.len(),
-            from_i,
-        );
-        shelf_key_from(self, i)
-    }
-}
-
-fn shelf_key_from(s: &OffsetShelf<'_>, col: usize) -> nj_machine::machine::FocusKey<u32> {
-    nj_machine::machine::FocusKey {
-        entry: s.entry,
-        elem: s.keys.get(col).copied().unwrap_or(HEADER_ELEM),
-    }
+    let below = if fi == 0 { 0.0 } else { SHELF_STYLE.room(1.0).1 };
+    reveal_block(col.scroll.pos, col.child_top(flow, fi), flow.height(fi) + below, content_h(col, flow) + below)
 }
 
 // -------------------------------------------------------------------------------------------
 // the screen
 // -------------------------------------------------------------------------------------------
+
+fn face(person: &Person, kind: usize, i: usize) -> Option<Face<'_>> {
+    let item = person.shelf(kind).get(i)?;
+    Some(Face {
+        art: Art::Poster(Some(tile_facts::of(item))),
+        resume: item.resume_frac(),
+    })
+}
+
+fn label(person: &Person, kind: usize, i: usize) -> TileLabel {
+    TileLabel::titled(&person.shelf(kind)[i].title, person.role(kind, i))
+}
+
+fn shelf_clip(shelf: &Shelf<'_>) -> Rect {
+    Rect::new(0.0, shelf.y, SCR_W, CARD_H)
+}
 
 /// The person / actor page (restructure spec §13, phase 7).
 pub(crate) struct PersonScreen {
@@ -505,6 +374,8 @@ pub(crate) struct PersonScreen {
     /// The person's Jellyfin favourite mark, behind the Favourite action. Read when the page comes
     /// into view; not logical state (see [`FavouriteMark`](super::registry::FavouriteMark)).
     favourite: super::registry::FavouriteMark,
+    /// The Favourite action's focus pop. Presentation, not logical state.
+    favourite_pop: CtlPop<1>,
 }
 
 impl LogicalState for PersonScreen {
@@ -572,6 +443,7 @@ impl PersonScreen {
             covered_ready_c: false,
             bio_lift: crate::ui::text_lift::TextLift::new(),
             favourite: Default::default(),
+            favourite_pop: CtlPop::new(),
         }
     }
 
@@ -769,7 +641,7 @@ impl PersonScreen {
     fn header_rect(&self) -> Rect {
         Rect::new(
             MARGIN_X,
-            HEADER_TOP,
+            HEADER_TOP + self.header_aside() - self.scroll.scroll.pos,
             SCR_W - 2.0 * MARGIN_X,
             self.header.exp_h.max(1.0),
         )
@@ -779,7 +651,7 @@ impl PersonScreen {
     /// failed, so the page does not move, and the words of a failure or an empty answer.
     fn shelf_state(&self, p: &Person, ms: u32) -> StatusOverlay<'static> {
         let first = Rect::new(SHELF_STYLE.margin_x, self.shelf_row_y(p, 0), SHELF_STYLE.w, SHELF_STYLE.h);
-        let tiles = StatusTiles::row(first, SHELF_STYLE.gap, (SCR_W / SHELF_STYLE.w).ceil() as usize);
+        let tiles = StatusTiles::row(first, SHELF_STYLE.gap(), (SCR_W / SHELF_STYLE.w).ceil() as usize);
         let read_out = if p.unread {
             StatusOverlay::new(Rect::FULL, nj_platform::i18n::msg::browse_home_failed_c(), StatusKind::Failed)
                 .action(nj_platform::i18n::msg::browse_action_retry_c())
@@ -822,18 +694,20 @@ impl PersonScreen {
         }
     }
 
-    /// The Favourite action's frame at the action line's top `y`, in the TEXT column the name and
+    /// The Favourite action at the action line's top `y`, in the TEXT column the name and
     /// facts start at (`col_x`), never under the portrait. The one expression the draw, the focus
     /// and the hit stop read.
-    fn favourite_frame(&self, y: f32, measure: &dyn Measure) -> Rect {
+    fn favourite_line(&self, y: f32, press: f32, measure: &dyn Measure) -> ControlLine<1> {
         let w = crate::ui::widgets::Button::pill_w_measured(self.favourite_label(), theme::size::LABEL, true, false,
             measure);
-        Rect::new(col_x(self.header.exp_d), y, w, LinkedHeading::HEIGHT)
+        ControlLine { way: Way::Row, x: LineEdge::Start(col_x(self.header.exp_d)), y: LineEdge::Start(y), gap: 0.0,
+            widest: 0.0, sizes: [(w, LinkedHeading::HEIGHT)], n: 1, pops: self.favourite_pop.pops(press) }
     }
 
-    fn favourite_rect(&self, measure: &dyn Measure) -> Option<Rect> {
+    /// The same on the page as it is scrolled.
+    fn favourite_on_page(&self, measure: &dyn Measure) -> Option<ControlLine<1>> {
         let ey = self.header.action_y.filter(|_| self.favourite_offered())?;
-        Some(self.favourite_frame(HEADER_TOP + ey - self.scroll.scroll.pos, measure))
+        Some(self.favourite_line(HEADER_TOP + ey - self.scroll.scroll.pos + self.header_aside(), 0.0, measure))
     }
 
     fn activate_favourite<H: ContentLike + PersonLike>(&mut self, fx: &mut Effects<'_, H>) {
@@ -848,49 +722,37 @@ impl PersonScreen {
     /// `ui/person.rs`'s `shelf_row_y`, ported: the one vertical geometry the layout and the focus
     /// engine's `place`/`groups` must share.
     fn shelf_row_y(&self, p: &Person, pos: usize) -> f32 {
-        self.scroll.child_top(&self.live_flow(p, None), pos + 1) - self.scroll.scroll.pos
-            + SHELF_LABEL_H
+        self.scroll.child_top(&self.flow(p, None), pos + 1) - self.scroll.scroll.pos
+            + self.aside(p, pos + 1) + HEADING_H
     }
 
-    fn live_flow<'a>(&'a self, p: &'a Person, focus_elem: Option<u32>) -> Flow<'a> {
-        Flow {
-            screen: self,
-            person: p,
-            focus_child: self.flow_child(p, focus_elem),
-            focus_elem,
-            settled: false,
-        }
+    /// How far the header gives way to the shelf that holds focus: [`aside`](Self::aside) of child 0.
+    fn header_aside(&self) -> f32 {
+        card_row::give_way(0, self.shelves.iter().map(|row| (1, SHELF_STYLE.room(row.open()).0, 0.0)))
     }
 
-    fn settled_flow<'a>(&'a self, p: &'a Person, focus_elem: Option<u32>) -> Flow<'a> {
-        Flow {
-            screen: self,
-            person: p,
-            focus_child: self.flow_child(p, focus_elem),
-            focus_elem,
-            settled: true,
-        }
+    /// How far flow child `i` gives way to the shelf that holds focus.
+    fn aside(&self, p: &Person, i: usize) -> f32 {
+        let (kinds, n) = present(p);
+        card_row::give_way(i, kinds[..n].iter().enumerate().map(|(at, &kind)| {
+            let (up, down) = SHELF_STYLE.room(self.shelves[kind].open());
+            (at + 1, up, down)
+        }))
     }
 
-    fn offset_shelf<'a>(&'a self, p: &'a Person, kind: usize) -> Option<OffsetShelf<'a>> {
-        let keys: Vec<u32> = p
-            .shelf(kind)
-            .iter()
-            .filter_map(|m| self.elem_for(m))
-            .collect();
-        if keys.is_empty() {
-            return None;
-        }
+    fn flow<'a>(&'a self, p: &'a Person, focus_elem: Option<u32>) -> Flow<'a> {
+        Flow { screen: self, person: p, focus_child: self.flow_child(p, focus_elem), focus_elem }
+    }
+
+    /// The row of cards of `kind` as the engine places it, with the focus where `focus` says.
+    fn cards(&self, p: &Person, kind: usize, focus: Option<Located>, press: f32) -> Option<Shelf<'_>> {
         let (kinds, tot) = present(p);
         let pos = kinds[..tot].iter().position(|&k| k == kind)?;
-        Some(OffsetShelf {
-            row: &self.shelves[kind],
-            keys,
-            row_y: self.shelf_row_y(p, pos),
-            group: SHELF_GROUP[kind],
-            entry: self.entry,
-            extent: Rect::new(0.0, self.shelf_row_y(p, pos), SCR_W, CARD_H),
-        })
+        let focus = match focus {
+            Some(Located::Shelf(at, col)) if at == kind => Some(col),
+            _ => None,
+        };
+        Some(Shelf::new(&self.shelves[kind], SHELF_STYLE, p.shelf(kind).len(), self.shelf_row_y(p, pos), focus, press))
     }
 
     fn tick<H: ContentLike + PersonLike>(&mut self, t: Tick, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
@@ -931,9 +793,7 @@ impl PersonScreen {
             self.shelves[kind].update(n, shelf_focus, &SHELF_STYLE, dt);
         }
 
-        let live = self.live_flow(p, cur);
-        let settled = self.settled_flow(p, cur);
-        let want = scroll_target(&self.scroll, &live, &settled);
+        let want = scroll_target(&self.scroll, &self.flow(p, cur));
         self.scroll.scroll.step(want, K_SCROLL, dt);
 
         let settling =
@@ -946,6 +806,7 @@ impl PersonScreen {
             fx.note(PresentEvent::Motion);
         }
         self.bio_lift.step(self.bio_marked(cur), dt);
+        self.favourite_pop.step((cur == Some(FAV_ELEM)).then_some(0), dt);
     }
 
     /// OK on the header: opens the biography panel when the bio is truncated. Mirrors
@@ -1021,33 +882,11 @@ impl PersonScreen {
         let Some(Located::Shelf(kind, col)) = self.locate(person, key.elem) else {
             return;
         };
-        let Some(item) = person.shelf(kind).get(col) else {
+        let focus = Some(Located::Shelf(kind, col));
+        let Some(shelf) = self.cards(person, kind, focus, f.press.scale) else {
             return;
         };
-        let Some(shelf) = self.offset_shelf(person, kind) else {
-            return;
-        };
-        let Some(placed) = Focusable::<H>::place(&shelf, &key.elem, f.cx, At::Drawn) else {
-            return;
-        };
-        let press_scale = if f.press.scale > 0.0 {
-            f.press.scale
-        } else {
-            1.0
-        };
-        let scale = self.shelves[kind].scale(col) * press_scale;
-        let label = card_row::TileLabel::titled(&item.title, person.role(kind, col))
-            .settling(self.shelves[kind].settle_lag(person.shelf(kind).len(), col, &SHELF_STYLE));
-        card_row::draw_focused(
-            f.painter.alpha(f.page_alpha),
-            Art::Poster(Some(tile_facts::of(item))),
-            placed.rest_rect.scaled(scale),
-            scale,
-            &SHELF_STYLE,
-            item.resume_frac(),
-            &label,
-            f.measure,
-        );
+        shelf.draw_focused(f.painter.alpha(f.page_alpha), f.measure, |i| face(person, kind, i), |i| label(person, kind, i), |_, _, _, _| {});
     }
 
     // ---- draw ----
@@ -1094,14 +933,7 @@ impl PersonScreen {
                     BIO_W + 2.0 * HL_PAD_X,
                     ink + 2.0 * HL_PAD_Y,
                 );
-                crate::ui::text_lift::draw_focused(
-                    p,
-                    plate,
-                    crate::ui::widgets::TEXT_BLOCK_HL_RAD,
-                    &self.bio_lift,
-                    crate::ui::text_lift::CENTRE,
-                    draw_bio,
-                );
+                crate::ui::text_lift::draw_in_place(p, plate, crate::ui::widgets::TEXT_BLOCK_HL_RAD, &self.bio_lift, draw_bio);
             } else {
                 draw_bio(p);
             }
@@ -1152,8 +984,9 @@ impl PersonScreen {
         if let Some(y) = flow.action_y {
             if self.favourite_offered() {
                 let icon = if self.favourite.known() == Some(true) { Icon::Star } else { Icon::StarOutline };
-                crate::ui::widgets::Button::new(self.favourite_label().as_ptr(), theme::size::LABEL,
-                    self.favourite_frame(y, measure))
+                let line = self.favourite_line(y, crate::ui::press::scale(), measure);
+                crate::ui::widgets::Button::new(self.favourite_label().as_ptr(), theme::size::LABEL, line.stands(0))
+                    .scale(line.scale(0))
                     .icon(icon)
                     .focused(focus_elem == Some(FAV_ELEM))
                     .draw(&Env::inert(), p);
@@ -1164,8 +997,7 @@ impl PersonScreen {
     fn draw_shelf(&self, p: Painter, _env: &Env, person: &Person, kind: usize, focused: bool, measure: &dyn nj_machine::machine::Measure) {
         let items = person.shelf(kind);
         let row = &self.shelves[kind];
-        let cur_col = if focused { row.focus() } else { -1 };
-        let hy = -row.lift();
+        let hy = -SHELF_STYLE.room(row.open()).0;
         Label::new(
             shelf_title()[kind].as_ptr(),
             theme::size::HEADLINE,
@@ -1192,26 +1024,9 @@ impl PersonScreen {
                 ),
             );
         }
-        let pitch = SHELF_STYLE.w + SHELF_STYLE.gap;
-        card_row::strip(
-            p,
-            row,
-            items.len(),
-            cur_col,
-            SHELF_LABEL_H,
-            (SHELF_STYLE.w, SHELF_STYLE.h),
-            pitch,
-            &SHELF_STYLE,
-            SCR_W,
-            |i| Art::Poster(items.get(i).map(tile_facts::of)),
-            |i| items.get(i).and_then(|m| m.resume_frac()),
-            |i| match items.get(i) {
-                Some(m) => card_row::TileLabel::titled(&m.title, person.role(kind, i)),
-                None => card_row::TileLabel::default(),
-            },
-            |_, _, _, _| {},
-            measure,
-        );
+        let focus = if focused { usize::try_from(row.focus()).ok() } else { None };
+        Shelf::new(row, SHELF_STYLE, items.len(), HEADING_H, focus, crate::ui::press::scale())
+            .draw(p, measure, |i| face(person, kind, i), |i| label(person, kind, i), |_, _, _, _| {});
     }
 
     fn draw_shelf_state(&self, p: Painter, env: &Env, person: &Person, focus_elem: Option<u32>, measure: &dyn Measure) {
@@ -1221,10 +1036,10 @@ impl PersonScreen {
         let ms = self.spin_ms as u32;
         if !person.landed && !person.unread {
             // The heading that has not arrived either.
-            let y = self.shelf_row_y(person, 0) - SHELF_LABEL_H;
+            let y = self.shelf_row_y(person, 0) - HEADING_H;
             crate::ui::widgets::skeleton_bar(
                 p,
-                Rect::new(MARGIN_X, y + TITLE_DY - 32.0, 214.0, 32.0),
+                Rect::new(MARGIN_X, y, 214.0, TITLE_DY),
                 crate::ui::widgets::skeleton_phase(ms),
             );
         }
@@ -1264,7 +1079,7 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
                 elem: ElemKind::Bare,
             });
         }
-        if let Some(rect) = self.favourite_rect(cx.measure) {
+        if let Some(rect) = self.favourite_on_page(cx.measure).map(|line| line.rest(0)) {
             let down = if nshelves(p) > 0 || p.unread { EdgeRule::Geometric } else { EdgeRule::Stop };
             out.push(GroupSpec {
                 id: FAV_GROUP,
@@ -1290,8 +1105,17 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
             });
         }
         for kind in 0..NSHELF {
-            if let Some(shelf) = self.offset_shelf(p, kind) {
-                Focusable::<H>::groups(&shelf, cx, out);
+            if let Some(shelf) = self.cards(p, kind, None, 1.0) {
+                out.push(GroupSpec {
+                    id: SHELF_GROUP[kind],
+                    kind: GroupKind::Row { wrap: false },
+                    seat: Seat::Remembered,
+                    reachable: AxisMask::BOTH,
+                    edge: [EdgeRule::Geometric; 4],
+                    extent: shelf_clip(&shelf),
+                    len: shelf.n,
+                    elem: ElemKind::Card,
+                });
             }
         }
     }
@@ -1302,9 +1126,7 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
             Located::Header => self.header_focusable(p).then_some(HEADER_GROUP),
             Located::Retry => Some(STATUS_GROUP),
             Located::Favourite => self.favourite_offered().then_some(FAV_GROUP),
-            Located::Shelf(kind, _) => self
-                .offset_shelf(p, kind)
-                .and_then(|s| Focusable::<H>::group_of(&s, key, cx)),
+            Located::Shelf(kind, _) => Some(SHELF_GROUP[kind]),
         }
     }
 
@@ -1318,10 +1140,11 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
             return Step::Edge;
         };
         match self.locate(p, key.elem) {
-            Some(Located::Shelf(kind, _)) => self
-                .offset_shelf(p, kind)
-                .map(|s| Focusable::<H>::neighbour(&s, key, dir, cx))
-                .unwrap_or(Step::Edge),
+            Some(Located::Shelf(kind, col)) => match dir {
+                Dir::Left if col > 0 => Step::Move(self.shelf_key(p, kind, col - 1)),
+                Dir::Right if col + 1 < p.shelf(kind).len() => Step::Move(self.shelf_key(p, kind, col + 1)),
+                _ => Step::Edge,
+            },
             _ => Step::Edge,
         }
     }
@@ -1339,16 +1162,17 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
                 })
             }
             Located::Favourite => {
-                let r = self.favourite_rect(cx.measure)?;
-                Some(Placed { rect: r, rest_rect: r, clip: Rect::FULL, index: Some(0) })
+                Some(self.favourite_on_page(cx.measure)?.placed(0, at, Rect::FULL))
             }
             Located::Retry => {
                 let r = self.retry_rect(p, cx.measure)?;
                 Some(Placed { rect: r, rest_rect: r, clip: Rect::FULL, index: Some(0) })
             }
-            Located::Shelf(kind, _) => self
-                .offset_shelf(p, kind)
-                .and_then(|s| Focusable::<H>::place(&s, key, cx, at)),
+            Located::Shelf(kind, col) => {
+                let focus = cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.locate(p, k.elem));
+                let shelf = self.cards(p, kind, focus, 1.0)?;
+                Some(shelf.placed(col, at, shelf_clip(&shelf)))
+            }
         }
     }
 
@@ -1410,8 +1234,8 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
         for kind in 0..NSHELF {
             if SHELF_GROUP[kind] == g {
                 return self
-                    .offset_shelf(p, kind)
-                    .map(|s| Focusable::<H>::seat(&s, g, from, cx))
+                    .cards(p, kind, None, 1.0)
+                    .map(|shelf| self.shelf_key(p, kind, shelf.nearest(&from)))
                     .unwrap_or(nj_machine::machine::FocusKey {
                         entry: self.entry,
                         elem: HEADER_ELEM,
@@ -1557,8 +1381,7 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
         };
         self.amb.draw(p, Rect::FULL);
         let col = self.scroll;
-        let live = self.live_flow(person, cur);
-        col.draw(&live, &env, p, f.measure);
+        col.draw(&self.flow(person, cur), &env, p, f.measure);
         self.draw_shelf_state(p, &env, person, cur, f.measure);
 
         self.record_stops(f, person, cur);
@@ -1591,7 +1414,7 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
 
 impl PersonScreen {
     /// Register this frame's hit-map stops for the header/Favourite Bare rows — the shelves' own
-    /// stops are the engine's ordinary `Card` hit-testing over [`OffsetShelf::place`], which needs
+    /// stops are the engine's ordinary `Card` hit-testing over [`Shelf::placed`], which needs
     /// no separate registration; only the two Bare rows (no drawn tile the strip already stops)
     /// need one, mirroring `screens::login::LoginScreen::draw_readout`'s single `f.stop(...)`.
     fn record_stops<H: ContentLike + PersonLike>(
@@ -1619,13 +1442,12 @@ impl PersonScreen {
             );
         }
         for kind in 0..NSHELF {
-            let Some(shelf) = self.offset_shelf(person, kind) else {
+            let Some(shelf) = self.cards(person, kind, cur.and_then(|elem| self.locate(person, elem)), 1.0) else {
                 continue;
             };
-            for elem in shelf.keys.iter().copied() {
-                let Some(placed) = Focusable::<H>::place(&shelf, &elem, f.cx, At::Drawn) else {
-                    continue;
-                };
+            for (i, item) in person.shelf(kind).iter().enumerate() {
+                let Some(elem) = self.elem_for(item) else { continue };
+                let placed = shelf.placed(i, At::Drawn, shelf_clip(&shelf));
                 f.stop(
                     hp,
                     Stop {
@@ -1642,16 +1464,10 @@ impl PersonScreen {
                 );
             }
         }
-        if let Some(r) = self.favourite_rect(f.measure).filter(|r| crate::ui::on_axis(r.y, r.h, SCR_H, 0.0)) {
-            let hp = f.painter;
-            f.stop(hp, Stop {
-                key: nj_machine::machine::FocusKey { entry: self.entry, elem: FAV_ELEM },
-                rect: r,
-                rest_rect: r,
-                clip: Rect::FULL,
-                hover: Hover::Focus,
-                activate: Activate::Direct,
-            });
+        let on_screen = |line: &ControlLine<1>| { let r = line.rest(0); crate::ui::on_axis(r.y, r.h, SCR_H, 0.0) };
+        if let Some(line) = self.favourite_on_page(f.measure).filter(on_screen) {
+            let key = nj_machine::machine::FocusKey { entry: self.entry, elem: FAV_ELEM };
+            f.stop(f.painter, line.stop(0, key, Activate::Direct, Rect::FULL));
         }
         if let Some(r) = self.retry_rect(person, f.measure).filter(|r| crate::ui::on_axis(r.y, r.h, SCR_H, 0.0)) {
             f.stop(hp, Stop {
@@ -1663,7 +1479,6 @@ impl PersonScreen {
                 activate: Activate::Direct,
             });
         }
-        let _ = cur;
     }
 }
 
@@ -2083,7 +1898,12 @@ mod tests {
         assert!(s.links_c.iter().any(|l| l.from == HEADER_GROUP && l.dir == Dir::Down && l.to == FAV_GROUP),
             "Down from the header lands on the Favourite");
         assert!(s.links_c.iter().all(|l| l.from != FAV_GROUP || l.dir != Dir::Left), "nothing to its left");
-        assert_eq!(s.favourite_rect(&measure).unwrap().x, col_x(s.header.exp_d));
+        assert_eq!(s.favourite_on_page(&measure).unwrap().rest(0).x, col_x(s.header.exp_d));
+
+        // With the focus it grows as every button does, and is pressed where it is drawn.
+        for _ in 0..60 { s.favourite_pop.step(Some(0), 1.0 / 60.0); }
+        let line = s.favourite_on_page(&measure).unwrap();
+        assert!((line.face(0).w - line.rest(0).w * crate::ui::widgets::CTRL_FOCUS_SCALE).abs() < 0.1);
         store.run(PersonCmd::Reset);
         crate::jf::seat::reset_for_test();
         crate::catalog::reset_servers_for_test();
@@ -2136,7 +1956,7 @@ mod tests {
         }
 
         let key = focus_of(&s, &store, 0, 1);
-        let stale_action = s.favourite_rect(&measure).expect("offered");
+        let stale_action = s.favourite_on_page(&measure).expect("offered").rest(0);
         let initial_tile = Focusable::<PersonHost>::place(
             &s, &key.elem, &cx(&measure, store.view()), At::Drawn)
             .expect("the seeded first-shelf tile is drawn");
@@ -2159,7 +1979,7 @@ mod tests {
         let resolved = hit.resolve(Some(s.entry), PointerKind::Click, x, y, None);
         assert_eq!(resolved.hit, Some(key), "the tile must remain above no stale pill stop");
 
-        let action = s.favourite_rect(&measure).unwrap();
+        let action = s.favourite_on_page(&measure).unwrap().rest(0);
         s.scroll.scroll.jump(s.scroll.scroll.pos + action.y + action.h + 1.0);
         let context = cx(&measure, store.view());
         let mut frame = DrawFrame::new(&context, crate::ui::Painter::root());
@@ -2574,7 +2394,7 @@ mod tests {
 
     #[test]
     fn the_first_shelf_fits_at_rest() {
-        let h = shelf_block_h_at(card_row::under_band(1.0));
+        let h = HEADING_H + CARD_H + SHELF_STYLE.room(1.0).1;
         for band in [PORTRAIT_BARE, PORTRAIT_EXP] {
             let top = HEADER_TOP + band + BAND_GAP_TO_SHELF;
             assert_eq!(reveal_block(0.0, top, h, top + h + BOTTOM_PAD), 0.0);
@@ -2583,22 +2403,13 @@ mod tests {
 
     #[test]
     fn reaching_the_second_shelf_scrolls_it_fully_into_view_and_no_further() {
-        let h = shelf_block_h_at(card_row::under_band(1.0));
-        let top = HEADER_TOP + PORTRAIT_EXP + BAND_GAP_TO_SHELF + h + SHELF_GAP;
+        let h = HEADING_H + CARD_H + SHELF_STYLE.room(1.0).1;
+        let top = HEADER_TOP + PORTRAIT_EXP + BAND_GAP_TO_SHELF + h + ROW_GAP;
         let content = top + h + BOTTOM_PAD;
         let want = reveal_block(0.0, top, h, content);
         assert!(want > 0.0);
         assert!(top + h - want <= SCR_H);
         assert!(top - want >= TOP_MARGIN);
-    }
-
-    #[test]
-    fn a_shelf_here_pitches_like_a_shelf_on_home() {
-        assert_eq!(
-            SHELF_GAP + shelf_block_h_at(card_row::under_band(1.0)),
-            crate::ui::consts::ROW_PITCH
-        );
-        assert_eq!(SHELF_LABEL_H, TITLE_DY + CARD_DY);
     }
 
 }

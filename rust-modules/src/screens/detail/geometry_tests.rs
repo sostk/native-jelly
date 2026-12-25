@@ -104,7 +104,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         about_card_lift: crate::ui::text_lift::TextLift::new(),
         about_lang_lift: crate::ui::text_lift::TextLift::new(),
         related: CardRow::new(),
-        collection: CardRow::new(),
+        collection: CardRow::new(), heading: Open::at(0.0),
         extras: CardRow::new(),
         cast: CardRow::new(),
         tabs: TabStrip::new(),
@@ -420,7 +420,8 @@ fn detail_focus_places_and_hit_map_agree_for_all_three_scrolled_strips() {
     let related_elems: Vec<_> = (0..12).map(|i| related::elem(i).unwrap()).collect();
     let cast_elems: Vec<_> = (0..12).map(|i| cast::elem(i).unwrap()).collect();
 
-    for scroll in [0.0, 137.0, 1024.0] {
+    // each cuts a tile of every strip at an edge of the screen
+    for scroll in [40.0, 137.0, 1024.0] {
         screen.episodes.restore_scroll(scroll, 12, &episodes::STYLE);
         scroll_to(&mut screen, 2);
         assert_strip_hit_geometry(&screen, &episode_elems, &measure);
@@ -538,5 +539,54 @@ fn detail_focus_up_from_filmstrip_lands_on_the_selected_season_not_the_nearest_t
             "UP must land on the SELECTED season (index 4), not the tab nearest the first episode's x"
         );
         clear();
+    }
+}
+
+#[test]
+fn the_hero_buttons_are_placed_and_pointed_at_through_their_line() {
+    let sid = ServerId::UNSET;
+    let _serial = install(fixture(sid));
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let mut screen = bare(sid, "show");
+    for _ in 0..80 { screen.ctl_pop.step(Some(0), 1.0 / 60.0); }
+    let context = cx(&measure, None);
+    let meta = test_store().view();
+    let set = screen.hero_set(meta);
+    let line = screen.hero_row(set, screen.hero_chain(&measure, meta).btn_y, &measure, meta);
+    let mut frame = DrawFrame::new(&context, Painter::root());
+    screen.record_stops(&mut frame);
+    let stops = frame.into_stops();
+    for (i, control) in hero::hero_ctls(set).0[..line.n].iter().enumerate() {
+        let placed = Focusable::<TestHost>::place(&screen, &control.elem(), &context, At::Drawn).unwrap();
+        assert_eq!(placed.rect, line.face(i));
+        assert!(stops.iter().any(|stop| stop.key.elem == control.elem() && stop.rect == line.face(i)));
+    }
+}
+
+#[test]
+fn the_season_tabs_are_placed_at_the_faces_of_their_strip() {
+    let sid = ServerId::UNSET;
+    let _serial = install(fixture_with_seasons(sid, 3, 0));
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let mut screen = bare(sid, "show");
+    screen.season_metrics.update(test_store().view().current().unwrap(), &measure);
+    for _ in 0..80 {
+        season::update_tabs(&mut screen.tabs, &screen.season_metrics, Some(0), Some(1), 1.0 / 60.0);
+        screen.season_pop.step(Some(0), 1.0 / 60.0);
+    }
+    let mut faces: Vec<Rect> = Vec::new();
+    for i in 0..3 {
+        let key = screen.engine_key(season::elem(i).unwrap()).unwrap();
+        let context = cx(&measure, None);
+        let rest = Focusable::<TestHost>::place(&screen, &key, &context, At::SpringTarget).unwrap().rect;
+        let drawn = Focusable::<TestHost>::place(&screen, &key, &context, At::Drawn).unwrap().rect;
+        let face = screen.tabs.face(screen.season_metrics.lays(), i, rest, screen.season_pop.scale_with(0, 0.0));
+        assert!((drawn.x - face.x).abs() < 0.01);
+        assert_eq!((drawn.y, drawn.w, drawn.h), (face.y, face.w, face.h));
+        assert_eq!(i == 1, (drawn.cx() - rest.cx()).abs() < 0.01, "the pills beside the focused one give way, and it stands");
+        faces.push(drawn);
+    }
+    for pair in faces.windows(2) {
+        assert!(pair[1].x - pair[0].x - pair[0].w >= crate::ui::widgets::CTRL_GAP - 0.05, "{pair:?}");
     }
 }

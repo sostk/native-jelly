@@ -1,12 +1,10 @@
 //! `Focusable` for the widgets (restructure spec §7.1, phase 3a): geometry IS `Focusable::place`.
 //!
 //! Each widget answers the query protocol through a small VIEW over its live state plus the
-//! frame arguments its draw takes — [`Shelf`] over a `CardRow`, [`Table`] over a `TableView`,
-//! [`TabRow`] over the shared top strip's drawn pills, [`Grid`] over a column of shelves, and
-//! [`Document`] over a `DocumentReader` — built by the screen for the frame, exactly as it builds
-//! the draw call. The rule that makes these honest is that the DRAW reads the same formula:
-//! `card_row::tile_rect` is what `strip` places tiles by and what `Shelf::place` answers;
-//! `TableView::row_frame` is what `row_rect`/`hit_row` walk. A host test per widget pins the two
+//! frame arguments its draw takes — [`Table`] over a `TableView`, [`TabRow`] over the shared top
+//! strip's drawn pills, and [`Document`] over a `DocumentReader` — built by the screen for the
+//! frame, exactly as it builds the draw call. A row of cards is `card_row::Shelf`. The rule that
+//! makes these honest is that the DRAW reads the same formula: `TableView::row_frame` is what `row_rect`/`hit_row` walk. A host test per widget pins the two
 //! against each other, so a change to a draw's geometry that forgets `place` fails here.
 //!
 //! Elements are INDICES here (`IndexElem`): the engine (3b) maps a screen's `ElemKey` onto them.
@@ -18,7 +16,7 @@
 
 use nj_machine::machine::{Cx, EntryId, FocusKey, GroupId, Host};
 use super::screen::{At, AxisMask, Dir, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec, Placed, Seat, Step};
-use super::{card_row, Rect};
+use super::Rect;
 
 /// An element key that is an INDEX into a widget's items. `u32` is one (the fixture host); the
 /// application's `ElemKey` implements it for its `Slot`/`Item` variants in 3b.
@@ -65,78 +63,6 @@ fn step_index<K: IndexElem>(entry: EntryId, k: FocusKey<K>, dir: Dir, n: usize, 
 fn clamp_index<K: IndexElem>(entry: EntryId, want: FocusKey<K>, n: usize) -> FocusKey<K> {
     let i = want.elem.index().unwrap_or(0) as usize;
     key(entry, i.min(n.saturating_sub(1)))
-}
-
-/// One shelf (`CardRow`) as the draw sees it this frame: the same arguments `card_row::strip`
-/// takes, so `place` and the drawn tile are one formula.
-pub struct Shelf<'a> {
-    pub row: &'a card_row::CardRow,
-    pub n: usize,
-    pub sty: &'a card_row::RowStyle,
-    pub row_y: f32,
-    pub size: (f32, f32),
-    pub pitch: f32,
-    pub group: GroupId,
-    pub entry: EntryId,
-    /// The row's horizontal extent (the panel width for a full-bleed shelf).
-    pub extent: Rect,
-}
-
-impl<H: Host> Focusable<H> for Shelf<'_>
-where
-    H::Elem: IndexElem,
-{
-    fn groups(&self, _cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        out.push(GroupSpec {
-            id: self.group,
-            kind: GroupKind::Row { wrap: false },
-            seat: Seat::Nearest,
-            reachable: AxisMask::BOTH,
-            edge: [EdgeRule::Geometric; 4],
-            extent: self.extent,
-            len: self.n,
-            elem: ElemKind::Card,
-        });
-    }
-    fn group_of(&self, key: &H::Elem, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        ((key.index()? as usize) < self.n).then_some(self.group)
-    }
-    fn neighbour(&self, k: FocusKey<H::Elem>, dir: Dir, _cx: &Cx<'_, H>) -> Step<H::Elem> {
-        step_index(self.entry, k, dir, self.n, true)
-    }
-    fn place(&self, key: &H::Elem, _cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let i = key.index()? as usize;
-        if i >= self.n {
-            return None;
-        }
-        let rest = card_row::tile_rect(i, self.sty.margin_x, self.pitch, self.row.scroll_x(), self.row_y, self.size);
-        let s = match at {
-            At::Drawn => self.row.scale(i),
-            At::SpringTarget => {
-                if self.row.focus() == i as i32 {
-                    self.sty.focus_scale
-                } else {
-                    1.0
-                }
-            }
-        };
-        Some(Placed {
-            rect: rest.scaled(s),
-            rest_rect: rest,
-            clip: self.extent,
-            index: Some(i as u32),
-        })
-    }
-    fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        clamp_index(self.entry, want, self.n)
-    }
-    fn seat(&self, _g: GroupId, from: Placed, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        let cx_ = from.rect.x + from.rect.w * 0.5;
-        let guess = ((cx_ - self.sty.margin_x + self.row.scroll_x()) / self.pitch).max(0.0) as usize;
-        let from_i = from.index.map_or(guess, |i| i as usize);
-        let i = card_row::column_near_x(cx_, self.sty.margin_x, self.pitch, self.size.0, self.row.scroll_x(), self.n, from_i);
-        key(self.entry, i)
-    }
 }
 
 /// A `TableView` in its frame: a `Column` group whose rows skip the separators, as `move_sel`
@@ -275,75 +201,6 @@ where
     }
 }
 
-/// A column of shelves (the home grid, the Library's shelves): one `Row` group per shelf, so a
-/// vertical move is the §7.3 step-3 geometric search landing by `Seat::Nearest` — which is
-/// `card_row::column_near_x`'s contract, the rule the home grid has always used. Element keys
-/// are `row * stride + col`.
-pub struct Grid<'a> {
-    pub shelves: &'a [Shelf<'a>],
-    /// Keys are `row * stride + col`; `stride` bounds a row's length.
-    pub stride: u32,
-    pub entry: EntryId,
-}
-
-impl<'a> Grid<'a> {
-    fn split(&self, k: u32) -> (usize, usize) {
-        ((k / self.stride) as usize, (k % self.stride) as usize)
-    }
-    fn join(&self, r: usize, c: usize) -> u32 {
-        r as u32 * self.stride + c as u32
-    }
-}
-
-impl<H: Host> Focusable<H> for Grid<'_>
-where
-    H::Elem: IndexElem,
-{
-    fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        for s in self.shelves {
-            Focusable::<H>::groups(s, cx, out);
-        }
-    }
-    fn group_of(&self, key: &H::Elem, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        let (r, c) = self.split(key.index()?);
-        let s = self.shelves.get(r)?;
-        (c < s.n).then_some(s.group)
-    }
-    fn neighbour(&self, k: FocusKey<H::Elem>, dir: Dir, _cx: &Cx<'_, H>) -> Step<H::Elem> {
-        let Some(i) = k.elem.index() else {
-            return Step::Edge;
-        };
-        let (r, c) = self.split(i);
-        let Some(s) = self.shelves.get(r) else {
-            return Step::Edge;
-        };
-        match dir {
-            Dir::Left if c > 0 => Step::Move(key(self.entry, self.join(r, c - 1) as usize)),
-            Dir::Right if c + 1 < s.n => Step::Move(key(self.entry, self.join(r, c + 1) as usize)),
-            _ => Step::Edge,
-        }
-    }
-    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let (r, c) = self.split(key.index()?);
-        let s = self.shelves.get(r)?;
-        Focusable::<H>::place(s, &H::Elem::of_index(c as u32), cx, at)
-    }
-    fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        let (r, c) = self.split(want.elem.index().unwrap_or(0));
-        let r = r.min(self.shelves.len().saturating_sub(1));
-        let n = self.shelves.get(r).map_or(0, |s| s.n);
-        key(self.entry, self.join(r, c.min(n.saturating_sub(1))) as usize)
-    }
-    fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        let Some((r, s)) = self.shelves.iter().enumerate().find(|(_, s)| s.group == g) else {
-            return key(self.entry, 0);
-        };
-        let seated: FocusKey<H::Elem> = Focusable::<H>::seat(s, g, from, cx);
-        let c = seated.elem.index().unwrap_or(0) as usize;
-        key(self.entry, self.join(r, c) as usize)
-    }
-}
-
 /// A `DocumentReader` in its frame: a `Document` group of ONE element that scrolls inside and
 /// leaves only at its ends (spec §7.3 step 2).
 pub struct Document<'a> {
@@ -428,77 +285,6 @@ mod tests {
             assert_eq!(Focusable::<FixtureHost>::group_of(&table, &k, &c), None, "foreign key {k}");
         }
         assert_eq!(Focusable::<FixtureHost>::group_of(&table, &1, &c), Some(GroupId(0)));
-    }
-
-    /// The shelf's `place` is the strip's tile formula: the same rect `card_row::strip` draws
-    /// tile `i` at, popped by the same spring.
-    #[test]
-    fn a_shelf_places_a_tile_where_the_strip_draws_it() {
-        let m = FixtureMeasure;
-        let v = FixtureView::default();
-        let cx = cx(&m, &v);
-        let row = card_row::CardRow::new();
-        let sty = card_row::RowStyle::HOME;
-        let pitch = sty.w + sty.gap;
-        let shelf = Shelf {
-            row: &row,
-            n: 8,
-            sty: &sty,
-            row_y: 300.0,
-            size: (sty.w, sty.h),
-            pitch,
-            group: GroupId(1),
-            entry: E,
-            extent: Rect::FULL,
-        };
-        for i in [0usize, 3, 7] {
-            let p = Focusable::<FixtureHost>::place(&shelf, &(i as u32), &cx, At::Drawn).unwrap();
-            let want = card_row::tile_rect(i, sty.margin_x, pitch, row.scroll_x(), 300.0, (sty.w, sty.h));
-            assert_eq!((p.rest_rect.x, p.rest_rect.y, p.rest_rect.w, p.rest_rect.h), (want.x, want.y, want.w, want.h));
-        }
-        assert!(Focusable::<FixtureHost>::place(&shelf, &8u32, &cx, At::Drawn).is_none());
-        let k = FocusKey { entry: E, elem: 7u32 };
-        assert!(matches!(Focusable::<FixtureHost>::neighbour(&shelf, k, Dir::Right, &cx), Step::Edge));
-        assert!(matches!(Focusable::<FixtureHost>::neighbour(&shelf, k, Dir::Left, &cx), Step::Move(_)));
-        // seating from a rect over tile 3's centre lands on 3
-        let from = Focusable::<FixtureHost>::place(&shelf, &3u32, &cx, At::Drawn).unwrap();
-        assert_eq!(Focusable::<FixtureHost>::seat(&shelf, GroupId(1), from, &cx).elem, 3);
-    }
-
-    /// A grid of two shelves of different lengths: DOWN off the longer row seats by the
-    /// column-near-x contract, and a key past a row's end reconciles onto its last tile.
-    #[test]
-    fn a_grid_seats_by_the_column_near_x_contract() {
-        let m = FixtureMeasure;
-        let v = FixtureView::default();
-        let cx = cx(&m, &v);
-        let rows = [card_row::CardRow::new(), card_row::CardRow::new()];
-        let sty = card_row::RowStyle::HOME;
-        fn mk<'a>(r: &'a card_row::CardRow, sty: &'a card_row::RowStyle, n: usize, y: f32, g: u32) -> Shelf<'a> {
-            let pitch = sty.w + sty.gap;
-            Shelf {
-            row: r,
-            n,
-            sty,
-            row_y: y,
-            size: (sty.w, sty.h),
-            pitch,
-            group: GroupId(g),
-            entry: E,
-            extent: Rect::FULL,
-            }
-        }
-        let shelves = [mk(&rows[0], &sty, 10, 100.0, 1), mk(&rows[1], &sty, 4, 600.0, 2)];
-        let grid = Grid {
-            shelves: &shelves,
-            stride: 64,
-            entry: E,
-        };
-        let from = Focusable::<FixtureHost>::place(&grid, &(0 * 64 + 6), &cx, At::Drawn).unwrap();
-        let seated = Focusable::<FixtureHost>::seat(&grid, GroupId(2), from, &cx);
-        assert_eq!(seated.elem, 64 + 3, "clamped to the shorter row's last tile");
-        let want = FocusKey { entry: E, elem: 64 + 9 };
-        assert_eq!(Focusable::<FixtureHost>::reconcile(&grid, want, &cx).elem, 64 + 3);
     }
 
     /// A table's `place` is the walk `row_rect` shares; separators are stepped over.

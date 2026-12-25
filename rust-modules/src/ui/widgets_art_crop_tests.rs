@@ -27,7 +27,7 @@ fn texel_scale(uv: [f32; 4], tw: f32, th: f32, r: Rect) -> (f32, f32) {
 #[test]
 fn a_portrait_headshot_on_the_cast_row_is_cropped_not_squashed() {
     let (tw, th) = (300.0, 450.0);
-    for scale in [1.0, RowStyle::CAST.focus_scale] {
+    for scale in [1.0, crate::ui::widgets::CARD_FOCUS_SCALE] {
         let r = cast_circle(scale);
         let uv = art_uv(&headshot("/library/metadata/1/thumb"), tw, th, r);
         let (sx, sy) = texel_scale(uv, tw, th, r);

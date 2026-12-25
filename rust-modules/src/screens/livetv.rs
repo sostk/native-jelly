@@ -36,6 +36,7 @@ use crate::appkit::channel_entry::{self, NumberEntry};
 use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab, PlayIntent};
 use crate::ui::card_row;
 use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
+use crate::ui::control_line::{ControlLine, Edge as LineEdge, Way};
 use crate::ui::frame::Budget;
 use crate::ui::label::{HAlign, Label, VAlign};
 use crate::ui::poster_grid::STYLE;
@@ -82,10 +83,11 @@ const SLOT_SPAN: i64 = ROW as i64;
 /// Channels past this many have no element to key them by (the strip's namespace starts above).
 const MAX_CHANNELS: usize = ((crate::ui::dispatch::STRIP_BASE - FIRST) >> SLOT_BITS) as usize;
 
-const HEADER: f32 = widgets::TOP_BAR_BOTTOM + space::LG;
+const HEADER: f32 = widgets::TOP_BAR_BOTTOM + space::MD;
 const TOOLS_H: f32 = 64.0;
 const TITLE: f32 = HEADER + 62.0;
-const META: f32 = TITLE + 80.0;
+/// The middle of the line of facts: the title's capitals are 36px, the line's 20.
+const META: f32 = TITLE + 36.0 + space::MD + 10.0;
 const SUMMARY: f32 = META + space::LG;
 /// The time axis's band, then the channel rows under it.
 const AXIS_TOP: f32 = SUMMARY + 64.0;
@@ -199,6 +201,8 @@ pub(crate) struct LiveTvScreen {
     now: u32,
     ground: RouteGround,
     ground_ready: bool,
+    /// The toolbar buttons' focus pop. Presentation, not logical state.
+    tool_pop: crate::ui::widgets::CtlPop<3>,
     view: Show,
     /// The guide rows' vertical scroll (px), and the window's left edge (minutes after the axis
     /// origin).
@@ -359,7 +363,7 @@ impl LiveTvScreen {
     pub(crate) fn new(entry: EntryId, sid: ServerId) -> Self {
         Self { entry, sid, lineup: Vec::new(), rows: Vec::new(), favourites_only: false, marks: mpsc::channel(),
             receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
-            offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
+            offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false, tool_pop: crate::ui::widgets::CtlPop::new(),
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
             wait: Default::default(), list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false,
             typing: NumberEntry::default(), jump: None }
@@ -554,24 +558,15 @@ impl LiveTvScreen {
             || (elem == SHOW_FAVOURITES && self.favourites_only)
     }
 
-    /// The toolbar's controls stand right-aligned on the heading's line, in order.
-    fn tool_rect(&self, elem: u32, measure: &dyn Measure) -> Rect {
+    /// The toolbar as a line: the controls of [`tools`](Self::tools) in order, ending at the page's
+    /// right margin on the heading's line.
+    fn toolbar(&self, press: f32, measure: &dyn Measure) -> ControlLine<3> {
         let tools = self.tools();
-        let width = |e: u32| Button::pill_w_measured(Self::tool_label(e), size::BODY, self.tool_checked(e), false, measure);
-        let mut x = SCR_W - MARGIN_X;
-        for &e in tools.iter().rev() {
-            x -= width(e);
-            if e == elem { return Rect::new(x, HEADER, width(e), TOOLS_H); }
-            x -= space::SM;
-        }
-        Rect::new(SCR_W - MARGIN_X, HEADER, 0.0, TOOLS_H)
-    }
-
-    fn tools_extent(&self, measure: &dyn Measure) -> Rect {
-        let tools = self.tools();
-        let (Some(&first), Some(&last)) = (tools.first(), tools.last()) else { return Rect::new(0.0, HEADER, 0.0, TOOLS_H) };
-        let (a, b) = (self.tool_rect(first, measure), self.tool_rect(last, measure));
-        Rect::new(a.x, HEADER, b.x + b.w - a.x, TOOLS_H)
+        let control = |&e: &u32| (Button::pill_w_measured(Self::tool_label(e), size::BODY, self.tool_checked(e), false, measure),
+            TOOLS_H);
+        ControlLine { way: Way::Row, x: LineEdge::End(SCR_W - MARGIN_X), y: LineEdge::Start(HEADER), gap: widgets::CTRL_GAP,
+            widest: 0.0, sizes: std::array::from_fn(|i| tools.get(i).map_or((0.0, 0.0), control)), n: tools.len(),
+            pops: self.tool_pop.pops(press) }
     }
 
     /// The group showing the channels in the current view.
@@ -1098,21 +1093,18 @@ impl LiveTvScreen {
         let focus_elem = f.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
         let p = f.painter.alpha(f.page_alpha);
         let width = SCR_W - 2.0 * MARGIN_X;
+        let line = self.toolbar(f.press.scale, f.measure);
         let heading_w = if self.tools().is_empty() { width }
-            else { self.tools_extent(f.measure).x - MARGIN_X - space::LG };
+            else { line.reach().x - MARGIN_X - space::LG };
         let heading = f.measure.fit_line(msg::widgets_player_live_tv(), heading_w, size::LABEL, true);
         Label::new(heading.as_ptr(), size::LABEL, theme::TEXT_SECONDARY).bold()
             .draw(p, Rect::new(MARGIN_X, HEADER, heading_w, TOOLS_H));
-        for &elem in self.tools() {
-            let rect = self.tool_rect(elem, f.measure);
-            let on = focus_elem == Some(elem);
-            let scale = if on { widgets::CTRL_FOCUS_SCALE * press_scale(f.press.scale) } else { 1.0 };
-            let mut button = Button::new(Self::tool_label(elem).as_ptr(), size::BODY, rect)
-                .palette(self.ground.palette()).focused(on).scale(scale);
+        for (i, &elem) in self.tools().iter().enumerate() {
+            let mut button = line.button(i, Self::tool_label(elem))
+                .palette(self.ground.palette()).focused(focus_elem == Some(elem));
             if self.tool_checked(elem) { button = button.icon(Icon::Check); }
             button.draw(&Env::inert(), p);
-            if f.records_stops() { f.stop(p, Stop { key: self.key(elem), rect: rect.scaled(scale), rest_rect: rect,
-                clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Press }); }
+            if f.records_stops() { f.stop(p, line.stop(i, self.key(elem), Activate::Press, Rect::FULL)); }
         }
         if self.rows.is_empty() {
             self.status_overlay(self.wait.ms()).focused(focus_elem == Some(RETRY))
@@ -1210,6 +1202,9 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 self.now = t.ms;
                 self.poll(fx);
                 self.wait.tick(self.receipt.is_some() && self.rows.is_empty(), *t, &mut fx.present());
+                let on = cx.focus.current.filter(|k| k.entry == self.entry)
+                    .and_then(|k| self.tools().iter().position(|&e| e == k.elem));
+                self.tool_pop.step(on, t.dt());
                 if self.landed.is_some() && t.ms.wrapping_sub(self.answered) >= REFRESH_MS { self.request(fx); }
                 // The clock moves the "now" rule and ends programmes: the page redraws each minute.
                 if self.age_ms() / MINUTE_MS != minute { fx.invalidate(Provenance::Input); }
@@ -1263,7 +1258,7 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
         if !self.tools().is_empty() {
             // Entered on the switch for the view on show (`seat`), not on whichever was last.
             out.push(GroupSpec { id: TOOLS, kind: GroupKind::Row { wrap: false }, seat: Seat::Projected,
-                reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.tools_extent(cx.measure),
+                reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.toolbar(0.0, cx.measure).reach(),
                 len: self.tools().len(), elem: ElemKind::Control });
         }
         match self.content() {
@@ -1329,9 +1324,8 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
             let rect = self.list_rect(channel, scroll);
             Some(Placed { rect, rest_rect: rect, clip: LIST_CLIP, index: Some(channel as u32) })
         } else if self.group(*key) == Some(TOOLS) {
-            let rect = self.tool_rect(*key, cx.measure);
-            let index = self.tools().iter().position(|e| e == key).map(|i| i as u32);
-            Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index })
+            let i = self.tools().iter().position(|e| e == key)?;
+            Some(self.toolbar(cx.press.scale, cx.measure).placed(i, at, Rect::FULL))
         } else if self.group(*key) == Some(STATUS_GROUP) {
             let rect = self.retry_rect(cx.measure)?;
             Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) })
@@ -1680,6 +1674,21 @@ mod tests {
         type Views<'a> = ();
         type Init = crate::ui::fixture::FixtureArg;
         type Memory = ();
+    }
+
+    #[test]
+    fn a_toolbar_button_places_where_its_line_shows_it() {
+        let _lock = nj_base::testlock::serial();
+        let mut screen = guide(1_765_092_600, vec![channel()]);
+        screen.tool_pop.step(Some(1), 0.1);
+        let cx = Cx::<TestHost> { views: (), tick: Default::default(), measure: &crate::ui::fixture::FixtureMeasure,
+            press: Default::default(), focus: Default::default(),
+            owner: nj_machine::machine::InputOwner::Entry(EntryId(7)) };
+        let line = screen.toolbar(0.0, cx.measure);
+        for (i, elem) in screen.tools().iter().enumerate() {
+            let placed = Focusable::<TestHost>::place(&screen, elem, &cx, At::Drawn).unwrap();
+            assert_eq!(placed.rect, line.face(i));
+        }
     }
 
     /// Runs `f` with an `Effects` for [`TestHost`] and answers the favourite marks it sent.

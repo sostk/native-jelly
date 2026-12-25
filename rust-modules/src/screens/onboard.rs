@@ -452,7 +452,7 @@ impl<'a> OnboardView<'a> {
                 group: BAND_GROUP,
                 entry: self.screen.entry,
                 uncommitted: false,
-                scales: [self.screen.pop.scale(0), 1.0],
+                pops: self.screen.pop.pops(crate::ui::press::scale()),
                 palette: palette(),
                 danger: None,
             })
@@ -690,7 +690,7 @@ impl<H: DirectoryLike> Screen<H> for OnboardScreen {
             group: BAND_GROUP,
             entry: self.entry,
             uncommitted: false,
-            scales: [self.pop.scale(0), 1.0],
+            pops: self.pop.pops(crate::ui::press::scale()),
             palette: pal,
             danger: None,
         };

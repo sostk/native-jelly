@@ -17,7 +17,7 @@ use crate::search::{Item, Kind};
 use crate::screens::registry::{AppFx, HomeTab, PageMemory, SearchLike, SearchReq};
 use crate::stores::{StoreCmd, StoreId};
 use crate::stores::search::SearchCmd;
-use crate::ui::card_row::CardRow;
+use crate::ui::card_row::{CardRow, Shelf};
 use crate::ui::consts::{SCR_H, SCR_W};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -25,6 +25,7 @@ use nj_machine::machine::{Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey,
 use nj_machine::present::Provenance;
 use crate::ui::screen::{At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, FocusTarget,
     Focusable, GroupKind, GroupSpec, Link, Placed, RenderStrategy, Screen, ScreenEvent, Seat, Step};
+use crate::ui::widgets::{CtlPop, Pops};
 use crate::ui::{Rect, Spring};
 use draft::Draft;
 
@@ -61,6 +62,8 @@ pub(crate) struct SearchScreen {
     editing: bool,
     blink_us: u32,
     hot: Spring,
+    /// The focus pop of *Clear*. Presentation, not logical state.
+    clear_pop: CtlPop<1>,
     scroll: Spring,
     scroll_target: f32,
     keys: Vec<KeyEntry>,
@@ -86,7 +89,7 @@ pub(crate) struct SearchScreen {
 impl SearchScreen {
     pub(crate) fn new(entry: EntryId, instance: InstanceId) -> Self {
         Self { entry, instance, draft: Draft::new(0, ""), mounted: false, editing: false,
-            blink_us: 0, hot: Spring::at(1.0), scroll: Spring::at(0.0), scroll_target: 0.0,
+            blink_us: 0, hot: Spring::at(1.0), clear_pop: CtlPop::new(), scroll: Spring::at(0.0), scroll_target: 0.0,
             keys: Vec::new(), next_elem: 10, rows: Vec::new(), recents: Vec::new(), query_gen: 0,
             recent_clear_pending: false, publication: None, content_dirty: true,
             fade: crate::ui::xfade::Xfade::new(), ground: crate::ui::widgets::PageGround::new(),
@@ -288,7 +291,8 @@ impl SearchScreen {
                     fx.push(Fx::App(AppFx::Search(SearchReq::Collection {
                         sid: hit.item.sid, rk: hit.item.rk.clone(), tag: hit.tag })));
                 }
-                Item::Tag(tag) if row.kind == Kind::Person && !held => {
+                // Nor has a person.
+                Item::Tag(tag) if row.kind == Kind::Person => {
                     let key = if tag.id.is_empty() || tag.id == "0" { &tag.tag_key } else { &tag.id };
                     if !key.is_empty() {
                         self.remember(fx);
@@ -340,12 +344,12 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
                 InputKind::Wheel { dy } => {
                     if !self.editing && dy.is_finite() {
                         let (kinds, n) = self.kinds();
-                        let end = layout::top(&kinds[..n], n, |i| self.rows[i].motion.band_expand());
+                        let end = layout::top(&kinds[..n], n, |i| self.rows[i].motion.open());
                         let max = (end + crate::ui::consts::MARGIN_Y - SCR_H).max(0.0);
                         // A notch of the remote's wheel (a whole step) moves a table row, as it
                         // always has; the pointer's edge glide (a fraction every frame, in rows a
                         // second) moves the poster rows every other page glides by.
-                        let unit = if dy.fract() == 0.0 { crate::ui::table::ROW_H } else { crate::ui::card_row::ROW_PITCH_FIXED };
+                        let unit = if dy.fract() == 0.0 { crate::ui::table::ROW_H } else { crate::ui::consts::ROW_PITCH };
                         self.scroll_target = (self.scroll_target - dy * unit).clamp(0.0, max);
                         fx.invalidate(Provenance::Input);
                     }
@@ -412,13 +416,12 @@ impl SearchScreen {
     pub(crate) fn redraw_focused<H: SearchLike>(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
         if self.selected_item(focus, f.cx).is_none() { return; }
         let Some(key) = focus else { return };
-        let Some((row, col)) = self.rows.iter().enumerate().find_map(|(row, model)|
-            model.elems.iter().position(|elem| *elem == key.elem).map(|col| (row, col))) else { return };
+        let Some(row) = self.rows.iter().position(|model| model.elems.contains(&key.elem)) else { return };
         let painter = f.painter.alpha(f.page_alpha * self.fade.alpha());
         // The lifted opener is painted after the strip, unlike the ordinary page flow.
         let floor = crate::ui::widgets::TOP_BAR_BOTTOM;
         let _clip = f.clip(painter, Rect::new(0.0, floor, SCR_W, SCR_H - floor));
-        render::tile(self, row, col, true, f, painter);
+        render::results(self, row, true, f, painter);
     }
     /// The focus fingerprint's read of this screen's own space (`app::bridge::content_probe`'s
     /// Search arm) — called only once that caller has already asked the shared bar
@@ -506,14 +509,14 @@ impl SearchScreen {
         if let Some(i) = self.recents.iter().position(|key| *key == elem) { return Some((RECENTS_GROUP, i)); }
         self.rows.iter().find_map(|row| row.elems.iter().position(|key| *key == elem).map(|i| (row.group, i)))
     }
-    fn row_rect(&self, row: usize, col: usize, at: At) -> Rect {
+    fn cards(&self, row: usize, at: At, focus: Option<u32>, press: f32) -> Shelf<'_> {
         let (kinds, n) = self.kinds();
         let shelf = &self.rows[row];
-        let style = layout::style(shelf.kind);
         let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
-        let origin = layout::top(&kinds[..n], row, |i| self.rows[i].motion.band_expand());
-        crate::ui::card_row::tile_rect(col, style.margin_x, style.w + style.gap, shelf.motion.scroll_x(),
-            origin + layout::HEAD_TO_ROW - scroll, (style.w, style.h))
+        let origin = layout::top(&kinds[..n], row, |i| self.rows[i].motion.open());
+        let focus = focus.and_then(|key| shelf.elems.iter().position(|elem| *elem == key));
+        Shelf::new(&shelf.motion, layout::style(shelf.kind), shelf.elems.len(), origin + crate::ui::consts::HEADING_H - scroll,
+            focus, press)
     }
     fn reveal<H: SearchLike>(&mut self, key: FocusKey<u32>, _cx: &Cx<'_, H>) {
         let focused = self.rows.iter().position(|row| row.elems.contains(&key.elem));
@@ -532,6 +535,7 @@ impl SearchScreen {
             };
             row.motion.update(row.elems.len(), focused, &layout::style(row.kind), tick.dt());
         }
+        self.clear_pop.step((cx.focus.current == Some(self.key(CLEAR))).then_some(0), tick.dt());
         self.fade.tick(tick.dt(), !self.draft.pending() && H::search(cx).state() != crate::search::State::Searching);
         let colours = cx.focus.current.and_then(|key| self.rows.iter().enumerate().find_map(|(row, model)|
             model.elems.iter().position(|elem| *elem == key.elem).and_then(|col|
@@ -577,7 +581,7 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
             out.push(group(RECENTS_GROUP, GroupKind::Column, self.recents.len(),
                 layout::recent(0, self.scroll_target), ElemKind::Bare, Seat::Remembered));
             let mut clear = group(CLEAR_GROUP, GroupKind::Row { wrap: false }, 1,
-                layout::clear(self.recents.len(), self.scroll_target, cx.measure), ElemKind::Control, Seat::First);
+                layout::clear(self.recents.len(), self.scroll_target, Pops::REST, cx.measure).rest(0), ElemKind::Control, Seat::First);
             clear.edge[1] = EdgeRule::Stop;
             out.push(clear);
         }
@@ -585,8 +589,7 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
             out.push(group(RETRY_GROUP, GroupKind::Row { wrap: false }, 1, extent, ElemKind::Bare, Seat::First));
         }
         for (i, row) in self.rows.iter().enumerate() {
-            let elem = if matches!(row.kind, Kind::Movie | Kind::Show | Kind::Episode) { ElemKind::Card } else { ElemKind::Bare };
-            out.push(group(row.group, GroupKind::Row { wrap: false }, row.elems.len(), self.row_rect(i, 0, At::SpringTarget), elem, Seat::Projected));
+            out.push(group(row.group, GroupKind::Row { wrap: false }, row.elems.len(), self.cards(i, At::SpringTarget, None, 1.0).settled(0).rect(), ElemKind::Card, Seat::Projected));
         }
     }
     fn group_of(&self, elem: &u32, _: &Cx<'_, H>) -> Option<GroupId> { self.index(*elem).map(|p| p.0) }
@@ -601,19 +604,21 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
     }
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let (group, index) = self.index(*elem)?;
-        let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
-        let rect = if group == FIELD_GROUP { Rect::new(layout::FIELD.x, layout::FIELD.y - scroll, layout::FIELD.w, layout::FIELD.h) }
-        else if group == CLEAR_GROUP { layout::clear(self.recents.len(), scroll, cx.measure) }
-        else if group == RECENTS_GROUP { layout::recent(index, scroll) }
-        else if group == RETRY_GROUP { self.retry_rect(cx.measure)? }
-        else { self.row_rect(self.rows.iter().position(|row| row.group == group)?, index, at) };
-        let painted = if at == At::Drawn {
-            self.rows.iter().find(|row| row.group == group).map_or(rect, |row| rect.scaled(row.motion.scale(index)))
-        } else { rect };
         // The page still paints beneath the glass, but the standing strip owns those hits.
         let floor = crate::ui::widgets::TOP_BAR_BOTTOM;
-        Some(Placed { rect: painted, rest_rect: rect,
-            clip: Rect::new(0.0, floor, SCR_W, SCR_H - floor), index: Some(index as u32) })
+        let clip = Rect::new(0.0, floor, SCR_W, SCR_H - floor);
+        let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
+        let rect = if group == FIELD_GROUP { Rect::new(layout::FIELD.x, layout::FIELD.y - scroll, layout::FIELD.w, layout::FIELD.h) }
+        else if group == CLEAR_GROUP {
+            return Some(layout::clear(self.recents.len(), scroll, self.clear_pop.pops(0.0), cx.measure).placed(index, at, clip));
+        }
+        else if group == RECENTS_GROUP { layout::recent(index, scroll) }
+        else if group == RETRY_GROUP { self.retry_rect(cx.measure)? }
+        else {
+            let row = self.rows.iter().position(|row| row.group == group)?;
+            return Some(self.cards(row, at, cx.focus.current.map(|key| key.elem), 1.0).placed(index, at, clip));
+        };
+        Some(Placed { rect, rest_rect: rect, clip, index: Some(index as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, _: &Cx<'_, H>) -> FocusKey<u32> {
         if want.entry == self.entry && self.index(want.elem).is_some() { return want; }
@@ -635,9 +640,7 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
                 .or_else(|| self.elem_at(group, 0)).map_or(self.key(FIELD), |elem| self.key(elem));
         }
         if let Some(row) = self.rows.iter().find(|row| row.group == group) {
-            let style = layout::style(row.kind);
-            let index = crate::ui::card_row::column_near_x(from.rect.cx(), style.margin_x, style.w + style.gap,
-                style.w, row.motion.scroll_x(), row.elems.len(), from.index.unwrap_or(0) as usize);
+            let index = Shelf::new(&row.motion, layout::style(row.kind), row.elems.len(), 0.0, None, 1.0).nearest(&from);
             return self.elem_at(group, index).map_or(self.key(FIELD), |elem| self.key(elem));
         }
         self.elem_at(group, 0).map_or(self.key(FIELD), |elem| self.key(elem))

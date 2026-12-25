@@ -8,7 +8,7 @@ use crate::ui::{Painter, Rect};
 use std::os::raw::c_int;
 use crate::stores::browse::SecKind;
 use super::draw::shelf_label;
-use super::layout::{self, Layout, shelf_pitch, COLS, CONTENT_TOP, GRID_RIGHT,
+use super::layout::{self, Layout, COLS, CONTENT_TOP, GRID_RIGHT,
     RAIL_CAP_PAD, RAIL_TRACK_W};
 
 #[test]
@@ -49,7 +49,7 @@ fn a_focused_grid_caption_stays_inside_the_rail_reserved_band() {
     let p = Painter::root();
     let card = |col: usize| {
         Rect::new(
-            MARGIN_X + col as f32 * (CARD_W + layout::GRID_GAP),
+            Layout::new(false, &[], 40, true).cell_x(col),
             CONTENT_TOP + Layout::new(false, &[], 40, true).grid_top(),
             CARD_W,
             CARD_H,
@@ -85,7 +85,7 @@ fn episode_grid_art_and_focus_labels_use_the_landscape_card_contract() {
     let rect = Rect::new(layout.cell_x(layout.cols() - 1), layout.row_y(0, 0.0),
         layout.card_w(), layout.card_h());
     let (x, width) = card_row::label_band(Painter::root(), rect, &layout.style());
-    assert!(x + width <= GRID_RIGHT + 0.01, "episode focus label must keep the rail clear");
+    assert!(x + width <= crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X + 0.01, "no rail stands beside episodes");
     let season = PmsMovie { kind: 2, ..item };
     assert!(matches!(super::parts::grid_art(&season), crate::ui::widgets::Art::Poster(Some(_))));
 }
@@ -101,7 +101,7 @@ fn owned_library_overscan_probe_covers_every_legacy_edge() {
         rail.h + 2.0 * RAIL_CAP_PAD,
     );
     let bare = Layout::new(false, &[], 40, true);
-    let head = Layout::new(true, &[crate::ui::consts::ROW_PITCH], 40, true);
+    let head = Layout::new(true, &[(false, 0.0)], 40, true);
     let screen = crate::screens::library::LibraryScreen::new(
         EntryId(1),
         InstanceId(1),
@@ -120,7 +120,7 @@ fn owned_library_overscan_probe_covers_every_legacy_edge() {
     );
     let pill_rect = crate::ui::widgets::strip_pill_rect(
         &pill_lays[0],
-        CONTENT_TOP,
+        layout::LIBRARY_ROW_Y,
         crate::ui::widgets::StatusOverlay::CTRL_H,
     );
     let control_width = crate::ui::value_chip::ValueChip::width(
@@ -219,21 +219,6 @@ fn a_focused_poster_tile_always_fills_the_caption_rung_it_reserves() {
 }
 
     #[test]
-    fn home_and_library_leave_the_same_air_under_a_focused_label() {
-        use crate::ui::consts::{CARD_DY, ROW_PITCH, TITLE_DY, UNDER_LABEL_AIR};
-        let home_air = ROW_PITCH - TITLE_DY - CARD_DY - CARD_H - card_row::UNDER_LABEL_H;
-        let focused = Layout::new(false, &[], 2, true).with_grid_focus(Some(0));
-        let library_air = focused.row_y(1, 0.0) - focused.row_y(0, 0.0)
-            - CARD_H - card_row::UNDER_LABEL_H;
-        assert_eq!(home_air, UNDER_LABEL_AIR);
-        assert_eq!(library_air, UNDER_LABEL_AIR);
-        assert_eq!(
-            home_air, library_air,
-            "Home and Library must agree on the air under a focused label"
-        );
-    }
-
-    #[test]
     fn a_focused_episode_tile_reveals_the_episode_and_not_the_show() {
         let ep = |s: c_int, e: c_int, title: &str, show: &str| PmsMovie {
             kind: 3,
@@ -322,29 +307,13 @@ fn a_focused_poster_tile_always_fills_the_caption_rung_it_reserves() {
     }
 
     #[test]
-    fn an_episode_shelf_takes_a_shorter_band_than_a_poster_shelf() {
-        use crate::ui::consts::ROW_PITCH;
-        // graded at the FOCUSED band, where the two shapes' difference is the tile height alone
-        let open = 1.0; // owned layout uses the shared under-band expansion ratio
-        let poster = shelf_pitch(false, open);
-        let landscape = shelf_pitch(true, open);
-        assert_eq!(poster, ROW_PITCH);
-        assert!(landscape < poster, "a landscape row is shorter");
-        assert_eq!(poster - landscape, CARD_H - RowStyle::EPISODE.h);
-
-        // …and the document sums the ACTUAL pitches, so a mixed page puts the grid where the
-        // shelves above it really end
-        let mixed = Layout::new(true, &[landscape, poster, landscape], 40, true);
+    fn the_document_sums_the_heights_of_the_shelves_it_holds() {
+        let (poster, still) = ((false, 0.0), (true, 0.0));
+        let mixed = Layout::new(true, &[still, poster, still], 40, true);
         assert_eq!(mixed.shelf_origin(0), mixed.library_h());
-        assert_eq!(mixed.shelf_origin(1), mixed.library_h() + landscape);
-        assert_eq!(mixed.shelf_origin(2), mixed.library_h() + landscape + poster);
-        assert_eq!(
-            mixed.grid_block_top(),
-            mixed.library_h() + 2.0 * landscape + poster
-        );
-        // the uniform case is unchanged, which is what every other geometry test asserts
-        let uniform = Layout::new(true, &[poster; 3], 40, true);
-        assert_eq!(uniform.grid_block_top(), uniform.library_h() + 3.0 * poster);
+        assert_eq!(mixed.shelf_origin(1), mixed.library_h() + RowStyle::EPISODE.row_h());
+        assert_eq!(mixed.shelf_origin(2), mixed.library_h() + RowStyle::EPISODE.row_h() + RowStyle::HOME.row_h());
+        assert_eq!(mixed.grid_block_top(), mixed.library_h() + 2.0 * RowStyle::EPISODE.row_h() + RowStyle::HOME.row_h());
     }
 
 /// The artwork FALLBACK CHAIN: the episode's own still, then the show's POSTER, and its

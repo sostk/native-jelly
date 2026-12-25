@@ -113,15 +113,20 @@ fn eviction_plan(rows: usize, per_screen: usize) -> Result<Vec<Stage>, Unfit> {
 fn shelf_offset(col: usize, n: usize) -> f32 {
     use crate::ui::card_row::{scroll_into_view, RowStyle};
     let s = RowStyle::HOME;
-    scroll_into_view(0.0, col, n, s.w, s.gap, crate::ui::consts::SCR_W - 2.0 * s.margin_x)
+    scroll_into_view(0.0, col, n, s.w, s.gap(), crate::ui::consts::SCR_W - 2.0 * s.margin_x)
+}
+
+/// The shortest shelf 0 whose deepest card is far enough along. How many that is follows from the size
+/// of a card and the gap.
+fn least_dive_cards() -> usize {
+    (1..=DIVE_COL).find(|&n| shelf_offset(n - 1, n) >= DIVE_MIN_OFFSET_PX).unwrap_or(DIVE_COL + 1)
 }
 
 /// Warm Home shelf 0 at its deepest card (at most column 11), go up to the hero, and dive back.
 fn dive_plan(cards: usize) -> Result<Vec<Stage>, Unfit> {
     let col = DIVE_COL.min(cards.saturating_sub(1));
     if cards == 0 || shelf_offset(col, cards) < DIVE_MIN_OFFSET_PX {
-        let need = (1..=DIVE_COL + 1).find(|&n| shelf_offset(DIVE_COL.min(n - 1), n) >= DIVE_MIN_OFFSET_PX).unwrap_or(DIVE_COL + 1);
-        return Err(Unfit { what: "home-shelf0-cards", have: cards, need });
+        return Err(Unfit { what: "home-shelf0-cards", have: cards, need: least_dive_cards() });
     }
     Ok(vec![
         hold("warm", Target::GridSeed(col), true),
@@ -446,9 +451,10 @@ mod tests {
         let eviction = eviction_plan(7, 3).unwrap();
         assert_eq!(rows(&eviction), [("warm", Library(0)), ("seed1", Library(3)), ("seed2", Library(6)), ("reverse", Library(6)), ("settle", Library(0))]);
         assert_eq!((eviction[3].sweep, eviction[3].min_ms, eviction[3].max_ms), (Some((6, 0)), 750, 1750));
-        // Ten cards: the deepest one is column 9, which still retains more than the graded offset.
-        assert_eq!(rows(&dive_plan(10).unwrap())[0], ("warm", GridSeed(9)));
-        assert!(shelf_offset(9, 10) >= DIVE_MIN_OFFSET_PX);
+        // The smallest shelf that will do: its deepest card retains more than the graded offset.
+        let least = least_dive_cards();
+        assert_eq!(rows(&dive_plan(least).unwrap())[0], ("warm", GridSeed(least - 1)));
+        assert!(shelf_offset(least - 1, least) >= DIVE_MIN_OFFSET_PX);
     }
     #[test]
     fn a_catalog_too_small_to_prove_anything_is_refused_by_name() {
@@ -460,9 +466,10 @@ mod tests {
         assert_eq!(eviction_plan(6, 3).map(|plan| (plan[1].target, plan[2].target)), Ok((Target::Library(3), Target::Library(5))));
         assert_eq!(eviction_plan(1, 3).map(|_| ()), Err(Unfit { what: "library-rows", have: 1, need: 6 }));
         // Dive: the retained offset must reach the bar the grader holds it to.
-        assert!(shelf_offset(8, 9) < DIVE_MIN_OFFSET_PX);
-        assert_eq!(dive_plan(9), Err(Unfit { what: "home-shelf0-cards", have: 9, need: 10 }));
-        assert_eq!(dive_plan(0), Err(Unfit { what: "home-shelf0-cards", have: 0, need: 10 }));
+        let need = least_dive_cards();
+        assert!(shelf_offset(need - 2, need - 1) < DIVE_MIN_OFFSET_PX);
+        assert_eq!(dive_plan(need - 1), Err(Unfit { what: "home-shelf0-cards", have: need - 1, need }));
+        assert_eq!(dive_plan(0), Err(Unfit { what: "home-shelf0-cards", have: 0, need }));
         // A catalog of the wrong shape can never be planned against.
         assert!(plan_for(Mode::Dive, Content::Grid { rows: 26, per_screen: 3 }).is_err());
     }

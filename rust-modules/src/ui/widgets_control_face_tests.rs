@@ -223,7 +223,7 @@ fn an_index_past_the_row_is_a_resting_control() {
 /// somewhere the others are not: [`CircleButton::cap_w`] places the capsule, `cap_label_w`
 /// recovers what it was sized for so the label's fade can be geometric rather than guessed, and
 /// [`CircleButton::label_budget`] is what a row with a hard right edge asks before allowing any
-/// of it (`detail::watch_cap_at`). They agree or the control paints a word past its own frame.
+/// of it (`compact_label` in `detail::hero`). They agree or the control paints a word past its own frame.
 #[test]
 fn the_unfurl_geometry_round_trips() {
     let d = StatusOverlay::CTRL_H;

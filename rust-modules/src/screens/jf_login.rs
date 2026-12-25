@@ -37,17 +37,21 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use crate::jf::auth::{AuthError, QuickConnect, SignedIn};
 use crate::catalog::Origin;
+use crate::ui::card_row::{self, CardAt, RowStyle};
+use crate::ui::consts::GAP;
+use crate::ui::control_line::{ControlLine, Edge as LineEdge, Way};
 use crate::ui::frame::Budget;
 use crate::ui::label::{HAlign, Label, VAlign};
+use crate::ui::poster_grid::{self, CardPops, Wall};
 use crate::ui::route_screen::{RouteGround, RouteLayout};
 use crate::ui::screen::{
-    Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, FocusSource, FocusTarget,
-    Focusable, GroupKind, GroupSpec, HitSource, Hover, Placed, RenderStrategy, Screen, ScreenEvent,
+    Activate, At, AxisMask, By, Dir, DrawFrame, EdgeRule, ElemKind, FocusSource, FocusTarget,
+    Focusable, GroupKind, GroupSpec, HitSource, Hover, Link, Placed, RenderStrategy, Screen, ScreenEvent,
     Seat, Step, Stop,
 };
 use crate::ui::text_buffer::TextBuffer;
 use crate::ui::text_view::TextView;
-use crate::ui::widgets::{Button, CtlPop, Spinner, CONTROL_GAP};
+use crate::ui::widgets::{Button, CtlPop, Pops, Spinner, CTRL_GAP};
 use crate::ui::{theme, Env, Painter, Rect, View};
 use nj_machine::machine::{
     Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind,
@@ -76,6 +80,7 @@ const NOT_NOW: u32 = 12;
 /// One line of what allowing means: its mark and its sentence.
 const BULLET_H: f32 = 92.0;
 const BULLET_MARK: f32 = 30.0;
+const BULLET_INDENT: f32 = BULLET_MARK + theme::space::MD;
 /// *Add a user*: the person at position `i` of the server's list is `PERSON + i`.
 const PERSON: u32 = 100;
 /// The most people the list shows (the server's own sign-in screen pages a longer list); anyone
@@ -83,10 +88,20 @@ const PERSON: u32 = 100;
 const MAX_PEOPLE: usize = 11;
 const PEOPLE_COLS: usize = 4;
 const PERSON_DISC: f32 = 120.0;
-const PERSON_H: f32 = PERSON_DISC + 16.0 + 36.0 + 30.0;
+/// The line "On this TV" under a name.
+const ON_TV_H: f32 = theme::size::MICRO as f32;
+/// A person in a list from `x`, `w` wide: the columns share it out by the room of the names, which are
+/// wider than the avatars.
+const fn person_style(x: f32, w: f32) -> RowStyle {
+    let cell_w = (w + GAP) / PEOPLE_COLS as f32 - GAP;
+    let named = RowStyle::sized(PERSON_DISC, PERSON_DISC).named(cell_w, theme::size::LABEL);
+    RowStyle { margin_x: x + (cell_w - PERSON_DISC) * 0.5, circular: true, name_h: named.name_h + theme::space::XS + ON_TV_H, ..named }
+}
 /// `GroupId(0)` is the container's default fresh-mount target, so the first frame seats with no
-/// correction of its own.
+/// correction of its own; the server's list then seats its own first person ([`JfLoginScreen::first`]).
 const GROUP: GroupId = GroupId(0);
+/// The server's list, which presses like every wall of cards.
+const PEOPLE: GroupId = GroupId(1);
 
 /// Quick Connect is polled, not pushed; the web client asks every five seconds, a television that
 /// is being looked at can afford twice that.
@@ -100,6 +115,9 @@ const FIELD_PAD: f32 = 28.0;
 /// The panel the form stands in: its corner and its inner padding.
 const PANEL_R: f32 = 28.0;
 const PANEL_PAD: f32 = 48.0;
+/// The padding at the sides, where a button as wide as the panel reaches over the content with the
+/// focus on it: that leaves it the 28 from the edge that the player's Info panel keeps.
+const PANEL_SIDE: f32 = 56.0;
 /// A full-width primary control (Connect, Sign in, Quick Connect).
 const WIDE_H: f32 = 76.0;
 /// The server card on the sign-in step: a disc, the name and the address, and *Change server*.
@@ -112,6 +130,7 @@ const RECENT_DISC: f32 = 52.0;
 /// The status band (spinner line, or the error box): reserved whether or not it is drawn, so a
 /// landing answer never moves a control the viewer is standing on.
 const STATUS_H: f32 = 128.0;
+const ERROR_MARK: f32 = 28.0;
 /// Quick Connect's code: one cell per character.
 const CODE_CELL_W: f32 = 96.0;
 const CODE_CELL_H: f32 = 128.0;
@@ -127,8 +146,6 @@ const FIELD_SZ: i32 = theme::size::HEADLINE;
 const BUTTON_SZ: i32 = theme::size::BODY;
 const CARET_W: f32 = 3.0;
 const POP_MS: u32 = 450;
-/// A focused person in the server's list grows by the shared control pop.
-const CTRL_POP: f32 = crate::ui::widgets::CTRL_FOCUS_SCALE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -202,7 +219,17 @@ struct Form {
     bullets: Vec<Rect>,
     or_rule: Option<Rect>,
     recent_caption: Option<Rect>,
-    buttons: Vec<(u32, Rect)>,
+    /// The buttons, every one on a line: the ones side by side or one over the other on the same.
+    lines: Vec<(Vec<u32>, ControlLine<2>)>,
+    /// The wall of people in the server's list, down to the last name and `GAP` from the panel's sides.
+    people: Rect,
+}
+
+impl Form {
+    /// Every button: which it is, its line and its place on that.
+    fn buttons(&self) -> impl Iterator<Item = (u32, &ControlLine<2>, usize)> {
+        self.lines.iter().flat_map(|(on, line)| on.iter().enumerate().map(move |(i, &button)| (button, line, i)))
+    }
 }
 
 pub(crate) struct JfLoginScreen {
@@ -225,6 +252,8 @@ pub(crate) struct JfLoginScreen {
     spin: nj_machine::motion::Phase,
     spin_ms: f32,
     pop: CtlPop<3>,
+    /// The pop of the people in the server's list.
+    pops: CardPops,
     ground: RouteGround,
     recent: Option<Recent>,
     /// *Add a user* on the server already signed in to, rather than a first sign-in.
@@ -307,6 +336,7 @@ impl JfLoginScreen {
             spin: nj_machine::motion::Phase::default(),
             spin_ms: 0.0,
             pop: CtlPop::new(),
+            pops: CardPops::new(),
             ground: RouteGround::new(),
             recent,
             adding: false,
@@ -330,13 +360,13 @@ impl JfLoginScreen {
         }
     }
 
-    /// The controls that pop on focus, in their [`CtlPop`] slots. A person's avatar is not one.
+    /// The controls that pop on focus, in their [`CtlPop`] slots.
     fn buttons(&self) -> &'static [u32] {
         match self.stage {
             Stage::Server => &[CONNECT, RECENT],
             Stage::Credentials => &[SIGN_IN, QUICK, CHANGE],
             Stage::QuickConnect => &[USE_PASSWORD, CHANGE],
-            Stage::Pick => &[OTHER, QUICK],
+            Stage::Pick => &[QUICK],
             Stage::Consent => &[ALLOW, NOT_NOW],
         }
     }
@@ -388,28 +418,19 @@ impl JfLoginScreen {
         }
     }
 
-    /// Focus across the server's list: LEFT/RIGHT along a row, UP/DOWN a column, DOWN from the last
-    /// row to Quick Connect and UP from it back to the row's end.
-    fn grid_step(&self, elem: u32, dir: Dir) -> Option<u32> {
+    /// The people of the server's list and *Other user* on the panel, with the focus on `focus`.
+    fn wall(&self, form: &Form, focus: Option<FocusKey<u32>>, press: f32) -> Wall<'_> {
         let grid = self.grid();
-        if elem == QUICK {
-            return (dir == Dir::Up).then(|| *grid.last().expect("Other user is always there"));
-        }
-        let i = grid.iter().position(|&e| e == elem)?;
-        let n = grid.len();
-        match dir {
-            Dir::Left if i % PEOPLE_COLS > 0 => Some(grid[i - 1]),
-            Dir::Right if i % PEOPLE_COLS < PEOPLE_COLS - 1 && i + 1 < n => Some(grid[i + 1]),
-            Dir::Up => i.checked_sub(PEOPLE_COLS).map(|j| grid[j]),
-            Dir::Down if (i / PEOPLE_COLS + 1) * PEOPLE_COLS < n => Some(grid[(i + PEOPLE_COLS).min(n - 1)]),
-            Dir::Down => Some(QUICK),
-            _ => None,
-        }
+        let focus = focus.filter(|k| k.entry == self.entry)
+            .and_then(|k| grid.iter().position(|&e| e == k.elem).map(|i| (k.elem, i)));
+        Wall { sty: person_style(form.people.x, form.people.w), cols: PEOPLE_COLS, n: grid.len(), y: form.people.y,
+            pops: &self.pops, focus, press, centred: false }
     }
 
-    /// The server's list is a grid: its people and *Other user*, [`PEOPLE_COLS`] to a row, with
-    /// Quick Connect under it.
+    /// The server's list is a wall: its people and *Other user*, [`PEOPLE_COLS`] to a row, with
+    /// Quick Connect under it. No other step has one.
     fn grid(&self) -> Vec<u32> {
+        if self.stage != Stage::Pick { return Vec::new(); }
         let mut v: Vec<u32> = (0..self.shown().len() as u32).map(|i| PERSON + i).collect();
         v.push(OTHER);
         v
@@ -688,6 +709,9 @@ impl JfLoginScreen {
             .filter(|k| k.entry == self.entry)
             .and_then(|k| self.buttons().iter().position(|&b| b == k.elem));
         self.pop.step(focused, t.dt());
+        let person = cx.focus.current.filter(|k| k.entry == self.entry)
+            .and_then(|k| self.grid().iter().position(|&e| e == k.elem).map(|i| (k.elem, i)));
+        self.pops.tick(person, PEOPLE_COLS, &RowStyle::sized(PERSON_DISC, PERSON_DISC), t.dt());
     }
 
     fn activate<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
@@ -847,14 +871,30 @@ impl JfLoginScreen {
         }
     }
 
+    /// Buttons beside each other or one over the other, from the top `y`, with the pops they have now.
+    fn line(&self, way: Way, x: LineEdge, y: f32, gap: f32, on: &[(u32, (f32, f32))]) -> (Vec<u32>, ControlLine<2>) {
+        let all = self.pop.pops::<3>(0.0);
+        let mut line = ControlLine { way, x, y: LineEdge::Start(y), gap, widest: 0.0, sizes: [(0.0, 0.0); 2], n: on.len(), pops: Pops::REST };
+        for (i, &(button, size)) in on.iter().enumerate() {
+            line.sizes[i] = size;
+            if let Some(slot) = self.buttons().iter().position(|&b| b == button) {
+                (line.pops.grown[i], line.pops.scale[i]) = (all.grown[slot], all.scale[slot]);
+            }
+        }
+        (on.iter().map(|&(button, _)| button).collect(), line)
+    }
+
     /// The panel's rects for this step. Built top-down from 0, then the whole panel is centred
     /// vertically on the screen and every rect moved with it.
     fn form(&self, measure: &dyn Measure) -> Form {
         let layout = RouteLayout::screen();
         let px = layout.content.x;
         let pw = layout.content.w;
-        let x = px + PANEL_PAD;
-        let w = pw - 2.0 * PANEL_PAD;
+        let x = px + PANEL_SIDE;
+        let w = content_w();
+        let middle = LineEdge::Middle(x + w * 0.5);
+        let wide = |y: f32, button: u32| self.line(Way::Column, middle, y, theme::space::MD, &[(button, (w, WIDE_H))]);
+        let pill_w = |button: u32| Button::pill_w_measured(&self.label_of(button, measure), BUTTON_SZ, false, false, measure);
         let mut y = PANEL_PAD;
         let mut form = Form {
             panel: Rect::new(px, 0.0, pw, 0.0),
@@ -868,7 +908,8 @@ impl JfLoginScreen {
             bullets: Vec::new(),
             or_rule: None,
             recent_caption: None,
-            buttons: Vec::new(),
+            lines: Vec::new(),
+            people: Rect::new(px + GAP, 0.0, pw - 2.0 * GAP, 0.0),
         };
         let field = |form: &mut Form, y: &mut f32, field: u32| {
             form.labels.push((field, Rect::new(x, *y, w, LABEL_H)));
@@ -880,11 +921,12 @@ impl JfLoginScreen {
             Stage::Server => {
                 field(&mut form, &mut y, SERVER);
                 y += theme::space::XS;
-                form.hint = Some(Rect::new(x, y, w, LABEL_H));
+                // One line in every language, so it may go on past the content to `GAP` from the panel's side.
+                form.hint = Some(Rect::new(x, y, px + pw - GAP - x, LABEL_H));
                 y += LABEL_H + theme::space::XS;
                 form.status.y = y;
                 y += STATUS_H;
-                form.buttons.push((CONNECT, Rect::new(x, y, w, WIDE_H)));
+                form.lines.push(wide(y, CONNECT));
                 y += WIDE_H;
                 if self.recent.is_some() {
                     y += theme::space::LG;
@@ -892,7 +934,7 @@ impl JfLoginScreen {
                     y += 1.0 + theme::space::MD;
                     form.recent_caption = Some(Rect::new(x, y, w, LABEL_H));
                     y += LABEL_H + theme::space::SM;
-                    form.buttons.push((RECENT, Rect::new(x, y, w, RECENT_H)));
+                    form.lines.push(self.line(Way::Row, middle, y, 0.0, &[(RECENT, (w, RECENT_H))]));
                     y += RECENT_H;
                 }
             }
@@ -900,8 +942,8 @@ impl JfLoginScreen {
                 let card = Rect::new(x, y, w, CARD_H);
                 form.card = Some(card);
                 if self.offers_change() {
-                    let cw = Button::pill_w_measured(&self.label_of(CHANGE), BUTTON_SZ, false, false, measure);
-                    form.buttons.push((CHANGE, Rect::new(x + w - cw, card.cy() - CHANGE_H * 0.5, cw, CHANGE_H)));
+                    form.lines.push(self.line(Way::Row, LineEdge::End(x + w), card.cy() - CHANGE_H * 0.5, 0.0,
+                        &[(CHANGE, (pill_w(CHANGE), CHANGE_H))]));
                 }
                 y += CARD_H + theme::space::MD;
                 form.or_rule = Some(Rect::new(x, y, w, 1.0));
@@ -914,11 +956,11 @@ impl JfLoginScreen {
                 y += theme::space::XS;
                 form.status.y = y;
                 y += STATUS_H;
-                form.buttons.push((SIGN_IN, Rect::new(x, y, w, WIDE_H)));
+                form.lines.push(wide(y, SIGN_IN));
                 y += WIDE_H + theme::space::MD;
                 form.recent_caption = Some(Rect::new(x, y, w, LABEL_H));
                 y += LABEL_H + theme::space::MD;
-                form.buttons.push((QUICK, Rect::new(x, y, w, WIDE_H)));
+                form.lines.push(wide(y, QUICK));
                 y += WIDE_H;
             }
             Stage::QuickConnect => {
@@ -930,17 +972,8 @@ impl JfLoginScreen {
                 y += CODE_CELL_H + theme::space::SM;
                 form.status.y = y;
                 y += STATUS_H;
-                let pair: &[u32] = if self.offers_change() { &[USE_PASSWORD, CHANGE] } else { &[USE_PASSWORD] };
-                let ws: Vec<f32> = pair
-                    .iter()
-                    .map(|&b| Button::pill_w_measured(&self.label_of(b), BUTTON_SZ, false, false, measure))
-                    .collect();
-                let total = ws.iter().sum::<f32>() + CONTROL_GAP * (pair.len() - 1) as f32;
-                let mut bx = x + ((w - total) * 0.5).max(0.0);
-                for (&b, bw) in pair.iter().zip(ws) {
-                    form.buttons.push((b, Rect::new(bx, y, bw, PAIR_H)));
-                    bx += bw + CONTROL_GAP;
-                }
+                let pair: Vec<_> = self.order().into_iter().map(|b| (b, (pill_w(b), PAIR_H))).collect();
+                form.lines.push(self.line(Way::Row, middle, y, CTRL_GAP, &pair));
                 y += PAIR_H;
             }
             Stage::Consent => {
@@ -954,29 +987,22 @@ impl JfLoginScreen {
                 }
                 form.status.y = y;
                 y += STATUS_H;
-                form.buttons.push((ALLOW, Rect::new(x, y, w, WIDE_H)));
-                y += WIDE_H + theme::space::MD;
-                form.buttons.push((NOT_NOW, Rect::new(x, y, w, WIDE_H)));
-                y += WIDE_H;
+                form.lines.push(self.line(Way::Column, middle, y, theme::space::MD,
+                    &[(ALLOW, (w, WIDE_H)), (NOT_NOW, (w, WIDE_H))]));
+                y += 2.0 * WIDE_H + theme::space::MD;
             }
             Stage::Pick => {
                 form.card = Some(Rect::new(x, y, w, LABEL_H));
-                y += LABEL_H + theme::space::LG;
-                let grid = self.grid();
-                let cell_w = w / PEOPLE_COLS as f32;
-                for (i, &elem) in grid.iter().enumerate() {
-                    let (row, col) = (i / PEOPLE_COLS, i % PEOPLE_COLS);
-                    let cy = y + row as f32 * (PERSON_H + theme::space::MD);
-                    let cx = x + col as f32 * cell_w + (cell_w - PERSON_DISC) * 0.5;
-                    form.buttons.push((elem, Rect::new(cx, cy, PERSON_DISC, PERSON_DISC)));
-                }
-                let rows = grid.len().div_ceil(PEOPLE_COLS);
-                y += rows as f32 * PERSON_H + (rows - 1) as f32 * theme::space::MD;
+                y += LABEL_H + GAP;
+                let style = person_style(form.people.x, form.people.w);
+                let rows = self.grid().len().div_ceil(PEOPLE_COLS);
+                (form.people.y, form.people.h) = (y + style.grow_y(), rows as f32 * poster_grid::row_pitch(&style) - GAP);
+                y = form.people.y + form.people.h;
                 form.status.y = y;
                 y += STATUS_H;
                 form.recent_caption = Some(Rect::new(x, y, w, LABEL_H));
                 y += LABEL_H + theme::space::MD;
-                form.buttons.push((QUICK, Rect::new(x, y, w, WIDE_H)));
+                form.lines.push(wide(y, QUICK));
                 y += WIDE_H;
             }
         }
@@ -993,28 +1019,28 @@ impl JfLoginScreen {
         form.or_rule.as_mut().map(mv);
         form.recent_caption.as_mut().map(mv);
         mv(&mut form.status);
-        for (_, r) in form.labels.iter_mut().chain(form.fields.iter_mut()).chain(form.buttons.iter_mut()) {
+        mv(&mut form.people);
+        for (_, r) in form.labels.iter_mut().chain(form.fields.iter_mut()) {
             mv(r);
+        }
+        for (_, line) in &mut form.lines {
+            line.y = LineEdge::Start(line.rest(0).y + top);
         }
         form
     }
 
     /// A button's words: [`button_label`], except that adding a user, the way back from the
-    /// password step is *Not name?*.
-    fn label_of(&self, button: u32) -> CString {
+    /// password step is *Not name?*. The server gives the name, of any length: it is cut where the
+    /// button would take more than half of the card it stands on.
+    fn label_of(&self, button: u32, measure: &dyn Measure) -> CString {
         match (button, &self.picked) {
-            (CHANGE, Some(person)) => cstring(&msg::jellyfin_login_not_user(&person.name)),
+            (CHANGE, Some(person)) => {
+                let around = Button::pill_w_measured(&cstring(&msg::jellyfin_login_not_user("")), BUTTON_SZ, false, false, measure);
+                let name = measure.fit_line(&person.name, content_w() * 0.5 - around, BUTTON_SZ, true);
+                cstring(&msg::jellyfin_login_not_user(&name.to_string_lossy()))
+            }
             _ => button_label(button).to_owned(),
         }
-    }
-
-    fn elem_rect(&self, elem: u32, measure: &dyn Measure) -> Option<Rect> {
-        let form = self.form(measure);
-        form.fields
-            .iter()
-            .chain(form.buttons.iter())
-            .find(|(e, _)| *e == elem)
-            .map(|(_, r)| *r)
     }
 
     /// Which field an error is about, for its red rim: the address, or the password.
@@ -1119,11 +1145,11 @@ impl JfLoginScreen {
             // Sized to its sentence and hung from the top of the band, so the band's remainder is
             // always air between the box and the control below it — a focused control's pop
             // included.
-            let mark = 28.0;
+            let mark = ERROR_MARK;
             let pad = theme::space::SM;
             let mx = rect.x + pad;
             let tx = mx + mark + pad;
-            let tw = rect.x + rect.w - pad - tx;
+            let tw = error_room(rect.w);
             let view = TextView::new(error, theme::size::LABEL, theme::TEXT_PRIMARY)
                 .with_measure(measure)
                 .max_lines(2);
@@ -1170,13 +1196,8 @@ impl JfLoginScreen {
 
     /// One tile of the server's list: the person's avatar (or *Other user*'s outline), their name,
     /// and — someone already on this television — "On this TV", the whole tile quietened.
-    fn draw_person(&self, p: Painter, elem: u32, rect: Rect, focused: bool, scale: f32) {
-        let r = Rect::new(
-            rect.cx() - rect.w * scale * 0.5,
-            rect.cy() - rect.h * scale * 0.5,
-            rect.w * scale,
-            rect.h * scale,
-        );
+    fn draw_person(&self, p: Painter, elem: u32, at: &CardAt, sty: &RowStyle, focused: bool, measure: &dyn Measure) {
+        let r = at.rect();
         let person = self.person(elem);
         let on_tv = person.is_some_and(|p| p.on_tv.is_some());
         let p = if on_tv && !focused { p.alpha(0.55) } else { p };
@@ -1201,20 +1222,12 @@ impl JfLoginScreen {
                 msg::jellyfin_login_other_user()
             }
         };
-        let cell_w = rect.w + 2.0 * theme::space::LG;
-        let tx = rect.cx() - cell_w * 0.5;
-        let ty = rect.y + rect.h + (r.h - rect.h) * 0.5 + 16.0;
-        let ink = if focused { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
-        let mut view = TextView::new(name, theme::size::LABEL, ink).h(HAlign::Center).max_lines(1);
-        if focused {
-            view = view.bold();
-        }
-        view.draw(p, Rect::new(tx, ty, cell_w, 36.0));
+        card_row::draw_name_under(p, name, at, sty, theme::size::LABEL, focused, measure);
         if on_tv {
-            TextView::new(msg::jellyfin_login_on_this_tv(), theme::size::MICRO, theme::TEXT_TERTIARY)
-                .h(HAlign::Center)
-                .max_lines(1)
-                .draw(p, Rect::new(tx, ty + 34.0, cell_w, 30.0));
+            let line = measure.fit_line(msg::jellyfin_login_on_this_tv(), sty.cell_w, theme::size::MICRO, false);
+            Label::new(line.as_ptr(), theme::size::MICRO, theme::TEXT_TERTIARY)
+                .h(HAlign::Center).v(VAlign::CapTop)
+                .draw(p, Rect::new(at.stands().cx() - sty.cell_w * 0.5, at.rest.y + sty.h + sty.name_h - ON_TV_H, sty.cell_w, 0.0));
         }
     }
 
@@ -1256,18 +1269,9 @@ impl JfLoginScreen {
     /// *Connect without encryption?*'s three lines: what the permission covers, how the server is
     /// checked, and where to take it back.
     fn draw_bullets(&self, p: Painter, rects: &[Rect], measure: &dyn Measure) {
-        let lines: [(crate::ui::icons::Icon, &str); 3] = [
-            (crate::ui::icons::Icon::Server, msg::jellyfin_login_consent_only_server()),
-            (crate::ui::icons::Icon::Check, msg::jellyfin_login_consent_checks()),
-            (crate::ui::icons::Icon::Info, msg::jellyfin_login_consent_settings()),
-        ];
-        for (&rect, (icon, text)) in rects.iter().zip(lines) {
+        for (&rect, (icon, text)) in rects.iter().zip(bullets(measure)) {
             crate::ui::icons::draw(p, icon, Rect::new(rect.x, rect.y + 4.0, BULLET_MARK, BULLET_MARK), theme::TEXT_SECONDARY);
-            let tx = rect.x + BULLET_MARK + theme::space::MD;
-            TextView::new(text, theme::size::LABEL, theme::TEXT_READING)
-                .with_measure(measure)
-                .max_lines(2)
-                .draw(p, Rect::new(tx, rect.y, rect.w - (tx - rect.x), rect.h));
+            text.draw(p, Rect::new(rect.x + BULLET_INDENT, rect.y, rect.w - BULLET_INDENT, rect.h));
         }
     }
 
@@ -1523,6 +1527,23 @@ impl JfLoginScreen {
     }
 }
 
+/// What an error's sentence has of a box `w` wide, beside its mark.
+fn error_room(w: f32) -> f32 { w - ERROR_MARK - 2.0 * theme::space::SM - theme::space::XS }
+
+/// The text of [`JfLoginScreen::draw_bullets`], each with its mark.
+fn bullets(measure: &dyn Measure) -> [(crate::ui::icons::Icon, TextView<'_>); 3] {
+    use crate::ui::icons::Icon;
+    [
+        (Icon::Server, msg::jellyfin_login_consent_only_server()),
+        (Icon::Check, msg::jellyfin_login_consent_checks()),
+        (Icon::Info, msg::jellyfin_login_consent_settings()),
+    ]
+    .map(|(icon, text)| (icon, TextView::new(text, theme::size::LABEL, theme::TEXT_READING).with_measure(measure).max_lines(2)))
+}
+
+/// The width of the panel's content.
+fn content_w() -> f32 { RouteLayout::screen().content.w - 2.0 * PANEL_SIDE }
+
 fn button_label(button: u32) -> &'static CStr {
     match button {
         CONNECT => msg::jellyfin_login_connect_c(),
@@ -1583,10 +1604,11 @@ impl<H: AppLike> Focusable<H> for JfLoginScreen {
         let extent = form
             .fields
             .iter()
-            .chain(form.buttons.iter())
             .map(|(_, r)| *r)
+            .chain(form.buttons().map(|(_, line, i)| line.rest(i)))
             .reduce(|a, b| a.union(b))
             .unwrap_or(Rect::FULL);
+        let people = self.grid().len();
         out.push(GroupSpec {
             id: GROUP,
             kind: GroupKind::Free,
@@ -1594,18 +1616,34 @@ impl<H: AppLike> Focusable<H> for JfLoginScreen {
             reachable: AxisMask::BOTH,
             edge: [EdgeRule::Stop; 4],
             extent,
-            len: self.elems().count(),
+            len: self.elems().count() - people,
             elem: ElemKind::Bare,
         });
+        if people > 0 {
+            out.push(GroupSpec {
+                id: PEOPLE,
+                kind: GroupKind::Free,
+                seat: Seat::First,
+                reachable: AxisMask::BOTH,
+                edge: [EdgeRule::Stop; 4],
+                extent: form.people,
+                len: people,
+                elem: ElemKind::Control,
+            });
+        }
     }
     fn group_of(&self, key: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        self.elems().any(|e| e == *key).then_some(GROUP)
+        let group = if self.grid().contains(key) { PEOPLE } else { GROUP };
+        self.elems().any(|e| e == *key).then_some(group)
     }
     /// The panel is a column: UP/DOWN walk [`JfLoginScreen::order`]. Quick Connect's two buttons
-    /// are a row: LEFT/RIGHT walk them. Everything else is an edge.
+    /// are a row: LEFT/RIGHT walk them. The server's list is a wall. Everything else is an edge.
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, H>) -> Step<u32> {
         if self.stage == Stage::Pick {
-            return self.grid_step(key.elem, dir).map_or(Step::Edge, |elem| Step::Move(self.key(elem)));
+            let grid = self.grid();
+            let next = grid.iter().position(|&e| e == key.elem)
+                .and_then(|i| poster_grid::neighbour(i, grid.len(), PEOPLE_COLS, dir));
+            return next.map_or(Step::Edge, |i| Step::Move(self.key(grid[i])));
         }
         let order = self.order();
         let Some(i) = order.iter().position(|&e| e == key.elem) else { return Step::Edge };
@@ -1619,10 +1657,18 @@ impl<H: AppLike> Focusable<H> for JfLoginScreen {
         };
         next.map_or(Step::Edge, |elem| Step::Move(self.key(elem)))
     }
-    fn place(&self, key: &u32, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let index = self.elems().position(|e| e == *key)?;
-        let rect = self.elem_rect(*key, cx.measure)?;
-        Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(index as u32) })
+        let form = self.form(cx.measure);
+        if let Some(i) = self.grid().iter().position(|e| e == key) {
+            return Some(self.wall(&form, cx.focus.current, 1.0).placed(i, at, Rect::FULL));
+        }
+        let index = Some(index as u32);
+        if let Some((_, line, i)) = form.buttons().find(|(e, ..)| e == key) {
+            return Some(Placed { index, ..line.placed(i, at, Rect::FULL) });
+        }
+        let rect = form.fields.iter().find(|(e, _)| e == key).map(|(_, r)| *r)?;
+        Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if self.group_of(&want.elem, cx).is_some() {
@@ -1631,8 +1677,13 @@ impl<H: AppLike> Focusable<H> for JfLoginScreen {
             self.key(self.first())
         }
     }
-    fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        self.key(self.first())
+    /// DOWN from the server's list is Quick Connect, and UP from there the end of the list.
+    fn seat(&self, g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
+        self.key(match (self.stage, g) {
+            (Stage::Pick, PEOPLE) => OTHER,
+            (Stage::Pick, _) => QUICK,
+            _ => self.first(),
+        })
     }
 }
 
@@ -1653,7 +1704,12 @@ impl<H: AppLike> Machine<H> for JfLoginScreen {
             ScreenEvent::WillLeave(_) | ScreenEvent::Cover | ScreenEvent::Suspend => self.close(fx),
             ScreenEvent::Tick(t) => self.tick(*t, cx, fx),
             ScreenEvent::Activate(elem) => self.activate(*elem, fx),
-            ScreenEvent::FocusMoved { to, .. } => {
+            ScreenEvent::PressCommit(_) => {
+                if let Some(key) = cx.focus.current.filter(|k| k.entry == self.entry) { self.activate(key.elem, fx); }
+            }
+            ScreenEvent::FocusMoved { to, by, .. } => {
+                let person = self.grid().iter().position(|&e| e == to.elem);
+                if let Some(i) = person.filter(|_| matches!(by, By::Dir | By::Pointer)) { self.pops.lift(to.elem, i); }
                 if self.editing.is_some_and(|field| field != to.elem) {
                     self.close(fx);
                 }
@@ -1731,6 +1787,12 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
     fn crumb(&self, _cx: &Cx<'_, H>) -> Option<std::borrow::Cow<'_, str>> {
         None
     }
+    fn links(&self, out: &mut Vec<Link>) {
+        if self.stage == Stage::Pick {
+            out.push(Link { from: PEOPLE, dir: Dir::Down, to: GROUP });
+            out.push(Link { from: GROUP, dir: Dir::Up, to: PEOPLE });
+        }
+    }
     fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, H>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f.painter;
@@ -1741,7 +1803,8 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
         let focus = f.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
         crate::ui::widgets::panel_ground(p, form.panel, PANEL_R, f.underlay);
         if let Some(rect) = form.card {
-            let change_x = form.buttons.iter().find(|(b, _)| *b == CHANGE).map_or(rect.x + rect.w, |(_, r)| r.x);
+            let change_x = form.buttons().find(|(b, ..)| *b == CHANGE)
+                .map_or(rect.x + rect.w, |(_, line, _)| line.reach().x);
             match (self.stage, &self.picked) {
                 (Stage::QuickConnect | Stage::Pick, _) => self.draw_server_line(p, rect, f.measure),
                 (_, Some(person)) => self.draw_person_card(p, person, rect, change_x),
@@ -1779,7 +1842,8 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
             }
         }
         let buttons = self.buttons();
-        for &(button, rect) in &form.buttons {
+        for (button, line, at) in form.buttons() {
+            let rect = line.stands(at);
             let scale = buttons
                 .iter()
                 .position(|&b| b == button)
@@ -1788,13 +1852,7 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
                 self.draw_recent(p, rect, focus == Some(button), scale);
                 continue;
             }
-            if button == OTHER || self.person(button).is_some() {
-                let focused = focus == Some(button);
-                let scale = if button == OTHER { scale } else if focused { CTRL_POP } else { 1.0 };
-                self.draw_person(p, button, rect, focused, scale);
-                continue;
-            }
-            let label = self.label_of(button);
+            let label = self.label_of(button, f.measure);
             let mut b = Button::new(label.as_ptr(), BUTTON_SZ, rect)
                 .focused(focus == Some(button))
                 .scale(scale);
@@ -1803,9 +1861,22 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
             }
             b.draw(&Env::inert(), p);
         }
+        let wall = self.wall(&form, f.focus.current, f.press.scale);
+        let grid = self.grid();
+        for i in wall.each() {
+            self.draw_person(p, grid[i], &wall.at(i), &wall.sty, focus == Some(grid[i]), f.measure);
+        }
         if f.records_stops() {
-            for &(elem, rect) in form.fields.iter().chain(form.buttons.iter()) {
+            let resting = Wall { press: 1.0, ..wall };
+            for i in resting.each() {
+                let Placed { rect, rest_rect, clip, .. } = resting.placed(i, At::Drawn, Rect::FULL);
+                f.stop(p, Stop { key: self.key(grid[i]), rect, rest_rect, clip, hover: Hover::Focus, activate: Activate::Press });
+            }
+            for &(elem, rect) in &form.fields {
                 self.stop(f, p, elem, rect);
+            }
+            for (elem, line, at) in form.buttons() {
+                f.stop(p, line.stop(at, self.key(elem), Activate::Direct, Rect::FULL));
             }
         }
     }
@@ -2024,10 +2095,7 @@ mod tests {
         let mut s = adding(people);
         assert_eq!(s.order(), [PERSON, PERSON + 1, PERSON + 2, OTHER, QUICK]);
         assert_eq!(s.first(), PERSON + 1, "focus starts on the first person not on this TV");
-        assert_eq!(s.grid_step(PERSON, Dir::Right), Some(PERSON + 1));
-        assert_eq!(s.grid_step(PERSON + 1, Dir::Down), Some(QUICK), "one row, then Quick Connect");
-        assert_eq!(s.grid_step(QUICK, Dir::Up), Some(OTHER));
-        assert_eq!(s.grid_step(OTHER, Dir::Right), None);
+        assert_eq!(s.grid(), [PERSON, PERSON + 1, PERSON + 2, OTHER], "a wall of its own above Quick Connect");
 
         let (loops, auth) = effects(&mut s, |s, fx| s.activate(PERSON, fx));
         assert_eq!((loops, auth), (vec![LoopReq::PickJellyfinUser(0)], vec![]), "Alex is on this TV already");
@@ -2039,7 +2107,7 @@ mod tests {
         assert_eq!(s.order(), [CHANGE, PASS, SIGN_IN, QUICK], "only the password is asked");
         assert_eq!(s.first(), PASS);
         assert_eq!(s.editing, Some(PASS), "the keyboard is up for it");
-        assert_eq!(s.label_of(CHANGE).to_str().unwrap(), "Not Sam?");
+        assert_eq!(s.label_of(CHANGE, &crate::ui::fixture::FixtureMeasure).to_str().unwrap(), "Not Sam?");
         assert_eq!(s.user.text(), "Sam");
 
         let (loops, _) = effects(&mut s, |s, fx| s.back(fx));
@@ -2049,6 +2117,129 @@ mod tests {
         let (_, auth) = effects(&mut s, |s, fx| s.activate(PERSON + 2, fx));
         assert_eq!(auth, ["password:Kids"], "no password: straight in");
         assert_eq!(s.busy, Some(Busy::SigningIn));
+    }
+
+    /// DOWN from the last row of the list is Quick Connect and UP from there is *Other user*, which grows
+    /// from rest like any card the focus comes to.
+    #[test]
+    fn the_list_and_quick_connect_lead_to_each_other() {
+        use crate::ui::focus::FocusEngine;
+        let _g = nj_base::testlock::serial();
+        let mut s = adding(vec![person("Alex", true, None), person("Sam", true, None)]);
+        let session = crate::auth::SessionMachine::from_init(crate::auth::SessionInit::captured(Default::default()));
+        let owner = InputOwner::Entry(EntryId(1));
+        let cx = |focus| Cx::<TestHost> { views: session.read(), tick: Tick::default(), measure: &crate::ui::fixture::FixtureMeasure,
+            press: Default::default(), focus: nj_machine::machine::FocusRead { current: focus, ..Default::default() }, owner };
+        let mut links = Vec::new();
+        Screen::<TestHost>::links(&s, &mut links);
+        let mut engine = FocusEngine::new();
+        engine.set(owner, s.key(PERSON), Some(PEOPLE), By::Restore);
+        for (dir, to) in [(Dir::Right, PERSON + 1), (Dir::Down, QUICK), (Dir::Up, OTHER)] {
+            let _ = engine.move_dir(owner, &s, &links, dir, &cx(engine.current(owner)));
+            assert_eq!(engine.current(owner), Some(s.key(to)), "{dir:?}");
+        }
+        let (to, tick) = (s.key(OTHER), Tick { ms: 16, dt_us: 16_000 });
+        for ev in [ScreenEvent::FocusMoved { from: None, to, by: By::Dir }, ScreenEvent::Tick(tick)] {
+            effects(&mut s, |s, fx| { s.step(&ev, &cx(Some(to)), fx); });
+        }
+        let form = s.form(&crate::ui::fixture::FixtureMeasure);
+        let scale = s.wall(&form, Some(to), 1.0).at(2).scale;
+        assert!(scale > 1.0 && scale < crate::ui::widgets::CARD_FOCUS_SCALE, "{scale}");
+    }
+
+    const STAGES: [Stage; 5] = [Stage::Server, Stage::Credentials, Stage::QuickConnect, Stage::Pick, Stage::Consent];
+
+    #[test]
+    fn a_long_name_leaves_the_way_back_on_its_card_in_every_language() {
+        use nj_base::fontcov::advances::ShippedMeasure as M;
+        let _serial = nj_base::testlock::serial();
+        let long = "Bartholomew Featherstonehaugh-Cholmondeley of the Upper Meadow";
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            for (name, whole) in [("Sam", true), (long, false)] {
+                let mut s = adding(Vec::new());
+                s.stage = Stage::Credentials;
+                s.picked = Some(person(name, true, None));
+                let form = s.form(&M);
+                let (_, line, i) = form.buttons().find(|(button, ..)| *button == CHANGE).unwrap();
+                assert!(line.rest(i).w <= form.card.unwrap().w * 0.5 + 0.01, "{} {name}: {}", language.tag(), line.rest(i).w);
+                assert_eq!(s.label_of(CHANGE, &M).to_str().unwrap().contains(name), whole, "{}", language.tag());
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_places_where_its_line_shows_it() {
+        let _serial = nj_base::testlock::serial();
+        let mut s = JfLoginScreen::new(EntryId(1), InstanceId(1));
+        s.recent = Some(Recent { name: "Home".into(), address: "192.0.2.1:8096".into() });
+        let session = crate::auth::SessionMachine::from_init(crate::auth::SessionInit::captured(Default::default()));
+        let cx = Cx::<TestHost> { views: session.read(), tick: Tick::default(), measure: &crate::ui::fixture::FixtureMeasure,
+            press: Default::default(), focus: Default::default(), owner: InputOwner::Entry(EntryId(1)) };
+        for stage in STAGES {
+            s.stage = stage;
+            for slot in 0..s.buttons().len() {
+                s.pop.reset();
+                s.pop.step(Some(slot), 0.1);
+                let form = s.form(cx.measure);
+                assert_eq!(form.buttons().count(), s.buttons().len(), "{stage:?}");
+                for (elem, line, i) in form.buttons() {
+                    let placed = Focusable::<TestHost>::place(&s, &elem, &cx, At::Drawn).unwrap();
+                    assert_eq!(placed.rect, line.face(i));
+                    let rest = line.rest(i);
+                    assert_eq!(placed.rect.w > rest.w, elem == s.buttons()[slot], "{stage:?}: only the button with the focus is grown");
+                }
+            }
+        }
+    }
+
+    /// With the focus on any of them the buttons stay 28 from the panel's edges, as those of the Info panel do,
+    /// and every label fits its button, in every language.
+    #[test]
+    fn every_button_and_its_label_keep_their_distance_from_the_panel_in_every_language() {
+        use nj_base::fontcov::advances::ShippedMeasure as M;
+        let _serial = nj_base::testlock::serial();
+        let mut s = JfLoginScreen::new(EntryId(1), InstanceId(1));
+        s.recent = Some(Recent { name: "Home".into(), address: "192.0.2.1:8096".into() });
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            for stage in STAGES {
+                s.stage = stage;
+                let form = s.form(&M);
+                for (button, line, i) in form.buttons() {
+                    let reach = line.reach();
+                    let (left, right) = (reach.x - form.panel.x, form.panel.x + form.panel.w - reach.x - reach.w);
+                    assert!(left >= 28.0 && right >= 28.0, "{} {stage:?} {button}: {left} and {right}", language.tag());
+                    let label = Button::pill_w_measured(&s.label_of(button, &M), BUTTON_SZ, button == QUICK, false, &M);
+                    assert!(button == RECENT || label <= line.rest(i).w + 0.01, "{} {stage:?} {button}: {label}", language.tag());
+                }
+                if let Some(hint) = form.hint {
+                    let w = M.width(&cstring(msg::jellyfin_login_port_hint()), theme::size::CAPTION, false);
+                    assert!(w <= hint.w, "{}: the line under the address is {w}", language.tag());
+                }
+                for e in ERRORS {
+                    let room = error_room(form.status.w);
+                    let text = message(&e);
+                    let view = TextView::new(&text, theme::size::LABEL, theme::TEXT_PRIMARY).with_measure(&M).max_lines(2);
+                    assert!(!view.truncates(room), "{}: {text} is cut", language.tag());
+                }
+                for (rect, (icon, text)) in form.bullets.iter().zip(bullets(&M)) {
+                    assert!(!text.truncates(rect.w - BULLET_INDENT), "{}: {icon:?} is cut", language.tag());
+                }
+            }
+        }
+    }
+
+    /// The names are wider than the avatars, so it is their room that keeps its distance from the panel.
+    #[test]
+    fn the_names_in_the_list_keep_their_distance_from_the_panel() {
+        let s = adding(vec![person("Alex", true, None); 7]);
+        let form = s.form(&crate::ui::fixture::FixtureMeasure);
+        let wall = s.wall(&form, None, 1.0);
+        let name = |i: usize| (wall.at(i).rest.cx() - wall.sty.cell_w * 0.5, wall.at(i).rest.cx() + wall.sty.cell_w * 0.5);
+        assert!((name(0).0 - form.panel.x - GAP).abs() < 0.01);
+        assert!((form.panel.x + form.panel.w - name(3).1 - GAP).abs() < 0.01);
+        assert!((name(1).0 - name(0).1 - GAP).abs() < 0.01);
     }
 
     /// *Other user* types a username on the same server — no *Change server*: adding a user never
@@ -2128,18 +2319,20 @@ mod tests {
         assert!(!message(&AuthError::NeedsConsent).is_empty());
     }
 
+    const ERRORS: [AuthError; 8] = [
+        AuthError::Unreachable,
+        AuthError::NotJellyfin,
+        AuthError::NotSetUp,
+        AuthError::BadCredentials,
+        AuthError::QuickConnectDisabled,
+        AuthError::Refused(503),
+        AuthError::Malformed,
+        AuthError::NeedsConsent,
+    ];
+
     #[test]
     fn every_error_has_a_sentence() {
-        for e in [
-            AuthError::Unreachable,
-            AuthError::NotJellyfin,
-            AuthError::NotSetUp,
-            AuthError::BadCredentials,
-            AuthError::QuickConnectDisabled,
-            AuthError::Refused(503),
-            AuthError::Malformed,
-            AuthError::NeedsConsent,
-        ] {
+        for e in ERRORS {
             assert!(!message(&e).is_empty());
         }
         assert!(message(&AuthError::Refused(503)).contains("503"));

@@ -18,7 +18,7 @@ pub(crate) const CARD_ELEM: u32 = ABOUT_ELEM_RANGE_START;
 pub(crate) const LANGUAGES_ELEM: u32 = ABOUT_ELEM_RANGE_START + 1;
 
 const CARD_W: f32 = 640.0;
-const CARD_Y: f32 = 50.0;
+const CARD_Y: f32 = crate::ui::consts::TITLE_DY + crate::ui::consts::CARD_DY;
 const CARD_PAD: f32 = 30.0;
 /// The `ui::text_lift` corner radius of the About card and the Languages column (the mockup's 14).
 const LIFT_RADIUS: f32 = 14.0;
@@ -219,15 +219,8 @@ impl Rows {
         measure: &dyn nj_machine::machine::Measure,
     ) {
         let x = crate::ui::consts::MARGIN_X;
-        p.text(
-            nj_platform::i18n::msg::browse_detail_about_c().as_ptr(),
-            x,
-            top,
-            theme::size::HEADLINE,
-            theme::TEXT_PRIMARY,
-            0,
-            1,
-        );
+        crate::ui::card_row::draw_heading(p, nj_platform::i18n::msg::browse_detail_about(), "", x, top,
+            f32::INFINITY, measure);
         let card = self.card_rect(d, top, measure);
         // The card's content grows with its plate inside `draw_focused`'s closure only; the
         // columns drawn after it use the caller's own `p` and cannot inherit the lift.
@@ -272,7 +265,9 @@ impl Rows {
 
         self.draw_information(p, x, top + COL_Y, measure);
         self.draw_languages(p, top + COL_Y, tracks, lang_lift, measure);
-        self.draw_accessibility(p, 1360.0, top + COL_Y, measure);
+        // The column beside the languages gives way to their plate.
+        let grown = self.languages_rect(top, measure).w * (lang_lift.scale() - 1.0) * 0.5;
+        self.draw_accessibility(p, 1360.0 + grown, top + COL_Y, measure);
     }
 
     fn draw_information(&self, p: Painter, x: f32, y: f32, measure: &dyn Measure) {

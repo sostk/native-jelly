@@ -2,6 +2,7 @@
 //! Button, CircleButton, TabPill, TransportButton, PageDots, Badge, plus the shared art-card
 //! core (`card`/`draw_card`) and the poster-resolve helper. (Multi-line text wrapping
 //! now lives in the `TextView` primitive in `text_view.rs`.)
+use crate::ui::control_line::{ControlLine, Edge, Way};
 use crate::ui::label::{HAlign, Label, VAlign};
 use crate::ui::text_view::TextView;
 use crate::ui::theme;
@@ -331,7 +332,8 @@ impl Art<'_> {
 /// `f` (the shelves compute it from their per-cell spring; the episode/chapters strips from `scale`).
 /// The size a landscape still is transcoded at — [`crate::ui::card_row::RowStyle::EPISODE`]'s tile,
 /// so the server scales once and the texture is 1:1 on the panel.
-const STILL_RES: (c_int, c_int) = (420, 236);
+const STILL_RES: (c_int, c_int) =
+    (crate::ui::card_row::RowStyle::EPISODE.w as c_int, crate::ui::card_row::RowStyle::EPISODE.h as c_int);
 /// The box a portrait poster card asks the transcoder for.
 pub(crate) const POSTER_RES: (c_int, c_int) = (250, 375);
 
@@ -498,9 +500,9 @@ pub(crate) fn still_line(
 ///
 /// The order is `detail.rs`'s and is load-bearing: the bar belongs to the card's own bottom EDGE
 /// rather than to the scrim above it, so it goes LAST or the 78%-black gradient darkens it. That is
-/// also why a caller passes `None` for `card_row::strip`'s own `resume` closure and lets this draw
-/// the bar — `strip` runs the `extra` hook after the tile is complete, so a shelf that let
-/// `card_row` draw the bar and then painted the scrim from the hook had them the wrong way round.
+/// also why a page leaves `card_row::Face::resume` empty for a still and lets this draw the bar:
+/// `card_row::Shelf` calls the page's `over` after the card is complete, so a bar of the card's own
+/// would be under the scrim.
 ///
 /// **It exists because the composition had already drifted twice, and both times in the same
 /// place**: a screen draws its shelf through one path and re-draws the FOCUSED tile through another
@@ -1018,41 +1020,26 @@ pub(crate) fn watched_mark(p: Painter, card: Rect, rad: f32) {
 /// 0.44 the box lands at 84-88px across the whole focus pop, inside the clamp and crisp.
 const PERSON_GLYPH_RATIO: f32 = 0.44;
 
-/// The scale a focused card pops to (shared by every animated card row).
-pub(crate) const CARD_FOCUS_SCALE: f32 = 1.07;
+/// **The scale a focused card pops to**, whatever is on it and wherever it stands: a poster, a still, a
+/// portrait, a chapter. `card_row::give_way` makes the room for it.
+pub(crate) const CARD_FOCUS_SCALE: f32 = 1.09;
 
 /// The scale a focused CONTROL face pops to — the design system's `--focus-scale-control`.
 ///
-/// Every control face takes it: [`Button`], [`CircleButton`] and [`TransportButton`]. It is
-/// deliberately the generic tile's number and no larger — the FILL already carries focus here, so
-/// the pop is the second half of a signal rather than the whole of one, and a control that popped
-/// like a poster (1.09) would out-shout the artwork it sits on.
+/// Every control face takes it: [`Button`], [`CircleButton`] and [`TransportButton`]. It is smaller
+/// than a card's ([`CARD_FOCUS_SCALE`]): the FILL already carries focus here, so the pop is the second
+/// half of a signal rather than the whole of one, and a control that popped like a card would
+/// out-shout the artwork it sits on.
 ///
 /// **A control inside a TRACK does not take it.** The top tab bar's pills and the profile chip are
 /// focused by their row's own motion — the capsule travelling, the chip unfurling — and a pill that
 /// also grew would be two answers to one question. The season strip's BARE pills are not in a track
-/// and do pop — through [`TabGround::Plated`], which carries the factor to the focus capsule that IS
+/// and do pop — through [`TabGround::Plated`], which carries the pop to the focus capsule that IS
 /// the focused pill's face. That last sentence was here for months while nothing in the draw scaled
 /// anything: a claim about another module cannot be compiled, so it read as a description and was
 /// a specification nobody had executed.
 ///
-/// Written as its own constant rather than an alias of [`CARD_FOCUS_SCALE`] because the two are
-/// separate design decisions that happen to have landed on one number; either may move alone.
 pub(crate) const CTRL_FOCUS_SCALE: f32 = 1.07;
-
-/// The gap between two controls that form ONE GROUP — the design system's `--control-gap`, which
-/// sits in `tokens/layout.css` under *Controls* rather than on the `theme::space` ladder, because
-/// it is a property of the control family and not a rung of the vertical rhythm (20 is not on that
-/// ladder at all: `SM` is 16 and `MD` is 24).
-///
-/// **It is deliberately smaller than a `space` rung, and that is the whole distinction.** A
-/// spacing rung separates two things you read as SEPARATE — a primary action and a hint beside it,
-/// a heading and its body. Two peer answers are one object with two faces, so they sit closer than
-/// any block gap would put them; at `space::LG` 40 the pair reads as two unrelated controls that
-/// happen to share a row. The decision alert's `Cancel`/`Delete` pair has always used this
-/// distance (`decision_alert::BUTTON_GAP`, the design's `--alert-btn-gap`); the two are separate
-/// tokens in the design system that happen to have landed on one number, so either may move alone.
-pub(crate) const CONTROL_GAP: f32 = 20.0;
 
 /// One control ROW's focus pop — a spring per control, so the arriving face grows while the one
 /// being left behind shrinks.
@@ -1135,6 +1122,15 @@ impl<const N: usize> CtlPop<N> {
             s
         }
     }
+    /// Every control's pop on this frame, for the line that places them
+    /// ([`ControlLine`](crate::ui::control_line::ControlLine)). `press_scale` as in [`scale_with`](Self::scale_with).
+    /// A line may have more on it than pops: what comes after the last one never grows.
+    pub(crate) fn pops<const M: usize>(&self, press_scale: f32) -> Pops<M> {
+        Pops {
+            grown: std::array::from_fn(|i| self.sp.get(i).map_or(1.0, |sp| sp.pos)),
+            scale: std::array::from_fn(|i| self.scale_with(i, press_scale)),
+        }
+    }
     /// Drop every pop to rest with no motion in between — for a page being torn down or re-mounted,
     /// so the next mount does not open on a control already popped (`detail::reset_view_state`).
     pub fn reset(&mut self) {
@@ -1144,6 +1140,18 @@ impl<const N: usize> CtlPop<N> {
         }
     }
 }
+/// The scales of a line of controls on one frame: as far as the focus has grown them, which their neighbours
+/// give way to, and as they are drawn, with the dip of a press.
+#[derive(Clone, Copy)]
+pub(crate) struct Pops<const N: usize> {
+    pub grown: [f32; N],
+    pub scale: [f32; N],
+}
+
+impl<const N: usize> Pops<N> {
+    pub(crate) const REST: Self = Self { grown: [1.0; N], scale: [1.0; N] };
+}
+
 impl<const N: usize> Default for CtlPop<N> {
     fn default() -> Self {
         Self::new()
@@ -1154,17 +1162,9 @@ impl<const N: usize> Default for CtlPop<N> {
 /// (transport CC/Audio buttons, CircleButton vector icons, the Continue-Watching play badge).
 pub(crate) const DISC_ICON_RATIO: f32 = 0.54;
 
-/// The air between one control of an ACTION ROW and the next, edge to edge — the sibling of
-/// [`StatusOverlay::CTRL_H`] on the other axis, and the second half of what makes the home hero's
-/// row and the detail hero's row one object rather than two that agree by inspection. Both wrote
-/// out a private `20.0` (Home's `HERO_CTRL_GAP`, `detail::CGAP`), so the rhythm those rows are meant
-/// to share was a number two files happened to hold the same copy of.
-///
-/// Deliberately NOT a [`theme::space`] rung: that ladder is the gap between stacked BLOCKS in a
-/// page's vertical flow, and this is the air inside one horizontal control row, measured against
-/// the 60px control it separates. Adding a 20 to the ladder to launder it would put a rung on the
-/// scale that no block spacing may use, which is worse than an honest constant with a home.
-pub(crate) const CTRL_GAP: f32 = 20.0;
+/// The air between two buttons side by side, edge to edge: a hero's action row, a page's toolbar, the
+/// answers of an alert. The sibling of [`StatusOverlay::CTRL_H`] on the other axis.
+pub(crate) const CTRL_GAP: f32 = theme::space::SM;
 
 /// A media card shared by the episode picker and the chapters strip so they resolve + animate
 /// identically: the thumbnail (at `res`, or a dark placeholder), a focus scale-pop about the centre +
@@ -1180,27 +1180,8 @@ pub(crate) fn draw_card(
     focused: bool,
     scale: f32,
 ) {
-    draw_card_peaked(p, frame, sid, thumb, res, radius, focused, scale, CARD_FOCUS_SCALE);
-}
-
-/// [`draw_card`] for a caller whose scale spring targets a peak OTHER than [`CARD_FOCUS_SCALE`] —
-/// the episode filmstrip's own [`crate::ui::theme::EP_CARD_FOCUS_SCALE`] pop, currently 1.04 against
-/// the shared 1.07. The pop factor is taken against the caller's own peak so the folded shadow
-/// still reaches full strength there.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_card_peaked(
-    p: Painter,
-    frame: Rect,
-    sid: u16,
-    thumb: &str,
-    res: (c_int, c_int),
-    radius: f32,
-    focused: bool,
-    scale: f32,
-    peak_scale: f32,
-) {
     // pop factor from the caller's scale spring (0 at rest → 1 at full focus scale) drives the folded shadow
-    let f = if focused { pop_factor(scale, peak_scale) } else { 0.0 };
+    let f = if focused { pop_factor(scale) } else { 0.0 };
     card(
         p,
         frame,
@@ -1216,10 +1197,9 @@ pub(crate) fn draw_card_peaked(
     );
 }
 
-/// A pop spring's scale as a 0..1 focus factor against the `peak` it targets — what drives a
-/// card's folded shadow and an episode still's lift.
-pub(crate) fn pop_factor(scale: f32, peak: f32) -> f32 {
-    ((scale - 1.0) / (peak - 1.0)).clamp(0.0, 1.0)
+/// How far a card at `scale` has popped, 0..1 — what drives its shadow and its sheen.
+pub(crate) fn pop_factor(scale: f32) -> f32 {
+    ((scale - 1.0) / (CARD_FOCUS_SCALE - 1.0)).clamp(0.0, 1.0)
 }
 
 /// How many flat bands [`art_scrim`]'s shader-failure fallback uses for its corner region. 3 is
@@ -2634,9 +2614,8 @@ pub(crate) fn redraw_profile_chip(read: crate::ui::screen::ScrimLiftRead<'_>) {
 /// The two differ on ONE policy and deliberately: what happens when the word does not fit. The chip
 /// ELIDES to a fixed `CHIP_NAME_MAX` budget, because a profile name is user data of any length and
 /// a shortened name is still a name. A verb is not — half of "Mark as Unwatched" teaches less than
-/// the tick it was meant to explain — so a control with a hard bound to respect asks
-/// [`CircleButton::label_budget`] and shows the whole word or none of it
-/// (`detail::watch_cap_at`). Both are right for their content; neither is the default.
+/// the tick it was meant to explain — so a control with a hard bound to respect shows
+/// the whole word or none of it (`detail::hero`'s `disc_caps`). Both are right for their content; neither is the default.
 const DISC_LABEL_LEAD: f32 = 26.0;
 const DISC_LABEL_GAP: f32 = 14.0;
 const DISC_LABEL_TAIL: f32 = 34.0;
@@ -2773,7 +2752,7 @@ impl CircleButton {
     /// beyond the bare disc — i.e. `cap_w(d, 1.0, label_budget(d, room)) - d == room`.
     ///
     /// The INVERSE of [`cap_w`](Self::cap_w), for a caller that has a fixed bound to respect and a
-    /// label to decide about (`detail::watch_cap_at`). Having it here rather than re-derived at
+    /// label to decide about (`detail::hero::compact_label`). Having it here rather than re-derived at
     /// the call site is the same rule the width itself follows: the open geometry is written down
     /// once, so a budget and the shape it is a budget FOR cannot drift apart. Can come back
     /// negative, which means the disc cannot afford a label of any width at all.
@@ -2789,7 +2768,7 @@ impl CircleButton {
     ///
     /// `None` means **this frame is not a capsule**, and it is the widget's whole guard rather than
     /// a convenience: `w <= d` is a caller that asked for a label and was given a bare disc — a row
-    /// that REFUSED the unfurl for want of room ([`label_budget`](Self::label_budget)), or a
+    /// that REFUSED the unfurl for want of room (`detail::hero`'s `disc_caps`), or a
     /// measurement that came back 0 because the font never opened — while its focus spring keeps
     /// climbing to 1. Answering with the arithmetic there returns a NEGATIVE label width, which
     /// then reads as "acres of tail air" to the fade ramp and lights the word up at full alpha; and
@@ -3660,9 +3639,9 @@ pub struct StatusOverlay<'a> {
     /// which pill of the row holds focus — 0 the primary, 1 the `secondary`, 2.. the `extra`
     /// slots; `None` when focus is elsewhere. Ignored for a slot with no pill.
     pub focus: Option<usize>,
-    /// the per-pill [FOCUS POP](CTRL_FOCUS_SCALE) the CALLER's `CtlPop` supplies — see the draw
-    /// for why a lone action takes none.
-    pub scales: [f32; STATUS_ROW_MAX],
+    /// The [FOCUS POP](CTRL_FOCUS_SCALE) of each pill, which the CALLER's `CtlPop` supplies — see
+    /// [`StatusOverlay::row_pops`] for why a lone action takes none.
+    pub(crate) pops: Pops<STATUS_ROW_MAX>,
 }
 
 /// **How long a page has been waiting for what it shows**, the clock of its loading read-out. While the
@@ -3773,7 +3752,7 @@ impl<'a> StatusOverlay<'a> {
             kind,
             phase: 0,
             focus: None,
-            scales: [1.0; STATUS_ROW_MAX],
+            pops: Pops::REST,
         }
     }
     /// How long the wait has lasted, in ms ([`PageWait::ms`]): it turns the spinner, and a `Working`
@@ -4027,10 +4006,9 @@ impl<'a> StatusOverlay<'a> {
         self.focus = i;
         self
     }
-    /// The first two controls' focus pop, normally `[pop.scale(0), pop.scale(1)]`; any `extra`
-    /// control keeps 1.0.
-    pub fn scales(mut self, s: [f32; 2]) -> Self {
-        self.scales[..2].copy_from_slice(&s);
+    /// The focus pops of the row's controls, by slot.
+    pub(crate) fn pops(mut self, pops: Pops<STATUS_ROW_MAX>) -> Self {
+        self.pops = pops;
         self
     }
     /// How far the read-out's ink reaches ABOVE the frame centre: the spinner ring plus its dots
@@ -4091,7 +4069,7 @@ impl<'a> StatusOverlay<'a> {
     }
 
     /// The ROW's labels in draw order — the primary, then the secondary, then the `extra` slots —
-    /// each with the slot index focus and the scales address it by. Empty without a primary.
+    /// each with the slot index focus and the pops address it by. Empty without a primary.
     fn row_labels(&self) -> impl Iterator<Item = (usize, &'a core::ffi::CStr)> + '_ {
         let rest = core::iter::once(self.secondary)
             .chain(self.extra.iter().copied())
@@ -4101,22 +4079,30 @@ impl<'a> StatusOverlay<'a> {
         self.action.into_iter().map(|l| (0, l)).chain(rest)
     }
 
-    /// Lay the row out from its pill widths: one centred run, `CONTROL_GAP` apart — the
+    /// Lay the row out from its pill widths: one centred run, `CTRL_GAP` apart — the
     /// control-group distance a pair of answers uses everywhere else. A lone primary is exactly
-    /// the centred pill it always was.
+    /// the centred pill it always was. Each pill is where it stands on this frame, out of the way of
+    /// the popped one.
     fn row_rects(&self, widths: [Option<f32>; STATUS_ROW_MAX], bands: &StatusBands) -> [Option<Rect>; STATUS_ROW_MAX] {
-        let present = widths.iter().flatten().count();
-        let total = widths.iter().flatten().sum::<f32>()
-            + CONTROL_GAP * present.saturating_sub(1) as f32;
-        let mut x = self.frame.cx() - total * 0.5;
-        let mut out = [None; STATUS_ROW_MAX];
-        for (i, w) in widths.iter().enumerate() {
-            if let Some(w) = w {
-                out[i] = Some(Rect::new(x, bands.action_y, *w, Self::CTRL_H));
-                x += w + CONTROL_GAP;
-            }
+        let all = self.row_pops();
+        let (mut sizes, mut pops, mut n) = ([(0.0, Self::CTRL_H); STATUS_ROW_MAX], Pops::REST, 0);
+        for (i, w) in widths.iter().enumerate().filter_map(|(i, w)| w.map(|w| (i, w))) {
+            sizes[n].0 = w;
+            (pops.grown[n], pops.scale[n]) = (all.grown[i], all.scale[i]);
+            n += 1;
         }
-        out
+        let line = ControlLine { way: Way::Row, x: Edge::Middle(self.frame.cx()), y: Edge::Start(bands.action_y),
+            gap: CTRL_GAP, widest: 0.0, sizes, n, pops };
+        let mut at = 0..n;
+        widths.map(|w| w.and_then(|_| at.next()).map(|i| line.stands(i)))
+    }
+
+    /// **A lone action takes no [`CTRL_FOCUS_SCALE`] pop, deliberately**, and a row does. A read-out's
+    /// single action has no other in its row to be told from, and is mostly the only thing the focus can
+    /// be on, where a pop would be a constant 1.07, a slightly larger button with no signal in it. Once the
+    /// read-out offers two actions (the player's failures do), the caller's `CtlPop` reaches the pills.
+    fn row_pops(&self) -> Pops<STATUS_ROW_MAX> {
+        if self.row_labels().count() > 1 { self.pops } else { Pops::REST }
     }
 
     /// The note's band: `space::MD` under the row when there is one, in the row's place when not.
@@ -4164,8 +4150,13 @@ impl<'a> StatusOverlay<'a> {
     }
 
     /// Every control of the row, by slot (0 the primary, 1 the secondary, 2.. the `extra`
-    /// slots), through the geometry the draw uses.
+    /// slots), as it is drawn on this frame, less the dip of a press.
     pub(crate) fn row_frames_measured(&self, measure: &dyn nj_machine::machine::Measure) -> [Option<Rect>; STATUS_ROW_MAX] {
+        let (stands, pops) = (self.row_stands(measure), self.row_pops());
+        std::array::from_fn(|i| stands[i].map(|r| r.scaled(pops.grown[i])))
+    }
+
+    fn row_stands(&self, measure: &dyn nj_machine::machine::Measure) -> [Option<Rect>; STATUS_ROW_MAX] {
         if self.action.is_none() {
             return [None; STATUS_ROW_MAX];
         }
@@ -4192,7 +4183,7 @@ impl<'a> StatusOverlay<'a> {
     /// measurements deciding the hit target behind the host's measurement capability.
     pub(crate) fn draw_measured(&self, e: &Env, p: Painter, measure: &dyn nj_machine::machine::Measure) {
         let bands = self.bands_measured(measure);
-        let frames = self.row_frames_measured(measure);
+        let frames = self.row_stands(measure);
         self.draw_geometry(e, p, bands, frames, measure);
     }
 
@@ -4290,20 +4281,12 @@ impl<'a> StatusOverlay<'a> {
                 Label::new(r.as_ptr(), sz, ink).h(HAlign::Center).draw(p, band);
             }
         }
-        // **A lone action takes no [`CTRL_FOCUS_SCALE`] pop, deliberately**, and a row does. A
-        // read-out's single action is the ONLY focusable thing on the region it owns —
-        // `library::sync_readout_focus` lands the ring on it the moment the read-out appears and
-        // there is nowhere else for it to go — so a pop would have no sibling to distinguish the
-        // control from and would resolve to a constant 1.07, a slightly larger button with no
-        // signal in it. The pop is a ROW's affordance: once the read-out offers two actions (the
-        // sign-in failure's *Try again* / *Details*), the caller's `CtlPop` scales reach the pills.
-        let row = self.row_labels().count();
+        let pops = self.row_pops();
         for (i, label) in self.row_labels() {
             if let Some(f) = frames[i] {
-                let scale = if row > 1 { self.scales[i] } else { 1.0 };
                 Button::new(label.as_ptr(), STATUS_CAP_SZ, f)
                     .focused(self.focus == Some(i))
-                    .scale(scale)
+                    .scale(pops.scale[i])
                     .draw(e, p);
             }
         }
@@ -5226,7 +5209,17 @@ pub(crate) fn draw_strip(
     ground: TabGround,
 ) {
     let p = p.translate(-scroll, 0.0);
-    strip.draw(p, top, h, ground);
+    let aside = |i| match ground {
+        TabGround::Plated { pop } => strip.aside(lays, i, pop.grown[0]),
+        TabGround::Tracked { .. } => 0.0,
+    };
+    // the selection plate goes with the pill it lies on
+    let (sx, sw) = strip.sel.span();
+    let selected = lays.iter().find(|l| {
+        let r = strip_pill_rect(l, top, h);
+        r.x + r.w >= sx + sw * 0.5
+    });
+    strip.draw(p, top, h, ground, selected.map_or(0.0, |l| aside(l.i)));
     let env = Env::inert();
     for lay in lays {
         let pill = strip_pill_rect(lay, top, h);
@@ -5234,7 +5227,7 @@ pub(crate) fn draw_strip(
             continue;
         }
         let (fm, sm) = strip.mixes((pill.x, pill.w));
-        TabPill::new(lay.label.as_ptr(), theme::size::BODY, pill)
+        TabPill::new(lay.label.as_ptr(), theme::size::BODY, Rect { x: pill.x + aside(lay.i), ..pill })
             .plated()
             .mix(fm, sm)
             .draw(&env, p);
@@ -5333,10 +5326,10 @@ pub(crate) enum TabGround {
     Tracked { glass: bool },
     /// **The detail page's season strip**, bare on artwork with each pill laying its own ground. Its
     /// focused pill is a CONTROL FACE and wears the whole of one: the `CTRL_FOCUS_SCALE` pop and the
-    /// press dip, both folded into `pop` (normally a `CtlPop<1>`'s [`scale`](CtlPop::scale), which is
-    /// what puts `press::scale()` in it), plus the control rim. The selection capsule still does not
-    /// scale — see [`TabStrip::draw`].
-    Plated { pop: f32 },
+    /// press dip, both in `pop` (a `CtlPop<1>`'s [`pops`](CtlPop::pops)), plus the control rim. The pills
+    /// beside it give way ([`TabStrip::aside`]). The selection capsule does not scale — see
+    /// [`TabStrip::draw`].
+    Plated { pop: Pops<1> },
 }
 
 impl TabStrip {
@@ -5384,6 +5377,34 @@ impl TabStrip {
         self.foc.step(foc_t, false, dt);
         crate::ui::anim::probe("tabstrip.foc", self.foc.x.pos, self.foc.x.vel, foc_x, dt);
     }
+    /// How much of the pill `lay` is under the focus capsule, 0..1.
+    fn under(&self, lay: &StripLay) -> f32 {
+        let (x, w) = self.foc.span();
+        let pill = strip_pill_rect(lay, 0.0, 0.0);
+        (((x + w).min(pill.x + pill.w) - x.max(pill.x)) / pill.w).max(0.0)
+    }
+    /// What the capsule, popped to `grown`, adds on each side of a pill that is all under it.
+    fn half(&self, grown: f32) -> f32 { self.foc.span().1 * (grown - 1.0) * 0.5 }
+    /// How far pill `i` of a plated strip stands from its place, to give way to the popped capsule: by the
+    /// rule of a line of controls ([`control_line`](crate::ui::control_line)), what the widest pill grows by,
+    /// away from the capsule. It goes from one side to the other while the capsule passes it, from the pill
+    /// before it to the one after it, so a pill the capsule does not come to does not move.
+    pub(crate) fn aside(&self, lays: &[StripLay], i: usize, grown: f32) -> f32 {
+        let Some(at) = lays.iter().position(|lay| lay.i == i) else { return 0.0 };
+        let middle = |lay: &StripLay| lay.x + lay.w * 0.5;
+        let (x, w) = self.foc.span();
+        let off = x + w * 0.5 - middle(&lays[at]);
+        let next = if off < 0.0 { at.checked_sub(1) } else { Some(at + 1) }.and_then(|j| lays.get(j));
+        let Some(next) = next else { return 0.0 };
+        let widest = lays.iter().map(|lay| strip_pill_rect(lay, 0.0, 0.0).w).fold(0.0, f32::max);
+        -off.signum() * (off / (middle(next) - middle(&lays[at]))).min(1.0) * widest * (grown - 1.0) * 0.5
+    }
+    /// What the pointer takes pill `i` to be, `plate` being where it rests.
+    pub(crate) fn face(&self, lays: &[StripLay], i: usize, plate: Rect, grown: f32) -> Rect {
+        let under = lays.iter().find(|lay| lay.i == i).map_or(0.0, |lay| self.under(lay));
+        let (half, h) = (self.half(grown) * under, plate.h * (grown - 1.0) * under);
+        Rect::new(plate.x + self.aside(lays, i, grown) - half, plate.y - h * 0.5, plate.w + 2.0 * half, plate.h + h)
+    }
     /// Draw both capsules in the painter's own (already scroll-translated) CONTENT space, for a strip
     /// whose pills stand `h` tall at `top`. Selection first, focus over it — when they are on the same
     /// pill the bright one wins, exactly as the boolean match ordered its arms. [`TabGround`] says
@@ -5391,8 +5412,8 @@ impl TabStrip {
     ///
     /// Call this BEFORE the pill loop: the capsules are the pills' ground, and a label drawn under an
     /// opaque focus capsule is a label nobody can read.
-    pub(crate) fn draw(&self, p: Painter, top: f32, h: f32, ground: TabGround) {
-        let cap = |c: &Capsule, col: [f32; 4], rim: Option<[f32; 4]>, scale: f32, cast: bool| {
+    pub(crate) fn draw(&self, p: Painter, top: f32, h: f32, ground: TabGround, sel_aside: f32) {
+        let cap = |c: &Capsule, col: [f32; 4], rim: Option<[f32; 4]>, scale: f32, cast: bool, aside: f32| {
             let (x, w) = c.span();
             let a = c.alpha();
             // sub-code alpha or a sub-pixel width is nothing on screen but still a full rrect pass
@@ -5400,7 +5421,7 @@ impl TabStrip {
                 // The pop + press dip, about the capsule's own centre — 1.0 for a tracked strip,
                 // which never scales. The RADIUS stays keyed to the drawn height so a scaled capsule
                 // is still a capsule rather than a rounded rectangle.
-                let r = Rect::new(x, top, w, h).scaled(scale);
+                let r = Rect::new(x + aside, top, w, h).scaled(scale);
                 let h = r.h;
                 // The lift every other focused control face wears (`control_cast`, via
                 // `Button::plate`) — owner correction, 2026-09-06: a plated strip's focused pill IS
@@ -5453,6 +5474,7 @@ impl TabStrip {
             // No cast: it marks a PAGE fact (which department you are browsing), not the control
             // under your thumb, and only the thing focus is actually on lifts off the page.
             false,
+            sel_aside,
         );
         // The FOCUS capsule keeps its near-white fill: it is the one thing on this row that must not
         // read as a material, because the material is what everything else here is and focus has to
@@ -5472,9 +5494,9 @@ impl TabStrip {
         // pill sits bare on artwork, so `cast: true` below.
         match ground {
             TabGround::Plated { pop } => {
-                cap(&self.foc, crate::ui::ACCENT, Some(theme::CARD_SHEEN), pop, true)
+                cap(&self.foc, crate::ui::ACCENT, Some(theme::CARD_SHEEN), pop.scale[0], true, 0.0)
             }
-            TabGround::Tracked { .. } => cap(&self.foc, crate::ui::ACCENT, None, 1.0, false),
+            TabGround::Tracked { .. } => cap(&self.foc, crate::ui::ACCENT, None, 1.0, false, 0.0),
         }
     }
     /// The `(focus, selected)` mixes pill `pill` (content-space `(x, w)`) should ink itself with —
@@ -6751,6 +6773,7 @@ impl StripRender {
             TOP_BAR_Y,
             TAB_PILL_H,
             TabGround::Tracked { glass: glass_on },
+            0.0,
         );
         for i in 0..n {
             // ONE prefix sum per pill: `tab_pill_x` is O(i), and it was walked twice here — once for

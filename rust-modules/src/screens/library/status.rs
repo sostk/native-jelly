@@ -26,7 +26,7 @@ impl LibraryScreen {
         // (`glyph_ceiling`'s own doc). At the current anchor it never does; the ceiling is a guard. `self.libraries` empty is exactly the condition `draw_library_controls` itself
         // uses to skip drawing the strip at all.
         if !self.libraries.is_empty() {
-            overlay = overlay.glyph_ceiling(CONTENT_TOP + StatusOverlay::CTRL_H);
+            overlay = overlay.glyph_ceiling(layout::LIBRARY_ROW_Y + StatusOverlay::CTRL_H);
         }
         if let Some(reason) = reason.filter(|_| part.is_none()) { overlay = overlay.reason(reason); }
         match self.status_elem() {
@@ -45,9 +45,9 @@ impl LibraryScreen {
 
     /// The first row of the wall, for the frames that stand in for it.
     fn part_tiles(&self) -> Option<StatusTiles> {
-        let first = Rect::new(self.layout.cell_x(0), CONTENT_TOP + self.layout.grid_top() - self.scroll.pos,
-            self.layout.card_w(), self.layout.card_h());
-        self.listing_is_a_part().then(|| StatusTiles::row(first, self.layout.style().gap, self.layout.cols()))
+        let style = self.layout.style();
+        let first = Rect::new(style.margin_x, CONTENT_TOP + self.layout.grid_top() - self.scroll.pos, style.w, style.h);
+        self.listing_is_a_part().then(|| StatusTiles::row(first, style.gap(), self.layout.cols()))
     }
 
     /// The read-out's one control: *Try again* on a failed source, *Clear filters* on a listing the
@@ -107,9 +107,10 @@ impl LibraryScreen {
     /// What stands under the last row of a listing that goes on: a spinner while it is read, the
     /// page's own failure line while a failed read waits for its retry (which needs no key).
     pub(super) fn more_status<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<(Rect, StatusKind)> {
-        let (top, h) = self.layout.more_band()?;
+        let (_, h) = self.layout.more_band()?;
+        let top = self.pair.detail.wall(cx.focus.current, 1.0).row_top(self.layout.rows);
         let kind = if H::listing(cx).fetch() == SecFetch::Failed { StatusKind::Failed } else { StatusKind::Working };
-        Some((Rect::new(MARGIN_X, CONTENT_TOP + top - self.scroll.pos, layout::GRID_RIGHT - MARGIN_X, h), kind))
+        Some((Rect::new(MARGIN_X, top, self.layout.right() - MARGIN_X, h), kind))
     }
 
     pub(super) fn status_frame(&self) -> Rect {

@@ -3,12 +3,13 @@
 use std::ffi::CStr;
 
 use super::*;
-use crate::ui::card_row::{self, TileLabel};
-use crate::ui::consts::{CARD_H, MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
+use crate::ui::card_row::{Face, RowStyle, TileLabel};
+use crate::ui::consts::{CARD_H, GAP, MARGIN_X, MARGIN_Y, POSTER_POP, SCR_H, SCR_W};
+use crate::ui::control_line::{ControlLine, Edge as LineEdge, Way};
 use crate::ui::fmt::{self, RatingScale};
 use crate::ui::icons::Icon;
 use crate::ui::label::{HAlign, Label, VAlign};
-use crate::ui::poster_grid::{self, COLS, STYLE};
+use crate::ui::poster_grid::{self, Wall, COLS};
 use crate::ui::screen::{Activate, AxisMask, EdgeRule, ElemKind, GroupKind, Hover, Seat, Stop};
 use crate::ui::text_view::TextView;
 use crate::ui::theme::{self, size, space};
@@ -27,11 +28,20 @@ pub(super) const EDIT: u32 = 13;
 const FIRST: u32 = 32;
 const CREATE: u32 = 1;
 pub(super) const RETRY: u32 = 12;
-pub(super) const HEADER: f32 = widgets::TOP_BAR_BOTTOM + space::LG;
-const TITLE: f32 = HEADER + 62.0;
-const META: f32 = TITLE + 80.0;
-const SUMMARY: f32 = META + space::LG;
-const GRID_TOP: f32 = SUMMARY + 131.0;
+/// The header: the page's or the list's name, the selected item's title and one line of facts. Its
+/// height never depends on the item, so the wall never moves.
+pub(super) const HEADER: f32 = widgets::TOP_BAR_BOTTOM + space::MD;
+/// The capitals of a LABEL line and of a DISPLAY title.
+const LABEL_CAP: f32 = 20.0;
+const TITLE_CAP: f32 = 36.0;
+/// The title's cap top.
+const TITLE: f32 = HEADER + LABEL_CAP + space::SM;
+/// The middle of the line of facts.
+const META: f32 = TITLE + TITLE_CAP + space::MD + LABEL_CAP * 0.5;
+/// The posters of a playlist carry their names on the picture, and nothing under it.
+const STYLE: RowStyle = RowStyle { text_h: 0.0, ..poster_grid::STYLE };
+/// The header stays where it is, so its distance is kept from the focused poster.
+const GRID_TOP: f32 = META + LABEL_CAP * 0.5 + GAP + POSTER_POP;
 const GRID_CLIP: Rect = Rect::new(0.0, GRID_TOP - space::MD, SCR_W, SCR_H - GRID_TOP + space::MD);
 /// Where the grid stands, for what is said in its place.
 const GRID_REGION: Rect = Rect::new(0.0, GRID_TOP, SCR_W, SCR_H - GRID_TOP - MARGIN_Y);
@@ -111,10 +121,6 @@ impl<'a> Card<'a> {
         };
         TileFacts { owner, src: sid.raw(), kind, title, thumb, ..Default::default() }
     }
-
-    fn overview(&self) -> &'a str {
-        match self { Self::List(p, _) => &p.overview, Self::Video(e) => &e.overview }
-    }
 }
 
 /// Localized display strings for the selected card, rebuilt when the source rows or focus change.
@@ -140,8 +146,6 @@ impl Preview {
         Self { key, line, rating }
     }
 }
-
-fn press_scale(scale: f32) -> f32 { if scale > 0.0 { scale } else { 1.0 } }
 
 impl PlaylistsScreen {
     pub(super) fn browsing(&self) -> bool {
@@ -203,9 +207,12 @@ impl PlaylistsScreen {
         if elem == CREATE { msg::jellyfin_playlist_new_c() } else { msg::jellyfin_playlist_edit_c() }
     }
 
-    fn control_rect(&self, elem: u32, measure: &dyn Measure) -> Rect {
-        let width = Button::pill_w_measured(self.control_label(elem), size::BODY, elem == CREATE, false, measure);
-        Rect::new(SCR_W - MARGIN_X - width, HEADER, width, 64.0)
+    /// The toolbar: New or Edit, as a line that ends at the page's right margin.
+    pub(super) fn toolbar(&self, press: f32, measure: &dyn Measure) -> ControlLine<1> {
+        let primary = self.primary();
+        let w = Button::pill_w_measured(self.control_label(primary), size::BODY, primary == CREATE, false, measure);
+        ControlLine { way: Way::Row, x: LineEdge::End(SCR_W - MARGIN_X), y: LineEdge::Start(HEADER), gap: widgets::CTRL_GAP,
+            widest: 0.0, sizes: [(w, 64.0)], n: 1, pops: self.ctl_pop.pops(press) }
     }
 
     /// The page has nothing to show because its read failed or was refused.
@@ -234,8 +241,8 @@ impl PlaylistsScreen {
         let mut read_out = StatusOverlay::new(GRID_REGION, caption, kind).phase(ms);
         read_out = if lists { read_out.page(crate::appkit::unread::GLYPH) } else {
             // The playlist's header stays on the page: only the grid's part of it failed.
-            let first = poster_grid::cell(0, GRID_TOP, 0.0, &[]);
-            read_out.block(crate::appkit::unread::GLYPH, StatusTiles::row(first, STYLE.gap, COLS))
+            let first = Rect::new(STYLE.margin_x, GRID_TOP, STYLE.w, STYLE.h);
+            read_out.block(crate::appkit::unread::GLYPH, StatusTiles::row(first, STYLE.gap(), COLS))
         };
         if kind != StatusKind::Failed { return Some(read_out); }
         if lists && self.notice == Notice::Failed {
@@ -260,7 +267,7 @@ impl PlaylistsScreen {
 
     pub(super) fn grid_groups(&self, measure: &dyn Measure, out: &mut Vec<GroupSpec>) {
         out.push(GroupSpec { id: TOOLS, kind: GroupKind::Row { wrap: false }, seat: Seat::First,
-            reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.control_rect(self.primary(), measure),
+            reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.toolbar(0.0, measure).reach(),
             len: 1, elem: ElemKind::Control });
         if let Some(extent) = self.retry_rect(measure) {
             out.push(GroupSpec { id: READ_OUT, kind: GroupKind::Free, seat: Seat::First,
@@ -310,7 +317,7 @@ impl PlaylistsScreen {
     fn scroll_for(&self, elem: Option<u32>) -> f32 {
         let Some(e) = elem else { return 0.0 };
         match self.index(e) {
-            Some(index) => (index / COLS) as f32 * poster_grid::ROW_PITCH,
+            Some(index) => (index / COLS) as f32 * poster_grid::row_pitch(&STYLE),
             None if self.grid_group(e).is_some() || e >= crate::ui::dispatch::STRIP_BASE => 0.0,
             None => self.scroll.pos,
         }
@@ -336,8 +343,9 @@ impl PlaylistsScreen {
         if (self.scroll.pos - target).abs() > 0.25 || self.scroll.vel.abs() > 0.5 {
             fx.note(PresentEvent::Motion);
         }
+        self.ctl_pop.step((focus == Some(self.primary())).then_some(0), dt);
         self.follow_cards();
-        self.pops.tick(focus.and_then(|elem| self.index(elem).map(|index| (elem, index))), &STYLE, dt);
+        self.pops.tick(focus.and_then(|elem| self.index(elem).map(|index| (elem, index))), COLS, &STYLE, dt);
     }
 
     /// The user moved focus to `elem`: if it is a card, it grows from rest.
@@ -347,8 +355,16 @@ impl PlaylistsScreen {
         self.pops.lift(elem, index);
     }
 
-    pub(super) fn card_scale(&self, index: usize, focused: bool, press: f32) -> f32 {
-        self.pops.scale(self.elem(index), index, focused, press, &STYLE)
+    /// The wall at `scroll` while `focus` holds focus.
+    fn wall(&self, focus: Option<u32>, scroll: f32, press: f32) -> Wall<'_> {
+        let focus = focus.and_then(|elem| self.index(elem).map(|index| (elem, index)));
+        Wall { sty: STYLE, cols: COLS, n: self.len(), y: GRID_TOP - scroll,
+            pops: &self.pops, focus, press, centred: false }
+    }
+
+    #[cfg(test)]
+    pub(super) fn card_scale(&self, index: usize, focus: u32) -> f32 {
+        self.wall(Some(focus), self.scroll.pos, 1.0).at(index).scale
     }
 
     fn follow_cards(&mut self) {
@@ -359,39 +375,33 @@ impl PlaylistsScreen {
 
     pub(super) fn grid_place<H: AppLike>(&self, elem: u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         if let Some(index) = self.index(elem) {
-            let scroll = if at == At::Drawn { self.scroll.pos }
-                else { self.scroll_for(cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem)) };
-            let cell = poster_grid::cell(index, GRID_TOP, scroll, &[]);
-            Some(Placed { rect: cell.scaled(STYLE.focus_scale), rest_rect: cell, clip: GRID_CLIP, index: Some(index as u32) })
+            let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+            let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_for(focus) };
+            Some(self.wall(focus, scroll, cx.press.scale).placed(index, at, GRID_CLIP))
         } else if self.grid_group(elem) == Some(TOOLS) {
-            let rect = self.control_rect(elem, cx.measure);
-            Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) })
+            Some(self.toolbar(cx.press.scale, cx.measure).placed(0, at, Rect::FULL))
         } else if elem == RETRY {
             let rect = self.retry_rect(cx.measure)?;
             Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) })
         } else { None }
     }
 
-    fn draw_card<H: AppLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter, index: usize, focused: bool) {
-        let Some(card) = self.card(index) else { return };
-        let facts = card.facts(self.sid);
-        let cell = poster_grid::cell(index, GRID_TOP, self.scroll.pos, &[]);
-        let scale = self.card_scale(index, focused, f.press.scale);
-        let rect = cell.scaled(scale);
-        if !card_row::paint_visible(p, rect, scale, focused) { return; }
-        let art = Art::Poster(Some(facts));
-        if focused {
-            card_row::draw_focused(p, art, rect, scale, &STYLE, None, &TileLabel::default(), f.measure);
-        } else { card_row::draw_tile(p, art, rect, scale, &STYLE, None); }
-        // The neutral collection widget draws its own multiline name when artwork is absent.
-        if facts.kind != TileKind::Collection || !facts.thumb.is_empty() {
-            widgets::poster_label(p, rect, STYLE.tile_radius(rect, scale), facts.title, f.measure);
-        }
-        if f.records_stops() {
-            if let Some(elem) = self.elem(index) {
-                f.stop(p, Stop { key: self.key(elem), rect, rest_rect: cell, clip: GRID_CLIP,
-                    hover: Hover::Focus, activate: Activate::Press });
-            }
+    fn draw_wall<H: AppLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter, focus: Option<u32>) {
+        let wall = self.wall(focus, self.scroll.pos, f.press.scale);
+        let facts = |i| self.card(i).map(|card| card.facts(self.sid));
+        wall.draw(p, f.measure,
+            |i| Some(Face { art: Art::Poster(Some(facts(i)?)), resume: None }),
+            |_| TileLabel::default(),
+            |p, i, at, _| {
+                // The neutral collection widget draws its own multiline name when artwork is absent.
+                let Some(facts) = facts(i).filter(|t| t.kind != TileKind::Collection || !t.thumb.is_empty()) else { return };
+                widgets::poster_label(p, at.rect(), STYLE.tile_radius(at.rect(), at.scale), facts.title, f.measure);
+            });
+        if !f.records_stops() { return; }
+        for i in wall.each() {
+            let Some(elem) = self.elem(i) else { continue };
+            let Placed { rect, rest_rect, clip, .. } = wall.placed(i, At::Drawn, GRID_CLIP);
+            f.stop(p, Stop { key: self.key(elem), rect, rest_rect, clip, hover: Hover::Focus, activate: Activate::Press });
         }
     }
 
@@ -407,37 +417,35 @@ impl PlaylistsScreen {
         let crumb = if self.page == Page::Lists { msg::jellyfin_playlist_title() }
             else { self.list.as_ref().map_or(msg::jellyfin_playlist_title(), |p| p.name.as_str()) };
         let primary = self.primary();
-        let rect = self.control_rect(primary, f.measure);
-        let text_w = rect.x - MARGIN_X - space::LG;
+        let line = self.toolbar(f.press.scale, f.measure);
+        let text_w = line.reach().x - MARGIN_X - space::LG;
         let heading = f.measure.fit_line(crumb, text_w, size::LABEL, true);
-        Label::new(heading.as_ptr(), size::LABEL, theme::TEXT_SECONDARY).bold()
-            .draw(p, Rect::new(MARGIN_X, HEADER, text_w, 64.0));
-        let on = focused == Some(primary);
-        let scale = if on { widgets::CTRL_FOCUS_SCALE * press_scale(f.press.scale) } else { 1.0 };
-        let mut button = Button::new(self.control_label(primary).as_ptr(), size::BODY, rect)
-            .palette(self.ground.palette()).focused(on).scale(scale);
+        Label::new(heading.as_ptr(), size::LABEL, theme::TEXT_SECONDARY).bold().v(VAlign::CapTop)
+            .draw(p, Rect::new(MARGIN_X, HEADER, text_w, 0.0));
+        let mut button = line.button(0, self.control_label(primary))
+            .palette(self.ground.palette()).focused(focused == Some(primary));
         if primary == CREATE { button = button.icon(Icon::Plus); }
         button.draw(&Env::inert(), p);
-        if f.records_stops() { f.stop(p, Stop { key: self.key(primary), rect: rect.scaled(scale), rest_rect: rect,
-            clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Press }); }
+        if f.records_stops() { f.stop(p, line.stop(0, self.key(primary), Activate::Press, Rect::FULL)); }
 
-        let width = SCR_W - 2.0 * MARGIN_X;
         if let (Some(card), Some(info)) = (self.card(index), &self.preview) {
-            let title = f.measure.fit_line(card.facts(self.sid).title, width, size::DISPLAY, true);
+            // The title stands beside the controls, not under them.
+            let title = f.measure.fit_line(card.facts(self.sid).title, text_w, size::DISPLAY, true);
             Label::new(title.as_ptr(), size::DISPLAY, theme::TEXT_PRIMARY).bold().v(VAlign::CapTop)
-                .draw(p, Rect::new(MARGIN_X, TITLE, width, 0.0));
+                .draw(p, Rect::new(MARGIN_X, TITLE, text_w, 0.0));
+            // What went wrong takes the place of the facts.
+            let (line, rating) = if self.notice == Notice::None { (info.line.as_str(), info.rating.as_ref()) }
+                else { (self.status(), None) };
             let mut x = MARGIN_X;
-            if let Some(score) = &info.rating {
+            if let Some(score) = rating {
                 x += widgets::rating_group(p, x, META, msg::jellyfin_playlist_rating(), &[RatingCell {
                     mark: &[], value: score, suffix: fmt::rating_suffix(RatingScale::OutOfTen),
                 }], f.measure) + space::MD;
             }
             let meta_w = SCR_W - MARGIN_X - x;
-            let line = f.measure.fit_line(&info.line, meta_w, size::LABEL, false);
+            let line = f.measure.fit_line(line, meta_w, size::LABEL, false);
             Label::new(line.as_ptr(), size::LABEL, theme::TEXT_SECONDARY)
                 .draw(p, Rect::new(x, META, meta_w, 0.0));
-            TextView::new(card.overview(), size::BODY, theme::TEXT_READING).with_measure(f.measure)
-                .leading(39.0).max_lines(2).draw(p, Rect::new(MARGIN_X, SUMMARY, width, 88.0));
         } else if let Some(read_out) = self.read_out(self.wait.ms()) {
             read_out.focused(focused == Some(RETRY)).draw_measured(&Env::inert(), p, f.measure);
             if let Some(rect) = self.retry_rect(f.measure) {
@@ -445,6 +453,7 @@ impl PlaylistsScreen {
                     clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Direct }); }
             }
         } else {
+            let width = SCR_W - 2.0 * MARGIN_X;
             let empty = TextView::new(msg::jellyfin_playlist_empty(), size::BODY, theme::TEXT_READING)
                 .with_measure(f.measure).h(HAlign::Center).max_lines(3);
             let h = empty.measure_h(width);
@@ -453,10 +462,7 @@ impl PlaylistsScreen {
 
         let _scope = f.clip(p, GRID_CLIP);
         let clipped = p.clipped(GRID_CLIP);
-        for i in poster_grid::visible(self.len(), GRID_TOP, self.scroll.pos) {
-            if current != Some(i) { self.draw_card(f, clipped, i, false); }
-        }
-        if let Some(i) = current { self.draw_card(f, clipped, i, true); }
+        self.draw_wall(f, clipped, focused);
     }
 }
 
@@ -489,9 +495,8 @@ mod tests {
         assert!(empty.rating.is_none());
         let e = Entry { year: Some(2010), runtime_ms: Some(5_400_000),
             certificate: "PG".into(), genres: vec!["Drama".into(), "Family".into()], rating: Some(8.4),
-            overview: "An unforgettable trip.".into(), ..Default::default() };
+            ..Default::default() };
         let info = Preview::new(key, Card::Video(&e));
-        assert_eq!(Card::Video(&e).overview(), "An unforgettable trip.");
         for part in ["2010", &fmt::dur_short(5_400_000), "PG", "Drama", "Family"] {
             assert!(info.line.contains(part));
         }
@@ -510,9 +515,9 @@ mod tests {
         assert_eq!(s.wheel_destination(Some(last - 1), -1.0), Some(s.key(last)));
         assert_eq!(s.wheel_destination(Some(last), -1.0), None);
         assert_eq!(s.wheel_destination(Some(FIRST), 1.0), Some(s.key(CREATE)));
-        let cell = poster_grid::cell(COLS, GRID_TOP, s.scroll_for(Some(last)), &[]);
+        let cell = s.wall(Some(last), s.scroll_for(Some(last)), 1.0).at(COLS).rest;
         assert_eq!(cell.y, GRID_TOP);
-        assert!(cell.scaled(STYLE.focus_scale).y >= GRID_CLIP.y);
+        assert!(cell.scaled(crate::ui::widgets::CARD_FOCUS_SCALE).y >= GRID_CLIP.y);
         assert!(cell.y + CARD_H < SCR_H - crate::ui::consts::MARGIN_Y);
     }
 }

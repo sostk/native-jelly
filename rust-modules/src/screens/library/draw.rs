@@ -54,7 +54,7 @@ mod layer_tests {
             "the focused capsule's growth belongs in the paint envelope");
         assert!(super::document_band_visible(p.translate(0.0, 300.0), above, height, 1.0));
         assert!(!super::document_band_visible(p, super::SCR_H + pad + 1.0, height, 1.0));
-        assert!(!super::document_band_visible(p, -2000.0, super::layout::GRID_HEAD_H, 1.0));
+        assert!(!super::document_band_visible(p, -2000.0, 200.0, 1.0));
     }
 
     #[test]
@@ -65,7 +65,7 @@ mod layer_tests {
         assert!(nj_gfx::gfx::culled(0.0, 0.0, 100.0, 100.0),
             "discovery suppresses GL draws without suppressing paint declarations");
         assert!(super::document_band_visible(crate::ui::Painter::root(),
-            super::CONTENT_TOP, super::layout::GRID_HEAD_H, 1.0));
+            super::CONTENT_TOP, 200.0, 1.0));
     }
 
     #[test]
@@ -171,17 +171,11 @@ impl LibraryScreen {
                 let Some(shelf) = H::section_hubs(f.cx).shelves().get(index) else { continue };
                 let origin = self.layout.shelf_y(index, self.scroll.pos);
                 if !shelf_on_screen(origin, self.layout.shelf_pitch(index)) { continue; }
-                let heading_y = origin - crate::ui::consts::TITLE_DY - row.motion.lift();
+                let heading_y = origin - crate::ui::consts::TITLE_DY - row_style(row).room(row.motion.open()).0;
                 card_row::draw_heading(p, &shelf.title, "", MARGIN_X,
                     heading_y, layout::GRID_RIGHT - MARGIN_X, f.measure);
-                let focused = f.focus.current.and_then(|key| row.elems.iter().position(|elem| *elem == key.elem));
-                for col in 0..row.elems.len() {
-                    if focused == Some(col) { continue; }
-                    self.draw_shelf_tile(index, col, false, f);
-                }
-                if let Some(col) = focused {
-                    self.draw_shelf_tile(index, col, true, f);
-                }
+                let focused = f.focus.current.map(|key| key.elem);
+                self.draw_shelf(index, focused, false, f);
             }
         });
         if let Some(y) = self.layout.grid_heading_y(self.scroll.pos)
@@ -204,10 +198,10 @@ impl LibraryScreen {
 
     fn draw_library_controls<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha * self.page_fade.alpha());
-        let pop = self.library_pop.scale_with(0, f.press.scale);
-        let y = CONTENT_TOP - self.scroll.pos - self.shelves.first().map_or(0.0, |row| row.motion.lift());
+        let pop = self.library_pop.pops::<1>(f.press.scale);
+        let y = layout::LIBRARY_ROW_Y - self.scroll.pos;
         if self.libraries.is_empty()
-            || !document_band_visible(p, y, crate::ui::widgets::StatusOverlay::CTRL_H, pop) { return; }
+            || !document_band_visible(p, y, crate::ui::widgets::StatusOverlay::CTRL_H, pop.scale[0]) { return; }
         // Singleton selectors are hidden for every profile in `sync`; the remaining controls
         // are always the library pill strip — drawn through the one shared strip path.
         crate::ui::widgets::draw_strip(p, &self.library_capsules, &self.library_lays(f.cx), y,
@@ -267,28 +261,24 @@ impl LibraryScreen {
         });
     }
 
-    fn draw_shelf_tile<H: LibraryLike>(&self, row: usize, col: usize, focused: bool, f: &DrawFrame<'_, '_, H>) {
+    /// The cards of shelf `row`, or its focused card `alone`.
+    fn draw_shelf<H: LibraryLike>(&self, row: usize, focus: Option<u32>, alone: bool, f: &DrawFrame<'_, '_, H>) {
         let Some(shelf) = H::section_hubs(f.cx).shelves().get(row) else { return };
-        let Some(item) = shelf.items.get(col) else { return };
-        let model = &self.shelves[row];
-        let style = row_style(model);
-        let mut rect = self.shelf_rect(row, col);
-        let scale = model.motion.scale(col) * if focused && f.press.scale > 0.0 { f.press.scale } else { 1.0 };
-        if focused && f.press.scale > 0.0 { rect = rect.scaled(f.press.scale); }
-        if !on_axis(rect.x, rect.w, SCR_W, 32.0) { return; }
         let p = f.painter.alpha(f.page_alpha * self.page_fade.alpha());
-        let art = if shelf.landscape { Art::Still(Some(tile_facts::of(item))) } else { Art::Poster(Some(tile_facts::of(item))) };
-        let resume = if shelf.landscape { None } else { item.resume_frac() };
-        if focused {
-            card_row::draw_focused(p, art, rect, scale, style, resume,
-                &shelf_label(shelf, col).revealed(model.motion.band_reveal())
-                    .settling(model.motion.settle_lag(model.elems.len(), col, style)), f.measure);
-        } else {
-            card_row::draw_tile(p, art, rect, scale, style, resume);
-        }
-        if shelf.landscape {
-            crate::ui::widgets::still_overlay(p, &tile_facts::of(item), rect, style.tile_radius(rect, scale), shelf.is_continue, f.measure);
-        }
+        let cards = self.shelf_cards(row, focus, f.press.scale);
+        let face = |i: usize| {
+            let item = shelf.items.get(i)?;
+            let facts = tile_facts::of(item);
+            let (art, resume) = if shelf.landscape { (Art::Still(Some(facts)), None) }
+                else { (Art::Poster(Some(facts)), item.resume_frac()) };
+            Some(card_row::Face { art, resume })
+        };
+        let over = |p, i: usize, at: &card_row::CardAt, _| if shelf.landscape {
+            let radius = cards.sty.tile_radius(at.rect(), at.scale);
+            crate::ui::widgets::still_overlay(p, &tile_facts::of(&shelf.items[i]), at.rect(), radius, shelf.is_continue, f.measure);
+        };
+        let label = |i| shelf_label(shelf, i);
+        if alone { cards.draw_focused(p, f.measure, face, label, over); } else { cards.draw(p, f.measure, face, label, over); }
     }
 
     pub(crate) fn redraw_focused<H: LibraryLike>(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
@@ -298,13 +288,12 @@ impl LibraryScreen {
         if self.pair.detail.index_of(key.elem).is_some() {
             let parent = f.page_alpha;
             f.page_alpha *= self.page_fade.alpha() * self.grid_fade.alpha();
-            self.pair.detail.draw_focused(f, Some(key));
+            self.pair.detail.draw_cards(f, Some(key), true);
             f.page_alpha = parent;
             return;
         }
-        if let Some((row, col)) = self.shelves.iter().enumerate().find_map(|(row, shelf)|
-            shelf.elems.iter().position(|elem| *elem == key.elem).map(|col| (row, col))) {
-            self.draw_shelf_tile(row, col, true, f);
+        if let Some(row) = self.shelves.iter().position(|shelf| shelf.elems.contains(&key.elem)) {
+            self.draw_shelf(row, Some(key.elem), true, f);
         }
     }
 }

@@ -23,6 +23,7 @@ use std::os::raw::{c_char, c_int};
 pub(crate) mod qr;
 pub mod anim;
 pub mod card_row;
+pub(crate) mod control_line; // a row or a column of controls: places, room for the focused one, pointer
 pub(crate) mod card_motion;
 #[cfg(feature = "devtriggers")]
 pub(crate) mod card_motion_metrics;

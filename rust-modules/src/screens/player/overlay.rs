@@ -1006,7 +1006,7 @@ impl<H: crate::screens::registry::PlayerLike + crate::screens::registry::Metadat
         match &mut self.panel {
             Panel::Tracks(p) => p.draw(appear, measure),
             Panel::Info(p) => p.draw(ps, appear, measure, H::metadata(f.cx)),
-            Panel::Chapters(p) => p.draw(ps, appear, measure, H::metadata(f.cx)),
+            Panel::Chapters(p) => p.draw(ps, appear, f.press.scale, measure, H::metadata(f.cx)),
             Panel::More(p) => p.draw(appear, measure),
             // Fixed y, never the live caption's own baseline — see `player_hud::CAPSULE_BOTTOM_Y`.
             Panel::Timing(p) => p.draw(crate::appkit::player_hud::CAPSULE_BOTTOM_Y, appear),

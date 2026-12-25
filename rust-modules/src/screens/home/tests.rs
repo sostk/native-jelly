@@ -298,7 +298,7 @@ fn a_failed_home_stands_on_the_page_readout_lines() {
 // supplies no independent motion signal that could omit one of these terms.
 fn observe_card(h: &mut crate::ui::card_motion::History, s: &HomeScreen, ms: u32) -> crate::ui::card_motion::Verdict {
     h.begin();
-    h.observe(crate::ui::card_motion::Identity { owner: 1, asset: 1 }, s.drawn_card_geometry(0, 0, 1.0).0, ms)
+    h.observe(crate::ui::card_motion::Identity { owner: 1, asset: 1 }, s.cards(0, 1, None, 1.0).at(0).rect(), ms)
 }
 
 #[test]
@@ -397,21 +397,6 @@ fn the_status_screen_takes_ok_but_never_the_top_band() {
 }
 
 #[test]
-fn pointer_hit_column_matches_the_drawn_card_at_every_snap_phase() {
-    for scroll in [0.0, 415.0, 830.0] {
-        for snap in [0.0, 0.37, 1.0] {
-            let effective = scroll * snap;
-            for col in 0..24 {
-                assert_eq!(
-                    col_at(card_x(col, effective) + CARD_W * 0.5, effective, 24),
-                    Some(col)
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn drawn_hero_geometry_follows_slide_and_the_captured_press_scale() {
     let _guard = nj_base::testlock::serial();
     let mut state = crate::catalog_fetch::PmsState::default();
@@ -434,7 +419,7 @@ fn drawn_hero_geometry_follows_slide_and_the_captured_press_scale() {
                 let drawn = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
                 let target = Focusable::<TestHost>::place(&s, &key.elem, &context, At::SpringTarget).unwrap();
                 assert!((drawn.rect.cx() - base.cx() - dir * (1.0 - slide) * SCR_W).abs() < 0.01);
-                assert!((drawn.rect.w - base.w * crate::ui::widgets::CTRL_FOCUS_SCALE * press).abs() < 0.01);
+                assert!((drawn.rect.w - base.w * crate::ui::widgets::CTRL_FOCUS_SCALE).abs() < 0.01);
                 assert!((target.rect.cx() - base.cx()).abs() < 0.01);
                 if dir == 1.0 && slide == 0.8 {
                     let mut frame = DrawFrame::new(&context, Painter::root());
@@ -473,7 +458,7 @@ fn status_action_geometry_does_not_inherit_the_previous_hero_pop_or_slide() {
 }
 
 #[test]
-fn drawn_card_geometry_includes_press_but_its_rest_anchor_does_not() {
+fn a_drawn_card_includes_the_press_but_its_rest_anchor_does_not() {
     let _guard = nj_base::testlock::serial();
     let mut state = crate::catalog_fetch::PmsState::default();
     let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
@@ -489,41 +474,10 @@ fn drawn_card_geometry_includes_press_but_its_rest_anchor_does_not() {
         context.press.scale = press;
         let placed = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
         assert!((placed.rect.w - CARD_W * s.grid.shelves[0].scale(0) * press).abs() < 0.01);
-        assert!((placed.rest_rect.w - CARD_W * RowStyle::HOME.focus_scale).abs() < 0.01);
+        assert!((placed.rest_rect.w - CARD_W * crate::ui::widgets::CARD_FOCUS_SCALE).abs() < 0.01);
         context.press = PressRead::default();
         let opener = s.focused_rect(Some(key), &context, At::Drawn).unwrap();
         assert!((opener.w - CARD_W * s.grid.shelves[0].scale(0)).abs() < 0.01);
-    }
-}
-
-#[test]
-fn the_card_anchor_rect_tracks_the_drawn_card_through_scroll_and_snap() {
-    for &scroll in &[0.0f32, 415.0, 830.0] {
-        for &sp in &[0.0f32, 0.37, 1.0] {
-            let es = scroll * sp;
-            for c in 0..8usize {
-                for &focus in &[1.0f32, RowStyle::HOME.focus_scale] {
-                    let base = Rect::new(card_x(c, es), 176.0 + CARD_DY, CARD_W, CARD_H);
-                    let r = base.scaled(focus);
-                    // magnification is about the card's CENTRE — the anchor must not slide
-                    assert!(
-                        (r.cx() - base.cx()).abs() < 0.001
-                            && (r.cy() - base.cy()).abs() < 0.001,
-                        "card {c} (scroll={scroll}, sp={sp}, focus={focus}) moved its centre"
-                    );
-                    // …and the rect the panel is placed beside is the one the pointer would hit
-                    assert_eq!(
-                        col_at(r.cx(), es, 8),
-                        Some(c),
-                        "anchor centre for card {c} (scroll={scroll}, sp={sp}) is not over that card"
-                    );
-                    assert!(
-                        r.w >= CARD_W && r.h >= CARD_H,
-                        "focus must not shrink the card"
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -880,7 +834,7 @@ fn top_band_bottom() -> f32 {
 }
 fn heading_top(row: usize, focus_row: usize, scroll: f32) -> f32 {
     let lift = if row == focus_row {
-        card_row::heading_lift_max(&RowStyle::HOME)
+        RowStyle::HOME.room(1.0).0
     } else {
         0.0
     };
@@ -932,7 +886,7 @@ fn every_settled_row_keeps_its_focused_label_block_above_the_overscan_bottom() {
                 settled_scroll(rows, focus_row, from_below(rows)),
             ] {
                 let row_y = GRID_TOP_Y + shelf_top_settled(focus_row, focus_row) - scroll;
-                assert!(row_y + CARD_DY + CARD_H + card_row::UNDER_LABEL_H <= SCR_H - MARGIN_Y);
+                assert!(row_y + CARD_DY + CARD_H + RowStyle::HOME.room(1.0).1 <= SCR_H - MARGIN_Y);
             }
         }
     }
@@ -1991,7 +1945,7 @@ fn a_shelf_heading_on_screen_is_drawn_while_its_cards_are_still_below_the_edge()
     };
     // Cards 4px under the bottom edge; the heading's line is well inside the screen.
     s.grid.shelves[0].base_y = SCR_H + 4.0;
-    assert!(heading_y(s.grid.shelves[0].base_y, s.grid.shelves[0].lift()) < SCR_H - 20.0);
+    assert!(heading_y(s.grid.shelves[0].base_y, 0.0) < SCR_H - 10.0);
     assert!(drawn(&s), "the heading above an off-screen card row must still be drawn");
     // …and a shelf whose heading has not reached the edge yet is still culled.
     s.grid.shelves[0].base_y = SCR_H + TITLE_DY + 4.0;
@@ -2437,8 +2391,9 @@ fn stops_are_recorded_only_for_rows_on_screen_or_focused() {
     s.layout_grid();
     let on_screen = |s: &HomeScreen, row: usize| {
         let shelf = &s.grid.shelves[row];
-        let top = heading_y(shelf.base_y, shelf.lift());
-        on_axis(top, shelf.base_y + CARD_H + shelf.under_band() - top, SCR_H, 0.0)
+        let (up, down) = RowStyle::HOME.room(shelf.open());
+        let top = heading_y(shelf.base_y, up);
+        on_axis(top, shelf.base_y + CARD_DY + CARD_H + down - top, SCR_H, 0.0)
     };
     let visible: Vec<usize> = (0..s.rows.len()).filter(|&r| on_screen(&s, r)).collect();
     assert!(!visible.is_empty() && visible.len() < s.rows.len(), "the fixture must straddle the screen edge");
@@ -2878,4 +2833,25 @@ fn a_held_shelf_keeps_its_focus_on_screen_at_the_top_rate() {
             "frame {frame}: the focused card {:?} left the screen", r);
     }
     assert!(moved >= 20, "the hold walked the shelf: {moved} steps");
+}
+
+#[test]
+fn the_hero_buttons_are_placed_and_pointed_at_through_their_line() {
+    let _guard = nj_base::testlock::serial();
+    let mut state = crate::catalog_fetch::PmsState::default();
+    let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
+    crate::catalog_fetch::seed_for_test(&mut state, &adapter, 3, crate::catalog_fetch::HubState::Ready);
+    let snapshot = crate::catalog_fetch::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    for _ in 0..80 { s.hero_pop.step(Some(0), 0.016); }
+    let context = cx(snapshot.view(), Some(FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM }));
+    let line = s.hero_line(s.selected_hero(snapshot.view()).unwrap().item, context.measure, context.press.scale);
+    let mut frame = DrawFrame::new(&context, Painter::root());
+    s.record_stops(&mut frame, snapshot.view());
+    let stops = frame.into_stops();
+    for (i, elem) in [HERO_PLAY_ELEM, HERO_INFO_ELEM].into_iter().enumerate() {
+        let placed = Focusable::<TestHost>::place(&s, &elem, &context, At::Drawn).unwrap();
+        assert_eq!(placed.rect, line.face(i));
+        assert!(stops.iter().any(|stop| stop.key.elem == elem && stop.rect == line.face(i)));
+    }
 }

@@ -115,7 +115,7 @@ impl LibraryScreen {
             if self.filtered {
                 // Long server names give way, so the clear control stays on the screen.
                 let others: f32 = [TYPE, SORT, CLEAR].iter()
-                    .map(|&elem| self.toolbar_chip(elem, cx).width(cx.measure) + 16.0).sum();
+                    .map(|&elem| self.toolbar_chip(elem, cx).width(cx.measure) + crate::ui::widgets::CTRL_GAP).sum();
                 let name = nj_platform::i18n::msg::browse_library_filter_c();
                 let room = layout::GRID_RIGHT - MARGIN_X - others
                     - ValueChip::width(cx.measure, name, c" · ", None);
@@ -129,7 +129,7 @@ impl LibraryScreen {
 
     pub(super) fn toolbar_chip_rect<H: LibraryLike>(&self, elem: u32, cx: &Cx<'_, H>, at: At) -> Rect {
         let x = MARGIN_X + self.toolbar_elems().iter().take_while(|&&key| key != elem)
-            .map(|&key| self.toolbar_chip(key, cx).width(cx.measure) + 16.0).sum::<f32>();
+            .map(|&key| self.toolbar_chip(key, cx).width(cx.measure) + crate::ui::widgets::CTRL_GAP).sum::<f32>();
         let (layout, scroll) = match at {
             At::Drawn => (&self.layout, self.scroll.pos),
             At::SpringTarget => (&self.target_layout, self.scroll_target),

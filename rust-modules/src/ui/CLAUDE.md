@@ -65,8 +65,8 @@ metadata untouched. Measure translated labels with the injected `Measure`; compl
 remain inside their safe frames at the shared theme sizes. Tile labels are the exception: they
 belong to their card, never to the safe area. `card_row::place_label` centres a focused tile's
 block on its card, or starts every line at the card's leading edge where the centred block would
-leave the panel — judged where the tile will REST (`CardRow::settle_lag`, passed through
-`TileLabel::settling`), so a scroll glide never flips the block's alignment or width mid-flight;
+leave the panel — judged where the tile will REST (`TileLabel::settling`, which
+`card_row::Shelf` fills in), so a scroll glide never flips the block's alignment or width mid-flight;
 cast names scroll off-screen with their headshots at full width.
 
 Alert titles, eyebrows and reading text use `theme::alert::TEXT_ALIGN`: the common left padding
@@ -391,10 +391,10 @@ tried first. None of it is reconstructable from the code without repeating the m
 
 ## Card marks — three marks, three meanings, and no card may blur them
 
-Library All uses the shared caption-band policy for movies, shows, seasons and episodes:
-only the focused row opens its caption; a bounded set of springs closes rows left behind.
-Live and target geometry include these bands, so painting, paging, scrolling and restored
-viewports agree. Episode rows use landscape stills. `Art::Still` supplies the label ground;
+Library All is the shared wall (`ui::poster_grid::Wall`), as a collection and the playlists are,
+for movies, shows, seasons and episodes: the rows and columns around the focused card give way to
+it and to the text under it, and the scroll goes by where they settle. Episode rows use landscape
+stills. `Art::Still` supplies the label ground;
 `widgets::still_overlay` draws its labels and resume bar afterward. Both the artwork and
 its ground participate in backdrop discovery, including texture changes and UV cropping.
 
@@ -430,11 +430,9 @@ information.
 - **`detail.rs` below-hero layout is a computed flow, not magic constants.** The below-hero sections
   are the children of a shared `ScrollColumn` (`impl Column for DetailView`): the container's
   `child_top(i)` stacks the *present* blocks' `block_h()` heights (via `Column::height`) from
-  `CONTENT_TOP` with one of THREE gaps, and which one is `section_gap`'s whole job: `SECTION_GAP`
-  between ordinary sections, `TAB_EP_GAP` where the season tabs hug their episodes, and
-  `consts::UNDER_LABEL_AIR` after a SHELF section (Related, Cast, Extras), which already carries its
-  own label band — stacking a region gap on top of that band is the double-count that made every gap
-  below the hero read as a hole. To resize/space
+  `CONTENT_TOP`, with `consts::ROW_GAP` between them; the episodes stand nearer to their season's tabs
+  (`section_gap`). What a focused card takes is not part of a block: the sections around it move by
+  `DetailScreen::aside`, which is `card_row::give_way`. To resize/space
   a section, change its `block_h` (content-derived — e.g. Related tracks `REL_H`=`CARD_H`) or the gap —
   never reintroduce a hard-coded per-section Y. `ScrollColumn::draw` culls off-screen sections with
   `on_axis` and pre-translates each child painter to its origin, so each `draw_*` draws from local
@@ -465,10 +463,9 @@ information.
 Three signals, in ascending cost. **`make check`** first — the host unit suite (`cargo test --lib`,
 ~28 s for 3,639 tests, measured 2026-09-17; do not re-quote that number, `time` it) includes the UI
 geometry and focus tests: `screens/home/tests.rs`'s destination round trips,
-row stepping staying inside the shelf array, and the pointer hit column matching the drawn card at
-every snap phase; and
-`card_row.rs`'s heading-clearance behaviour driven frame by frame (the regression that the heading
-must hold still while focus walks the slots beneath it). If you touch focus navigation, hit-testing,
+and row stepping staying inside the shelf array; and `card_row.rs`'s `shelf_tests`, which drive a focus
+change frame by frame: no distance around a popped card gets smaller, a move along a row moves nothing
+but its two cards, and a resting pointer never sends the focus back and forth. If you touch focus navigation, hit-testing,
 or shelf motion, **add a test here** — that math is host-testable and these caught real bugs.
 Note the asymmetry, because it tells you where to put a new test: `card_row.rs` drives a **local**
 `CardRow`, so its tests are ordinary and parallel; an owned screen's tests hold no focus of their
