@@ -169,7 +169,7 @@ impl PickerPage {
         }
     }
     fn view(&self) -> TableScreen<'_> {
-        TableScreen::new(Header::new(RouteLayout::screen(), Some(self.state.field.kind().title()),
+        TableScreen::new(Header::new(RouteLayout::screen(), Some(self.state.field.crumb()),
             self.state.field.title(), &self.copy), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
     fn focus(&self, fx: &mut Effects<'_, InnerHost>, group: GroupId) {
@@ -269,7 +269,7 @@ impl PickerPage {
     }
     fn commit(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         match value {
-            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::Screensaver(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
             value => {
                 let mut update = PreferenceUpdate::default();
                 match (self.state.field, value) {
@@ -283,10 +283,10 @@ impl PickerPage {
             }
         }
     }
-    /// An account write, or an HBR install/removal, is in flight: leaving now would orphan its
-    /// receipt (and, for HBR, the reason a failure gives).
-    fn writing_account(&self) -> bool {
-        self.txn.saving && matches!(self.txn.pending, Some(Pending::Account(_) | Pending::Hbr(_)))
+    /// A write is in flight: leaving now would orphan its receipt and the reason a failure gives, and
+    /// a success, which pops this page, would pop the one underneath too.
+    fn writing(&self) -> bool {
+        self.txn.saving && self.txn.pending.is_some()
     }
 }
 
@@ -363,7 +363,7 @@ impl Machine<InnerHost> for PickerPage {
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
-            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) if self.writing_account() => Handled::Yes,
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) if self.writing() => Handled::Yes,
             _ => Handled::No,
         }
     }

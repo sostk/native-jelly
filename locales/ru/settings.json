@@ -15,6 +15,15 @@
   "settings.cinema.detail": "Заставки и трейлеры перед фильмом.",
   "settings.clock.title": "Показывать часы",
   "settings.clock.detail": "Время в правом верхнем углу экрана.",
+  "settings.screensaver.title": "Заставка",
+  "settings.screensaver.detail": "Кадры из ваших библиотек.",
+  "settings.screensaver.copy": "Через сколько без нажатий она появляется. Во время видео — никогда, на паузе — да.",
+  "settings.screensaver.minutes": {
+    "one": "{count} минута",
+    "few": "{count} минуты",
+    "many": "{count} минут",
+    "other": "{count} минуты"
+  },
   "settings.compression.title": "Сжимать данные библиотеки",
   "settings.compression.detail": "Списки меньше. Видео и картинки без изменений.",
   "settings.trailers.title": "Показывать трейлеры автоматически",

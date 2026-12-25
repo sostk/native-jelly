@@ -63,6 +63,28 @@
     "value": "The time at the top right of the screen.",
     "description": "Settings root, System section: the line under the Show clock switch. While a film plays the clock is only on screen with the playback controls."
   },
+  "settings.screensaver.title": {
+    "value": "Screensaver",
+    "description": "Settings root, System section, row and page title: how long without a key press before the app shows its screensaver"
+  },
+  "settings.screensaver.detail": {
+    "value": "Artwork from your libraries.",
+    "description": "Settings root, System section: the line under the Screensaver row"
+  },
+  "settings.screensaver.copy": {
+    "value": "How long without a key press before it starts. It never starts while a video plays, but it does while one is paused.",
+    "description": "Explanation under the title of the Screensaver picker, whose options are Off and a number of minutes"
+  },
+  "settings.screensaver.minutes": {
+    "value": {
+      "one": "{count} minute",
+      "other": "{count} minutes"
+    },
+    "description": "Screensaver picker option and row read-out: the wait in minutes (1, 5, 10 or 30)",
+    "args": {
+      "count": "i64"
+    }
+  },
   "settings.compression.title": {
     "value": "Compress library data",
     "description": "Library compression switch in Settings: title"

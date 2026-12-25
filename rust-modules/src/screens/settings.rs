@@ -50,7 +50,8 @@ use crate::ui::table::Row;
 use crate::ui::table_screen::{Header, TableScreen};
 use crate::ui::{theme, Painter, Rect};
 
-use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, SettingsPage, ALERT_GROUP};
+use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, PickerKind, SettingsPage, ALERT_GROUP};
+use crate::catalog::session::Screensaver;
 use super::plaintext_question;
 use crate::ui::decision_prompt::{DecisionPrompt, PromptStep};
 use super::registry::{word, AppFx, DirectoryLike};
@@ -961,6 +962,7 @@ enum RootId {
     TrailerAutoplay,
     CinemaMode,
     ShowClock,
+    Screensaver,
     CompressLibrary,
     RootBack,
     HoldAcceleration,
@@ -992,6 +994,7 @@ impl FormId for RootId {
             RootId::About => 9,
             RootId::RootBack => 10,
             RootId::HoldAcceleration => 12,
+            RootId::Screensaver => 15,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1044,6 +1047,7 @@ struct RootState {
     trailer_autoplay: bool,
     cinema_mode: bool,
     show_clock: bool,
+    screensaver: Screensaver,
     hold_acceleration: bool,
     compress_library: bool,
     language: nj_platform::i18n::Preference,
@@ -1057,6 +1061,9 @@ impl LogicalState for RootState {
         w.u32(self.sel.0).bool(self.auto_sign_in).bool(self.trailer_autoplay).bool(self.hold_acceleration).str(self.language.tag());
         if self.cinema_mode { w.bool(true); }
         if self.show_clock { w.str("clock"); }
+        if let Some(i) = Screensaver::LADDER.iter().position(|&w| w == self.screensaver).filter(|_| self.screensaver != Screensaver::default()) {
+            w.str("screensaver").u32(i as u32);
+        }
         // Written only when off, its non-default, and named so it cannot hash like the unnamed
         // switch above.
         if !self.compress_library { w.str("compress_library_data=off"); }
@@ -1117,6 +1124,7 @@ struct RootInputs {
     trailer_autoplay: bool,
     cinema_mode: bool,
     show_clock: bool,
+    screensaver: Screensaver,
     hold_acceleration: bool,
     compress_library: bool,
     language: nj_platform::i18n::Preference,
@@ -1133,7 +1141,7 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
     let signed_in = inputs.signed_in;
     // Order: Libraries, Playback (player experience only), System (Language, Automatically Sign
     // In, Trailer autoplay, Cinema Mode, Compress library data, Back on Home, Hold acceleration,
-    // Show clock), Unencrypted connections, Privacy, then About alone at the very end.
+    // Show clock, Screensaver), Unencrypted connections, Privacy, then About alone at the very end.
     //
     // The Libraries section is Libraries and the row is Favorite libraries: the switch governs
     // the whole app — Home's shelves, the top tab strip and the Library's Sources picker.
@@ -1236,6 +1244,15 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Row::new(nj_platform::i18n::msg::settings_clock_title())
                 .detail(nj_platform::i18n::msg::settings_clock_detail())
                 .toggle(inputs.show_clock),
+        )
+        .item(
+            RootId::Screensaver,
+            RowKind::Nav(SettingsPage::Picker(PickerKind::Screensaver)),
+            Action::Door,
+            Row::new(nj_platform::i18n::msg::settings_screensaver_title())
+                .detail(nj_platform::i18n::msg::settings_screensaver_detail())
+                .value(super::preferences::screensaver_label(inputs.screensaver))
+                .chevron(true),
         );
     let has_plaintext = signed_in && !inputs.plaintext.is_empty();
     let mut plaintext = FormSection::new(nj_platform::i18n::msg::settings_plaintext_section()).visible(has_plaintext);
@@ -1301,7 +1318,7 @@ impl RootPage {
             state: RootState {
                 sel: RowKey(0),
                 auto_sign_in: false,
-                trailer_autoplay: true, cinema_mode: false, show_clock: false,
+                trailer_autoplay: true, cinema_mode: false, show_clock: false, screensaver: Screensaver::default(),
                 hold_acceleration: true,
                 compress_library: crate::catalog::session::COMPRESS_LIBRARY_DATA_DEFAULT,
                 language: nj_platform::i18n::Preference::System,
@@ -1333,13 +1350,14 @@ impl RootPage {
         self.state.trailer_autoplay = trailer_autoplay;
         self.state.cinema_mode = cinema_mode;
         self.state.show_clock = show_clock;
+        self.state.screensaver = sess.screensaver;
         self.state.hold_acceleration = hold_acceleration;
         self.state.compress_library = compress_library;
         self.state.language = nj_platform::i18n::saved_preference();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, language: self.state.language, plaintext,
+            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, screensaver: self.state.screensaver, hold_acceleration, compress_library, language: self.state.language, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.table.compact = false;

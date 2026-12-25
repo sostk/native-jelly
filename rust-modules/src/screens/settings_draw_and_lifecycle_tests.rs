@@ -178,8 +178,8 @@ fn every_root_detail_line_fits_a_known_good_width() {
         }
     }
     assert_eq!(
-        checked, 14,
-        "expected a detail line on exactly Back on Home, Hold acceleration, Show clock, Favorite libraries, \
+        checked, 15,
+        "expected a detail line on exactly Back on Home, Hold acceleration, Show clock, Screensaver, Favorite libraries, \
          Video & playback, Audio & subtitles, Language, Automatically Sign In, Play trailers \
          automatically, Cinema Mode, Compress library data, \
          Privacy & data, Legal notices, and About Native Jelly — got \

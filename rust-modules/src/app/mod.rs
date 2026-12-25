@@ -115,6 +115,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod words;
 pub(crate) mod clock;
 mod recorder;
+mod screensaver;
 mod window_activity;
 pub(crate) mod events;
 pub(crate) mod lifecycle;
@@ -239,6 +240,7 @@ pub(crate) struct App {
     play_prev: Option<(i64, u32)>,
     running: bool,
     window_activity: window_activity::WindowActivity,
+    screensaver: screensaver::Screensaver,
     #[cfg(feature = "devtools")]
     buffer_flip_count: u8,
     /// The sym we believe is PHYSICALLY DOWN right now — set by a fresh key-down, cleared by its

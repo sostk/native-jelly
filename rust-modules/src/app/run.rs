@@ -384,6 +384,7 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
             }
         }
     }
+    super::screensaver::tick(app, fr.now);
     // ---- whole-frame present gate (`nj_machine::idle`) --------------------------------------
     // A screen with nothing moving on it does not need to be re-sent to the panel. This
     // skips `glViewport`…`SDL_GL_SwapWindow` WHOLESALE — it is not dirty-RECTANGLE
@@ -723,6 +724,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         }
         return;
     }
+    // The press or movement that ends the screensaver is spent on that.
+    if super::screensaver::takes_event(app, et) { return; }
     // INPUT while a popover holds the page frozen is the POPOVER's: every invalidate
     // such an event raises — the one below, and whatever its handler adds — is
     // attributed to it, so the frozen host is not re-rendered on every key-up
@@ -900,6 +903,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             app.library_poll.foregrounded(fr.now);
             // Before the parked session reloads: a timer that ran out in standby must not restart it.
             sleep_timer_tick(app, fr.now);
+            // The time spent in the background is not time without input on this screen.
+            app.last_input = clock::now();
             let activation = drive_foreground(
                 &mut app.player.lifecycle,
                 &mut app.player.session,
@@ -2455,6 +2460,7 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         if super::deep_link::take_relaunch() {
             // What LG's SDL did on a relaunch before main.c took its registration over.
             unsafe { SDL_RaiseWindow(app.win) };
+            app.last_input = fr.now; // somebody asked for the app: end the screensaver
             if let Some(link) = super::deep_link::take_launch() {
                 app.deep_link = Some(link);
             }
@@ -2519,6 +2525,10 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             // aspect, letterboxed rather than stretched or stuffed into a corner. See `surface`.
             let (vx, vy, vw, vh) = nj_base::surface::viewport();
             glViewport(vx, vy, vw, vh);
+            if app.screensaver.shown() {
+                crate::ui::guard(|| super::screensaver::draw(app));
+                return (vx, vy, vw, vh);
+            }
             // EVERY screen draws inside ONE panic barrier. `nj_run` is `extern "C"` (main.c calls
             // it), so a panic unwinding out of a screen's draw is UB the toolchain turns into
             // abort() — the app dies and a live Starfish session is torn down mid-Feed(), on a
@@ -3550,6 +3560,7 @@ mod lifecycle_regression_tests {
             play_prev: None,
             running: Default::default(),
             window_activity: crate::app::window_activity::WindowActivity::new(),
+            screensaver: crate::app::screensaver::Screensaver::new(),
             #[cfg(feature = "devtools")]
             buffer_flip_count: Default::default(),
             down_sym: Default::default(),
@@ -3698,6 +3709,132 @@ mod lifecycle_regression_tests {
         app.ev[..4].copy_from_slice(&et.to_ne_bytes());
         unsafe {
             ingest_sdl_event(app, fr);
+        }
+    }
+
+    fn key_event(app: &mut App, et: u32, sym: u32, wcode: u16) {
+        app.ev = [0; 128];
+        app.ev[8..12].copy_from_slice(&super::super::events::SYNTH_WINDOW.to_ne_bytes());
+        app.ev[12] = u8::from(et == SDL_KEYDOWN);
+        app.ev[20..24].copy_from_slice(&sym.to_ne_bytes());
+        app.ev[24..26].copy_from_slice(&wcode.to_ne_bytes());
+        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        event(app, &mut fr, et);
+    }
+
+    /// The page on top with the screensaver up over it, the default wait after the last input.
+    fn asleep_on(app: &mut App, page: AppArg) {
+        super::super::bridge::nav_root(&mut app.pages, page);
+        frame(app, 0);
+        app.inputs.clear();
+        app.last_input = 1_000;
+        super::super::screensaver::tick(app, 1_000);
+        super::super::screensaver::tick(app, 300_999);
+        assert!(!app.screensaver.shown(), "not before the wait is over");
+        super::super::screensaver::tick(app, 301_000);
+        assert!(app.screensaver.shown());
+    }
+
+    fn asleep_again(app: &mut App) {
+        app.screensaver = super::super::screensaver::Screensaver::new();
+        app.last_input = 1_000;
+        super::super::screensaver::tick(app, 1_000);
+        super::super::screensaver::tick(app, 301_000);
+        assert!(app.screensaver.shown());
+    }
+
+    /// OK, BACK, a direction, the pointer and a click each end the screensaver and reach nothing: not
+    /// the page's queue, not the held-key slot, not the press. The next press is the page's again.
+    #[test]
+    fn the_input_that_ends_the_screensaver_reaches_neither_the_page_nor_the_loop() {
+        let _serial=nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("screensaver-wake");
+        for page in [AppArg::Home, AppArg::Login, AppArg::Profiles] {
+            let mut app=app();
+            asleep_on(&mut app, page.clone());
+            let tree = app.pages.state_hash();
+            for (sym, wcode) in [(SDLK_RETURN, 0), (0, crate::ui::consts::WCODE_BACK as u16), (SDLK_RIGHT, 0)] {
+                asleep_again(&mut app);
+                app.running = true;
+                key_event(&mut app, SDL_KEYDOWN, sym, wcode);
+                assert!(!app.screensaver.shown());
+                key_event(&mut app, SDL_KEYUP, sym, wcode);
+                assert!(app.inputs.is_empty(), "{sym:x}/{wcode:x} was kept from the page");
+                assert!(app.running && !app.ok_armed && app.down_sym == 0 && !app.hold.holding());
+            }
+            for et in [SDL_MOUSEMOTION, SDL_MOUSEBUTTONDOWN, SDL_MOUSEWHEEL] {
+                asleep_again(&mut app);
+                app.ev = [0; 128];
+                let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+                event(&mut app, &mut fr, et);
+                assert!(!app.screensaver.shown());
+                assert!(app.inputs.is_empty() && !app.ptr.button_down);
+            }
+            // The rest of a wave of the remote, far past the D-pad gate, still moves no focus.
+            asleep_again(&mut app);
+            app.ptr.dpad_mode = true;
+            for x in (100..1800i32).step_by(100) {
+                app.ev = [0; 128];
+                app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
+                app.ev[24..28].copy_from_slice(&500i32.to_ne_bytes());
+                let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+                event(&mut app, &mut fr, SDL_MOUSEMOTION);
+            }
+            assert!(app.inputs.is_empty() && app.ptr.dpad_mode);
+            assert_eq!(app.pages.state_hash(), tree, "the page, its focus and its scroll are as they were");
+            key_event(&mut app, SDL_KEYDOWN, SDLK_RIGHT, 0);
+            assert!(!app.inputs.is_empty(), "the next press is the page's");
+        }
+    }
+
+    #[test]
+    fn leaving_the_foreground_ends_the_screensaver_and_coming_back_starts_the_wait_again() {
+        let _serial=nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("screensaver-background");
+        let mut app=app();
+        asleep_on(&mut app, AppArg::Home);
+        app.window_activity.event(0x103);
+        super::super::screensaver::tick(&mut app, 302_000);
+        assert!(!app.screensaver.shown());
+        super::super::screensaver::tick(&mut app, 902_000);
+        app.window_activity.event(0x106);
+        super::super::screensaver::tick(&mut app, 902_016);
+        super::super::screensaver::tick(&mut app, 1_201_999);
+        assert!(!app.screensaver.shown());
+        super::super::screensaver::tick(&mut app, 1_202_016);
+        assert!(app.screensaver.shown());
+    }
+
+    #[test]
+    fn a_running_video_holds_the_screensaver_off_and_a_paused_one_does_not() {
+        use crate::player::PlaybackState as S;
+        let _serial=nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("screensaver-video");
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::player::lifecycle::set_paused(false);
+                crate::player::swap_state_for_test(S::from_u8(self.0));
+            }
+        }
+        let mut app=app();
+        let _restore = Restore(crate::player::swap_state_for_test(S::Playing));
+        for (state, paused, shown) in [
+            (S::Connecting, false, false), (S::Buffering, false, false), (S::Seeking, false, false),
+            (S::Playing, false, false), (S::Playing, true, true), (S::Error, false, true), (S::Idle, false, true),
+        ] {
+            crate::player::swap_state_for_test(state);
+            crate::player::lifecycle::set_paused(paused);
+            app.screensaver = super::super::screensaver::Screensaver::new();
+            app.last_input = 1_000;
+            super::super::screensaver::tick(&mut app, 1_000);
+            super::super::screensaver::tick(&mut app, 301_000);
+            assert_eq!(app.screensaver.shown(), shown, "{state:?} paused={paused}");
+            // the video starting again ends it
+            crate::player::swap_state_for_test(S::Playing);
+            crate::player::lifecycle::set_paused(false);
+            super::super::screensaver::tick(&mut app, 301_016);
+            assert!(!app.screensaver.shown());
         }
     }
 

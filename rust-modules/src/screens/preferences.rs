@@ -22,6 +22,7 @@ use crate::jf::preferences::{AudioPreferences, PreferenceError, PreferenceReques
 use crate::player::hbr_support::HbrError;
 use crate::route::{DirectPlayMode, NextEpisodeMode, StillWatching, Quality, SkipInterval, InstantDpadSeeking, BackHidesControls, DtsPassthrough, EpisodeNavigation, SubtitlePosition, SubtitleSize};
 use crate::catalog::session::PlayerTitle;
+use crate::catalog::session::Screensaver;
 use crate::ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -57,6 +58,7 @@ impl PickerKind {
         Self::HbrSupport => nj_platform::i18n::msg::settings_playback_hbr_support(),
         Self::EpisodeNavigation => nj_platform::i18n::msg::settings_playback_episode_navigation(),
         Self::SkipInterval => nj_platform::i18n::msg::settings_playback_skip_interval(),
+        Self::Screensaver => nj_platform::i18n::msg::settings_screensaver_title(),
         Self::AudioLanguage => nj_platform::i18n::msg::settings_audio_language(), Self::SubtitleMode => nj_platform::i18n::msg::settings_audio_subtitles(),
         Self::SubtitleLanguage => nj_platform::i18n::msg::settings_audio_subtitle_language(), Self::DefaultAudioTrack => nj_platform::i18n::msg::settings_audio_default_track(),
     }}
@@ -78,12 +80,18 @@ impl PickerKind {
         Self::HbrSupport => nj_platform::i18n::msg::settings_playback_hbr_support_copy(),
         Self::EpisodeNavigation => nj_platform::i18n::msg::settings_playback_episode_navigation_copy(),
         Self::SkipInterval => nj_platform::i18n::msg::settings_playback_skip_interval_copy(),
+        Self::Screensaver => nj_platform::i18n::msg::settings_screensaver_copy(),
         Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::DefaultAudioTrack => nj_platform::i18n::msg::settings_audio_account_note(),
     }}
-    /// The field-list page this field belongs to.
+    /// Where BACK goes from this field's picker.
+    fn crumb(self) -> &'static str {
+        if self.parent() == SettingsPage::Root { nj_platform::i18n::msg::settings_title() } else { self.kind().title() }
+    }
+    /// The field-list page this field belongs to; one on the root is this television's own setting,
+    /// like the Playback ones.
     fn kind(self) -> Kind {
         match self {
-            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle => Kind::Playback,
+            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle | Self::Screensaver => Kind::Playback,
             Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::DefaultAudioTrack => Kind::AudioSubtitles,
         }
     }
@@ -99,7 +107,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
+enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), Screensaver(Screensaver), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -241,6 +249,7 @@ impl Txn {
             Value::TruehdPassthrough(value) => PreferenceCmd::TruehdPassthrough { value, reply },
             Value::EpisodeNavigation(value) => PreferenceCmd::EpisodeNavigation { value, reply },
             Value::SkipInterval(interval) => PreferenceCmd::SkipInterval { interval, reply },
+            Value::Screensaver(wait) => PreferenceCmd::Screensaver { wait, reply },
             Value::HbrSupport(install) => {
                 let (reply, rx) = mpsc::channel();
                 self.pending = Some(Pending::Hbr(rx)); io.busy = true; self.saving = true;
@@ -336,6 +345,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::TruehdPassthrough) => 11,
             Self::Field(PickerKind::BackHidesControls) => 14,
             Self::Field(PickerKind::StillWatching) => 15,
+            Self::Field(PickerKind::Screensaver) => 16,
             Self::Retry => 6,
         })
     }
@@ -488,6 +498,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::HbrSupport => Value::HbrSupport(crate::player::es_carrier::hbr_available()),
         PickerKind::EpisodeNavigation => Value::EpisodeNavigation(crate::route::episode_navigation()),
         PickerKind::SkipInterval => Value::SkipInterval(crate::route::skip_interval()),
+        PickerKind::Screensaver => Value::Screensaver(crate::catalog::session::peek().screensaver),
         PickerKind::AudioLanguage => Value::Language(prefs.and_then(|p| p.audio_language.clone()).unwrap_or_default()),
         PickerKind::SubtitleLanguage => Value::Language(prefs.and_then(|p| p.subtitle_language.clone()).unwrap_or_default()),
         PickerKind::SubtitleMode => Value::Mode(prefs.map_or(SubtitleMode::Default, |p| p.subtitle_mode)),
@@ -544,6 +555,8 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
                 else { nj_platform::i18n::msg::settings_playback_instant_dpad_seeking_off() }).into(), Value::TruehdPassthrough(v))).collect(),
         PickerKind::SkipInterval => SkipInterval::LADDER.into_iter()
             .map(|i| (skip_interval_label(i), Value::SkipInterval(i))).collect(),
+        PickerKind::Screensaver => Screensaver::LADDER.into_iter()
+            .map(|w| (screensaver_label(w), Value::Screensaver(w))).collect(),
         PickerKind::HbrSupport => hbr_options(crate::player::es_carrier::hbr_available()),
         PickerKind::SubtitleMode => SubtitleMode::ALL.into_iter()
             .map(|mode| (subtitle_mode_label(mode).into(), Value::Mode(mode))).collect(),
@@ -659,6 +672,10 @@ fn still_watching_label(value: StillWatching) -> String {
         Some((episodes, minutes)) =>
             nj_platform::i18n::msg::settings_playback_still_watching_after(episodes.into(), minutes.into()),
     }
+}
+pub(super) fn screensaver_label(wait: Screensaver) -> String {
+    wait.minutes().map_or_else(|| nj_platform::i18n::msg::settings_playback_instant_dpad_seeking_off().into(),
+        nj_platform::i18n::msg::settings_screensaver_minutes)
 }
 fn skip_interval_label(interval: SkipInterval) -> String {
     nj_platform::i18n::msg::settings_playback_skip_interval_seconds(interval.seconds())

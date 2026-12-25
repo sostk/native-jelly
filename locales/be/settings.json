@@ -15,6 +15,15 @@
   "settings.cinema.detail": "Застаўкі і трэйлеры перад фільмам.",
   "settings.clock.title": "Паказваць гадзіннік",
   "settings.clock.detail": "Час у правым верхнім куце экрана.",
+  "settings.screensaver.title": "Застаўка",
+  "settings.screensaver.detail": "Кадры з вашых бібліятэк.",
+  "settings.screensaver.copy": "Праз колькі без націску клавіш яна з’яўляецца. Падчас відэа — ніколі, на паўзе — так.",
+  "settings.screensaver.minutes": {
+    "one": "{count} хвіліна",
+    "few": "{count} хвіліны",
+    "many": "{count} хвілін",
+    "other": "{count} хвіліны"
+  },
   "settings.compression.title": "Сціскаць даныя бібліятэкі",
   "settings.compression.detail": "Меншыя спісы і звесткі. Відэа і выявы без змен.",
   "settings.trailers.title": "Аўтаматычна паказваць трэйлеры",

@@ -392,3 +392,11 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**The Screensaver row (25 December 2026):** the Settings root gained a row between *Hold acceleration* and
+Privacy, so `6-settings-family` was refused (`replay measurement table miss`) while the other two anchors
+stayed SAME, and the flow takes one more DOWN to reach Privacy (`tests/focusfp.sh`). It was recorded afresh
+in the Linux simulator with the Settings pacing above, outbound network denied, and passed
+`tools/nativejelly-rec check` once the row's three texts were in `ALPHABET.json`. The shape did not move, so
+`rerecord` does not apply: it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again.
+The flow contains 1379 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs.

@@ -15,6 +15,14 @@
   "settings.cinema.detail": "Reproduce intros y tráileres antes de la película.",
   "settings.clock.title": "Mostrar reloj",
   "settings.clock.detail": "La hora en la esquina superior derecha.",
+  "settings.screensaver.title": "Salvapantallas",
+  "settings.screensaver.detail": "Imágenes de tus bibliotecas.",
+  "settings.screensaver.copy": "Cuánto tiempo sin pulsar nada hasta que empieza. Nunca durante un vídeo, pero sí en pausa.",
+  "settings.screensaver.minutes": {
+    "one": "{count} minuto",
+    "many": "{count} minutos",
+    "other": "{count} minutos"
+  },
   "settings.compression.title": "Comprimir datos de la biblioteca",
   "settings.compression.detail": "Listas más ligeras. Vídeo e imágenes sin cambios.",
   "settings.trailers.title": "Tráileres automáticos",

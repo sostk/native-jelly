@@ -926,6 +926,19 @@ impl<'a> Jf<'a> {
         Some(out)
     }
 
+    /// Films and series that have a backdrop, `limit` of them in an order the server draws, from one
+    /// library or all the user may see (`app::screensaver`). `None` when the server did not answer.
+    pub fn random_backdrops(&self, section: Option<i64>, limit: i64) -> Option<Vec<BaseItemDto>> {
+        self.user_id()?; // without a user the server would answer for everyone
+        let mut q = Q::new("/Items").b("Recursive", true).s("IncludeItemTypes", "Movie,Series").s("ImageTypes", "Backdrop")
+            .s("SortBy", "Random").i("Limit", limit).b("EnableTotalRecordCount", false).b("EnableUserData", false)
+            .s("ImageTypeLimit", "1").s("EnableImageTypes", "Backdrop,Logo");
+        if let Some(key) = section {
+            q = q.s("ParentId", &ids::guid_of(key)?);
+        }
+        Some(self.items(q)?.items)
+    }
+
     /// What the viewer's whole library looks like right now: its size and its newest item, the two
     /// facts a change moves (`stores::library_poll`). No images, no user data: this runs on a timer.
     pub fn library_signature(&self) -> Option<(i64, String)> {

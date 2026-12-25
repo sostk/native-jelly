@@ -89,6 +89,8 @@ pub trait Source {
     /// An item's clearLogo, at the source's one logo request box.
     fn logo(&self, srv: u16, rk: &str) -> Option<PosterKey>;
     fn logo_warm(&self, srv: u16, rk: &str) -> Warm;
+    /// [`forget`](Self::forget) for a logo.
+    fn logo_forget(&self, _srv: u16, _rk: &str) {}
     /// Already delivered art only: never claim a slot or start a fetch.
     fn peek(&self, _srv:u16,_path:&str,_w:i32,_h:i32,_png:bool)->Option<PosterKey> {None}
     /// A pure peek: did this optional image settle as unavailable? Waiting is not absence.
@@ -326,6 +328,10 @@ pub fn logo_src(srv: u16, rk: &str) -> Option<(u32, f32, f32)> {
 
 pub fn logo_warm(srv: u16, rk: &str) -> Warm {
     with_source(|s| s.logo_warm(srv, rk), Warm::Known)
+}
+
+pub fn logo_forget(srv: u16, rk: &str) {
+    with_source(|s| s.logo_forget(srv, rk), ());
 }
 
 /// The prefetch gate: the source is quiet AND nothing is waiting for upload.

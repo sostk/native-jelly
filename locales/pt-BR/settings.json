@@ -15,6 +15,14 @@
   "settings.cinema.detail": "Vinhetas e trailers do servidor antes do filme.",
   "settings.clock.title": "Mostrar relógio",
   "settings.clock.detail": "A hora no canto superior direito da tela.",
+  "settings.screensaver.title": "Protetor de tela",
+  "settings.screensaver.detail": "Imagens das suas bibliotecas.",
+  "settings.screensaver.copy": "Quanto tempo sem apertar nada até começar. Nunca durante um vídeo, mas sim em pausa.",
+  "settings.screensaver.minutes": {
+    "one": "{count} minuto",
+    "many": "{count} minutos",
+    "other": "{count} minutos"
+  },
   "settings.compression.title": "Compactar dados da biblioteca",
   "settings.compression.detail": "Listas menores. Vídeo e imagens não mudam.",
   "settings.trailers.title": "Trailers automáticos",

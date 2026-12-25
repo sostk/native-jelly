@@ -62,7 +62,7 @@ pub(crate) mod scenarios;
 // `test` as well as the feature: `any_trigger_present` is the only caller and it is cfg'd out of a
 // release build, but the test below asserts this list's contents and runs with default features.
 #[cfg(any(feature = "devtriggers", test))]
-const DIAG: [&str; 42] = [
+const DIAG: [&str; 43] = [
     "nativejelly-diag.log",
     "nativejelly-events.log",
     "nativejelly-stderr.log",
@@ -162,6 +162,8 @@ const DIAG: [&str; 42] = [
     // The in-place restart (`scenarios::restart_watch`): written while the app runs and removed
     // when seen, and a restarted boot must come up on the screen an ordinary launch would.
     "nativejelly-restart",
+    // A shorter wait for the app's own screensaver: it starts over whatever screen is up.
+    "nativejelly-screensaver",
 ];
 
 /// **Turn on the TELEVISION'S OWN GStreamer logging** — `/tmp/nativejelly-gstlog`.

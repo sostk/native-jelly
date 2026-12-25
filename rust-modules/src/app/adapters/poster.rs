@@ -854,6 +854,10 @@ fn reset_residency_log_for_test() {
 const LOGO_REQ_W: c_int = 600;
 const LOGO_REQ_H: c_int = 240;
 
+fn logo_path(rk: &str) -> String {
+    format!("/library/metadata/{rk}/clearLogo")
+}
+
 /// The ONE clearLogo store key ([`LOGO_REQ_W`]×[`LOGO_REQ_H`] transparent PNG). Its own fn because
 /// the PREFETCH must warm the exact key the draw will later resolve — `(server, path, w, h, png)`
 /// IS the store key, so a warm at a different size (or against a different server) is a different
@@ -862,7 +866,7 @@ fn logo_key(srv: ServerId, rk: &str) -> Option<&'static str> {
     if rk.is_empty() {
         return None;
     }
-    built_key(srv, &format!("/library/metadata/{rk}/clearLogo"), LOGO_REQ_W, LOGO_REQ_H, true)
+    built_key(srv, &logo_path(rk), LOGO_REQ_W, LOGO_REQ_H, true)
 }
 
 /// The prefetch twin of [`logo_src`] — starts the same fetch, takes no texture and no LRU
@@ -1374,6 +1378,9 @@ impl tex::Source for PosterSource {
     }
     fn logo_warm(&self, srv: u16, rk: &str) -> Warm {
         logo_warm(ServerId::from_raw(srv), rk)
+    }
+    fn logo_forget(&self, srv: u16, rk: &str) {
+        self.forget(srv, &logo_path(rk), LOGO_REQ_W, LOGO_REQ_H, true);
     }
     fn unresident(&self, key: PosterKey, refused: bool) {
         let mut g = store();

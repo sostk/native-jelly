@@ -285,6 +285,12 @@
   "settings.cinema.detail": "播放電影前播放伺服器片頭和預告片。",
   "settings.clock.title": "顯示時鐘",
   "settings.clock.detail": "在螢幕右上角顯示時間。",
+  "settings.screensaver.title": "螢幕保護",
+  "settings.screensaver.detail": "輪播媒體庫裡的劇照。",
+  "settings.screensaver.copy": "多久沒有按鍵後開始。播放影片時不會開始，暫停時會開始。",
+  "settings.screensaver.minutes": {
+    "other": "{count}分鐘"
+  },
   "settings.compression.title": "壓縮資料庫資料",
   "settings.compression.detail": "伺服器傳回的清單和詳細資訊更小。影片和圖片不受影響。",
   "settings.playback.player_title": "播放時標題",

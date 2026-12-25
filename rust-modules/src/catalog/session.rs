@@ -604,6 +604,10 @@ pub struct Session {
     /// **The clock at the top right** (`appkit::wall_clock`). Install-wide, off unless asked for.
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     pub(crate) show_clock: bool,
+    /// **How long without input before the screensaver** (`app::screensaver`). Install-wide, skipped at
+    /// the default like [`Session::skip_interval`].
+    #[serde(default, deserialize_with = "de_soft_screensaver", skip_serializing_if = "is_default_screensaver")]
+    pub(crate) screensaver: Screensaver,
     /// Ask the server for gzip on the Jellyfin API. `None` until the switch is used, so
     /// [`COMPRESS_LIBRARY_DATA_DEFAULT`] decides ([`Session::compress_library_data`]).
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
@@ -786,6 +790,8 @@ struct CanonicalSessionPreferences {
     cinema_mode: bool,
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     show_clock: bool,
+    #[serde(default, deserialize_with = "de_soft_screensaver", skip_serializing_if = "is_default_screensaver")]
+    screensaver: Screensaver,
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
     compress_library_data: Option<bool>,
     #[serde(default, deserialize_with = "de_soft_subtitle_tone")]
@@ -854,6 +860,7 @@ impl Default for CanonicalSessionPreferences {
             trailer_autoplay: true,
             cinema_mode: false,
             show_clock: false,
+            screensaver: Screensaver::default(),
             compress_library_data: None,
             subtitle_tone: SubtitleTone::White,
             subtitle_size: SubtitleSize::Medium,
@@ -929,6 +936,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         trailer_autoplay: session.trailer_autoplay,
         cinema_mode: session.cinema_mode,
         show_clock: session.show_clock,
+        screensaver: session.screensaver,
         compress_library_data: session.compress_library_data,
         subtitle_tone: session.subtitle_tone,
         subtitle_size: session.subtitle_size,
@@ -1016,6 +1024,7 @@ pub(crate) fn join_canonical(
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
+        screensaver: preferences.screensaver,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
@@ -1062,6 +1071,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
+        screensaver: preferences.screensaver,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
@@ -1551,6 +1561,43 @@ pub(crate) enum SkipInterval {
     Seconds30,
     #[serde(rename = "60s")]
     Seconds60,
+}
+
+/// How long without a key or pointer event before the screensaver, or never. Five minutes, and on, is
+/// the default of Jellyfin's own Android TV app.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Screensaver {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "1m")]
+    Minutes1,
+    #[default]
+    #[serde(rename = "5m")]
+    Minutes5,
+    #[serde(rename = "10m")]
+    Minutes10,
+    #[serde(rename = "30m")]
+    Minutes30,
+}
+
+impl Screensaver {
+    /// Every option, in the order the picker lists them.
+    pub(crate) const LADDER: [Self; 5] = [Self::Off, Self::Minutes1, Self::Minutes5, Self::Minutes10, Self::Minutes30];
+
+    /// `None` for [`Self::Off`].
+    pub(crate) fn minutes(self) -> Option<i64> {
+        match self {
+            Self::Off => None,
+            Self::Minutes1 => Some(1),
+            Self::Minutes5 => Some(5),
+            Self::Minutes10 => Some(10),
+            Self::Minutes30 => Some(30),
+        }
+    }
+
+    pub(crate) fn wait_ms(self) -> Option<u32> {
+        self.minutes().map(|m| m as u32 * 60_000)
+    }
 }
 
 /// What BACK does at a root (issue #29). Absence is [`RootBack::PlatformHome`], what every build
@@ -2650,6 +2697,22 @@ where
 /// `skip_serializing_if` needs a function, not just `PartialEq` with `Default::default()`.
 fn is_default_skip_interval(interval: &SkipInterval) -> bool {
     *interval == SkipInterval::default()
+}
+
+/// A wait this build does not know degrades to the default.
+fn de_soft_screensaver<'de, D>(d: D) -> Result<Screensaver, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(Screensaver::default());
+    };
+    Ok(serde_json::from_value::<Screensaver>(v).unwrap_or_default())
+}
+
+/// `skip_serializing_if` needs a function, not just `PartialEq` with `Default::default()`.
+fn is_default_screensaver(wait: &Screensaver) -> bool {
+    *wait == Screensaver::default()
 }
 
 /// A root-press spelling this build does not know, or an id that could not name an app, degrades to
@@ -6641,6 +6704,25 @@ mod playback_navigation_preferences_tests {
         for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
             serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap()] {
             assert!(restored.show_clock);
+        }
+    }
+
+    #[test]
+    fn screensaver_is_five_minutes_unless_chosen_and_survives_the_split_and_join() {
+        for json in ["{}", r#"{"screensaver":"unknown"}"#, r#"{"screensaver":null}"#, r#"{"screensaver":5}"#] {
+            let session: Session = serde_json::from_str(json).unwrap();
+            assert_eq!(session.screensaver, Screensaver::Minutes5, "{json}");
+            assert!(!serde_json::to_string(&session).unwrap().contains("screensaver"));
+        }
+        assert_eq!(Screensaver::LADDER.map(Screensaver::wait_ms),
+            [None, Some(60_000), Some(300_000), Some(600_000), Some(1_800_000)]);
+        for wait in Screensaver::LADDER {
+            let session = Session { screensaver: wait, ..Default::default() };
+            let (public, protected) = split_canonical(&session).unwrap();
+            for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+                serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap()] {
+                assert_eq!(restored.screensaver, wait);
+            }
         }
     }
 

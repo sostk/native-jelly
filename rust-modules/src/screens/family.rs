@@ -117,6 +117,8 @@ pub(crate) enum PickerKind {
     HbrSupport,
     SubtitleFont,
     PlayerTitle,
+    /// Listed on the Settings root itself, unlike the others.
+    Screensaver,
 }
 
 impl SettingsPage {
@@ -125,7 +127,10 @@ impl SettingsPage {
     /// visit would. Every other page is booted as the surface's root.
     pub(crate) fn boot_trail(self) -> Vec<SettingsPage> {
         match self {
-            SettingsPage::Picker(kind) => vec![SettingsPage::Root, kind.parent(), self],
+            SettingsPage::Picker(kind) => match kind.parent() {
+                SettingsPage::Root => vec![SettingsPage::Root, self],
+                parent => vec![SettingsPage::Root, parent, self],
+            },
             page => vec![page],
         }
     }
@@ -137,6 +142,7 @@ impl PickerKind {
         match self {
             PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::NextEpisode | PickerKind::StillWatching | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::BackHidesControls | PickerKind::EpisodeNavigation | PickerKind::DtsPassthrough | PickerKind::TruehdPassthrough | PickerKind::HbrSupport | PickerKind::SubtitleFont | PickerKind::PlayerTitle => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::DefaultAudioTrack => SettingsPage::AudioSubtitles,
+            PickerKind::Screensaver => SettingsPage::Root,
         }
     }
 }

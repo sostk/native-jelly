@@ -207,19 +207,28 @@ fn a_stale_request_leaves_the_picker_without_a_write_and_the_list_reloads() {
         "the field list drops its stale snapshot and loads again");
 }
 
+/// Whatever the picker writes. A page that had left would pop once more when the receipt lands.
 #[test]
-fn back_is_held_while_an_account_write_is_in_flight() {
+fn back_is_held_while_a_write_is_in_flight() {
     let _serial = nj_base::testlock::serial();
     let _session = crate::catalog::session::TempSession::new("picker-back-held");
     let account = Account::new("picker-back-held", 24, AudioPreferences::default());
-    let mut page = audio_picker(&account, PickerKind::DefaultAudioTrack);
-    let other = key_of(&page, &Value::DefaultTrack(true));
-    drive(&mut page, ScreenEvent::Activate(other), other);
-    let back = ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::RemoteFifo,
-        kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } });
-    let mut out = Vec::new(); let mut present = nj_machine::present::Present::new();
-    let handled = page.step(&back, &context(other), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present));
-    assert_eq!(handled, Handled::Yes, "BACK is swallowed until the receipt lands");
+    let written = audio_picker(&account, PickerKind::DefaultAudioTrack);
+    let local = PickerPage::new(EntryId(0), PickerKind::Screensaver);
+    let wait = crate::catalog::session::Screensaver::LADDER.into_iter()
+        .find(|w| *w != crate::catalog::session::Screensaver::default()).unwrap();
+    for (mut page, value) in [(written, Value::DefaultTrack(true)), (local, Value::Screensaver(wait))] {
+        let other = key_of(&page, &value);
+        let back = |page: &mut PickerPage| {
+            let press = ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::RemoteFifo,
+                kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } });
+            let mut out = Vec::new(); let mut present = nj_machine::present::Present::new();
+            page.step(&press, &context(other), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present))
+        };
+        assert_eq!(back(&mut page), Handled::No, "{value:?}: BACK leaves when nothing is being written");
+        drive(&mut page, ScreenEvent::Activate(other), other);
+        assert_eq!(back(&mut page), Handled::Yes, "{value:?}: BACK is swallowed until the receipt lands");
+    }
 }
 
 /// Subtitle Size and Position are Local-save pickers like Quality: the checked entry pops with no

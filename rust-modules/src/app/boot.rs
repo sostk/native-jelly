@@ -621,18 +621,23 @@ pub(crate) unsafe fn construct(
         crate::catalog::Client::restore_generation_seed(initial.primary_client).map_err(|_| 1)?;
     }
     SDL_SetMainReady();
-    // DEAD END, measured 2026-07-31 — do not re-try this. The obvious answer to "a parked TV
-    // should blank itself" is to stop inhibiting the platform screensaver here (and re-allow it
-    // per route, since webOS BACKGROUNDS the app to run one and `0x103` suspends the
-    // buffer-feed, so it could never be on during playback). It does not work, for a reason
-    // upstream of this app: the TV's SDL 2.0.4 fork carries the
-    // `SDL_VIDEO_ALLOW_SCREENSAVER` hint STRING but implements no wayland idle-inhibit
-    // (`strings libSDL2-2.0.so.0` finds no `idle_inhibit`/`suspend_screensaver` symbol), so
-    // this call and `SDL_EnableScreenSaver` are both no-ops. Soaked 34 min on Home with the
-    // TV's own `screenSaverEnabled: on`: no screensaver, no `LIFECYCLE: background`, CPU flat,
-    // our UI still at full brightness on the panel. webOS does not blank a foreground native
-    // app, and nothing reachable from SDL changes that. The line stays because it costs
-    // nothing and states the intent; it is not what keeps the screensaver away.
+    // DEAD END — do not look here for the platform's screensaver: this hint neither allows nor
+    // prevents it, whatever its value. What the platform does depends on the webOS version.
+    //
+    // webOS 4.10 (2026-07-31): none over a foreground native app. Soaked 34 min on Home with the
+    // TV's own `screenSaverEnabled: on`: no screensaver, no `LIFECYCLE: background`, CPU flat, our
+    // UI still at full brightness on the panel. That TV's SDL 2.0.4 fork carries the hint STRING
+    // but implements no wayland idle-inhibit (`strings libSDL2-2.0.so.0` finds no
+    // `idle_inhibit`/`suspend_screensaver` symbol), so this call and `SDL_EnableScreenSaver` are
+    // both no-ops.
+    //
+    // webOS 11.2 (2026-12-24): the TV's own screensaver covers this app with the hint at "0", on
+    // Home and over a paused video, after the time chosen in the TV's settings. It does not come
+    // during full-screen playback, which the platform detects by itself. The app stays in the
+    // foreground and gets no lifecycle event. An ordinary app may not start it.
+    //
+    // Versions in between are unmeasured. The app has a screensaver of its own on all of them
+    // (`app::screensaver`). The line stays because it costs nothing and states the intent.
     SDL_SetHint(c"SDL_VIDEO_ALLOW_SCREENSAVER".as_ptr(), c"0".as_ptr());
     if SDL_Init(SDL_INIT_VIDEO) != 0 {
         log("SDL_Init failed");
@@ -1496,6 +1501,7 @@ pub(crate) unsafe fn construct(
         play_prev,
         running,
         window_activity: super::window_activity::WindowActivity::new(),
+        screensaver: super::screensaver::Screensaver::new(),
         #[cfg(feature = "devtools")]
         buffer_flip_count,
         down_sym,

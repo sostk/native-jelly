@@ -104,6 +104,12 @@ pub(super) fn execute(command: PreferenceCmd) {
                 nj_machine::idle::invalidate();
             });
         }
+        PreferenceCmd::Screensaver { wait, reply } => {
+            let _ = nj_base::storage_worker::submit_retained(move || {
+                let _ = reply.send(save_screensaver(wait));
+                nj_machine::idle::invalidate();
+            });
+        }
         PreferenceCmd::RootBack { choice, reply } => {
             let _ = nj_base::storage_worker::submit_retained(move || {
                 let _ = reply.send(crate::route::set_root_back(choice));
@@ -122,6 +128,34 @@ pub(super) fn execute(command: PreferenceCmd) {
         }
         PreferenceCmd::SubtitlePosition { position, reply } => {
             crate::route::select_subtitle_position(position, Some(reply))
+        }
+    }
+}
+
+/// Blocking, on the storage worker: whether the wait is durable. The loop reads it from the session's
+/// cache on every frame (`app::screensaver`), so there is no live copy to publish.
+fn save_screensaver(wait: crate::catalog::session::Screensaver) -> bool {
+    use crate::catalog::session::{async_persistence::CompletionOutcome, update_with_outcome};
+    update_with_outcome(|s| { let mut next = s.clone(); next.screensaver = wait; Some(next) })
+        .is_some_and(|write| matches!(write.classify(), CompletionOutcome::Durable(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::session::{peek, Screensaver, TempSession};
+
+    /// The pick is what the loop's next frame reads.
+    #[test]
+    fn a_saved_screensaver_wait_applies_at_once() {
+        let _serial = nj_base::testlock::serial();
+        let _session = TempSession::new("screensaver-wait");
+        for wait in Screensaver::LADDER {
+            let (reply, saved) = std::sync::mpsc::channel();
+            execute(PreferenceCmd::Screensaver { wait, reply });
+            nj_base::storage_worker::drain_for_test();
+            assert_eq!(saved.try_recv(), Ok(true));
+            assert_eq!(peek().screensaver, wait);
         }
     }
 }

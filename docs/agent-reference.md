@@ -1612,6 +1612,17 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   post-unbind (the failure read-out, teardown) player frames are gated exactly like Home, which is
   why `PlayerScreen::clock_fingerprint` exists: every clock-driven player animator reports motion
   through it once the route no longer gets a free pass.
+- **The app draws its own screensaver** (`app::screensaver`), because not every webOS version covers a
+  foreground native app with the TV's: 4.10 does not, 11 does, after the time in the TV's settings and
+  without a lifecycle event (`app/boot.rs` has the measurements). After the wait chosen in Settings,
+  *Screensaver* (5 minutes unless changed) every screen, and a paused video, gives way to backdrops from the
+  libraries on Home, a new one every 15 s, or to the app's name where there are none or those
+  libraries are not known yet (`app/screensaver/slides.rs`).
+  It never starts while a video plays. The page is not drawn meanwhile and the event that ends the
+  screensaver reaches nothing else, so a script's first key after a long quiet stretch is spent on that.
+  Recordings and replays never show it. `/tmp/nativejelly-screensaver=<seconds>`, read at boot, replaces the
+  wait; the log says `screensaver: shown`, `ended by input` or `ended`, and between them `picture` at
+  each turn, `name` when the name comes up, and `picture failed` or `no titles` when that is why.
 - **The heartbeat's WIRE ORDER, since phase 11** (`rust-modules/base/src/diag/heartbeat.rs::heartbeat_tail` is the one
   definition; anything here that disagrees with it is this file being stale):
   `loop= route= [overlay=] [pos= play=] [vtick= vgap=] fps= [load= snap= period=] [worstframe=
