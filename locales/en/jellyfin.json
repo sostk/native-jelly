@@ -319,10 +319,6 @@
     "value": "Edit playlist",
     "description": "Open the playlist editor from the poster browser"
   },
-  "jellyfin.playlist.rating": {
-    "value": "Audience",
-    "description": "Label beside the community score out of ten"
-  },
   "jellyfin.playlist.title": {
     "value": "Playlists",
     "description": "Playlist manager: Playlists"

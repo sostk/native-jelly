@@ -494,8 +494,9 @@ application, they identify whose review score is being shown and nothing more.
 **Third-party brands in the interface (not a licence matter).** Review scores fetched from the
 user's own Plex Media Server are labelled with the name of the service that published them, set
 as ordinary text. No third-party logo, wordmark or brand colour is reproduced: the only glyphs
-beside a score are two original drawings — a tomato and a group of people — that indicate the
-verdict, not the vendor. Nothing here is owed under any licence in this file.
+beside a score are original drawings: a tomato and a group of people, which indicate the verdict,
+not the vendor, and a star before Jellyfin's community score, whose source the server does not
+name. Nothing here is owed under any licence in this file.
 
 *This paragraph previously described a set of shipped icons depicting the Rotten Tomatoes fruit
 and popcorn marks, and IMDb/TMDB rendered as name-and-brand-colour chips. Those eleven assets were

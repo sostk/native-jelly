@@ -241,7 +241,8 @@ pub enum Icon {
     /// An open padlock — a server reached without encryption (`screens::jf_login`).
     LockOpen,
     /// A five-point star — a favourite Live TV channel (`screens::livetv`), and the detail page's
-    /// and person page's Favourite control while the item is one.
+    /// and person page's Favourite control while the item is one. In gold
+    /// ([`theme::RATING_STAR`]) it stands before a community score (`widgets::STAR_MARK`).
     Star,
     /// The same star's outline — the Favourite control while the item is not a favourite.
     StarOutline,

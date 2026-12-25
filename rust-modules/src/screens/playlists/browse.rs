@@ -134,7 +134,7 @@ impl Preview {
                 if let Some(ms) = e.runtime_ms { parts.push(fmt::dur_short(ms)); }
                 if !e.certificate.is_empty() { parts.push(e.certificate.clone()); }
                 parts.extend(e.genres.iter().cloned());
-                (parts.join("  ·  "), e.rating.map(|v| fmt::rating_score(RatingScale::OutOfTen, v)))
+                (parts.join("  ·  "), e.rating.map(|v| fmt::rating_score(RatingScale::Star, v)))
             }
         };
         Self { key, line, rating }
@@ -428,8 +428,8 @@ impl PlaylistsScreen {
                 .draw(p, Rect::new(MARGIN_X, TITLE, width, 0.0));
             let mut x = MARGIN_X;
             if let Some(score) = &info.rating {
-                x += widgets::rating_group(p, x, META, msg::jellyfin_playlist_rating(), &[RatingCell {
-                    mark: &[], value: score, suffix: fmt::rating_suffix(RatingScale::OutOfTen),
+                x += widgets::rating_group(p, x, META, "", &[RatingCell {
+                    mark: widgets::STAR_MARK, value: score, suffix: fmt::rating_suffix(RatingScale::Star),
                 }], f.measure) + space::MD;
             }
             let meta_w = SCR_W - MARGIN_X - x;
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_title_uses_only_available_metadata_and_audience_score() {
+    fn the_selected_title_uses_only_available_metadata_and_score() {
         let _lock = nj_base::testlock::serial();
         let key = (Page::Entries, 0);
         let empty = Preview::new(key, Card::Video(&Entry::default()));
@@ -495,7 +495,29 @@ mod tests {
         for part in ["2010", &fmt::dur_short(5_400_000), "PG", "Drama", "Family"] {
             assert!(info.line.contains(part));
         }
-        assert_eq!(info.rating.unwrap(), fmt::rating_score(RatingScale::OutOfTen, 8.4));
+        assert_eq!(info.rating.unwrap(), "8.4");
+    }
+
+    /// The same score as on the title page, so it reads the same: behind a star, with no name.
+    #[test]
+    fn the_selected_title_shows_its_score_behind_a_star() {
+        use super::super::super::family::InnerHost;
+        let _lock = nj_base::testlock::serial();
+        let mut s = PlaylistsScreen::new(EntryId(3), InstanceId(4), ServerId::UNSET, None);
+        s.page = Page::Entries;
+        s.entries = vec![Entry { id: "e".into(), name: "Pilot".into(), rating: Some(8.4), ..Default::default() }];
+        s.keys.sync(&s.lists, &s.entries);
+        let directory = crate::stores::browse::DirectorySnapshot::default();
+        let cx = nj_machine::machine::Cx::<InnerHost> { views: directory.view(), tick: Default::default(),
+            measure: &crate::ui::fixture::FixtureMeasure, press: Default::default(), focus: Default::default(),
+            owner: nj_machine::machine::InputOwner::Entry(EntryId(3)) };
+        let runs = crate::ui::draw_census::capture_runs(|| {
+            let mut f = DrawFrame::new(&cx, Painter::recording());
+            nj_gfx::gfx::without_frame_clear(|| s.draw_grid(&mut f));
+        });
+        let row: Vec<_> = runs.iter().filter(|r| !r.text.is_empty() && (r.at.y - META).abs() < 30.0)
+            .map(|r| (r.text.as_str(), r.at.x)).collect();
+        assert_eq!(row, [("8.4", MARGIN_X + widgets::RATING_MARK_D + widgets::RATING_GAP)]);
     }
 
     #[test]

@@ -73,7 +73,6 @@
   "jellyfin.login.not_encrypted": "Без шыфравання",
   "jellyfin.login.error_needs_consent": "Гэты сервер не выкарыстоўвае абароненае злучэнне. Падключыцеся да яго зноў, каб дазволіць гэта.",
   "jellyfin.playlist.edit": "Рэдагаваць спіс",
-  "jellyfin.playlist.rating": "Гледачы",
   "jellyfin.playlist.title": "Спісы прайгравання",
   "jellyfin.playlist.add": "Дадаць у спіс",
   "jellyfin.playlist.new": "Новы спіс",

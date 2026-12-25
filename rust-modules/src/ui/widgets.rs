@@ -7809,20 +7809,24 @@ pub(crate) fn badge(
 // So a group is: the provider's name as a quiet MICRO caption in TEXT_TERTIARY, then its score or
 // scores. That inverts what carried the colour. Before, four saturated brand marks competed with
 // the hero art and with each other; now the captions recede to caption weight and the ONLY colour
-// left in the row is the verdict — a red or gold or hollow tomato, a green or drained crowd. The
-// row reads as one rhythm instead of four logos.
+// left in the row is in the marks — the verdict's red or gold or hollow tomato, its green or drained
+// crowd, and the gold star of a score that has no name. The row reads as one rhythm instead of four
+// logos.
 //
 // Rotten Tomatoes is ONE group with two scores under one caption, because critics and audience are
-// two readings from one source; IMDb and TMDB are one score each. That is also why this draws a
-// GROUP rather than a badge: the caption is shared, so the unit that knows how to lay itself out
-// is the provider, not the score.
+// two readings from one source; IMDb is one score. That is also why this draws a GROUP rather than a
+// badge: the caption is shared, so the unit that knows how to lay itself out is the provider, not the
+// score.
+//
+// A score whose source nobody states — Jellyfin's community score — is a group without a caption: a
+// star and the number, as in Jellyfin's web client.
 // ----
 
 /// Mark box (px). A little over the meta line's cap height so a 26-unit silhouette still resolves
 /// at couch distance — these marks carry the VERDICT, so legibility here is not cosmetic.
 pub(crate) const RATING_MARK_D: f32 = 30.0;
 /// Glyph → its score. They are one unit, so it stays tight.
-const RATING_GAP: f32 = 10.0;
+pub(crate) const RATING_GAP: f32 = 10.0;
 /// Provider caption → the first score under it.
 const RATING_CAPTION_GAP: f32 = 12.0;
 /// Score → the next glyph in the SAME group (Rotten Tomatoes' critic → audience). Wider than
@@ -7833,9 +7837,12 @@ const RATING_PAIR_GAP: f32 = 14.0;
 /// (body + calyx), and the rasterizer renders a MASK, so a mark is a slice rather than one icon.
 pub(crate) type MarkLayer = (crate::ui::icons::Icon, [f32; 4]);
 
+/// The mark of a score whose source is unknown. It says "a rating" where a caption would name one.
+pub(crate) static STAR_MARK: &[MarkLayer] = &[(crate::ui::icons::Icon::Star, theme::RATING_STAR)];
+
 /// One score inside a provider group: the mark that carries its verdict, and the score as text.
-/// `mark` is empty for a provider that has no verdict to draw (IMDb, TMDB) — their number IS the
-/// whole statement, and inventing a glyph for them is what put a meaningless star here before.
+/// `mark` is empty for a named provider that has no verdict to draw (IMDb): its number IS the
+/// whole statement.
 pub(crate) struct RatingCell<'a> {
     pub(crate) mark: &'a [MarkLayer],
     pub(crate) value: &'a str,
@@ -7844,8 +7851,9 @@ pub(crate) struct RatingCell<'a> {
     pub(crate) suffix: &'a str,
 }
 
-/// Width [`rating_group`] will occupy. Measure before drawing so a row can stop at a margin
-/// instead of running a group off the panel (same contract as `badge`/`badge_w`).
+/// Width [`rating_group`] will occupy; an empty `caption` takes no room. Measure before drawing so a
+/// row can stop at a margin instead of running a group off the panel (same contract as
+/// `badge`/`badge_w`).
 pub(crate) fn rating_group_w(
     caption: &str,
     cells: &[RatingCell],
@@ -7854,7 +7862,10 @@ pub(crate) fn rating_group_w(
     if caption.contains('\0') {
         return 0.0;
     }
-    let mut w = measure.width_str(caption, theme::size::MICRO, true) + RATING_CAPTION_GAP;
+    let mut w = 0.0;
+    if !caption.is_empty() {
+        w += measure.width_str(caption, theme::size::MICRO, true) + RATING_CAPTION_GAP;
+    }
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
             w += RATING_PAIR_GAP;
@@ -7872,7 +7883,8 @@ pub(crate) fn rating_group_w(
     w
 }
 
-/// Draw one provider's group with its LEFT edge at `x`, centred on `cy`; returns its width.
+/// Draw one provider's group with its LEFT edge at `x`, centred on `cy`; returns its width. The
+/// `caption` is empty for a score without a name.
 pub(crate) fn rating_group(
     p: Painter,
     x: f32,
@@ -7895,16 +7907,18 @@ pub(crate) fn rating_group(
         1,
         nj_gfx::text::text_vcenter_y(theme::size::LABEL, 1, cy),
     );
-    p.text(
-        cap.as_ptr(),
-        bx,
-        base,
-        theme::size::MICRO,
-        theme::TEXT_TERTIARY,
-        0,
-        1,
-    );
-    bx += measure.width(&cap, theme::size::MICRO, true) + RATING_CAPTION_GAP;
+    if !caption.is_empty() {
+        p.text(
+            cap.as_ptr(),
+            bx,
+            base,
+            theme::size::MICRO,
+            theme::TEXT_TERTIARY,
+            0,
+            1,
+        );
+        bx += measure.width(&cap, theme::size::MICRO, true) + RATING_CAPTION_GAP;
+    }
 
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {

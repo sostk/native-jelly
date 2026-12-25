@@ -73,7 +73,6 @@
   "jellyfin.login.not_encrypted": "Не зашифровано",
   "jellyfin.login.error_needs_consent": "Этот сервер не использует защищённое подключение. Подключитесь к нему ещё раз, чтобы разрешить это.",
   "jellyfin.playlist.edit": "Изменить плейлист",
-  "jellyfin.playlist.rating": "Зрители",
   "jellyfin.playlist.title": "Плейлисты",
   "jellyfin.playlist.add": "В плейлист",
   "jellyfin.playlist.new": "Новый плейлист",

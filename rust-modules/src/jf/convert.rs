@@ -442,9 +442,9 @@ fn ratings(it: &BaseItemDto) -> Vec<Rating> {
         out.push(Rating { image: format!("rottentomatoes://image.rating.{state}"), value: c / 10.0, kind: "critic".into() });
     }
     if let Some(c) = it.community_rating.filter(|c| *c > 0.0) {
-        // Jellyfin's community rating comes from the TMDb/IMDb provider the library uses; TMDb is
-        // the default metadata provider, so that is the attribution.
-        out.push(Rating { image: "themoviedb://image.rating".into(), value: c, kind: "audience".into() });
+        // Whichever provider the library asks first, a plugin or an NFO file sets this score, and
+        // the server does not say which one did.
+        out.push(Rating { image: "community://image.rating".into(), value: c, kind: "audience".into() });
     }
     out
 }
@@ -737,7 +737,8 @@ mod tests {
         assert_eq!(m.chapter[0].end_time_offset, 300_000);
         assert_eq!(m.chapter[1].end_time_offset, 8_177_216);
         assert_eq!(m.last_viewed_at, 1_790_848_800);
-        assert_eq!(m.ratings.len(), 2);
+        let scores: Vec<_> = m.ratings.iter().map(|r| (r.image.as_str(), r.value)).collect();
+        assert_eq!(scores, [("rottentomatoes://image.rating.ripe", 7.3), ("community://image.rating", 7.1)]);
     }
 
     #[test]

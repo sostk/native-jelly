@@ -394,8 +394,8 @@ everyone gets **Privacy & data**, **Legal notices** and **About PlxNative**.
 ![Detail page](screenshots/ux-detail.jpg)
 
 Opened by OK on a card (or the hero's ⓘ). Full-bleed backdrop, title treatment, a fact row
-(kind · genres · certificate, with **4K** and **CC** badges where they apply), the critic/audience
-ratings, the summary, and a technical line: release date · runtime · **and the playback verdict for
+(kind · genres · certificate, with **4K** and **CC** badges where they apply), the Rotten Tomatoes
+score and the community score behind a star, the summary, and a technical line: release date · runtime · **and the playback verdict for
 this item on this television** — *"Direct Play"* or *"Converts on server"*.
 
 The action row:

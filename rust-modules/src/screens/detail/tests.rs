@@ -396,6 +396,33 @@ fn a_shorter_season_is_not_left_scrolled_past_its_end() {
     clear();
 }
 
+/// **Jellyfin sends one community score and never says whose it is**, so the page shows the number
+/// behind a star and names nobody. The critics' score is Rotten Tomatoes' by Jellyfin's definition.
+#[test]
+fn a_jellyfin_community_score_stands_behind_a_star_and_names_nobody() {
+    let guard = nj_base::testlock::serial();
+    let screen = bare(&guard, ServerId::UNSET, "movie");
+    let row = |scores: &str| -> Vec<(String, f32)> {
+        let item: crate::jf::models::BaseItemDto =
+            serde_json::from_str(&format!(r#"{{"Id":"a","Type":"Movie",{scores}}}"#)).unwrap();
+        let d = Detail {
+            ratings: crate::metadata::convert_ratings(&crate::jf::convert::item(&item, 0)),
+            ..detail(ServerId::UNSET, "movie")
+        };
+        let runs = crate::ui::draw_census::capture_runs(|| screen.draw_ratings(
+            crate::ui::Painter::recording(), &d, 500.0, &crate::ui::fixture::FixtureMeasure));
+        runs.into_iter().filter(|r| !r.text.is_empty()).map(|r| (r.text, r.at.x)).collect()
+    };
+    let both = row(r#""CommunityRating":7.8,"CriticRating":91"#);
+    let texts: Vec<&str> = both.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, ["ROTTEN TOMATOES", "91%", "7.8"]);
+
+    // Alone, the star opens the row: a caption nobody has leaves no gap before it.
+    assert!(rating_mark(crate::metadata::RatingArt::Community) == [(crate::ui::icons::Icon::Star, theme::RATING_STAR)]);
+    let star = crate::ui::widgets::RATING_MARK_D + crate::ui::widgets::RATING_GAP;
+    assert_eq!(row(r#""CommunityRating":7.8"#), [("7.8".to_owned(), crate::ui::consts::MARGIN_X + star)]);
+}
+
 #[test]
 fn released_episode_cards_land_at_exact_rest() {
     let guard = install(detail(ServerId::UNSET, "show"));

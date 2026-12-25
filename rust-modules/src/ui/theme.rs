@@ -1172,7 +1172,7 @@ pub const TINT_WHITE: [f32; 4] = WHITE;
 //
 // They tint an icon MASK only — never text, never a surface — so they cannot leak into the rest of
 // the UI. The row's captions and scores use the ordinary TEXT_* tokens, which is the point: the
-// only colour left in the row is the verdict.
+// only colour left in the row is in its marks.
 /// The ripe tomato's body — `#f5341a`.
 pub const RATING_FRESH: [f32; 4] = RED_500;
 /// The Certified body — `#f0b429`. The SAME fruit struck in gold rather than a separate seal:
@@ -1192,6 +1192,9 @@ pub const RATING_LEAF: [f32; 4] = GREEN_500;
 /// caption now". Its own role ON that stop rather than an alias OF the text token: a verdict mark
 /// and a runtime label are two jobs, and retuning one must not restyle the other.
 pub const RATING_MUTED: [f32; 4] = COOL_400;
+/// The star before a score whose source the server does not name — `#f0b429`, the gold a rating
+/// star is known by. It carries no verdict, so it does not change with the number.
+pub const RATING_STAR: [f32; 4] = AMBER_400;
 
 // ── Card-glow geometry (the glow *color* is shader-baked in gfx.rs's FS_SRC/FS_IMG; only geometry
 // is tunable). The hero-grid card's wide glow pad is `consts::GLOW_PAD` (shared with off-screen

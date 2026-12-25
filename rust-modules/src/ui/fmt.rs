@@ -263,17 +263,19 @@ pub(crate) fn pretty_date(iso: &str, year: i64) -> String {
 pub(crate) enum RatingScale {
     /// Out of ten, one decimal, with a trailing "/10" — IMDb ("7.4").
     OutOfTen,
-    /// A whole percentage — Rotten Tomatoes and TMDB ("91%").
+    /// Out of ten, one decimal, with nothing after it — a score behind a star ("7.8").
+    Star,
+    /// A whole percentage — Rotten Tomatoes ("91%").
     Percent,
 }
 
 /// A review score, in the shape its own provider publishes it. PMS normalises every provider onto
-/// one 0–10 scale, which is not how any of them are quoted: Rotten Tomatoes and TMDB are
-/// PERCENTAGES (9.1 → "91%") and IMDb is out of ten ("7.4"). Printing the raw 9.1 beside a tomato
+/// one 0–10 scale, which is not how all of them are quoted: Rotten Tomatoes' are PERCENTAGES
+/// (9.1 → "91%") and IMDb's is out of ten ("7.4"). Printing the raw 9.1 beside a tomato
 /// would read as a 9.1% score, so the badge's number is put back into the provider's own units here.
 pub(crate) fn rating_score(scale: RatingScale, value: f64) -> String {
     match scale {
-        RatingScale::OutOfTen => nj_platform::i18n::current().decimal((value * 10.0).round() as i64, 1),
+        RatingScale::OutOfTen | RatingScale::Star => nj_platform::i18n::current().decimal((value * 10.0).round() as i64, 1),
         RatingScale::Percent => percent((value * 10.0).round().clamp(0.0, 100.0) as i64),
     }
 }
@@ -338,6 +340,6 @@ pub(crate) fn bytes(bytes: i64, scales: (i16, i16, i16)) -> String {
 pub(crate) fn rating_suffix(scale: RatingScale) -> &'static str {
     match scale {
         RatingScale::OutOfTen => "/10",
-        RatingScale::Percent => "",
+        RatingScale::Star | RatingScale::Percent => "",
     }
 }

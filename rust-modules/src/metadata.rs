@@ -1378,14 +1378,14 @@ pub(crate) fn marker_at(markers: &[Marker], pos_ms: i64) -> Option<Marker> {
 /// which the server encodes in that one string. Rotten Tomatoes has **five** states:
 /// `rottentomatoes://image.rating.ripe` is the fresh tomato, `…rating.certified` the Certified
 /// Fresh one, `…rating.rotten` the green splat, `…rating.upright` the standing popcorn bucket and
-/// `…rating.spilled` the tipped one; `imdb://image.rating` and `themoviedb://image.rating` carry no
-/// state because those providers have only one mark.
+/// `…rating.spilled` the tipped one; `imdb://image.rating` and `community://image.rating` carry no
+/// state because those scores come without a verdict.
 ///
 /// The art is chosen by parsing that string and **never** by comparing `value` to a threshold:
 /// Rotten Tomatoes' critic and audience cutoffs differ from each other and move, so a 6.0 can be
 /// fresh on one axis and rotten on the other — the server already knows which, and says so here.
-/// The PROVIDER likewise comes from the URI scheme and never from `Rating.type`: IMDb and TMDB both
-/// arrive as `audience`.
+/// The PROVIDER likewise comes from the URI scheme and never from `Rating.type`: IMDb's score and
+/// the community score both arrive as `audience`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum RatingArt {
@@ -1399,7 +1399,8 @@ pub(crate) enum RatingArt {
     PopcornUpright,
     PopcornSpilled,
     Imdb,
-    Tmdb,
+    /// Jellyfin's `CommunityRating`: an audience score from a source the server does not name.
+    Community,
 }
 
 impl RatingArt {
@@ -1426,15 +1427,15 @@ impl RatingArt {
                 _ => None,
             },
             "imdb" => Some(RatingArt::Imdb),
-            "themoviedb" | "tmdb" => Some(RatingArt::Tmdb),
+            "community" => Some(RatingArt::Community),
             _ => None,
         }
     }
 
     /// Display order of the badge row — **IMDb, then Rotten Tomatoes' critic tomato, then its
-    /// audience popcorn, then TMDB** (`Details Screen.dc.html`). Fixed here (rather than left as wire
-    /// order) so the row reads the same on every item; PMS returns the array alphabetically by
-    /// provider. All three tomato states share one rank because they are one SLOT — the critic
+    /// audience popcorn, then the community score** (`Details Screen.dc.html`). Fixed here (rather than
+    /// left as wire order) so the row reads the same on every item; PMS returns the array alphabetically
+    /// by provider. All three tomato states share one rank because they are one SLOT — the critic
     /// verdict — in three moods.
     ///
     /// IMDb leads because it is the score most viewers hold a reference for: an 8.1 out of 10 needs
@@ -1447,17 +1448,18 @@ impl RatingArt {
             RatingArt::Imdb => 0,
             RatingArt::TomatoFresh | RatingArt::TomatoCertified | RatingArt::TomatoRotten => 1,
             RatingArt::PopcornUpright | RatingArt::PopcornSpilled => 2,
-            RatingArt::Tmdb => 3,
+            RatingArt::Community => 3,
         }
     }
 
     /// The provider's name, **as the provider sets it** — the row spells this in words instead of
     /// drawing anyone's mark, so it is the only thing identifying the source and it has to be
-    /// right. `IMDb`, not `IMDB`.
+    /// right. `IMDb`, not `IMDB`. Empty for the community score, whose source nobody states: it
+    /// stands behind a star instead.
     ///
     /// It is also the GROUPING key: Rotten Tomatoes' critic and audience scores are two readings
-    /// from one source, so they share one caption and sit under it as a pair, while IMDb and TMDB
-    /// are a caption and a number each. Equal names group; [`RatingArt::rank`] already orders the
+    /// from one source, so they share one caption and sit under it as a pair, while IMDb is a caption
+    /// and a number. Equal names group; [`RatingArt::rank`] already orders the
     /// five RT states adjacently, so grouping is a run-length pass over the sorted list and never
     /// needs to reorder anything.
     pub(crate) fn provider(self) -> &'static str {
@@ -1468,7 +1470,7 @@ impl RatingArt {
             | RatingArt::TomatoRotten
             | RatingArt::PopcornUpright
             | RatingArt::PopcornSpilled => "ROTTEN TOMATOES",
-            RatingArt::Tmdb => "TMDB",
+            RatingArt::Community => "",
         }
     }
 }
@@ -1498,7 +1500,7 @@ pub(crate) struct Rating {
 ///
 /// Rows whose artwork cannot be attributed are dropped, as are non-positive scores: PMS omits a
 /// score it does not have, and `de_f64` defaults that to 0.0, so "0.0" means absent, not zero.
-fn convert_ratings(it: &crate::catalog::Metadata) -> Vec<Rating> {
+pub(crate) fn convert_ratings(it: &crate::catalog::Metadata) -> Vec<Rating> {
     let mut out: Vec<Rating> = if !it.ratings.is_empty() {
         it.ratings
             .iter()
@@ -5137,7 +5139,7 @@ mod rating_tests {
     /// The `image` string picks the ARTWORK — provider AND state — and the score never does. Both
     /// halves matter: a threshold would put a fresh tomato on 6.0 (on the live server one item is
     /// 4.0 and ROTTEN while another is 6.0 and RIPE), and a provider read off `type`
-    /// would be wrong for IMDb and TMDB, which both arrive as `audience`.
+    /// would be wrong for IMDb and the community score, which both arrive as `audience`.
     #[test]
     fn image_string_picks_the_provider_and_the_state() {
         use RatingArt::*;
@@ -5148,7 +5150,7 @@ mod rating_tests {
             ("rottentomatoes://image.rating.upright", PopcornUpright),
             ("rottentomatoes://image.rating.spilled", PopcornSpilled),
             ("imdb://image.rating", Imdb),
-            ("themoviedb://image.rating", Tmdb),
+            ("community://image.rating", Community),
         ] {
             assert_eq!(RatingArt::from_image(image), Some(want), "{image}");
         }
@@ -5238,17 +5240,16 @@ mod rating_tests {
     }
 
     /// `Rating[]` wins whenever present — it is the superset and the only form that names each
-    /// score's provider — and the row is ordered critic-tomato → audience-popcorn → IMDb → TMDB
+    /// score's provider — and the row is ordered IMDb → critic-tomato → audience-popcorn → community
     /// regardless of the wire order (PMS sends it alphabetically by provider).
     #[test]
     fn the_array_wins_over_the_flat_pair_and_orders_the_row() {
-        // Luca, verbatim off the live server 2026-07-29
         let it = crate::catalog::Metadata {
             ratings: vec![
                 wire("imdb://image.rating", 7.4, "audience"),
                 wire("rottentomatoes://image.rating.ripe", 9.1, "critic"),
                 wire("rottentomatoes://image.rating.upright", 8.5, "audience"),
-                wire("themoviedb://image.rating", 7.8, "audience"),
+                wire("community://image.rating", 7.8, "audience"),
             ],
             // the flat pair is also on the wire for this item; the array must win
             rating: 9.1,
@@ -5259,8 +5260,8 @@ mod rating_tests {
         };
         let got = convert_ratings(&it);
         use RatingArt::*;
-        // IMDb leads, then RT's critic tomato, its audience popcorn, and TMDB — see `RatingArt::rank`
-        assert_eq!(arts(&got), [Imdb, TomatoFresh, PopcornUpright, Tmdb]);
+        // see `RatingArt::rank`
+        assert_eq!(arts(&got), [Imdb, TomatoFresh, PopcornUpright, Community]);
         assert_eq!(got[0].value, 7.4, "IMDb's score, on its own /10 scale");
         assert!(got[1].critic, "the tomato is the critic score");
         assert!(

@@ -73,7 +73,6 @@
   "jellyfin.login.not_encrypted": "未加密",
   "jellyfin.login.error_needs_consent": "此服务器未使用安全连接。请重新连接它以允许未加密连接。",
   "jellyfin.playlist.edit": "编辑播放列表",
-  "jellyfin.playlist.rating": "观众评分",
   "jellyfin.playlist.title": "播放列表",
   "jellyfin.playlist.add": "添加到播放列表",
   "jellyfin.playlist.new": "新建播放列表",

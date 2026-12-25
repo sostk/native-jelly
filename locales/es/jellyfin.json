@@ -73,7 +73,6 @@
   "jellyfin.login.not_encrypted": "Sin cifrar",
   "jellyfin.login.error_needs_consent": "Este servidor no usa una conexión segura. Vuelve a conectarte a él para permitirlo.",
   "jellyfin.playlist.edit": "Editar lista",
-  "jellyfin.playlist.rating": "Público",
   "jellyfin.playlist.title": "Listas de reproducción",
   "jellyfin.playlist.add": "Añadir a una lista",
   "jellyfin.playlist.new": "Nueva lista",

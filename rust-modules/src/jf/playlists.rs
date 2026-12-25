@@ -184,7 +184,7 @@ impl From<BaseItemDto> for Entry {
             overview: item.overview.unwrap_or_default(),
             year: item.production_year.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0),
             runtime_ms: item.run_time_ticks.map(ticks::to_ms).filter(|n| *n > 0),
-            rating: item.community_rating.filter(|n| (0.0..=10.0).contains(n)),
+            rating: item.community_rating.filter(|n| *n > 0.0 && *n <= 10.0),
             certificate: item.official_rating.unwrap_or_default(),
             genres: item.genres,
         }
@@ -589,7 +589,7 @@ mod tests {
         let series = "33333333333333333333333333333333";
         let it: BaseItemDto = serde_json::from_value(json!({"Id":"21111111111111111111111111111111",
             "Name":"Pilot","Type":"Episode","SeriesId":series,"SeriesPrimaryImageTag":"portrait",
-            "ImageTags":{"Primary":"still"},"RunTimeTicks":0})).unwrap();
+            "ImageTags":{"Primary":"still"},"RunTimeTicks":0,"CommunityRating":0})).unwrap();
         let entry = Entry::from(it);
         assert_eq!(entry.thumb, images::art_path(series, "thumb", Some("portrait")));
         assert_eq!((entry.year, entry.runtime_ms, entry.rating), (None, None, None));

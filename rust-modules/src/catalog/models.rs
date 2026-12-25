@@ -395,7 +395,7 @@ pub struct Metadata {
     #[serde(rename = "ratingImage", default)]
     pub rating_image: String,
     /// The flat audience score + its image (`rottentomatoes://image.rating.upright`, and on some
-    /// items `imdb://image.rating` / `themoviedb://image.rating`).
+    /// items `imdb://image.rating`).
     #[serde(rename = "audienceRating", default, deserialize_with = "de_f64")]
     pub audience_rating: f64,
     #[serde(rename = "audienceRatingImage", default)]
@@ -778,11 +778,11 @@ pub struct Marker {
 /// One row of a leaf's `Rating[]` — a single provider's review score.
 ///
 /// `image` names BOTH the provider and the icon state (`rottentomatoes://image.rating.ripe`,
-/// `…rating.certified`, `…rating.spilled`, `imdb://image.rating`, `themoviedb://image.rating`),
-/// which is why the badge art is chosen by parsing this string rather than by thresholding
-/// `value` — see `metadata::RatingArt`. `value` is normalised 0–10 by PMS for every provider
+/// `…rating.certified`, `…rating.spilled`, `imdb://image.rating`, and for Jellyfin's community score
+/// `jf::convert`'s own `community://image.rating`), which is why the badge art is chosen by parsing
+/// this string rather than by thresholding `value` — see `metadata::RatingArt`. `value` is normalised 0–10 by PMS for every provider
 /// (a 91% tomato arrives as 9.1). `kind` is `"critic"` | `"audience"`; note it does NOT identify
-/// the provider — IMDb and TMDB both arrive as `audience` (verified live 2026-07-29).
+/// the provider — IMDb's score and the community score both arrive as `audience`.
 #[derive(Deserialize, Default)]
 pub struct Rating {
     #[serde(default)]

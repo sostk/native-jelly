@@ -2797,7 +2797,8 @@ fn hero_blurb<'a>(
 }
 
 /// The units a provider quotes its score in. `ui::fmt` formats a score from its SCALE alone, so the
-/// screen, which knows the provider, says which: IMDb is out of ten, every other badge a percentage.
+/// screen, which knows the provider, says which: IMDb's and the community score are out of ten,
+/// Rotten Tomatoes' are percentages.
 /// Exhaustive on purpose — a provider added to `RatingArt` has to choose its units here.
 fn rating_scale(art: crate::metadata::RatingArt) -> crate::ui::fmt::RatingScale {
     use crate::metadata::RatingArt as A;
@@ -2808,8 +2809,8 @@ fn rating_scale(art: crate::metadata::RatingArt) -> crate::ui::fmt::RatingScale 
         | A::TomatoCertified
         | A::TomatoRotten
         | A::PopcornUpright
-        | A::PopcornSpilled
-        | A::Tmdb => RatingScale::Percent,
+        | A::PopcornSpilled => RatingScale::Percent,
+        A::Community => RatingScale::Star,
     }
 }
 
@@ -2826,7 +2827,7 @@ mod rating_scale_tests {
         let score = |art, value| rating_score(rating_scale(art), value);
         assert_eq!(score(RatingArt::TomatoFresh, 9.1), "91%");
         assert_eq!(score(RatingArt::PopcornSpilled, 4.05), "41%"); // rounded, not truncated
-        assert_eq!(score(RatingArt::Tmdb, 7.8), "78%");
+        assert_eq!(score(RatingArt::Community, 7.8), "7.8");
         assert_eq!(score(RatingArt::Imdb, 7.4), "7.4");
         assert_eq!(score(RatingArt::TomatoFresh, 10.0), "100%");
     }
@@ -2856,7 +2857,8 @@ fn rating_mark(art: crate::metadata::RatingArt) -> &'static [crate::ui::widgets:
         A::TomatoRotten => ROTTEN,
         A::PopcornUpright => CROWD_UP,
         A::PopcornSpilled => CROWD_DOWN,
-        A::Imdb | A::Tmdb => &[],
+        A::Community => crate::ui::widgets::STAR_MARK,
+        A::Imdb => &[],
     }
 }
 

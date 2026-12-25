@@ -73,7 +73,6 @@
   "jellyfin.login.not_encrypted": "Nešifrováno",
   "jellyfin.login.error_needs_consent": "Tento server nepoužívá zabezpečené připojení. Pokud to chcete povolit, připojte se k němu znovu.",
   "jellyfin.playlist.edit": "Upravit playlist",
-  "jellyfin.playlist.rating": "Diváci",
   "jellyfin.playlist.title": "Playlisty",
   "jellyfin.playlist.add": "Přidat do playlistu",
   "jellyfin.playlist.new": "Nový playlist",
