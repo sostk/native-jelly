@@ -15,6 +15,11 @@ because the overlay's state shape changed on purpose.
 
 ## Behaviour
 
+- **More root:** the drill-ins, each reading out its current value, then Options. **Quality** opens
+  the ladder. **Aspect ratio** opens Fit, Crop and Stretch (`route::PictureZoom`); a pick commits
+  and dismisses, is remembered install-wide, and moves the picture at once. The row is absent on a
+  set whose video plane takes no source region (`VideoSink::can_crop`). How the plane is placed:
+  `docs/webos5-port.md` section 3.3.
 - **Subtitles root:** a Subtitles section (Off plus single-track languages), one section per
   multi-track language of `yours`, an "Other languages N" row, then Timing (a value row, no
   chevron; it hands off to the timing capsule) and Style. **Other languages:** one row per

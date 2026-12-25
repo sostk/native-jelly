@@ -5840,6 +5840,35 @@ pub(crate) fn select_subtitle_position(position: SubtitlePosition, reply: Option
     });
 }
 
+/// How the picture fills the panel — install-wide, like [`DIRECT_PLAY_MODE`]. The pump reads it
+/// every frame and re-places the video plane when the answer moves.
+static PICTURE_ZOOM: AtomicU8 = AtomicU8::new(0); // PictureZoom::Fit's index
+
+pub(crate) fn picture_zoom() -> PictureZoom {
+    PictureZoom::from_index(PICTURE_ZOOM.load(Ordering::Relaxed))
+}
+
+pub(crate) fn restore_picture_zoom(zoom: PictureZoom) {
+    #[cfg(test)]
+    nj_base::testlock::assert_held("picture zoom preference");
+    PICTURE_ZOOM.store(zoom.index(), Ordering::Relaxed);
+}
+
+/// [`select_subtitle_size`] for the picture zoom. The More menu is its only entry point, and that
+/// closes on the pick, so nothing waits for the durable write.
+pub(crate) fn select_picture_zoom(zoom: PictureZoom) {
+    restore_picture_zoom(zoom);
+    nj_machine::idle::invalidate();
+    let _ = nj_base::storage_worker::submit_retained(move || {
+        let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_picture_zoom(zoom)))
+            .is_some_and(|write| matches!(write.classify(),
+                crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+        if !saved {
+            nj_base::eventlog::log("picture zoom: durable write failed (live value kept for this session)");
+        }
+    });
+}
+
 pub(crate) fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }

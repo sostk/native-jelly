@@ -83,6 +83,8 @@ pub trait VideoSink: Sync {
     unsafe fn destroy(&self, mt: &MainThread) -> c_int;
     unsafe fn quarantine(&self, mt: &MainThread);
     fn window_mode(&self) -> c_int;
+    /// Whether [`Self::crop_window`] can work on this television.
+    fn can_crop(&self) -> bool;
     /// The exported windowId the sink holds, or `""` when none was created. Never null. The
     /// storage is the sink's own long-lived buffer (the C seam's `g_window_id`), rewritten only by
     /// `create_window`/`destroy_window` on the main thread, so a caller copies it at once.
@@ -95,6 +97,10 @@ pub trait VideoSink: Sync {
     #[allow(clippy::too_many_arguments)]
     unsafe fn place_window(&self, mt: &MainThread, src_w: c_int, src_h: c_int, dst_x: c_int,
         dst_y: c_int, dst_w: c_int, dst_h: c_int) -> c_int;
+    /// Show the `src` part of an `org_w` x `org_h` frame over all of `dst`, in either window mode.
+    /// [`Self::place_window`] ends it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn crop_window(&self, mt: &MainThread, org_w: c_int, org_h: c_int, src_x: c_int, src_y: c_int, src_w: c_int, src_h: c_int, dst_x: c_int, dst_y: c_int, dst_w: c_int, dst_h: c_int) -> c_int;
     unsafe fn destroy_window(&self, mt: &MainThread);
     unsafe fn plane_create(&self, mt: &MainThread, app_id: *const c_char, player_type: c_int) -> c_long;
     unsafe fn plane_bind(&self, mt: &MainThread, media_id: *const c_char);
@@ -141,6 +147,8 @@ macro_rules! refuse_every_verb {
             #[allow(clippy::too_many_arguments)]
         unsafe fn place_window(&self, _mt: &MainThread, _src_w: c_int, _src_h: c_int, _dst_x: c_int,
             _dst_y: c_int, _dst_w: c_int, _dst_h: c_int) -> c_int { 0 }
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn crop_window(&self, _mt: &MainThread, _org_w: c_int, _org_h: c_int, _src_x: c_int, _src_y: c_int, _src_w: c_int, _src_h: c_int, _dst_x: c_int, _dst_y: c_int, _dst_w: c_int, _dst_h: c_int) -> c_int { 0 }
             unsafe fn destroy_window(&self, _mt: &MainThread) {}
             unsafe fn plane_create(&self, _mt: &MainThread, _app_id: *const c_char, _player_type: c_int) -> c_long { 0 }
             unsafe fn plane_bind(&self, _mt: &MainThread, _media_id: *const c_char) {}
@@ -160,6 +168,7 @@ impl VideoSink for NoSink {
     refuse_every_verb!();
     fn feed_abi_is_cow(&self) -> bool { false }
     fn window_mode(&self) -> c_int { VP_NONE }
+    fn can_crop(&self) -> bool { false }
     fn window_id(&self) -> &'static CStr { c"" }
 }
 
@@ -174,5 +183,6 @@ impl VideoSink for RefusingSink {
     refuse_every_verb!();
     fn feed_abi_is_cow(&self) -> bool { (self.0)().feed_abi_is_cow() }
     fn window_mode(&self) -> c_int { (self.0)().window_mode() }
+    fn can_crop(&self) -> bool { (self.0)().can_crop() }
     fn window_id(&self) -> &'static CStr { (self.0)().window_id() }
 }

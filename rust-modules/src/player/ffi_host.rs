@@ -109,6 +109,10 @@ pub(super) static FORCE_PAUSE_RESULT: AtomicI32 = AtomicI32::new(i32::MIN);
 /// direct-play seek went through LG's public `Seek` and landed where the keyframe did.
 #[cfg(test)]
 pub(super) static SEEK_LOG: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+/// Every placement of the video plane, in order: `None` the whole frame, `Some([x, y, w, h])` the
+/// source region it was cropped to.
+#[cfg(test)]
+pub(super) static PLANE_LOG: Mutex<Vec<Option<[c_int; 4]>>> = Mutex::new(Vec::new());
 /// Forced `sf_seek_ms` answer; `i32::MIN` means "behave". `0` is LG refusing the seek.
 #[cfg(test)]
 pub(super) static FORCE_SEEK_RESULT: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -880,6 +884,16 @@ unsafe fn vp_place(
     _dst_w: c_int,
     _dst_h: c_int,
 ) -> c_int {
+    #[cfg(test)]
+    PLANE_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(None);
+    c_int::from(enabled())
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn vp_crop(_org_w: c_int, _org_h: c_int, src_x: c_int, src_y: c_int, src_w: c_int, src_h: c_int, _dst_x: c_int, _dst_y: c_int, _dst_w: c_int, _dst_h: c_int) -> c_int {
+    #[cfg(test)]
+    PLANE_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(Some([src_x, src_y, src_w, src_h]));
+    #[cfg(not(test))]
+    let _ = (src_x, src_y, src_w, src_h);
     c_int::from(enabled())
 }
 unsafe fn vp_destroy_window() {}
@@ -985,6 +999,9 @@ impl VideoSink for HostSink {
     unsafe fn quarantine(&self, _: &MainThread) {
         sf_quarantine()
     }
+    fn can_crop(&self) -> bool {
+        true
+    }
     fn window_mode(&self) -> c_int {
         unsafe { vp_mode() }
     }
@@ -1007,6 +1024,10 @@ impl VideoSink for HostSink {
         dst_h: c_int,
     ) -> c_int {
         vp_place(src_w, src_h, dst_x, dst_y, dst_w, dst_h)
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn crop_window(&self, _: &MainThread, org_w: c_int, org_h: c_int, src_x: c_int, src_y: c_int, src_w: c_int, src_h: c_int, dst_x: c_int, dst_y: c_int, dst_w: c_int, dst_h: c_int) -> c_int {
+        vp_crop(org_w, org_h, src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h)
     }
     unsafe fn destroy_window(&self, _: &MainThread) {
         vp_destroy_window()

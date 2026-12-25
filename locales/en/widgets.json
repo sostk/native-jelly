@@ -27,6 +27,22 @@
     "value": "End of current video",
     "description": "Sleep timer choice: playback stops when the video playing ends. Also the trailing value beside Sleep timer."
   },
+  "widgets.menu.zoom": {
+    "value": "Aspect ratio",
+    "description": "Row in the player overflow menu, and the title of the page it opens: how the picture fills the screen."
+  },
+  "widgets.menu.zoom_fit": {
+    "value": "Fit",
+    "description": "Aspect ratio choice: the whole picture, with black bars where it does not fill the screen."
+  },
+  "widgets.menu.zoom_crop": {
+    "value": "Crop",
+    "description": "Aspect ratio choice: fill the screen without distortion and cut off the edges that do not fit."
+  },
+  "widgets.menu.zoom_stretch": {
+    "value": "Stretch",
+    "description": "Aspect ratio choice: fill the screen with the whole picture, changing its proportions."
+  },
   "widgets.menu.stats": {
     "value": "Stats for nerds",
     "description": "Option or section label in the player overflow menu."

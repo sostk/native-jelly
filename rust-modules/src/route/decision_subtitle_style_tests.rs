@@ -42,6 +42,28 @@ fn select_publishes_the_live_value_before_the_write_and_persists_it() {
     drop(session);
 }
 
+/// The picture zoom takes the same path, without a reply: the More menu closes on the pick.
+#[test]
+fn a_picture_zoom_pick_is_live_at_once_and_persisted() {
+    let _g = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("select-zoom");
+    let before = picture_zoom();
+    restore_picture_zoom(PictureZoom::Fit);
+    assert_eq!(crate::catalog::session::load().picture_zoom, PictureZoom::Fit, "absent is Fit");
+
+    select_picture_zoom(PictureZoom::Crop);
+    let live = picture_zoom();
+    // the storage worker is FIFO, so a later write's reply says this one has run
+    let (tx, rx) = mpsc::channel();
+    let _restore = Restore(subtitle_size(), subtitle_position());
+    select_subtitle_size(SubtitleSize::Medium, Some(tx));
+    assert!(recv(&rx));
+    restore_picture_zoom(before);
+    assert_eq!(live, PictureZoom::Crop, "published synchronously");
+    assert_eq!(crate::catalog::session::load().picture_zoom, PictureZoom::Crop);
+    drop(session);
+}
+
 /// **The write never republishes.** A newer live pick made while an older write is in flight must
 /// survive the older write's completion: the worker touches the durable file only.
 #[test]

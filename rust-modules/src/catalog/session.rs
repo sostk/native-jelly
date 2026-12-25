@@ -626,6 +626,11 @@ pub struct Session {
     /// the default for the same reason as [`Session::subtitle_size`].
     #[serde(default, deserialize_with = "de_soft_subtitle_position", skip_serializing_if = "is_default_subtitle_position")]
     pub(crate) subtitle_position: SubtitlePosition,
+    /// **How the picture fills the panel.** Install-wide like [`Session::subtitle_tone`]. Absence is
+    /// Fit — see [`PictureZoom`]'s own doc. Skipped at the default for the same reason as
+    /// [`Session::subtitle_size`].
+    #[serde(default, deserialize_with = "de_soft_picture_zoom", skip_serializing_if = "is_default_picture_zoom")]
+    pub(crate) picture_zoom: PictureZoom,
     /// The server fallback font text subtitles are drawn in, by file name; empty is Inter.
     #[serde(default, deserialize_with = "de_soft_subtitle_font", skip_serializing_if = "String::is_empty")]
     pub(crate) subtitle_font: String,
@@ -794,6 +799,8 @@ struct CanonicalSessionPreferences {
     subtitle_size: SubtitleSize,
     #[serde(default, deserialize_with = "de_soft_subtitle_position", skip_serializing_if = "is_default_subtitle_position")]
     subtitle_position: SubtitlePosition,
+    #[serde(default, deserialize_with = "de_soft_picture_zoom", skip_serializing_if = "is_default_picture_zoom")]
+    picture_zoom: PictureZoom,
     #[serde(default, deserialize_with = "de_soft_subtitle_font", skip_serializing_if = "String::is_empty")]
     subtitle_font: String,
     #[serde(default, deserialize_with = "de_soft_player_title", skip_serializing_if = "is_default_player_title")]
@@ -858,6 +865,7 @@ impl Default for CanonicalSessionPreferences {
             subtitle_tone: SubtitleTone::White,
             subtitle_size: SubtitleSize::Medium,
             subtitle_position: SubtitlePosition::Low,
+            picture_zoom: PictureZoom::Fit,
             subtitle_font: String::new(),
             player_logo: PlayerTitle::Text,
             next_episode_mode: NextEpisodeMode::Countdown,
@@ -933,6 +941,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         subtitle_tone: session.subtitle_tone,
         subtitle_size: session.subtitle_size,
         subtitle_position: session.subtitle_position,
+        picture_zoom: session.picture_zoom,
         subtitle_font: session.subtitle_font.clone(),
         player_logo: session.player_logo,
         next_episode_mode: session.next_episode_mode,
@@ -1020,6 +1029,7 @@ pub(crate) fn join_canonical(
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
         subtitle_position: preferences.subtitle_position,
+        picture_zoom: preferences.picture_zoom,
         subtitle_font: preferences.subtitle_font,
         player_logo: preferences.player_logo,
         next_episode_mode: preferences.next_episode_mode,
@@ -1066,6 +1076,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
         subtitle_position: preferences.subtitle_position,
+        picture_zoom: preferences.picture_zoom,
         subtitle_font: preferences.subtitle_font,
         player_logo: preferences.player_logo,
         next_episode_mode: preferences.next_episode_mode,
@@ -1459,6 +1470,28 @@ impl SubtitlePosition {
     pub(crate) fn index(self) -> u8 {
         Self::LADDER.iter().position(|&p| p == self).unwrap_or(1) as u8
     }
+}
+
+/// How the picture fills the panel — install-wide, like [`SubtitleTone`]. Absence is `Fit`, the
+/// whole picture with black bars, which is what every build before this preference drew.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PictureZoom {
+    #[default]
+    #[serde(rename = "fit")]
+    Fit,
+    /// Fill the panel at the picture's own proportions and lose what overhangs it.
+    #[serde(rename = "crop")]
+    Crop,
+    /// Fill the panel with the whole picture, at the panel's proportions.
+    #[serde(rename = "stretch")]
+    Stretch,
+}
+
+impl PictureZoom {
+    /// The order the picker lists them in.
+    pub(crate) const LADDER: [Self; 3] = [Self::Fit, Self::Crop, Self::Stretch];
+    pub(crate) fn from_index(i: u8) -> Self { Self::LADDER.get(i as usize).copied().unwrap_or_default() }
+    pub(crate) fn index(self) -> u8 { self as u8 }
 }
 
 /// What the player does when an episode that has a successor reaches its credits — install-wide,
@@ -2593,6 +2626,13 @@ where
     Ok(serde_json::from_value::<SubtitlePosition>(v).unwrap_or_default())
 }
 
+/// The picture zoom is a preference too: a spelling this build does not know degrades to Fit.
+fn de_soft_picture_zoom<'de, D: Deserializer<'de>>(d: D) -> Result<PictureZoom, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(PictureZoom::default()) };
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+fn is_default_picture_zoom(value: &PictureZoom) -> bool { *value == PictureZoom::default() }
+
 fn de_soft_subtitle_font<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -2928,6 +2968,16 @@ impl Session {
     pub(crate) fn with_subtitle_position(&self, position: SubtitlePosition) -> Self {
         let mut next = self.clone();
         next.subtitle_position = position;
+        next
+    }
+
+    pub(crate) fn picture_zoom(&self) -> PictureZoom {
+        self.picture_zoom
+    }
+
+    pub(crate) fn with_picture_zoom(&self, zoom: PictureZoom) -> Self {
+        let mut next = self.clone();
+        next.picture_zoom = zoom;
         next
     }
 

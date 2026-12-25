@@ -66,12 +66,17 @@ static struct {
      * those two releases and take ALL VIDEO with it — a Dolby Atmos read-out is not worth a
      * black screen. See acb_send_atmos(). */
     int  (*setMediaAudioData)(long, const char *, long *);
+    /* OPTIONAL, for vp_crop: (id, source x y w h, destination x y w h, fullScreen, taskId).
+     * Exported on every inventoried release that has libAcbAPI (2.2.3 .. 4.10.0). */
+    int  (*setCustomDisplayWindow)(long, long, long, long, long, long, long, long, long, int, long *);
 } acb;
 
 static struct {
     const char *(*createExportedWindow)(int type);
     int  (*setExportedWindow)(const char *windowId, VpRect *src, VpRect *dst);
     void (*destroyExportedWindow)(const char *windowId);
+    /* OPTIONAL, for vp_crop. Exported wherever the other three are (5.3.1 .. 11.2.0). */
+    int  (*setCropRegion)(const char *windowId, VpRect *org, VpRect *src, VpRect *dst);
 } sdlvp;
 
 static int g_vp_mode = -1;                  /* -1 = not yet resolved; else a VP_* value */
@@ -97,9 +102,10 @@ int vp_mode(void) {
         acb.setDisplayWindow  = dlsym(h, "AcbAPI_setDisplayWindow");
         /* Optional; NULL on 2.2.3/3.4.0 and acb_send_atmos() simply does nothing there. */
         acb.setMediaAudioData = dlsym(h, "AcbAPI_setMediaAudioData");
-        /* Every pointer assigned above, checked. This list used to name seven of the eight and
+        acb.setCustomDisplayWindow = dlsym(h, "AcbAPI_setCustomDisplayWindow");
+        /* Every required pointer assigned above, checked. This list used to name seven of the eight and
          * drop `destroy` silently — which is the argument against hand-enumeration, and why
-         * `destroy` and the two unused SDL crop/property pointers are gone rather than resolved
+         * `destroy` and the unused SDL property pointer are gone rather than resolved
          * and forgotten. Add one here only when something calls it. */
         if (acb.create && acb.initialize && acb.setSinkType && acb.setMediaId &&
             acb.setMediaVideoData && acb.setState && acb.setDisplayWindow) {
@@ -117,6 +123,7 @@ int vp_mode(void) {
     sdlvp.createExportedWindow  = dlsym(RTLD_DEFAULT, "SDL_webOSCreateExportedWindow");
     sdlvp.setExportedWindow     = dlsym(RTLD_DEFAULT, "SDL_webOSSetExportedWindow");
     sdlvp.destroyExportedWindow = dlsym(RTLD_DEFAULT, "SDL_webOSDestroyExportedWindow");
+    sdlvp.setCropRegion         = dlsym(RTLD_DEFAULT, "SDL_webOSExportedSetCropRegion");
     if (sdlvp.createExportedWindow && sdlvp.setExportedWindow) {
         g_vp_mode = VP_EXPORTED;
         if (elogf) { fprintf(elogf, "vplane: SDL exported window (webOS 5+)\n"); fflush(elogf); }
@@ -152,16 +159,61 @@ const char *vp_create_window(void) {
  * the caller never owns it. Never NULL: an empty string IS the "no window" answer. */
 const char *vp_window_id(void) { return g_window_id; }
 
-/* Place the video: source frame size -> on-screen rect. The VP_EXPORTED counterpart of
- * acb_start's setDisplayWindow, and the pair also expresses scaling. */
+static long g_acb = 0, g_taskId = 0;
+
+/* Place the video: the whole source frame, fitted into the on-screen rect. VP_EXPORTED places with
+ * this from the start; VP_ACB's first placement is acb_start's, and this returns it to the fit. */
 int vp_place(int src_w, int src_h, int dst_x, int dst_y, int dst_w, int dst_h) {
-    if (vp_mode() != VP_EXPORTED || !g_window_id[0] || !sdlvp.setExportedWindow) return 0;
-    VpRect src = { 0, 0, src_w, src_h };
-    VpRect dst = { dst_x, dst_y, dst_w, dst_h };
-    int rv = sdlvp.setExportedWindow(g_window_id, &src, &dst);
+    int rv = 0;
+    if (vp_mode() == VP_ACB && g_acb) {
+        int full = dst_x == 0 && dst_y == 0 && dst_w == 1920 && dst_h == 1080;
+        rv = acb.setDisplayWindow(g_acb, dst_x, dst_y, dst_w, dst_h, full, &g_taskId);
+    } else if (vp_mode() == VP_EXPORTED && g_window_id[0] && sdlvp.setExportedWindow) {
+        VpRect src = { 0, 0, src_w, src_h };
+        VpRect dst = { dst_x, dst_y, dst_w, dst_h };
+        rv = sdlvp.setExportedWindow(g_window_id, &src, &dst);
+    } else {
+        return 0;
+    }
     if (elogf) {
         fprintf(elogf, "vplane: place %dx%d -> %d,%d %dx%d rv=%d\n",
                 src_w, src_h, dst_x, dst_y, dst_w, dst_h, rv);
+        fflush(elogf);
+    }
+    return rv;
+}
+
+int vp_can_crop(void) {
+    switch (vp_mode()) {
+    case VP_ACB:      return acb.setCustomDisplayWindow != NULL;
+    case VP_EXPORTED: return sdlvp.setCropRegion != NULL;
+    default:          return 0;
+    }
+}
+
+/* The call shapes are Kodi's (RendererStarfish.cpp, CWinSystemWaylandWebOS::SetExportedWindow),
+ * which zooms and stretches with these two functions. setExportedWindow is NOT enough for the
+ * exported window: it takes a source rect, but LG's compositor routes only the crop request, the
+ * one that also carries the original size, to the crop path (luna-surfacemanager
+ * webosforeign.cpp). */
+int vp_crop(int org_w, int org_h, int src_x, int src_y, int src_w, int src_h,
+            int dst_x, int dst_y, int dst_w, int dst_h) {
+    int rv = 0;
+    if (!vp_can_crop()) return 0;
+    if (vp_mode() == VP_ACB) {
+        if (!g_acb) return 0;
+        rv = acb.setCustomDisplayWindow(g_acb, src_x, src_y, src_w, src_h,
+                                        dst_x, dst_y, dst_w, dst_h, 0, &g_taskId);
+    } else {
+        VpRect org = { 0, 0, org_w, org_h };
+        VpRect src = { src_x, src_y, src_w, src_h };
+        VpRect dst = { dst_x, dst_y, dst_w, dst_h };
+        if (!g_window_id[0]) return 0;
+        rv = sdlvp.setCropRegion(g_window_id, &org, &src, &dst);
+    }
+    if (elogf) {
+        fprintf(elogf, "vplane: crop %d,%d %dx%d of %dx%d -> %d,%d %dx%d rv=%d\n",
+                src_x, src_y, src_w, src_h, org_w, org_h, dst_x, dst_y, dst_w, dst_h, rv);
         fflush(elogf);
     }
     return rv;
@@ -462,7 +514,6 @@ static void *sf_ready_object(void) {
     SfSlot *slot = sf_current_slot();
     return SMP_READY() && LOAD_RETURNED() && slot ? slot->object : NULL;
 }
-static long g_acb = 0, g_taskId = 0;
 
 /* trampolines: forward library-thread events to the consumer's handlers */
 static void sf_cb(int type, long long num, const char *str, void *ctx) {
