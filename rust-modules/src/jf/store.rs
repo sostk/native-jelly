@@ -10,7 +10,7 @@
 //! so a test that never calls them sees nobody signed in. The storage half ([`persist`],
 //! [`erase`]) is IO and belongs on the storage worker.
 //!
-//! **More than one user of the same server** can be kept ([`Roster`]): every sign-in this
+//! **More than one user**, of one server or of several, can be kept ([`Roster`]): every sign-in this
 //! television has made, each with its own token and DeviceId basis, and which of them is
 //! active. The record is written so that an OLDER build reading it still finds a sign-in: the
 //! active user's own fields stay at the top level, exactly where a version-1 record kept them,
@@ -108,6 +108,13 @@ impl Stored {
         super::images::user_image(&self.user_id, &self.image_tag)
     }
 
+    /// [`Stored::image`] when this user is on the active user's server, else `""`: every picture is
+    /// asked of that server, and another one has nobody by this id. Read off the roster rather than
+    /// the registry, so it holds before the server is installed at boot.
+    pub fn image_here(&self) -> String {
+        if current().is_some_and(|active| active.same_server(self)) { self.image() } else { String::new() }
+    }
+
     pub fn origin(&self) -> Option<Origin> {
         Origin::parse_server(&self.server)
     }
@@ -128,13 +135,19 @@ impl Stored {
     }
 
     /// Whether `self` and `other` are the same person on the same server — the roster's identity.
-    /// The server is compared by origin AND by its own id when both know it, so one server reached
-    /// at two addresses is still one server's user.
     pub fn same_user(&self, other: &Stored) -> bool {
-        let ids = |a: &str, b: &str| super::ids::normalize(a) == super::ids::normalize(b);
-        let same_server = self.server == other.server
-            || (!self.server_id.is_empty() && !other.server_id.is_empty() && ids(&self.server_id, &other.server_id));
-        same_server && !self.user_id.is_empty() && ids(&self.user_id, &other.user_id)
+        self.same_server(other)
+            && !self.user_id.is_empty()
+            && super::ids::normalize(&self.user_id) == super::ids::normalize(&other.user_id)
+    }
+
+    /// Whether both are signed in to one server. It is compared by origin AND by its own id when
+    /// both know it, so one server reached at two addresses is still one server.
+    pub fn same_server(&self, other: &Stored) -> bool {
+        self.server == other.server
+            || (!self.server_id.is_empty()
+                && !other.server_id.is_empty()
+                && super::ids::normalize(&self.server_id) == super::ids::normalize(&other.server_id))
     }
 }
 
@@ -702,6 +715,25 @@ mod tests {
         let s = Stored::new(&Origin::parse("http://10.0.0.2:8096").unwrap(), &signed_in());
         assert!(!session::set_jellyfin_sign_in(Some(serde_json::to_value(&s).unwrap())),
             "without a client_id the record may be a session that failed to read");
+    }
+
+    #[test]
+    fn a_picture_is_asked_only_of_the_active_users_server() {
+        let _g = nj_base::testlock::serial();
+        forget_everything();
+        let on = |server: &str, id: &str| Stored { server: server.into(), token: "t".into(), user_id: id.repeat(32),
+            image_tag: "p1".into(), ..Default::default() };
+        let (a, b) = (on("http://192.168.1.20:8096", "a"), on("https://media.example.test:443", "b"));
+        assert_eq!(a.image_here(), "", "nobody is signed in");
+        set_live(Some(a.clone()));
+        assert_eq!(a.image_here(), a.image());
+        assert_eq!(b.image_here(), "", "the active user's server has nobody by that id");
+        let a_elsewhere = Stored { server: "https://home.example.test:443".into(), server_id: "AB-CD".into(), ..on("", "c") };
+        set_live(Some(Stored { server_id: "abcd".into(), ..a.clone() }));
+        assert_eq!(a_elsewhere.image_here(), a_elsewhere.image(), "one server at two addresses");
+        set_live(Some(b.clone()));
+        assert_eq!((a.image_here(), b.image_here()), (String::new(), b.image()), "it follows a switch");
+        forget_everything();
     }
 
     /// A user's picture tag is kept with them and updated in place, and a user without one writes

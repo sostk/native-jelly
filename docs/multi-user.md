@@ -1,8 +1,9 @@
-# Several people on one Jellyfin server
+# Several people on one television
 
-Native Jelly keeps up to twelve Jellyfin users signed in on one television and asks *Who's
-watching?* when more than one is kept. This is the map of where that lives; each module's own doc
-comment has the detail.
+Native Jelly keeps up to twelve Jellyfin users signed in on one television, on one server or on
+several, and asks *Who's watching?* when more than one is kept. One user, and so one server, is in
+use at a time: picking someone on another server switches to it. This is the map of where that
+lives; each module's own doc comment has the detail.
 
 ## What is stored (`rust-modules/src/jf/store.rs`)
 
@@ -38,7 +39,8 @@ The picture is an artwork path (`jf::images::user_image`) that `jf_image_path` t
 `/UserImage?userId=…&tag=…`, so the poster store caches it like any other image and a new tag is a
 new key. The tag is learned at sign-in, from `GET /Users/Public` on *Add a user*, and from the
 `GET /Users/Me` that checks a pick on *Who's watching?* — so a user kept by an earlier build wears
-their picture from the first time they are picked.
+their picture from the first time they are picked. A picture is asked of the server in use, so
+someone on another server is drawn as their initial (`Stored::image_here`).
 
 ## The flows
 
@@ -48,7 +50,7 @@ their picture from the first time they are picked.
 | *Who's watching?* pick | The screen asks the app to check the user's token (`JfAuthCmd::CheckKept`, `GET /Users/Me`); refused → *Sign in as name* again, otherwise `PickJellyfinUser` | `screens/jf_users.rs` |
 | Pick the user already active | Straight to their Home (or first-run Favourites) | `app/jf_login.rs::pick_user` |
 | Pick another user | Active user moves, clients revoked (the server keeps its registry slot, `catalog::revoke_all`), server installed again under their token and DeviceId through the sign-in handoff (`bridge::follow_auth_landing`), every page of the previous user dropped | `app/jf_login.rs::pick_user` |
-| Account menu → Add user | Sign-in screen opened as *Add a user* (`Opening::AddUser`): the server's `GET /Users/Public` list, *Other user*, Quick Connect. The sign-in replaces the active user as a pick does, registry slots included | `screens/jf_login.rs`, `app/jf_login.rs::adopt` |
+| Account menu → Add user | Sign-in screen opened as *Add a user* (`Opening::AddUser`): the server's `GET /Users/Public` list, *Other user*, Quick Connect. *Change server* asks for another server's address and goes on with that server's list. The sign-in replaces the active user as a pick does, registry slots included | `screens/jf_login.rs`, `app/jf_login.rs::adopt` |
 | Account menu → Sign out of name | Only that user is forgotten and their token revoked; *Who's watching?* if anyone is left, else the sign-in screen with *Recent* | `app/jf_login.rs::sign_out` |
 | Delete all local data | Every user signed out at their server first, while the answers about unencrypted connections are still kept: in a store build a server reached without encryption is sent the token only by such an answer. Once all have answered, or after `SIGN_OUT_WAIT` in all, everything stored is erased and the app restarts in place, on the sign-in screen. A token whose server did not answer stays valid there. If the app ends during the wait, nothing is erased and the next start shows the stored sign-in, which the server may refuse by then | `app/jf_login.rs::sign_everyone_out`, `app/run.rs::step_local_erasure`, `finish_local_erasure` |
 

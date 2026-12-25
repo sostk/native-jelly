@@ -25,12 +25,13 @@
 //! from then on.
 //!
 //! **Add a user** ([`JfLoginScreen::adding_user`], approved design "Multi-user profiles", boards 3
-//! and 3b): the same two columns on the server already signed in to, opening at *Who's signing
+//! and 3b): the same two columns, opening on the server already signed in to at *Who's signing
 //! in?* — the people the server lists (`GET /Users/Public`) as avatars, *Other user* to type a
 //! username, and Quick Connect. Picking someone with a password asks only for it, beside their
 //! avatar and *Not name?*; someone without one signs straight in; someone already on this
 //! television is switched to instead (`LoopReq::PickJellyfinUser`). A server that lists nobody
-//! goes straight to the username and password.
+//! goes straight to the username and password. *Change server* asks for another server's address
+//! first, for someone whose account is there; BACK from it is the first server's list again.
 
 use std::ffi::{CStr, CString};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -218,6 +219,8 @@ pub(crate) struct JfLoginScreen {
     error: Option<String>,
     origin: Option<Origin>,
     server_name: String,
+    /// The id the server at `origin` gave, `""` until it is known.
+    server_id: String,
     qc: Option<QuickConnect>,
     next_poll_ms: Option<u32>,
     now_ms: u32,
@@ -227,8 +230,11 @@ pub(crate) struct JfLoginScreen {
     pop: CtlPop<3>,
     ground: RouteGround,
     recent: Option<Recent>,
-    /// *Add a user* on the server already signed in to, rather than a first sign-in.
+    /// *Add a user*, rather than a first sign-in.
     adding: bool,
+    /// *Add a user*: the server the flow opened on, its name and its id, where BACK from another
+    /// one leads.
+    start: Option<(Origin, String, String)>,
     /// *Add a user*: the people the server lists, once they have landed.
     people: Option<Vec<Person>>,
     /// *Add a user*: who was picked, so the password step names them.
@@ -247,27 +253,41 @@ impl JfLoginScreen {
         if let Opening::SignInAgain { server, server_name, id, name } = opening {
             if let Some(origin) = Origin::parse_server(&server) {
                 s.server_name = if server_name.trim().is_empty() { origin.host().to_owned() } else { server_name };
-                s.origin = Some(origin);
-                s.adding = true;
                 s.stage = Stage::Credentials;
                 s.user = TextBuffer::new(name.clone(), name.len());
                 let probe = crate::jf::store::Stored { server: server.clone(), user_id: id.clone(), ..Default::default() };
-                let picture = crate::jf::store::roster().users.iter().find(|u| u.same_user(&probe)).map(|u| u.image()).unwrap_or_default();
+                let kept = crate::jf::store::roster().users.into_iter().find(|u| u.same_user(&probe)).unwrap_or_default();
+                let picture = kept.image_here();
+                s.start_at(origin, kept.server_id);
                 s.picked = Some(Person { id, name, has_password: true, on_tv: None, picture });
                 s.error = Some(msg::jellyfin_login_error_expired().to_owned());
             }
             return s;
         }
         let server = crate::jf::store::current()
-            .map(|u| (u.origin(), u.server_name))
-            .or_else(|| crate::jf::store::recent_server().map(|r| (r.origin(), r.server_name)));
-        if let Some((Some(origin), name)) = server {
+            .map(|u| (u.origin(), u.server_name, u.server_id))
+            .or_else(|| crate::jf::store::recent_server().map(|r| (r.origin(), r.server_name, r.server_id)));
+        if let Some((Some(origin), name, id)) = server {
             s.server_name = if name.trim().is_empty() { origin.host().to_owned() } else { name };
-            s.origin = Some(origin);
-            s.adding = true;
+            s.start_at(origin, id);
             s.stage = Stage::Pick;
         }
         s
+    }
+
+    /// *Add a user* begins on the server at `origin`, already named. *Recent* stays only when it
+    /// is another server, for *Change server*.
+    fn start_at(&mut self, origin: Origin, server_id: String) {
+        use crate::jf::store::{recent_server, Stored};
+        self.adding = true;
+        let here = Stored { server: origin.server_url(), server_id, ..Default::default() };
+        let recent = recent_server().map(|r| Stored { server: r.server, server_id: r.server_id, ..Default::default() });
+        if recent.is_some_and(|recent| recent.same_server(&here)) {
+            self.recent = None;
+        }
+        self.server_id = here.server_id;
+        self.start = Some((origin.clone(), self.server_name.clone(), self.server_id.clone()));
+        self.origin = Some(origin);
     }
 
     pub(crate) fn new(entry: EntryId, instance: InstanceId) -> Self {
@@ -300,6 +320,7 @@ impl JfLoginScreen {
             error: None,
             origin: None,
             server_name: String::new(),
+            server_id: String::new(),
             qc: None,
             next_poll_ms: None,
             now_ms: 0,
@@ -310,6 +331,7 @@ impl JfLoginScreen {
             ground: RouteGround::new(),
             recent,
             adding: false,
+            start: None,
             people: None,
             picked: None,
             consent: None,
@@ -336,7 +358,7 @@ impl JfLoginScreen {
             Stage::Server => &[CONNECT, RECENT],
             Stage::Credentials => &[SIGN_IN, QUICK, CHANGE],
             Stage::QuickConnect => &[USE_PASSWORD, CHANGE],
-            Stage::Pick => &[OTHER, QUICK],
+            Stage::Pick => &[OTHER, QUICK, CHANGE],
             Stage::Consent => &[ALLOW, NOT_NOW],
         }
     }
@@ -351,10 +373,11 @@ impl JfLoginScreen {
         elem.checked_sub(PERSON).and_then(|i| self.shown().get(i as usize))
     }
 
-    /// *Change server*, or — adding a user — the way back to the server's list: *Not name?* beside
-    /// the person picked. Adding a user never changes server, so without a pick it is not offered.
+    /// *Change server* — or, beside a person picked from the server's list, the way back to that
+    /// list in the same place: *Not name?*. Adding a user, Quick Connect leaves both to the step
+    /// it was opened from.
     fn offers_change(&self) -> bool {
-        !self.adding || (self.stage == Stage::Credentials && self.picked.is_some())
+        !self.adding || self.stage != Stage::QuickConnect
     }
 
     /// Every focusable element, in the order focus walks it: down the panel, or along Quick
@@ -380,27 +403,32 @@ impl JfLoginScreen {
             Stage::QuickConnect if self.offers_change() => vec![USE_PASSWORD, CHANGE],
             Stage::QuickConnect => vec![USE_PASSWORD],
             Stage::Pick => {
-                let mut v: Vec<u32> = (0..self.shown().len() as u32).map(|i| PERSON + i).collect();
-                v.extend([OTHER, QUICK]);
+                let mut v = vec![CHANGE];
+                v.extend(self.grid());
+                v.push(QUICK);
                 v
             }
             Stage::Consent => vec![ALLOW, NOT_NOW],
         }
     }
 
-    /// Focus across the server's list: LEFT/RIGHT along a row, UP/DOWN a column, DOWN from the last
-    /// row to Quick Connect and UP from it back to the row's end.
+    /// Focus across the server's list: LEFT/RIGHT along a row, UP/DOWN a column, UP from the first
+    /// row to *Change server* and DOWN from it back to the row's start, DOWN from the last row to
+    /// Quick Connect and UP from it back to the row's end.
     fn grid_step(&self, elem: u32, dir: Dir) -> Option<u32> {
         let grid = self.grid();
         if elem == QUICK {
             return (dir == Dir::Up).then(|| *grid.last().expect("Other user is always there"));
+        }
+        if elem == CHANGE {
+            return (dir == Dir::Down).then(|| grid[0]);
         }
         let i = grid.iter().position(|&e| e == elem)?;
         let n = grid.len();
         match dir {
             Dir::Left if i % PEOPLE_COLS > 0 => Some(grid[i - 1]),
             Dir::Right if i % PEOPLE_COLS < PEOPLE_COLS - 1 && i + 1 < n => Some(grid[i + 1]),
-            Dir::Up => i.checked_sub(PEOPLE_COLS).map(|j| grid[j]),
+            Dir::Up => Some(i.checked_sub(PEOPLE_COLS).map_or(CHANGE, |j| grid[j])),
             Dir::Down if (i / PEOPLE_COLS + 1) * PEOPLE_COLS < n => Some(grid[(i + PEOPLE_COLS).min(n - 1)]),
             Dir::Down => Some(QUICK),
             _ => None,
@@ -514,6 +542,8 @@ impl JfLoginScreen {
         if stage == Stage::Server {
             self.origin = None;
             self.consent = None;
+            // The list belongs to the server being left.
+            self.people = None;
         }
         if stage == Stage::Pick {
             self.picked = None;
@@ -605,13 +635,13 @@ impl JfLoginScreen {
         self.rx = None;
         match reply {
             JfAuthReply::Probed(Ok((origin, info))) => {
+                self.server_id = info.id;
                 self.server_name = if info.server_name.trim().is_empty() {
                     origin.host().to_owned()
                 } else {
                     info.server_name
                 };
-                self.go(Stage::Credentials, fx);
-                self.origin = Some(origin);
+                self.sign_in_at(origin, fx);
             }
             JfAuthReply::SignedIn(Ok(signed_in)) | JfAuthReply::Polled(Ok(Some(signed_in))) => {
                 self.adopt(signed_in, fx);
@@ -633,7 +663,11 @@ impl JfLoginScreen {
                     .map(|u| {
                         let probe = crate::jf::store::Stored { server: origin.clone(), user_id: u.id.clone(), ..Default::default() };
                         let on_tv = roster.users.iter().position(|kept| kept.same_user(&probe)).map(|i| i as u8);
-                        let picture = crate::jf::images::user_image(&u.id, &u.image_tag);
+                        // By id as well, for one server at two addresses. `on_tv` goes by address
+                        // alone: signing in at a new one is how a kept user follows a moved server.
+                        let picture = crate::jf::store::Stored {
+                            server_id: self.server_id.clone(), image_tag: u.image_tag, ..probe
+                        }.image_here();
                         Person { id: u.id, name: u.name, has_password: u.has_password, on_tv, picture }
                     })
                     .collect();
@@ -656,14 +690,15 @@ impl JfLoginScreen {
             JfAuthReply::Consent { origin, info, internet } => {
                 self.server_name = if info.server_name.trim().is_empty() { origin.host().to_owned() } else { info.server_name };
                 let server_id = crate::jf::ids::normalize(&info.id);
+                self.server_id = server_id.clone();
                 self.go(Stage::Consent, fx);
                 self.origin = Some(origin);
                 self.consent = Some(Consent { server_id, internet });
             }
             JfAuthReply::Allowed(Ok(())) => {
-                let origin = self.origin.clone();
-                self.go(Stage::Credentials, fx);
-                self.origin = origin;
+                if let Some(origin) = self.origin.clone() {
+                    self.sign_in_at(origin, fx);
+                }
             }
             JfAuthReply::Allowed(Err(e)) => self.fail(e),
         }
@@ -695,7 +730,7 @@ impl JfLoginScreen {
             return;
         }
         match elem {
-            CHANGE if self.adding => {
+            CHANGE if self.picked.is_some() => {
                 self.go(Stage::Pick, fx);
                 if self.people.is_none() {
                     self.load_people(fx);
@@ -755,6 +790,15 @@ impl JfLoginScreen {
     /// The connection to this server is plain http: its card says so.
     fn unencrypted(&self) -> bool {
         self.origin.as_ref().is_some_and(|o| !o.is_tls())
+    }
+
+    /// The server at `origin` answered: who is signing in there. Adding a user, its list first.
+    fn sign_in_at<H: AppLike>(&mut self, origin: Origin, fx: &mut Effects<'_, H>) {
+        self.go(if self.adding { Stage::Pick } else { Stage::Credentials }, fx);
+        self.origin = Some(origin);
+        if self.adding {
+            self.load_people(fx);
+        }
     }
 
     /// *Add a user*: ask the server who it lists.
@@ -828,12 +872,28 @@ impl JfLoginScreen {
 
     /// BACK while adding a user walks back to the server's list, then out: to the user signed in
     /// underneath, else to the who's-watching screen. A server that lists nobody has no list to
-    /// walk back to.
+    /// walk back to. From a server *Change server* led to, the way out is its address, then the
+    /// list of the server the flow began on.
     fn back_adding<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
         let listed = self.people.as_ref().is_some_and(|p| !p.is_empty());
+        let elsewhere = self.start.as_ref().is_some_and(|(origin, ..)| self.origin.as_ref() != Some(origin));
         match self.stage {
+            Stage::Server if self.busy.is_some() => {
+                self.rx = None;
+                self.busy = None;
+                fx.invalidate(Provenance::Input);
+            }
+            Stage::Server if self.start.is_some() => {
+                if let Some((origin, name, id)) = self.start.clone() {
+                    self.server_name = name;
+                    self.server_id = id;
+                    self.sign_in_at(origin, fx);
+                }
+            }
+            Stage::Consent => self.go(Stage::Server, fx),
             Stage::QuickConnect if self.picked.is_some() || !listed => self.go(Stage::Credentials, fx),
             Stage::Credentials | Stage::QuickConnect if listed => self.go(Stage::Pick, fx),
+            Stage::Credentials | Stage::Pick if elsewhere => self.go(Stage::Server, fx),
             _ => {
                 let roster = crate::jf::store::roster();
                 let req = match roster.active {
@@ -960,8 +1020,11 @@ impl JfLoginScreen {
                 y += WIDE_H;
             }
             Stage::Pick => {
-                form.card = Some(Rect::new(x, y, w, LABEL_H));
-                y += LABEL_H + theme::space::LG;
+                let line = Rect::new(x, y, w, CHANGE_H);
+                form.card = Some(line);
+                let cw = Button::pill_w_measured(&self.label_of(CHANGE), BUTTON_SZ, false, false, measure);
+                form.buttons.push((CHANGE, Rect::new(x + w - cw, y, cw, CHANGE_H)));
+                y += CHANGE_H + theme::space::SM;
                 let grid = self.grid();
                 let cell_w = w / PEOPLE_COLS as f32;
                 for (i, &elem) in grid.iter().enumerate() {
@@ -1271,8 +1334,9 @@ impl JfLoginScreen {
         }
     }
 
-    /// Quick Connect's one-line server reminder, centred over the code.
-    fn draw_server_line(&self, p: Painter, rect: Rect, measure: &dyn Measure) {
+    /// The one-line server reminder: centred over Quick Connect's code, and at the start of its
+    /// line over the server's list, where *Change server* stands beside it.
+    fn draw_server_line(&self, p: Painter, rect: Rect, centred: bool, measure: &dyn Measure) {
         let line = match &self.origin {
             Some(origin) => format!("{} \u{b7} {}:{}", self.server_name, origin.host(), origin.port()),
             None => self.server_name.clone(),
@@ -1280,7 +1344,7 @@ impl JfLoginScreen {
         let mark = 26.0;
         let gap = theme::space::SM;
         let tw = measure.width_str(&line, theme::size::CAPTION, false).min(rect.w - mark - gap);
-        let x = rect.x + ((rect.w - mark - gap - tw) * 0.5).max(0.0);
+        let x = if centred { rect.x + ((rect.w - mark - gap - tw) * 0.5).max(0.0) } else { rect.x };
         crate::ui::icons::draw(
             p,
             crate::ui::icons::Icon::Server,
@@ -1289,7 +1353,7 @@ impl JfLoginScreen {
         );
         TextView::new(&line, theme::size::CAPTION, theme::TEXT_SECONDARY)
             .max_lines(1)
-            .draw(p, Rect::new(x + mark + gap, rect.y + 2.0, tw + 1.0, rect.h));
+            .draw(p, Rect::new(x + mark + gap, rect.cy() - LABEL_H * 0.5 + 2.0, tw + 1.0, LABEL_H));
     }
 
     /// The *Recent* row: a full-width row that wears the focus fill like a table row.
@@ -1356,7 +1420,7 @@ impl JfLoginScreen {
 
     /// The narrative column, vertically centred: the step eyebrow, the title, then the copy (on
     /// Quick Connect, three numbered instructions) and, on the first two steps of a first sign-in,
-    /// the tracker. Adding a user has no tracker: the server is the one already signed in to.
+    /// the tracker. Adding a user has no tracker: it starts past the server step.
     fn draw_narrative(&self, p: Painter, measure: &dyn Measure) {
         let layout = RouteLayout::screen();
         let x = layout.narrative.x;
@@ -1743,7 +1807,11 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
         if let Some(rect) = form.card {
             let change_x = form.buttons.iter().find(|(b, _)| *b == CHANGE).map_or(rect.x + rect.w, |(_, r)| r.x);
             match (self.stage, &self.picked) {
-                (Stage::QuickConnect | Stage::Pick, _) => self.draw_server_line(p, rect, f.measure),
+                (Stage::QuickConnect, _) => self.draw_server_line(p, rect, true, f.measure),
+                (Stage::Pick, _) => {
+                    let line = Rect::new(rect.x, rect.y, (change_x - theme::space::MD - rect.x).max(0.0), rect.h);
+                    self.draw_server_line(p, line, false, f.measure);
+                }
                 (_, Some(person)) => self.draw_person_card(p, person, rect, change_x),
                 _ => self.draw_card(p, rect, change_x),
             }
@@ -2022,12 +2090,14 @@ mod tests {
     fn adding_a_user_picks_from_the_servers_list() {
         let people = vec![person("Alex", true, Some(0)), person("Sam", true, None), person("Kids", false, None)];
         let mut s = adding(people);
-        assert_eq!(s.order(), [PERSON, PERSON + 1, PERSON + 2, OTHER, QUICK]);
+        assert_eq!(s.order(), [CHANGE, PERSON, PERSON + 1, PERSON + 2, OTHER, QUICK]);
         assert_eq!(s.first(), PERSON + 1, "focus starts on the first person not on this TV");
         assert_eq!(s.grid_step(PERSON, Dir::Right), Some(PERSON + 1));
         assert_eq!(s.grid_step(PERSON + 1, Dir::Down), Some(QUICK), "one row, then Quick Connect");
         assert_eq!(s.grid_step(QUICK, Dir::Up), Some(OTHER));
         assert_eq!(s.grid_step(OTHER, Dir::Right), None);
+        assert_eq!(s.grid_step(PERSON + 1, Dir::Up), Some(CHANGE), "Change server stands over the list");
+        assert_eq!(s.grid_step(CHANGE, Dir::Down), Some(PERSON));
 
         let (loops, auth) = effects(&mut s, |s, fx| s.activate(PERSON, fx));
         assert_eq!((loops, auth), (vec![LoopReq::PickJellyfinUser(0)], vec![]), "Alex is on this TV already");
@@ -2051,8 +2121,8 @@ mod tests {
         assert_eq!(s.busy, Some(Busy::SigningIn));
     }
 
-    /// *Other user* types a username on the same server — no *Change server*: adding a user never
-    /// changes server — and BACK from the list leaves for the who's-watching screen.
+    /// *Other user* types a username on the same server, and BACK from the list leaves for the
+    /// who's-watching screen.
     #[test]
     fn other_user_types_a_name_and_back_leaves_the_flow() {
         let _g = nj_base::testlock::serial();
@@ -2060,9 +2130,9 @@ mod tests {
         let mut s = adding(vec![person("Sam", true, None)]);
         effects(&mut s, |s, fx| s.activate(OTHER, fx));
         assert_eq!(s.stage, Stage::Credentials);
-        assert_eq!(s.order(), [USER, PASS, SIGN_IN, QUICK]);
+        assert_eq!(s.order(), [CHANGE, USER, PASS, SIGN_IN, QUICK]);
         effects(&mut s, |s, fx| s.start_quick_connect(fx));
-        assert_eq!(s.order(), [USE_PASSWORD], "Quick Connect offers no server change either");
+        assert_eq!(s.order(), [USE_PASSWORD], "Quick Connect leaves the server to the step before it");
         effects(&mut s, |s, fx| s.back(fx));
         effects(&mut s, |s, fx| s.back(fx));
         assert_eq!(s.stage, Stage::Pick);
@@ -2083,9 +2153,184 @@ mod tests {
         tx.send(JfAuthReply::People(Ok(Vec::new()))).unwrap();
         effects(&mut s, |s, fx| s.drain(fx));
         assert_eq!(s.stage, Stage::Credentials);
-        assert_eq!(s.order(), [USER, PASS, SIGN_IN, QUICK]);
+        assert_eq!(s.order(), [CHANGE, USER, PASS, SIGN_IN, QUICK]);
         let (loops, _) = effects(&mut s, |s, fx| s.back(fx));
         assert_eq!(loops, [LoopReq::AccountSwitchUser]);
+    }
+
+    fn deliver(s: &mut JfLoginScreen, reply: JfAuthReply) -> (Vec<LoopReq>, Vec<String>) {
+        let (tx, rx) = mpsc::channel();
+        s.rx = Some(rx);
+        tx.send(reply).unwrap();
+        effects(s, |s, fx| s.drain(fx))
+    }
+
+    fn info(name: &str) -> crate::jf::models::PublicSystemInfo {
+        crate::jf::models::PublicSystemInfo { server_name: name.into(), id: "AB-CD".into(), ..Default::default() }
+    }
+
+    /// Someone signed in at `http://192.168.1.20:8096`, so *Add a user* starts there.
+    fn signed_in_at_home() -> JfLoginScreen {
+        crate::jf::store::forget_everything();
+        crate::jf::store::set_live(Some(crate::jf::store::Stored {
+            server: "http://192.168.1.20:8096".into(), token: "t".into(), user_id: "a".repeat(32),
+            user_name: "Alex".into(), server_name: "Living Room".into(), ..Default::default()
+        }));
+        let mut s = JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::AddUser);
+        s.people = Some(vec![person("Alex", true, Some(0)), person("Sam", true, None)]);
+        s
+    }
+
+    /// **Adding a user whose account is on another server.** *Change server* asks for the address,
+    /// and that server's own list follows, never the first one's. BACK walks out the way in: the
+    /// address, the first server's list, then the user signed in underneath.
+    #[test]
+    fn adding_a_user_can_change_server_and_back_retraces_it() {
+        let _g = nj_base::testlock::serial();
+        let home = Origin::parse("http://192.168.1.20:8096");
+        let other = Origin::parse("https://media.example.test").unwrap();
+        let mut s = signed_in_at_home();
+        assert_eq!((s.stage, &s.origin, s.recent.is_none()), (Stage::Pick, &home, true));
+
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        assert_eq!(s.stage, Stage::Server);
+        assert!(s.people.is_none(), "the first server's people stay with it");
+        let (_, auth) = deliver(&mut s, JfAuthReply::Probed(Ok((other.clone(), info("Holiday Home")))));
+        assert_eq!(auth, ["people"], "the new server is asked who it lists");
+        assert_eq!((s.stage, s.origin.as_ref(), s.server_name.as_str()), (Stage::Pick, Some(&other), "Holiday Home"));
+        let robin = crate::jf::auth::PublicUser { id: "c".repeat(32), name: "Robin".into(), has_password: true, image_tag: "p1".into() };
+        deliver(&mut s, JfAuthReply::People(Ok(vec![robin])));
+        assert_eq!(s.shown()[0].picture, "", "a picture is asked of the active user's server, which has no Robin");
+        effects(&mut s, |s, fx| s.activate(PERSON, fx));
+        assert_eq!((s.stage, s.origin.as_ref()), (Stage::Credentials, Some(&other)));
+
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, []);
+        assert_eq!(s.stage, Stage::Pick);
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, []);
+        assert_eq!(s.stage, Stage::Server);
+        let (loops, auth) = effects(&mut s, |s, fx| s.back(fx));
+        assert_eq!((loops, auth), (vec![], vec!["people".to_owned()]));
+        assert_eq!((s.stage, &s.origin, s.server_name.as_str()), (Stage::Pick, &home, "Living Room"));
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, [LoopReq::PickJellyfinUser(0)]);
+        crate::jf::store::forget_everything();
+    }
+
+    /// The other server may hide its list, or answer only without encryption: both go on as they
+    /// do on the first one, and BACK still leads to the address rather than out of the flow.
+    #[test]
+    fn another_server_that_lists_nobody_or_needs_consent_still_leads_back() {
+        let _g = nj_base::testlock::serial();
+        let other = Origin::parse("http://192.168.7.7:8096").unwrap();
+        let mut s = signed_in_at_home();
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        let ask = || JfAuthReply::Consent { origin: other.clone(), info: info("Attic"), internet: false };
+        deliver(&mut s, ask());
+        assert_eq!(s.stage, Stage::Consent);
+        effects(&mut s, |s, fx| s.back(fx));
+        assert_eq!(s.stage, Stage::Server);
+        deliver(&mut s, ask());
+        let (_, auth) = deliver(&mut s, JfAuthReply::Allowed(Ok(())));
+        assert_eq!((s.stage, auth), (Stage::Pick, vec!["people".to_owned()]));
+        deliver(&mut s, JfAuthReply::People(Ok(Vec::new())));
+        assert_eq!((s.stage, s.origin.as_ref()), (Stage::Credentials, Some(&other)));
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, []);
+        assert_eq!(s.stage, Stage::Server);
+
+        // BACK during the connection only stops it.
+        s.busy = Some(Busy::Connecting);
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, []);
+        assert_eq!((s.stage, s.busy), (Stage::Server, None));
+        crate::jf::store::forget_everything();
+    }
+
+    /// A kept user whose sign-in was refused, on a server other than the active user's: BACK from
+    /// the password leaves at once, as it does on the active server.
+    #[test]
+    fn signing_in_again_on_another_server_leaves_with_one_back() {
+        let _g = nj_base::testlock::serial();
+        signed_in_at_home();
+        let mut s = JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::SignInAgain {
+            server: "https://media.example.test".into(), server_name: "Holiday Home".into(), id: "b".repeat(32), name: "Robin".into(),
+        });
+        assert_eq!(s.stage, Stage::Credentials);
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, [LoopReq::PickJellyfinUser(0)]);
+
+        // *Not Robin?* is that server's list, and BACK leaves from there too.
+        let (_, auth) = effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        assert_eq!((s.stage, auth), (Stage::Pick, vec!["people".to_owned()]));
+        assert_eq!(effects(&mut s, |s, fx| s.back(fx)).0, [LoopReq::PickJellyfinUser(0)]);
+        crate::jf::store::forget_everything();
+    }
+
+    /// What was typed for one server is never carried to another one.
+    #[test]
+    fn a_name_and_password_typed_for_one_server_do_not_reach_another() {
+        let _g = nj_base::testlock::serial();
+        let mut s = signed_in_at_home();
+        effects(&mut s, |s, fx| s.activate(OTHER, fx));
+        s.user = TextBuffer::new("sam".into(), 3);
+        s.pass = TextBuffer::new("hunter2".into(), 7);
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        let other = Origin::parse("https://media.example.test:443").unwrap();
+        deliver(&mut s, JfAuthReply::Probed(Ok((other, info("Holiday Home")))));
+        deliver(&mut s, JfAuthReply::People(Ok(Vec::new())));
+        assert_eq!((s.stage, s.user.text(), s.pass.text()), (Stage::Credentials, "", ""));
+        crate::jf::store::forget_everything();
+    }
+
+    /// The active user's server, typed by another address: its people have their pictures, and
+    /// someone kept can still sign in there, which moves them to that address.
+    #[test]
+    fn one_server_at_another_address_keeps_pictures_and_still_signs_in() {
+        let _g = nj_base::testlock::serial();
+        crate::jf::store::forget_everything();
+        crate::jf::store::set_live(Some(crate::jf::store::Stored {
+            server: "http://192.168.1.20:8096".into(), server_id: "abcd".into(), token: "t".into(), user_id: "a".repeat(32),
+            user_name: "Alex".into(), server_name: "Living Room".into(), ..Default::default()
+        }));
+        let mut s = JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::AddUser);
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        let alex = || crate::jf::auth::PublicUser { id: "a".repeat(32), name: "Alex".into(), has_password: true, image_tag: "p1".into() };
+        deliver(&mut s, JfAuthReply::Probed(Ok((Origin::parse("https://home.example.test:443").unwrap(), info("Living Room")))));
+        deliver(&mut s, JfAuthReply::People(Ok(vec![alex()])));
+        assert_eq!((s.shown()[0].picture.is_empty(), s.shown()[0].on_tv), (false, None));
+
+        // Back on the first server its own id is in use again, not the last one asked.
+        let other = crate::jf::models::PublicSystemInfo { id: "12-34".into(), ..info("Holiday Home") };
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        deliver(&mut s, JfAuthReply::Probed(Ok((Origin::parse("https://media.example.test:443").unwrap(), other))));
+        deliver(&mut s, JfAuthReply::People(Ok(vec![alex()])));
+        assert_eq!(s.shown()[0].picture, "");
+        effects(&mut s, |s, fx| s.back(fx));
+        effects(&mut s, |s, fx| s.back(fx));
+        assert_eq!((s.stage, s.server_id.as_str()), (Stage::Pick, "abcd"));
+        crate::jf::store::forget_everything();
+    }
+
+    /// *Recent* is offered to *Change server* when it is another server than the one it starts on.
+    #[test]
+    fn change_server_offers_the_recent_server_only_when_it_is_another() {
+        let _g = nj_base::testlock::serial();
+        assert_eq!(signed_in_at_home().recent, None);
+        crate::jf::store::set_live(Some(crate::jf::store::Stored {
+            server: "https://media.example.test:443".into(), token: "t".into(), user_id: "b".repeat(32),
+            user_name: "Robin".into(), server_name: "Holiday Home".into(), ..Default::default()
+        }));
+        assert!(crate::jf::store::activate("http://192.168.1.20:8096", &"a".repeat(32)));
+        let s = JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::AddUser);
+        assert_eq!(s.server_name, "Living Room");
+        assert_eq!(s.recent.map(|r| r.name).as_deref(), Some("Holiday Home"));
+
+        // One server signed in to at two addresses is not another one.
+        crate::jf::store::forget_everything();
+        for (server, id) in [("http://192.168.1.20:8096", "a"), ("https://home.example.test:443", "b")] {
+            crate::jf::store::set_live(Some(crate::jf::store::Stored {
+                server: server.into(), server_id: "abcd".into(), token: "t".into(), user_id: id.repeat(32), ..Default::default()
+            }));
+        }
+        assert!(crate::jf::store::activate("http://192.168.1.20:8096", &"a".repeat(32)));
+        assert_eq!(JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::AddUser).recent, None);
+        crate::jf::store::forget_everything();
     }
 
     /// A server that answers only over plain http, not yet allowed, is asked about between the
