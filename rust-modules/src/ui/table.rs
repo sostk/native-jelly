@@ -51,6 +51,8 @@ pub struct Row {
     pub label_origin: Origin,
     pub detail: String, // optional sub-line ("" = none)
     pub detail_origin: Origin,
+    /// How many bytes at the end of `detail` stay whole when it is too long ([`Row::keep_end`]).
+    detail_end: usize,
     pub badges: Vec<Badge>,
     pub checked: bool, // shows the leading checkmark (the ACTIVE item)
     /// A **switch** rather than a choice: `Some(on)` states itself as the word `On`/`Off` at the
@@ -105,6 +107,7 @@ impl Row {
             label: label.into(),
             label_origin: Origin::default(),
             detail: String::new(),
+            detail_end: 0,
             detail_origin: Origin::default(),
             badges: Vec::new(),
             checked: false,
@@ -213,7 +216,28 @@ impl Row {
     }
     pub fn detail(mut self, d: impl Into<String>) -> Self {
         self.detail = d.into();
+        self.detail_end = 0;
         self
+    }
+    /// The last `bytes` of [`Self::detail`] are the app's own words behind a text that can have any
+    /// length (a track's title, then its format): a sub-line that is too long is cut before them.
+    pub fn keep_end(mut self, bytes: usize) -> Self {
+        self.detail_end = bytes;
+        self
+    }
+    /// [`Self::detail`] as it is drawn in `w`, cut where [`Self::keep_end`] says; the end alone where
+    /// there is no room for anything before it.
+    fn fitted_detail(&self, w: f32, measure: &dyn nj_machine::machine::Measure) -> String {
+        let width = |t: &str| measure.width_str(t, theme::size::CAPTION, false);
+        if self.detail_end == 0 {
+            return nj_gfx::text::elide_by(&self.detail, w, false, width);
+        }
+        let (text, end) = self.detail.split_at(self.detail.len() - self.detail_end);
+        let room = w - width(end);
+        if room <= width("\u{2026}") {
+            return nj_gfx::text::elide_by(end.trim_start_matches([' ', '\u{b7}']), w, false, width);
+        }
+        format!("{}{end}", nj_gfx::text::elide_by(text, room, false, width))
     }
     pub fn badge(mut self, b: Badge) -> Self {
         self.badges.push(b);
@@ -1166,9 +1190,14 @@ impl TableView {
                 if lw > label_budget {
                     out.push(FitIssue { role: FitRole::Label, origin: row.label_origin, text: row.label.clone(), natural: lw, budget: label_budget });
                 }
-                let dw = measure.width_str(&row.detail, theme::size::CAPTION, false);
+                // of a sub-line with an end that stays whole, that end is what has to fit
+                let (detail, origin) = match row.detail_end {
+                    0 => (row.detail.as_str(), row.detail_origin),
+                    end => (&row.detail[row.detail.len() - end..], Origin::App),
+                };
+                let dw = measure.width_str(detail, theme::size::CAPTION, false);
                 if dw > label_budget {
-                    out.push(FitIssue { role: FitRole::Detail, origin: row.detail_origin, text: row.detail.clone(), natural: dw, budget: label_budget });
+                    out.push(FitIssue { role: FitRole::Detail, origin, text: detail.to_owned(), natural: dw, budget: label_budget });
                 }
                 if let Some(value) = row.readout() {
                     let value_nat = measure.width_str(value, theme::size::LABEL, VALUE_BOLD != 0);
@@ -2007,10 +2036,7 @@ impl TableView {
             } else {
                 theme::TEXT_TERTIARY
             };
-            let detail = nj_gfx::text::elide_by(&row.detail, text_w, false, |t| {
-                measure.width_str(t, theme::size::CAPTION, false)
-            });
-            if let Ok(cd) = CString::new(detail) {
+            if let Ok(cd) = CString::new(row.fitted_detail(text_w, measure)) {
                 p.text(
                     cd.as_ptr(),
                     label_x,
@@ -2530,6 +2556,24 @@ mod tests {
                 "{header:?}/{accessory:?}: header_w={header_w} + gap + accessory_w={accessory_w} overruns the {span}px band — they would overlap",
             );
         }
+    }
+
+    /// A sub-line with an end that stays whole is cut before it, and loses the text before it
+    /// altogether only where there is no room for any; without such an end it is cut at its end.
+    #[test]
+    fn a_kept_end_stays_whole_and_the_text_before_it_is_cut() {
+        use nj_base::fontcov::advances::ShippedMeasure as M;
+        use nj_machine::machine::Measure;
+        let end = " \u{b7} DTS:X 7.1";
+        let row = Row::new("English").detail(format!("Surround by the original mixer{end}")).keep_end(end.len());
+        let width = |t: &str| M.width_str(t, theme::size::CAPTION, false);
+        let whole = width(&row.detail);
+        assert_eq!(row.fitted_detail(whole, &M), row.detail);
+        let cut = row.fitted_detail(whole - 60.0, &M);
+        assert!(cut.starts_with("Surround") && cut.ends_with(&format!("\u{2026}{end}")) && width(&cut) <= whole - 60.0, "{cut}");
+        assert_eq!(row.fitted_detail(width(end), &M), "DTS:X 7.1");
+        let plain = Row::new("English").detail(row.detail.clone()).fitted_detail(whole - 60.0, &M);
+        assert!(plain.ends_with('\u{2026}') && !plain.contains("DTS:X 7.1"), "{plain}");
     }
 
     /// `row_columns`' fallback for a value nothing shortened: the value is elided to what is left

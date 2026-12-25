@@ -613,7 +613,7 @@ pub struct Stream {
     /// The codec profile, lower-case. **On an AUDIO stream this is where Atmos lives** —
     /// `"dolby digital plus + dolby atmos"`, confirmed on the wire 2026-08-21. Neither
     /// `audioChannelLayout` (`"5.1(side)"`) nor `title` (null) carries it, so a client that
-    /// checked those would silently never badge an Atmos track. On a VIDEO stream it is
+    /// checked those would silently never name an Atmos track. On a VIDEO stream it is
     /// `"main 10"` and matches [`Media::video_profile`].
     #[serde(default)]
     pub profile: String,
@@ -625,6 +625,9 @@ pub struct Stream {
     pub chroma_subsampling: String,
     #[serde(default, deserialize_with = "de_i64")]
     pub channels: i64,
+    /// Audio stream only: the sample rate in Hz, 0 when not said.
+    #[serde(rename = "samplingRate", default, deserialize_with = "de_i64")]
+    pub sampling_rate: i64,
     #[serde(rename = "audioChannelLayout", default)]
     pub audio_channel_layout: String,
     #[serde(rename = "displayTitle", default)]

@@ -25,33 +25,112 @@ Disabled needs no confirmation.
 
 Audio passthrough remains the television's Digital Sound Output setting.
 
-## Lossless audio to receiver
+## Audio routes
 
-**Playback → DTS to receiver** and **Playback → Dolby TrueHD to receiver** (off by default, saved on
-this television; persisted as `dts_passthrough` and `truehd_passthrough`) send DTS / DTS-HD and Dolby
-TrueHD to an external receiver unconverted. They were one setting until issue #50 (a soundbar may
-decode one family and not the other); an unset `truehd_passthrough` follows `dts_passthrough`, so a
-TV that had the single setting on keeps both. `devcaps::effective_caps` folds each into its own
-`Caps` flag (`dts_passthrough`, `truehd_passthrough`), and `engine::receiver_ready` reads the
-format's own flag. Many sets
-have no DTS decoder (a webOS 6 C1 refuses a `DTS` Load with `type=18 num=601`) and none plays TrueHD
-from an app. Each is used only while `com.webos.service.audio/getSoundOutput` reports an
-HDMI ARC or optical output (`external_arc`, its soundbar variants such as `external_arc_sound_alive`
-or `external_arc_sound_mode_sync`, or `external_optical`): on the TV's speakers the bursts would be
-noise. The output is read again when each DTS or TrueHD playback starts, and an output that does
-not answer within about a second counts as unknown, so a switch from the receiver to the speakers
-since the last playback never plays the bursts.
+The audio routes are designed against four rules, in this order of concern: resample as little as
+possible and never turn lossless audio lossy where it can be avoided; as few branches as possible;
+one clear, uniform logic rather than a case per situation; and it has to hold on many different TV
+models, not only the one it was measured on.
 
-Three routes, chosen per title, best first:
+This section covers the settings: the rows, what each route does, when a route is offered, and how
+the output is fitted. How the bitstream routes work is in [audio-bypass.md](audio-bypass.md) (the
+*GStreamer* routes) and [starfish-audio-routes.md](starfish-audio-routes.md) (the liblxa routes,
+HBR and the PCM core); which TVs have what they need is in [lg-audio-stacks.md](lg-audio-stacks.md).
+The owner's guide is [lossless-audio.md](lossless-audio.md).
 
-| Route | Carries | Needs |
+**Playback → Audio output** has a row per format, each with its own route, then the
+E-AC-3 bitrate, the eARC multichannel rates and, where liblxa is, the HBR Plugin. Saved on this
+television as `audio_output`: `truehd`, `dts`, `dtshd`, `lpcm`, each one of `gst_passthrough`,
+`liblxa_hbr`, `liblxa`, `decode_on_tv`, `passthrough`, `gst_lpcm`, `tv_pcm`, `convert_eac3`,
+`convert_ac3`, `server_transcode`; `eac3_rate` (`high` or `standard`); `earc_rates` (the rates in
+Hz; unset is 48, 96 and 192 kHz). There is no automatic choice: a chosen route is followed as
+chosen.
+
+| Row | Routes, in order (label on that row) | Default |
 |---|---|---|
-| DD+ carrier, HBR | DTS-HD MA and DTS:X at full rate, TrueHD and Atmos (MAT) | webOS 6, and `/dev/earc_route` from the HBR install (this page's row, or the companion app) on a rooted TV |
-| DD+ carrier, 192 kHz | DTS-HD MA up to ~6 Mb/s per frame (larger frames send their core) | webOS 6, and a receiver LG passes Dolby Digital Plus through to |
-| PCM core | the DTS 5.1 core | any receiver on ARC/eARC or optical |
+| Dolby Digital / Digital Plus | System only: the TV plays them, and its Digital Sound Output decides whether a receiver gets them unchanged | System |
+| Dolby TrueHD | GStreamer, liblxa + HBR Plugin, PCM via GStreamer, PCM via System, Convert to E-AC-3, Convert to AC-3, Server transcode | Convert to AC-3 |
+| DTS (no HD extension) | GStreamer, liblxa, System, Passthrough, PCM via GStreamer, PCM via System, Convert to E-AC-3, Convert to AC-3, Server transcode | System |
+| DTS-HD (MA, HRA, DTS:X; by the track's profile, `metadata::Stream::is_dts_hd`) | GStreamer, liblxa + HBR Plugin, PCM via GStreamer, PCM via System, Core via liblxa, Core via System, Core via Passthrough, Convert to E-AC-3, Convert to AC-3, Server transcode | Core via System |
+| PCM / FLAC / ALAC | GStreamer, System, Convert to E-AC-3, Convert to AC-3, Server transcode | Convert to AC-3 |
 
-Without HBR, or with *Dolby TrueHD to receiver* off, TrueHD keeps the on-TV AC-3 conversion
-(`ff_audio_convert.rs`).
+The defaults are what the app did before the rows existed. The label names what happens to the
+track (`appkit::track_menu::audio_route_label`): unchanged, only the path (*GStreamer*, the app's
+own audio pipeline; *liblxa*, LG's Dolby Digital Plus pass-through; *System*, the TV's decoder;
+*Passthrough*, the TV's sound output to the receiver); changed first, what it becomes (*Core via*,
+*PCM via*, *Convert to*). The UI says PCM, never LPCM.
+
+**What each route does**
+
+- *GStreamer*: TrueHD, DTS and DTS-HD go out unchanged through the app's own GStreamer pipeline
+  ([audio-bypass.md](audio-bypass.md)); a DTS row's core rides a 2-channel carrier at four times its
+  rate, DTS-HD and TrueHD the 8-channel 192 kHz one. On the PCM row, and as *PCM via GStreamer* on
+  the others, the app decodes the track and sends PCM through the same pipeline.
+- *liblxa + HBR Plugin*: the whole TrueHD or DTS-HD frame on the DD+ carrier with HBR. *liblxa* and
+  *Core via liblxa*: the DTS core alone on the DD+ carrier, no lease
+  ([starfish-audio-routes.md](starfish-audio-routes.md)).
+- *System*, *Core via System*: the track to the TV's DTS decoder, the core alone.
+- *Passthrough*, *Core via Passthrough*: the DTS core as IEC 61937 bursts in the TV's PCM input (the
+  PCM core, [starfish-audio-routes.md](starfish-audio-routes.md#the-pcm-core)), only while the sound
+  output is a receiver.
+- The routes through the TV's own output (*Passthrough*, *Core via Passthrough*, *liblxa*, *Core via
+  liblxa*, *liblxa + HBR Plugin*) send DTS on only while the sound goes to a receiver; elsewhere the
+  TV's decoder gets the track, or the server where the TV has none. So DTS is declared to the server
+  past the TV's codec table for them only while the output is a receiver (`devcaps::dts_through_tv_output`), judged on the last
+  reading, as before the rows existed: the first play after the output changes may be transcoded.
+  The engine judges again on a fresh reading at the start. The output is read only when such a
+  route is chosen. TrueHD on *liblxa + HBR Plugin* away from a receiver is converted to AC-3 in the
+  app.
+- *PCM via System* (*System* on the PCM row): the app decodes the track and feeds the TV's own PCM
+  input, declared `PCM` with `pcmInfo` (`S16LE`/`S24LE`/`S32LE` by the source's width, 24-bit for a
+  decoded bitstream; `stereo` or `<N>-channel`; the rate in kHz).
+- *Convert to E-AC-3*, *Convert to AC-3*: the app decodes the track and encodes it, declared
+  `AC3 PLUS` or `AC3`.
+- *Server transcode*: the format is not declared to the server. The device profile is built in one
+  pass over the audio format table (`devcaps::AUDIO_FORMATS`, one entry per codec and profile set,
+  each with its row): a codec none of whose formats is declared is dropped
+  (`Caps::without_server_formats`), and one declared in part stays listed with a CodecProfile
+  naming its declared format's tracks by `AudioProfile` (`Caps::partly_declared_audio`). DTS is the
+  one such codec: with only the DTS-HD row on the server the DTS-HD profiles are refused, with only
+  the DTS row there only they are taken. A row set to a route this TV lacks counts as the server's,
+  as playback follows it. Should the server still send such a track, the demuxer refuses it before
+  any audio is fed (`ff::demux`'s `audio_to_server`), so the server converts it. Its transcode
+  targets are AC-3, E-AC-3 and AAC, AC-3 first: the server encodes AC-3 and only copies an E-AC-3
+  track, so an E-AC-3 bitstream is copied when the video is re-encoded rather than re-encoded to
+  AC-3 (a transcode's Load does not declare Atmos); with no DTS there it never copies a DTS or
+  TrueHD track through. The server's answers are recorded in
+  [jellyfin-audio-profile-probes-2026-12-16.md](measurements/jellyfin-audio-profile-probes-2026-12-16.md).
+
+**Greyed out.** A route needs some of four abilities of the TV (`devcaps::needs`, one judgement
+`devcaps::unmet`):
+- *GStreamer*, for both GStreamer routes: the audio check `devcaps::readiness` passes
+  ([audio-bypass.md](audio-bypass.md#the-audio-check)).
+- *liblxa*: LG's liblxa sound stack, told by its GStreamer sink plugin
+  ([starfish-audio-routes.md](starfish-audio-routes.md#finding-liblxa)).
+- *HBR Plugin*: the `earc_route` lease node in the sandbox.
+- *DTS decoder* (`devcaps::dts_decoder_from`): `DTS` in the TV's codec table, no refusal of a DTS
+  Load stored for this firmware build, of any width, and LG's decoder plugin not saying otherwise.
+
+The codec table alone is not trusted: where the TV has LG's decoder plugin and it takes no DTS, the
+TV has no DTS decoder ([lg-audio-stacks.md](lg-audio-stacks.md#dts-decoders)). An LG G6 is the case:
+its table (`/etc/umediaserver/device_codec_capability_config.json`, dated 2018-03-09, still listing
+DRA, RA6 and Vorbis) lists `dts`, while its `lgaudiodec` registers no DTS decoder and its pipeline
+answers a `DTS` Load with `type=18 num=601`; *System* and *Core via System* read as unavailable there
+from the first start. A TV without that plugin keeps the table and the stored refusals, as before the
+rows existed; on some such TVs the table is wrong, and the owner's guide tells their owners to set
+the DTS and DTS-HD rows to *Server transcode* ([lg-audio-stacks.md](lg-audio-stacks.md#dts-decoders)).
+A dts_restore_plus trusted by the `dtsrestore` trigger (below) counts as a DTS decoder: it decodes
+through its own switch. A 601 does not name the audio, so it is stored only on proof
+(`route::open_recovery`): the server's transcode rescued the play with the video copied and only the
+audio converted, and that Load showed its first picture; two such rescues on one firmware build
+(`LEARNED_REFUSAL_PROOFS`) apply it.
+
+A route that lacks an ability stays listed, greyed out, and OK does nothing on it; the panel beside
+the list says what the focused route does and lists its conditions, each ticked or crossed. A row
+already set to a greyed-out route keeps it, its value greyed, and plays that format through the
+server's transcode (`devcaps::playable_route`). What another setting decides (the sound output,
+Digital Sound Output, the receiver's formats, WOW Orchestra) never greys a route; the panel names
+it as a condition.
 
 **dts_restore_plus on newer TVs (issue #50, unverified).** On the webOS 25/26 sets it targets,
 [dts_restore_plus](https://github.com/josippapez/dts_restore_plus) adds its own DTS decoder to LG's
@@ -60,53 +139,70 @@ GStreamer pipeline and binds its own `/etc/gst/gstcool.conf`, which names its de
 decoders stay ranked 0 there, so without more the app still converts DTS on the server. Whether
 dts_restore_plus's decoder also serves this app's buffer-stream feed (and not only LG's own player)
 has not been seen on a set, so the app keeps DTS for it only under the `dtsrestore` developer trigger
-(`/tmp/nativejelly-dtsrestore`, a debug build). A set whose own DTS decoder LG ranks in, such as the
-C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected.
+(`/tmp/nativejelly-dtsrestore`, a debug build). A TV whose own decoder plugin takes DTS is
+unaffected.
 
-**The PCM core.** The app packs each 48 kHz DTS core frame into an IEC 61937 burst (as FFmpeg's
-`spdif` muxer does) and declares the stream `PCM` with `pcmInfo` S16LE stereo 48 (kHz). LG allocates
-a PCM decoder instead, and a receiver set to passthrough sees DTS. Only the 5.1 core is sent, so the
-receiver shows DTS, not DTS-HD MA. A core that does not fit the burst period (1536 kb/s at 512
-samples per frame needs 2044 of 2040 bytes) is refused before any audio is fed, so the open recovery
-converts it on the server.
+**Fitting** (`route::audio_output::fit`: the value if offered, else the next one up, else the highest; 1, 3, 4,
+5 and 7 channels padded by position to 2, 6 or 8, the missing channels silent, mono on both
+sides). *PCM via GStreamer* on the TV's own mix (`tv_speaker*`, WOW Orchestra included) goes at the
+track's rate; to an `external_arc` receiver its channels are fitted to the 2, 6 or 8 the receiver's
+PCM descriptors take (a downmix when fewer: stereo, or 7.1 into 5.1), its rate to the rates they
+declare for that many and, past stereo, to the ticked eARC multichannel rates; with none ticked it
+folds to stereo (`route::audio_output::gst_lpcm`). *PCM via System* goes with the track's channels on the TV's
+speakers, the receiver's PCM channels on an eARC or ARC receiver, stereo elsewhere, at 32, 44.1 or
+48 kHz (`route::audio_output::tv_pcm`; higher rates to 48). *Convert to AC-3* takes the track's rate fitted to
+32, 44.1 or 48 kHz (`route::audio_output::ac3_rate`), at most 5.1, 640 kbps. *Convert to E-AC-3* always goes at
+48 kHz, at most 5.1, at the E-AC-3 bitrate: 2 Mbps (three-block frames) or 1 Mbps (the standard
+six-block frames every decoder takes). The app resamples with the bundled libswresample (64-tap
+filter, phase shift 14, cutoff 0.95) and dithers only a 16-bit output whose samples it changed.
+PCM's fit reads, at the start, the sound output and the receiver's descriptors, both from a round
+of readings asked for then (waiting up to 1.2 s for it). Each round reads the receiver first
+(`getSystemSettings`, `getARCState`) and the output last, so the output's answer stands for the
+pair; the cost is that the output's answer waits for the two receiver calls, tens of milliseconds
+as a rule, and at worst a start takes the output as unknown. The eARC state is not read for the
+fit. An unknown output counts as neither the speakers nor a receiver: *PCM via System* goes in
+stereo and *PCM via GStreamer* as the track is, padded. A receiver with no descriptors read, or
+none for PCM, takes stereo at 32, 44.1 and 48 kHz. A set whose sound output cannot be read (no bus
+registration, or `getSoundOutput` refused) answers every later request at once as unknown, and so
+does the host simulator.
 
-**The DD+ carrier** (`player/es_carrier.rs`). LG's own audio library (liblxa, with libkadaptor and
-libpf) runs inside this process, and for a Dolby Digital Plus title it packs each E-AC-3 frame into
-an IEC 61937 burst and writes it into LG's ES renderer (`ioctl(fd, 0x40285207, arg)`, word 8 = 1),
-from where LG's eARC pass-through sends it untouched. The app declares a DTS or TrueHD title as
-`AC3 PLUS`, feeds a silent 384-byte E-AC-3 frame every 32 ms on contiguous timestamps, and packs the
-real track into IEC 61937 bursts: DTS-HD as type IV (three 512-sample frames per carrier frame),
-TrueHD as MAT (type 22, a port of FFmpeg 9.0's `spdif` muxer, matched byte for byte in a test).
-`src/es_swap.c` exports `ioctl` from the executable, so libkadaptor's call lands there first. Only
-while a playback has armed the carrier (`nj_es_armed`) does it read the argument: each ES write is
-pointed at the next queued chunk, and the argument's buffer and size words are put back after the
-syscall, so liblxa reads back the block it passed. With the carrier off, or on any firmware but the
-webOS 6 the write was measured on, the hook forwards every call untouched. LG keeps timing, A/V
-sync, pause and seek exactly as for a DD+ title. A write the renderer refuses (`-1`, buffer full) is
-retried by liblxa with the same chunk. If LG makes no ES write by the 75th picture, its DD+ route is
-not in pass-through on this output: the carrier is switched off for the app run and the title
-reloads at the same position on the PCM core or the AC-3 converter. Only titles with video reach
-this engine (a direct play needs a video track), so the picture count always advances.
+**eARC multichannel rates** (the row reads *eARC rates*; a multi-select of 32, 44.1, 48, 88.2, 96,
+176.4 and 192 kHz: OK ticks or unticks a rate and stays, Back saves; the row lists up to three
+ticked rates and more as the lowest to the highest with how many, "32–192 kHz (7)") says which
+rates audio with more than two channels goes over eARC at. A TV's eARC output can play fewer rates
+than the receiver declares, and nothing on the TV says which: a rate it lacks is silent, while one
+left unticked only costs a resample to the next. Hence the default, the 48 kHz family; an owner whose
+TV plays more can tick them. Stereo, plain ARC, WOW Orchestra, the TV's speakers and the encoders are
+not affected.
 
-**HBR** (8 channels at 192 kHz, 4x the stereo carrier) is what TrueHD and full-rate DTS-HD need. LG
-never opens it for an app. On rooted TVs the `earc_route` kernel module of
-[dts_restore_plus](https://github.com/josippapez/dts_restore_plus) can: while a process holds its
-lease, it makes LG configure the eARC link as 8 channels at 192 kHz. Native Jelly does not ship or
-install the module; it only uses a lease node something else has put in its sandbox. DTS Enabler
-2.86.9+ ships the module with these hooks (off until `es_out`/`es_ch`/`es_rate` are set) but no
-app opt-in, so that something is still the same installer
-(`companion/hbr/nativejelly-hbr.sh`), run as root through Homebrew Channel's `exec` either by the
-companion app in `companion/hbr/` (Native Jelly HBR) or, on explicit request, by Native Jelly itself:
-with DTS or TrueHD to receiver on, on webOS 6, the Playback page shows *Atmos, TrueHD and DTS:X (root)*, and
-*Download and install* (after a confirmation) downloads the module and loader from this repository
-at a pinned commit, refuses them unless their SHA-256 values match the ones compiled in, and runs
-the installer, which checks its root-owned copies against the same values before loading anything
-(`player/hbr_support.rs`). It installs the module, its boot hook and the node
-(`/dev/earc_route`), opened only when `/sys/dev/char/<major>:<minor>/uevent` names `earc_route`,
-because its number changes per load. During a playback the app writes `2` to the node and writes
-4x larger bursts, and closes it when playback ends. Without the node nothing changes. Tested on an
-LG C1 (webOS 6) with a Sony STR-DN1080 (DTS-HD MA, DTS:X and TrueHD Atmos with picture) and with an
-LG soundbar on eARC.
+**Migration.** The rows replaced *DTS to receiver* and *Dolby TrueHD to receiver*
+(`dts_passthrough`, `truehd_passthrough`). At the first boot each row the owner has not set is
+written once as its earlier setting reads on this TV, so a later plugin or firmware never moves it
+(`Session::with_audio_output_migrated`). An old On used liblxa on webOS 6 only, so only there, with
+liblxa, is DTS On *liblxa* (DTS-HD *liblxa + HBR Plugin* with the plugin, else *Core via liblxa*)
+and TrueHD On *liblxa + HBR Plugin* with the plugin. Otherwise DTS On is *Passthrough* (*Core via
+Passthrough* on DTS-HD) and TrueHD On *Convert to AC-3*, as they played before, and the owner can
+choose a liblxa route by hand. Off is the default. The PCM row never reads them. A stored route the
+row does not offer reads as unset.
+
+**What the owner sees and the log.** During playback the Info card follows the sound in one line,
+*Audio*, under its tag row: the track's format, channels and rate, what the server transcodes it to
+if it does, and what is played, each only where it differs from the one before, and with only the
+parts that changed: `Dolby TrueHD Atmos · 8 ch · 48 kHz → AC-3 · 6 ch`. A DTS track is named by its
+profile, *DTS:X*, *DTS-HD MA*, *DTS-HD HRA* or *DTS*. The last comes from the
+pipeline's own state (`player::audio_format`): the converter's output, a DTS core's own header, or
+the demuxed stream as it is. The *Audio* row of the playback diagnostics ends with the route, by its
+row's label (*System* for a track no row covers). The event log has, at boot,
+`audio routes: truehd=… dts=… dtshd=… lpcm=… eac3_rate=… earc_rates=…` by the stored names, a
+`settings: audio routes migrated` line with each moved row's value before and after, and for each
+playback `start_bufferfeed: audio route …` and `audio out: <codec> <channels> ch <rate> Hz`.
+
+**Debug triggers** (a debug build, for one boot, never saved): `/tmp/nativejelly-passthrough` holds
+comma-separated `row=route` pairs as stored (`truehd=gst_passthrough,dtshd=server_transcode`),
+`eac3_rate=high|standard` and `earc_rates=44100,48000,96000` (or `earc_rates=none`).
+`/tmp/nativejelly-settings` opens `advanced-audio`, `picker-audio-dolby`, `picker-audio-truehd`,
+`picker-audio-dts`, `picker-audio-dtshd`, `picker-audio-lpcm`, `picker-eac3-rate`,
+`picker-earc-rates` or `picker-hbr-plugin`.
 
 ## Jellyfin user preferences
 

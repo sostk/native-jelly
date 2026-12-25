@@ -145,7 +145,7 @@ impl Rows {
                 } else {
                     &a.lang
                 };
-                format!("{} ({})", lang, a.codec.to_uppercase())
+                format!("{} ({})", lang, a.audio_name(a.codec.to_uppercase()))
             })
             .collect::<Vec<_>>()
             .join(", ");

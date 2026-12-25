@@ -11,6 +11,7 @@
   "core.season": "S{season}",
   "core.episode": "E{episode}",
   "core.episode_ordinal": "S{season}, E{episode}",
+  "core.list_separator": ", ",
   "core.preview_fault": "Náhradní hlášení o chybě v C",
   "core.preview_panic": "Náhradní hlášení o panice v Rustu",
   "core.preview_domains": "Uzavřené domény ošetřených chyb přehrávání:",

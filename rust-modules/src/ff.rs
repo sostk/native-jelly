@@ -1,6 +1,6 @@
-//! FFmpeg FFI (libavformat / libavcodec / libavutil). The TV ships FFmpeg n3.3
-//! (SONAMEs libavformat.so.57 / libavcodec.so.57 / libavutil.so.55 = 57.71.100 /
-//! 57.89.100 / 55.58.100); we link stub `.so`s carrying those SONAMEs and the device
+//! FFmpeg FFI (libavformat / libavcodec / libavutil, plus libswscale and libswresample).
+//! The TV ships FFmpeg n3.3 (SONAMEs libavformat.so.57 / libavcodec.so.57 / libavutil.so.55 =
+//! 57.71.100 / 57.89.100 / 55.58.100); we link stub `.so`s carrying those SONAMEs and the device
 //! loads the real libraries at runtime — the same stub trick as SDL/GLES/Starfish.
 //!
 //! This module is THE media demuxer: robust MKV/MP4/TS demux, HTTP input, and
@@ -40,6 +40,10 @@ static PUSHED_ANY: AtomicBool = AtomicBool::new(false);
 /// checks this rather than relying on being feature-gated out, so the dependency is enforced
 /// where it exists instead of somewhere else.
 static SWS_OK: AtomicBool = AtomicBool::new(false);
+/// Did libswresample load? It ships in every build, RELEASE included (the audio converter resamples
+/// LPCM to a rate the TV or receiver takes with it), but its absence must not refuse playback the way a missing libavutil
+/// does: only the conversions that need a resampler lose, and they ask [`swresample_ready`].
+static SWR_OK: AtomicBool = AtomicBool::new(false);
 pub(crate) fn set_feed_audio(on: bool) {
     FEED_AUDIO.store(on, Ordering::Relaxed);
 }
@@ -53,6 +57,7 @@ pub enum AVCodec {}
 pub enum AVCodecContext {} // opaque: we only pass the lib-allocated pointer to decode/free
 pub enum AVBitStreamFilter {}
 pub enum AVBufferRef {}
+pub enum SwrContext {} // opaque: allocated by swr_alloc_set_opts2, freed by swr_free
 // AVStream is opaque here: it is 712 bytes with a large "internal but ABI" block, so
 // rather than transcribe every field we read only the three we need at their verified
 // n3.3 offsets (index +0, time_base +40, codecpar +708). Phase A confirms the offsets.
@@ -504,6 +509,9 @@ nj_base::dynlib! {
     fn av_frame_make_writable(frame: *mut c_void) -> c_int;
     fn av_frame_unref(frame: *mut c_void);
     fn av_opt_set(obj: *mut c_void, name: *const c_char, val: *const c_char, search_flags: c_int) -> c_int;
+    // Numeric option setters (libavutil/opt.h), for the resampler's knobs among others.
+    fn av_opt_set_int(obj: *mut c_void, name: *const c_char, val: i64, search_flags: c_int) -> c_int;
+    fn av_opt_set_double(obj: *mut c_void, name: *const c_char, val: f64, search_flags: c_int) -> c_int;
     fn av_get_pix_fmt(name: *const c_char) -> c_int;
     // Container tags. Borrowed, never freed: the entry belongs to the dictionary, which belongs to
     // the AVStream, which `avformat_close_input` frees — so every read must copy before the close.
@@ -536,6 +544,36 @@ nj_base::dynlib! {
         dst: *const *mut u8, dst_stride: *const c_int,
     ) -> c_int;
     fn sws_freeContext(c: *mut c_void);
+}}
+nj_base::dynlib! {
+    // The audio converter's resampler (`ff_audio_convert.rs`: LPCM to a rate the TV or receiver takes). Shipped in RELEASE
+    // and debug alike, but loaded as optional: see `load_libraries` and [`swresample_ready`].
+    // Prototypes are FFmpeg 9.0's libswresample/swresample.h; `AVSampleFormat` is a C enum, passed
+    // as `c_int`, and the layouts are the full 24-byte [`AVChannelLayout`] (`ci/ffabi-assert.c`
+    // pins its size), which `swr_alloc_set_opts2` copies.
+    swresample: [
+        // The ELF the app SHIPS, and the Mach-O the desktop simulator builds beside it
+        // (`HOST=1 ci/build-ffmpeg.sh` — same version, same component list). A candidate
+        // LIST rather than a `cfg`: `dynlib!` already tries each name and reports the ones
+        // it could not open, and only one of these two can ever exist in an app directory.
+        "libswresample-plx.so.7",
+        "libswresample-plx.7.dylib",
+        "linux-host/libswresample-plx.so.7",
+    ] {
+    fn swr_alloc_set_opts2(
+        ps: *mut *mut SwrContext,
+        out_ch_layout: *const AVChannelLayout, out_sample_fmt: c_int, out_sample_rate: c_int,
+        in_ch_layout: *const AVChannelLayout, in_sample_fmt: c_int, in_sample_rate: c_int,
+        log_offset: c_int, log_ctx: *mut c_void,
+    ) -> c_int;
+    fn swr_init(s: *mut SwrContext) -> c_int;
+    fn swr_convert(
+        s: *mut SwrContext,
+        out: *const *mut u8, out_count: c_int,
+        in_: *const *const u8, in_count: c_int,
+    ) -> c_int;
+    fn swr_get_out_samples(s: *mut SwrContext, in_samples: c_int) -> c_int;
+    fn swr_free(s: *mut *mut SwrContext);
 }}
 
 // ---- constants (n3.3) ----
@@ -1596,17 +1634,16 @@ fn ver(v: c_uint) -> String {
     format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff)
 }
 
-/// Resolve the four FFmpeg libraries by SONAME candidate list. `false` means this device has no
-/// FFmpeg we can use, and NOTHING in this module may be called — not even `avformat_version`.
+/// Resolve the bundled FFmpeg libraries by SONAME candidate list in `dir`. `false` means this
+/// device has no FFmpeg we can use, and NOTHING in this module may be called — not even
+/// `avformat_version`. The one loader: [`boot`] passes the app directory, and the host-FFmpeg tests
+/// (`image_subtitle_tests::bind_host_ffmpeg`) the staged build's, so they bind exactly what the app
+/// binds, libswresample included.
 ///
 /// Kept separate from the version check that follows it because the two failures are different
 /// facts about the television and deserve different log lines: "there is no libavformat here at
 /// all" versus "there is one and it is the wrong major".
-fn load_libraries() -> bool {
-    // The bundled FFmpeg lives beside the binary, which is on no library search path — so it is
-    // opened by ABSOLUTE PATH. That is not a convenience: webOS 11.2.0 ships FFmpeg 6 itself, and
-    // a bare SONAME there could open the television's copy instead of ours.
-    let dir = Some(nj_base::paths::app_dir());
+fn load_libraries(dir: Option<&std::path::Path>) -> bool {
 
     // DEPENDENCY ORDER, and it is load-bearing. libavformat NEEDs libavcodec NEEDs libavutil by
     // SONAME, and these libraries carry no rpath (FFmpeg's configure evals its flags, so
@@ -1653,7 +1690,29 @@ fn load_libraries() -> bool {
             nj_base::eventlog::log("ff: no swscale (expected in a RELEASE build) — dev capture JPEG/MPEG1 off")
         }
     }
+    // swresample ships in every build but is optional at load for the same reason: without it only
+    // the conversions that resample lose (the converter reports "no resampler"), and refusing every
+    // playback over that would be the RELEASE breakage above again. AFTER the loop, because it
+    // NEEDs libavutil by SONAME and must find ours already in the global scope.
+    match swresample::load(dir) {
+        nj_base::dynlib::Loaded::Ok(soname) => {
+            SWR_OK.store(true, Ordering::Relaxed);
+            nj_base::eventlog::log(&format!("ff: bound swresample -> {soname}"));
+        }
+        nj_base::dynlib::Loaded::NoLibrary => nj_base::eventlog::log(
+            "ff: libswresample is MISSING from the app directory — audio that needs resampling will not convert",
+        ),
+        nj_base::dynlib::Loaded::Incomplete(soname, n) => nj_base::eventlog::log(&format!(
+            "ff: {soname} is missing {n} symbol(s) we need — named above; no resampler"
+        )),
+    }
     ok
+}
+
+/// Did libswresample load with every symbol bound? The audio converter checks this before calling
+/// any `swr_*` function, and reports "no resampler" when it is false.
+pub(crate) fn swresample_ready() -> bool {
+    SWR_OK.load(Ordering::Relaxed)
 }
 
 /// Did the bundled FFmpeg load and match the ABI table? The diagnostics read-out's first question
@@ -1693,7 +1752,10 @@ pub(crate) fn boot() {
     // requires. Independent of FFmpeg: a set with no libcurl multi still demuxes local samples,
     // and a set with no FFmpeg still signs in.
     crate::curlio::boot();
-    if !load_libraries() {
+    // The bundled FFmpeg lives beside the binary, which is on no library search path — so it is
+    // opened by ABSOLUTE PATH. That is not a convenience: webOS 11.2.0 ships FFmpeg 6 itself, and
+    // a bare SONAME there could open the television's copy instead of ours.
+    if !load_libraries(Some(nj_base::paths::app_dir())) {
         ABI_OK.store(false, std::sync::atomic::Ordering::Relaxed);
         nj_base::eventlog::log("ff: FFmpeg unavailable — the app runs, playback will refuse");
         return;
@@ -1731,7 +1793,7 @@ pub(crate) fn boot() {
         // decoder is checked when a track is opened (`ff_audio_convert.rs`).
         let converter = !bad && !avcodec_find_encoder_by_name(b"ac3\0".as_ptr() as *const c_char).is_null();
         nj_platform::devcaps::set_audio_converter(converter);
-        crate::player::log(&format!("ff: audio converter (lossless -> AC3) {}", if converter { "on" } else { "off" }));
+        crate::player::log(&format!("ff: audio converter (decoders, and an AC-3 encoder) {}", if converter { "on" } else { "off" }));
     }
     // Phase A dev trigger: /tmp/nativejelly-ffprobe holds a media URL to open + dump streams,
     // confirming the FFmpeg-3.3 struct offsets against known media before we build on them.
@@ -2033,7 +2095,7 @@ fn arm_active_stall_guard(
 #[path = "ff_acquisition.rs"]
 mod acquisition;
 #[path = "ff_audio_convert.rs"]
-mod audio_convert;
+pub(crate) mod audio_convert;
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
 
 /// A rollback-reserve deadline is monotone in one direction: a floor downshift that reaches an
@@ -4040,12 +4102,30 @@ fn dts_core_channels(core: &[u8]) -> Option<u32> {
     AMODE_CHANNELS.get(usize::from(amode)).map(|ch| ch + lfe)
 }
 
-/// One 48 kHz DTS core frame as an IEC 61937 burst, little-endian S16 stereo: the bytes FFmpeg's
-/// spdif muxer writes and dts_restore_plus's passthrough feeds LG's PCM input. A receiver on S/PDIF
-/// or ARC sees the original DTS bitstream; nothing is decoded. `None` when the core is not 48 kHz,
-/// has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
-fn dts_iec61937<'a>(core: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
-    if core.len() < 9 || core[..4] != [0x7f, 0xfe, 0x80, 0x01] || (core[8] >> 2) & 0x0f != 13 {
+/// What a DTS core sent alone carries, from its own header: "DTS", its channels ([`dts_core_channels`])
+/// and its SFREQ's rate (ETSI TS 102 114 Table 5-5). `None` for a header it cannot read.
+fn dts_core_format(core: &[u8]) -> Option<crate::player::AudioFormat> {
+    let channels = dts_core_channels(core)?;
+    let rate = match (core.get(8)? >> 2) & 0x0f {
+        1 => 8_000, 2 => 16_000, 3 => 32_000, 6 => 11_025, 7 => 22_050, 8 => 44_100,
+        11 => 12_000, 12 => 24_000, 13 => 48_000,
+        _ => return None,
+    };
+    Some(crate::player::AudioFormat { codec: "DTS".into(), channels, rate })
+}
+
+/// One DTS core frame as an IEC 61937 burst, little-endian S16 stereo: the bytes FFmpeg's spdif
+/// muxer writes and dts_restore_plus's passthrough feeds LG's PCM input. A receiver on S/PDIF or ARC
+/// sees the original DTS bitstream; nothing is decoded. The carrier runs at the core's own rate, so
+/// `None` when the core is not at `rate` (the rate the Load declared, in Hz), has an unusual block
+/// count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
+fn dts_iec61937<'a>(core: &[u8], rate: u32, out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    if core.len() < 9 || core[..4] != [0x7f, 0xfe, 0x80, 0x01] {
+        return None;
+    }
+    // The core header's SFREQ: 3, 8 and 13 are 32, 44.1 and 48 kHz.
+    let core_rate = match (core[8] >> 2) & 0x0f { 3 => 32_000, 8 => 44_100, 13 => 48_000, _ => 0 };
+    if core_rate != rate {
         return None;
     }
     let blocks = ((usize::from(core[4]) << 8 | usize::from(core[5])) >> 2 & 0x7f) + 1;
@@ -4072,7 +4152,15 @@ fn dts_iec61937<'a>(core: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
 
 #[cfg(test)]
 mod dts_core_tests {
-    use super::{dts_core_channels, dts_core_packet};
+    use super::{dts_core_channels, dts_core_format, dts_core_packet};
+
+    /// A core sent alone is shown as what its header says, on the Info card.
+    #[test]
+    fn a_core_sent_alone_reads_its_channels_and_rate_from_its_header() {
+        let frame = include_bytes!("../../tests/fixtures/dts-core-frame.dts");
+        let f = dts_core_format(&dts_core_packet(frame).unwrap()).unwrap();
+        assert_eq!((f.codec.as_str(), f.channels, f.rate), ("DTS", 6, 48_000));
+    }
 
     /// A 5.1 core (FFmpeg's encoder: AMODE 9, LFF 2) reads six channels, stereo two; AMODE 13
     /// (7 channels) and a user-defined AMODE do not fit.
@@ -4104,17 +4192,23 @@ mod dts_core_tests {
         core[8] = 13 << 2;
         core[1002] = 0xab;
         let mut scratch = Vec::new();
-        let out = super::dts_iec61937(&core, &mut scratch).unwrap();
+        let out = super::dts_iec61937(&core, 48_000, &mut scratch).unwrap();
         assert_eq!(out.len(), 2048);
         assert_eq!(out[..8], [0x72, 0xf8, 0x1f, 0x4e, 0x0b, 0x00, 0x60, 0x1f]);
         assert_eq!(out[8..12], [0xfe, 0x7f, 0x01, 0x80]);
         assert_eq!((out[8 + 1002], out[9 + 1002]), (0, 0xab));
         assert!(out[8 + 1004..].iter().all(|b| *b == 0));
-        assert!(super::dts_iec61937(&vec![0u8; 2041], &mut scratch).is_none());
+        assert!(super::dts_iec61937(&vec![0u8; 2041], 48_000, &mut scratch).is_none());
         let mut big = core.clone(); big.resize(2041, 0);
-        assert!(super::dts_iec61937(&big, &mut scratch).is_none(), "1536 kb/s cores do not fit");
-        let mut khz44 = core.clone(); khz44[8] = 12 << 2;
-        assert!(super::dts_iec61937(&khz44, &mut scratch).is_none());
+        assert!(super::dts_iec61937(&big, 48_000, &mut scratch).is_none(), "1536 kb/s cores do not fit");
+        // A 44.1 kHz core goes on a 44.1 kHz carrier, the same burst; never on a 48 kHz one.
+        let mut khz44 = core.clone(); khz44[8] = 8 << 2;
+        assert!(super::dts_iec61937(&khz44, 48_000, &mut scratch).is_none());
+        assert_eq!(super::dts_iec61937(&khz44, 44_100, &mut scratch).unwrap()[..8], [0x72, 0xf8, 0x1f, 0x4e, 0x0b, 0x00, 0x60, 0x1f]);
+        let mut khz32 = core.clone(); khz32[8] = 3 << 2;
+        assert!(super::dts_iec61937(&khz32, 32_000, &mut scratch).is_some());
+        let mut khz24 = core.clone(); khz24[8] = 12 << 2;
+        assert!(super::dts_iec61937(&khz24, 48_000, &mut scratch).is_none(), "24 kHz has no carrier here");
     }
 
     #[test]
@@ -4122,14 +4216,14 @@ mod dts_core_tests {
         let mut scratch = Vec::new();
         let mut frame = vec![0xa5; 7000];
         frame[..9].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01, 0xfc, 0xfc, 0, 0, 13 << 2]);
-        assert_eq!(super::dts_iec61937(&frame, &mut scratch).unwrap().len(), 8192);
+        assert_eq!(super::dts_iec61937(&frame, 48_000, &mut scratch).unwrap().len(), 8192);
         let allocation = scratch.as_ptr();
 
         for (block_bits, len, period, kind) in [
             (0xfc, 1003, 8192, 0x0d), (0x3c, 1004, 2048, 0x0b), (0x7c, 999, 4096, 0x0c),
         ] {
             frame[5] = block_bits;
-            let burst = super::dts_iec61937(&frame[..len], &mut scratch).unwrap();
+            let burst = super::dts_iec61937(&frame[..len], 48_000, &mut scratch).unwrap();
             assert_eq!(burst.len(), period);
             assert_eq!(burst.as_ptr(), allocation);
             assert_eq!(burst[4], kind);
@@ -9214,12 +9308,17 @@ mod pre_audio_headroom_tests {
 /// what keeps the `plex.direct` hostname TLS validates against intact all the way down here
 /// (`net/origin.rs`). `hs` is still passed on both paths — it is the Engine's, and it stays
 /// unused (fd = -1, published as `SHARED.hs_ptr`) when the origin turns out to be https.
+///
+/// `audio_to_server`: Settings → Audio output sends this playback's audio track to the server
+/// (`AudioRoute::ServerTranscode`), so the demuxer refuses it before any audio is fed, through the
+/// door a track the converter cannot open uses, and the open recovery asks the server to convert
+/// it. `convert`: what the converter does for this playback.
 pub(crate) fn demux(
     origin: crate::catalog::Origin,
     path: String,
     acodec: String,
     achannels: i64,
-    dts_iec: bool,
+    dts_iec_rate: u32,
     expected_p7: bool,
     runtime_ns: i64,
     abr: Option<(crate::route::HlsAbrControl, crate::route::WorkerTicket)>,
@@ -9227,6 +9326,8 @@ pub(crate) fn demux(
     aq: SendPtr<AuQueue>,
     aqa: SendPtr<AuQueue>,
     hs: SendPtr<HttpStream>,
+    audio_to_server: bool,
+    convert: audio_convert::ConvertPlan,
 ) {
     PUSHED_ANY.store(false, Ordering::Relaxed);
     // Refuse rather than read a struct whose shape we do not know (see `boot`). EOF must still be
@@ -9607,8 +9708,16 @@ pub(crate) fn demux(
                 if thd_carrier {
                     crate::player::log("ff: TrueHD as MAT bursts on the HBR carrier");
                 }
-                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && audio_convert::wants_conversion(&acodec) && !thd_carrier {
-                    match audio_convert::Converter::open(stream_codecpar(*streams.add(ai as usize))) {
+                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && audio_to_server {
+                    crate::player::log("ff: audio track to the server (Settings → Audio output); refusing audio feed");
+                    SHARED.native_audio_header_refused.store(true, Ordering::Release);
+                    SHARED.demux_failed.store(true, Ordering::Release);
+                    avformat_close_input(&mut fmt);
+                    free_avio(avio);
+                    break;
+                }
+                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && audio_convert::wants_conversion(&acodec, &convert) && !thd_carrier {
+                    match audio_convert::Converter::open(stream_codecpar(*streams.add(ai as usize)), &convert) {
                         Ok(c) => {
                             crate::player::log(&format!("ff: audio convert on: {}", c.desc));
                             converter = Some(c);
@@ -9623,6 +9732,18 @@ pub(crate) fn demux(
                         }
                     }
                 }
+                // What goes out (the Info card's audio line): the converter's output, or the
+                // stream as it is. A DTS core sent alone replaces it at its first frame.
+                if ai >= 0 {
+                    match &converter {
+                        Some(c) => crate::player::set_audio_format(Some(c.output())),
+                        None => {
+                            let acp = stream_codecpar(*streams.add(ai as usize));
+                            crate::player::fill_audio_format((*acp).ch_layout.nb_channels.max(0) as u32, (*acp).sample_rate.max(0) as u32);
+                        }
+                    }
+                }
+                let mut core_noted = false;
                 let vst = *streams.add(vi as usize);
                 let vcp = stream_codecpar(vst);
                 // AAC needs ADTS framing for LG's decoder (mp4/mkv carry raw AAC). Precompute the
@@ -9646,20 +9767,27 @@ pub(crate) fn demux(
                 let dts_audio = ai >= 0 && std::ffi::CStr::from_ptr(avcodec_get_name(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
-                let dts_iec = dts_audio && dts_iec;
+                // `dts_iec_rate` is the carrier rate the Load declared, 0 for no bursts.
+                let dts_iec = dts_audio && dts_iec_rate != 0;
                 // The audio queue copies each burst before the next packet reuses this buffer.
                 let mut dts_burst_buf = Vec::new();
                 // Lossless audio: the engine declared AC3 PLUS; feed silent E-AC-3 and queue the
                 // DTS-HD frames for player::es_carrier's ES-renderer swap.
                 let es_carrier = dts_iec && crate::player::es_carrier::on();
                 let mut carrier = crate::player::es_carrier::Packer::default();
+                // The audio bypass (`player::bypass`) plays the packed chunks itself: each carrier
+                // frame's AU is its own chunk, taken as it is packed, instead of a silent E-AC-3 frame.
+                let carrier_bypass = (es_carrier || thd_carrier) && crate::player::es_carrier::bypass();
                 if es_carrier {
-                    crate::player::log("ff: DTS-HD frames as IEC 61937 type IV bursts, 3 per silent E-AC-3 carrier frame");
+                    crate::player::log("ff: DTS-HD frames as IEC 61937 type IV bursts, 3 per carrier frame");
                 }
-                if dts_audio {
+                if carrier_bypass {
+                    crate::player::log("ff: each carrier frame's AU carries its packed chunk (audio bypass)");
+                }
+                if dts_audio && !es_carrier {
                     crate::player::log("ff: DTS core extraction on (DTS-HD extensions discarded)");
                 }
-                if dts_iec {
+                if dts_iec && !es_carrier {
                     crate::player::log("ff: DTS core as IEC 61937 bursts in S16LE stereo PCM");
                 }
                 if let Some((fi, ch)) = aac_adts {
@@ -10137,6 +10265,12 @@ pub(crate) fn demux(
                             }
                         }
                         if es_carrier {
+                            if !core_noted && crate::player::es_carrier::core_only() {
+                                core_noted = true;
+                                if let Some(f) = dts_core_packet(raw).as_deref().and_then(dts_core_format) {
+                                    crate::player::set_audio_format(Some(f));
+                                }
+                            }
                             let core_len = dts_core_packet(raw).map_or(0, |c| c.len());
                             match carrier.frame(raw, core_len, pts) {
                                 Ok(first) => carrier_au = first.map(|t| (t, crate::player::es_carrier::SILENT_EAC3)),
@@ -10176,13 +10310,19 @@ pub(crate) fn demux(
                                     av_packet_unref(pkt);
                                     break;
                                 }
+                                if !core_noted {
+                                    core_noted = true;
+                                    if let Some(f) = dts_core_format(&core) {
+                                        crate::player::set_audio_format(Some(f));
+                                    }
+                                }
                                 Some(core)
                             } else {
                                 None
                             };
                         let dts_burst = match dts_core.as_deref() {
                             Some(core) if dts_iec => {
-                                let Some(burst) = dts_iec61937(core, &mut dts_burst_buf) else {
+                                let Some(burst) = dts_iec61937(core, dts_iec_rate, &mut dts_burst_buf) else {
                                     crate::player::log("ff: DTS core does not fit an IEC 61937 burst; refusing audio feed");
                                     if headroom.first_audio_ns.is_none() {
                                         // An unsupported source, not decoder evidence: the open
@@ -10210,7 +10350,17 @@ pub(crate) fn demux(
                         } else {
                             Some(raw) // AUDIO lane, verbatim
                         };
+                        let carried: Vec<(i64, Vec<u8>)> = if carrier_bypass {
+                            carrier_au
+                                .iter()
+                                .chain(mat_aus.iter())
+                                .map(|(t, _)| (*t, crate::player::es_carrier::take_chunk().unwrap_or_default()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let aus: Vec<(i64, &[u8])> = match single {
+                            _ if carrier_bypass => carried.iter().map(|(t, b)| (*t, b.as_slice())).collect(),
                             _ if es_carrier => carrier_au.into_iter().collect(),
                             _ if thd_carrier => mat_aus,
                             Some(au) => vec![(pts, au)],

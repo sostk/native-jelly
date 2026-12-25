@@ -55,7 +55,8 @@
 //! different questions: `appkit::track_menu` is a CHOOSER, where the friendly name is what a viewer
 //! recognises, and this is a file INSPECTOR, where the container's own spelling is the answer. The
 //! mock spells them this way for the same reason, and `track_menu`'s own trailing badge already
-//! uses `codec.to_uppercase()`, so this is not a new spelling in the app.
+//! uses `codec.to_uppercase()`, so this is not a new spelling in the app. What an audio track's own
+//! profile adds to that (`EAC3 Atmos`, `DTS:X`) is the same everywhere (`metadata::audio_track_name`).
 //!
 //! **3. Language names are the SERVER's, so they are not English.** The wire sends
 //! `language: "Русский"` and `"Українська"` for this file; the mock's `renderVals` writes
@@ -327,37 +328,19 @@ pub(crate) fn fmt_layout(layout: &str, channels: i64) -> String {
     }
 }
 
-/// Does this audio track carry Dolby Atmos? — [`Stream::has_atmos`], which is where the rule and
-/// its evidence live now.
-///
-/// It moved to the data layer when the Load payload gained a second consumer for the same answer
-/// (`contents.immersive`): a predicate that decides what we tell the television's pipeline is not
-/// a property of the panel that happened to need it first. This stays as the free-function spelling
-/// the draw code around it reads in.
-pub(crate) fn has_atmos(s: &Stream) -> bool {
-    s.has_atmos()
-}
-
-/// One audio track's right-hand detail: `"EAC3 5.1 + Atmos · 768 kbps · playing"`.
+/// One audio track's right-hand detail: `"EAC3 Atmos 5.1 · 768 kbps · playing"`.
 ///
 /// Every part of it exists to separate tracks a language cannot. `playing` is `Stream.selected` —
 /// the server's current pick for this part, i.e. the track that will be used — and it closes the
 /// line because it is the only clause about US rather than about the file.
 pub(crate) fn audio_detail(s: &Stream) -> String {
-    let mut head = s.codec.to_uppercase();
+    let mut head = s.audio_name(s.codec.to_uppercase());
     let layout = fmt_layout(&s.layout, s.channels);
     if !layout.is_empty() {
         head = if head.is_empty() {
             layout
         } else {
             format!("{head} {layout}")
-        };
-    }
-    if has_atmos(s) {
-        head = if head.is_empty() {
-            "Atmos".to_string()
-        } else {
-            format!("{head} + Atmos")
         };
     }
     let mut parts: Vec<String> = Vec::new();
@@ -1321,9 +1304,9 @@ mod tests {
         }
     }
 
-    /// **The eight audio rows of `/library/metadata/5`, byte for byte against the design's
-    /// `renderVals`.** This is the fixture the whole panel was drawn from, so it is the one place
-    /// the formatter, the layout cleanup, the Atmos test and the `playing` clause are graded
+    /// **The eight audio rows of `/library/metadata/5`, after the design's `renderVals`, and one of
+    /// DTS:X.** This is the fixture the whole panel was drawn from, so it is the one place
+    /// the formatter, the layout cleanup, the track's name and the `playing` clause are graded
     /// TOGETHER — each of them is individually plausible and the composition is what the mock
     /// actually specifies.
     #[test]
@@ -1340,6 +1323,7 @@ mod tests {
             audio("Русский", "ac3", "stereo", 2, 384),
             audio("Русский", "ac3", "stereo", 2, 320),
             atmos,
+            Stream { profile: "dts-hd ma + dts:x".into(), ..audio("English", "dts", "7.1", 8, 5210) },
         ];
         let rows = audio_rows(&streams);
         let details: Vec<&str> = rows.iter().map(|r| r.detail.as_str()).collect();
@@ -1353,16 +1337,17 @@ mod tests {
                 "AC3 5.1 \u{b7} 384 kbps",
                 "AC3 Stereo \u{b7} 384 kbps",
                 "AC3 Stereo \u{b7} 320 kbps",
-                "EAC3 5.1 + Atmos \u{b7} 768 kbps \u{b7} playing",
+                "EAC3 Atmos 5.1 \u{b7} 768 kbps \u{b7} playing",
+                "DTS:X 7.1 \u{b7} 5.2 Mbps",
             ]
         );
         // …and the NAME is the server's own language string, not an English normalisation of it
         assert_eq!(rows[0].name, "Русский");
         assert_eq!(rows[7].name, "English");
-        // eight tracks stay eight rows — the audio list is deliberately NOT grouped
+        // nine tracks stay nine rows — the audio list is deliberately NOT grouped
         assert_eq!(
             rows.len(),
-            8,
+            9,
             "grouping audio would destroy what tells the seven rus tracks apart"
         );
     }
@@ -1374,18 +1359,18 @@ mod tests {
     #[test]
     fn atmos_is_detected_from_the_profile_and_not_from_the_layout_or_title() {
         let mut s = audio("English", "eac3", "5.1(side)", 6, 768);
-        assert!(!has_atmos(&s), "the layout alone must not imply Atmos");
+        assert!(!s.has_atmos(), "the layout alone must not imply Atmos");
         s.title = "Atmos".into();
         assert!(
-            !has_atmos(&s),
+            !s.has_atmos(),
             "a track TITLE is a user string, not the structured answer"
         );
         s.title = String::new();
         s.profile = "dolby digital plus + dolby atmos".into();
-        assert!(has_atmos(&s));
+        assert!(s.has_atmos());
         // …case-insensitively, since PMS's own casing is lower and nothing promises it stays
         s.profile = "Dolby Digital Plus + Dolby ATMOS".into();
-        assert!(has_atmos(&s));
+        assert!(s.has_atmos());
     }
 
     /// **The subtitle list is GROUPED and counted** (the design's own note), and the grouping key
