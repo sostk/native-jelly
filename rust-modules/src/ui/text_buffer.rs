@@ -1,6 +1,7 @@
 //! Owned text and insertion point, with no store, keyboard, clock or render dependency.
 //! Keep one buffer for a sequence of edits: several commits can arrive before a retained
 //! store view acknowledges them. Reconstructing from that old view loses preceding edits.
+use super::text_view::{is_hangul, is_unspaced};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TextBuffer {
@@ -72,10 +73,17 @@ fn next_boundary(q: &str, at: usize) -> usize {
 
 /// Multi-character commits at the end replace the final word, including corrections that
 /// do not share its prefix. Single keys, spaces and mid-string commits are plain insertions.
+///
+/// So is a word chosen in Chinese or Japanese, whose letters the panel held back, and the last syllable
+/// of a Korean word, which comes together with its space: nothing of them was typed into this text. And
+/// a Chinese or Japanese word that is here already is no beginning of the next.
 fn replaces_word_at(q: &str, caret: usize, text: &str) -> Option<usize> {
-    if text.chars().count() < 2 || caret != q.len() { return None; }
+    let mut chars = text.chars();
+    let (first, second) = (chars.next()?, chars.next()?);
+    let korean_syllable = is_hangul(first) && second == ' ' && chars.next().is_none();
+    if caret != q.len() || korean_syllable || text.contains(is_unspaced) { return None; }
     let head = q.get(..caret)?;
-    let start = match head.rfind(char::is_whitespace) {
+    let start = match head.rfind(|c: char| c.is_whitespace() || is_unspaced(c)) {
         Some(i) => i + head[i..].chars().next().map_or(1, char::len_utf8),
         None => 0,
     };
@@ -123,6 +131,34 @@ mod tests {
             replaces_word_at(two, two.len(), "суббота "),
             Some("я ".len())
         );
+    }
+
+    /// What each of LG's keyboards sends, one entry a commit, and what the viewer means by it
+    /// (docs/search.md, "What the panel commits").
+    #[test]
+    fn a_finished_word_stays_when_the_next_one_is_chosen() {
+        for (commits, text) in [
+            // Chinese and Japanese: every choice is a word added to what is there.
+            (&["沙丘", "救世主"][..], "沙丘救世主"),
+            (&["D", "u", "n", "e", "沙丘"], "Dune沙丘"),
+            (&["Dune", " ", "沙丘", "2"], "Dune 沙丘2"),
+            (&["沙丘", "dune"], "沙丘dune"),
+            (&["沙丘", "s", "u", "m", "summer "], "沙丘summer "),
+            (&["東京", "タワー"], "東京タワー"),
+            (&["ﾀﾜｰ", "とうきょう"], "ﾀﾜｰとうきょう"),
+            (&["沙丘", "。", "救世主"], "沙丘。救世主"),
+            // Korean: a syllable at a time, the last of a word together with its space.
+            (&["한", "글 ", "사", "전"], "한글 사전"),
+            // Korean and Thai predictions replace the word being typed, as the Latin ones do.
+            (&["한", "한글"], "한글"),
+            (&["한", "글 ", "사", "사전"], "한글 사전"),
+            (&["ส", "ว", "สวัสดี "], "สวัสดี "),
+            (&["the", " ", "s", "u", "m", "summer "], "the summer "),
+        ] {
+            let mut field = TextBuffer::new(String::new(), 0);
+            for commit in commits { field.commit(commit); }
+            assert_eq!((field.text(), field.caret()), (text, text.len()), "{commits:?}");
+        }
     }
 
     #[test]

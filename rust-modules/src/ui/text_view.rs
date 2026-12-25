@@ -698,8 +698,14 @@ pub(crate) fn is_wide(c: char) -> bool {
 }
 
 /// Hangul: wide, but Korean separates words with spaces, so it is never split between characters.
-fn is_hangul(c: char) -> bool {
+pub(crate) fn is_hangul(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF)
+}
+
+/// Written without spaces between words: Chinese and Japanese, with their punctuation. Halfwidth
+/// katakana is narrow but, like the fullwidth kana, takes no spaces.
+pub(crate) fn is_unspaced(c: char) -> bool {
+    (is_wide(c) || matches!(c as u32, 0xFF61..=0xFF9F)) && !is_hangul(c)
 }
 
 /// The atoms a line may break between, each with whether a space separates it from the previous
@@ -709,10 +715,6 @@ fn is_hangul(c: char) -> bool {
 /// (`，。、：！？）」》…` and friends) never starts a line and opening punctuation never ends one,
 /// so such a mark stays glued to its neighbour. Korean breaks at spaces, so Hangul is not split.
 pub(crate) fn break_atoms(text: &str) -> (Vec<&str>, Vec<bool>) {
-    // Halfwidth katakana is narrow but, like the fullwidth kana, takes no spaces between words.
-    fn cjk(c: char) -> bool {
-        (is_wide(c) || matches!(c as u32, 0xFF61..=0xFF9F)) && !is_hangul(c)
-    }
     // U+00A0 joins what it sits between, so a break never falls on either side of it.
     fn no_start(c: char) -> bool {
         // The halfwidth forms too: the (semi-)voiced sound marks belong to the kana before them.
@@ -728,7 +730,7 @@ pub(crate) fn break_atoms(text: &str) -> (Vec<&str>, Vec<bool>) {
         let mut prev: Option<char> = None;
         for (at, c) in word.char_indices() {
             if let Some(p) = prev {
-                if (cjk(p) || cjk(c)) && !no_start(c) && !no_end(p) {
+                if (is_unspaced(p) || is_unspaced(c)) && !no_start(c) && !no_end(p) {
                     spaced.push(start == 0);
                     atoms.push(&word[start..at]);
                     start = at;

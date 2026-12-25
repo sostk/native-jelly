@@ -1880,6 +1880,19 @@ mod tests {
         assert_eq!(s.first(), USE_PASSWORD);
     }
 
+    /// Each field is the shared buffer: a name or a password of two chosen words keeps both.
+    #[test]
+    fn a_field_keeps_every_word_chosen_in_the_panel() {
+        let mut s = JfLoginScreen::new(EntryId(0), InstanceId(0));
+        for field in [SERVER, USER, PASS] {
+            s.buffer_mut(field).clear();
+            for word in ["沙丘", "救世主"] {
+                effects(&mut s, |s, fx| s.edit(field, &TextEdit::Commit(word.into()), fx));
+            }
+            assert_eq!(s.buffer(field).text(), "沙丘救世主");
+        }
+    }
+
     /// After a sign-out the sign-in screen still offers the server signed in to last as *Recent*,
     /// and seats focus on it; Delete all local data leaves nothing to offer.
     #[test]

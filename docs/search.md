@@ -163,7 +163,8 @@ frame boundary. `SearchScreen` consumes these retained views and never reads the
 directly during draw.
 
 Text editing itself uses `ui/text_buffer.rs`: an owned UTF-8 buffer and caret, with literal
-insertion, character-wise movement/deletion, and the TV's whole-commit prediction rule. The owned
+insertion, character-wise movement/deletion, and the rule for the TV's predictions (§3, "What the panel
+commits"). The owned
 screen's `draft.rs` retains a draft across successive input events while the frame's store view is
 frozen. A prediction publishes the completed replacement once, without exposing an intermediate
 deleted word to the store.
@@ -326,6 +327,29 @@ calls `SDL_PumpEvents` twice before raising: the first dispatches what is queued
 was waiting on the socket. `SDL_PumpEvents` is exported on all 14 firmware inventories, and 4.4.2
 and 4.10.0 ship the same 567-symbol SDL. The pumped events stay in SDL's queue for the frame's own
 poll; the simulator is unaffected.
+
+### What the panel commits, and what it only says to itself
+
+A commit reaches the app as bare text. That the panel means it to *replace* something is lost on the way:
+LG's input method says so with a range (`sendCommitString(word, -length, length)`), which becomes a
+separate request that SDL's text event has no room for. `ui/text_buffer.rs` (`replaces_word_at`) decides
+it from the text again. The source is LG's own,
+[`webosose/ime-manager`](https://github.com/webosose/ime-manager/tree/46e66b09159974fa6657cbfeae105e2b051bd90e),
+read on 2026-12-25; the version on a given television may differ.
+
+| Keyboard | Letters | A choice | So a commit of several characters |
+|---|---|---|---|
+| Chinese, Japanese | stay in the panel until a word is chosen | is added | is an insertion |
+| Korean | a syllable at a time; the last one of a word comes together with its space | replaces the word, without a space behind it | replaces, except one syllable and a space |
+| every other, Thai too | one by one | replaces the word since the last space, with a space behind it | replaces |
+
+The rule tells them apart by the characters in the commit. A Chinese or Japanese word also ends what a
+later replacement may take away: it was finished when it came. Without that, choosing 救世主 after 沙丘
+left 救世主 alone in the field, because Chinese has no space to stop at.
+
+What it cannot tell: several Latin letters that are no prediction. The Chinese and the Japanese keyboard
+send the letters held back in one piece when they are confirmed as they are, and some keys stand for
+several characters. Right behind a Latin word or a number they are taken for its replacement.
 
 ### On the simulator, which is a different keyboard stack entirely
 
