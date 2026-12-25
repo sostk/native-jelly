@@ -617,6 +617,9 @@ pub(crate) struct Shared {
     /// `has_queued`), never by a session; `state()` derives `Resolving` from it. Not part of
     /// `reset_session`: the queue outlives a session reset exactly as the machine does.
     pub start_queued: AtomicBool,
+    /// The restore a parked session is waiting for (`lifecycle::restore_owed`), or that it was left
+    /// (`lifecycle::leave_parked`).
+    pub restore_owed: AtomicU8,
     /// The number of this session's FIRST `type=18` refusal before any picture
     /// ([`Shared::load_refusal`]); [`NO_LOAD_REFUSAL`] when there was none. The C3 audio recovery
     /// reads it to tell a refusal that names the audio (`num=200`) from one that names nothing
@@ -981,6 +984,7 @@ impl Shared {
             load_failed: AtomicBool::new(false),
             load_timed_out: AtomicBool::new(false),
             start_queued: AtomicBool::new(false),
+            restore_owed: AtomicU8::new(0),
             load_refusal_num: AtomicI32::new(NO_LOAD_REFUSAL),
             native_audio_header_refused: AtomicBool::new(false),
             native_load_deferred_logged_epoch: AtomicU32::new(0),

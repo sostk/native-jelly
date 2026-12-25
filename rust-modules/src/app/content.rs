@@ -716,6 +716,22 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
         matches!(app.rec, super::recorder::Recplay::Replaying(_)), app.bridge.is_controlled_replay()) {
         app.rec.refuse("replay cannot authorize sandbox repair");
     }
+    // A parked session has no Engine to pause or resume. OK and a click mean Play, as the PLAY key
+    // does; PAUSE is kept for the restore.
+    if app.player.lifecycle.awaiting_load() {
+        if player_reqs.iter().any(|req| matches!(req, crate::screens::registry::PlayerReq::Transport(Some(false)))) {
+            app.player.lifecycle.pause_parked();
+        }
+        let asked = player_reqs.len();
+        player_reqs.retain(|req| !matches!(req,
+            crate::screens::registry::PlayerReq::Transport(play) if *play != Some(false)));
+        if player_reqs.len() != asked {
+            unsafe {
+                super::playback::key_play(&mut app.player.session, &mut app.adapters.player, fr.now,
+                    &mut app.player.lifecycle, &mut app.repause_at, &mut app.ptr, &mut app.pages, &mut app.bridge);
+            }
+        }
+    }
     if !player_reqs.is_empty() {
         super::playback::player_requests(&mut app.player.repair, &mut app.player.session,
             &mut app.adapters.player,

@@ -1041,7 +1041,10 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   on both edges because it is idempotent and webOS promises nothing about their order); the player
   is still the top entry, because the park moved nothing, so the `show_page(Player)` beside the
   reload is ordinarily a no-op and is written out only so that a foreground finding the player gone
-  puts it back rather than resuming a session with nothing on screen. It then
+  puts it back rather than resuming a session with nothing on screen. The reload itself waits until
+  the server may be asked (`app::lifecycle::drive_when_admitted`): `0x106` ends every plaintext grant,
+  so for an unencrypted server it is owed until `jf_login::step_plaintext` has proved it again, the
+  player shows that it is loading, and leaving the player gives it up. It then
   tracks one exact Load attempt at a time,
   follows reducer-approved superseding or rollback attempts, retries an exact failure without
   repeating route preparation, and applies the saved clock only after `Started`. In-app

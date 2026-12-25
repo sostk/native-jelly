@@ -788,6 +788,7 @@ pub(crate) fn exit_player(
     refresh_hubs_at: &mut u32,
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
+    super::lifecycle::leave_parked(); // a session parked, or waiting for its server, is left too
     ps.cinema = None;
     ps.sleep = crate::route::SleepTimer::OFF;
     crate::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
@@ -1300,13 +1301,14 @@ pub(crate) unsafe fn key_play(
     if was_off_player {
         foreground.discard_started_state();
     }
-    let activation = drive_foreground(
+    let activation = super::lifecycle::drive_when_admitted(
         foreground,
         ps,
         ForegroundInput::PlayKey,
         &mut PlayerForegroundActuator { pa, repause_at },
     );
-    if matches!(activation, ForegroundActivation::Launched) {
+    // A session still waiting for its server shows its own page, as a launched one does.
+    if matches!(activation, ForegroundActivation::Launched) || super::lifecycle::restore_owed().is_some() {
         // **A suspended session keeps its ORIGIN, and now it keeps its ENTRY too.** The lifecycle
         // arm used to force the route to Home, which retired the player entry and the page under
         // it; a park moves no page at all, so the only thing left to do here is put the player

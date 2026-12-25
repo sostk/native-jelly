@@ -11,6 +11,7 @@
 use super::*;
 
 pub(crate) use crate::player::lifecycle::{
+    give_up_restore, leave_parked, owe_restore, restore_owed,
     clock_for_suspend_now, drive_foreground, paused, poll_foreground_load, resume_if_paused,
     set_paused, set_transport_paused, transport_target, viewer_paused, ForegroundActivation,
     ForegroundActuator, ForegroundClock, ForegroundInput, ForegroundLifecycle, ForegroundLoadStart,
@@ -20,6 +21,31 @@ pub(crate) use crate::player::lifecycle::{
 // them would be an unused import.
 #[cfg(all(test, feature = "hostsim"))]
 pub(crate) use crate::player::lifecycle::ForegroundState;
+
+/// May the server the parked session plays from be sent its credential? An unencrypted server's
+/// permission ends on the way back to the foreground, and returns once the server has been proved
+/// again (`jf_login::step_plaintext`), which also puts its token back.
+fn server_admitted(ps: &crate::route::PlaybackSession) -> bool {
+    use crate::catalog::{grant, CredentialPolicy};
+    crate::catalog::client_for(crate::route::cur_sid(ps)).is_none_or(|client|
+        grant::allowed_under(CredentialPolicy::build(), client.origin()) && !client.current_token().is_empty())
+}
+
+/// [`drive_foreground`], once the server may be asked. Until then a parked session waits, showing
+/// that it is loading: a Load asked for now would be refused, and nothing would ask again.
+pub(super) fn drive_when_admitted(
+    lifecycle: &mut ForegroundLifecycle,
+    ps: &mut crate::route::PlaybackSession,
+    input: ForegroundInput,
+    actuator: &mut PlayerForegroundActuator<'_>,
+) -> ForegroundActivation {
+    if lifecycle.awaiting_load() && !server_admitted(ps) {
+        owe_restore(input);
+        return ForegroundActivation::Handled;
+    }
+    give_up_restore();
+    drive_foreground(lifecycle, ps, input, actuator)
+}
 
 pub(crate) struct PlayerForegroundActuator<'a> {
     /// The native session slot — phase 9's replacement for the `&MainThread` this held, and the

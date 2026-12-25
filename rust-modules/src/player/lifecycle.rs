@@ -112,6 +112,47 @@ pub(crate) enum ForegroundInput {
     PlayKey,
 }
 
+/// The restore a parked session is still owed, because its server may not be asked yet. While one is,
+/// the player says it is loading. It is not part of [`ForegroundLifecycle`], so that every way off
+/// the player can give it up ([`give_up_restore`]).
+pub(crate) fn restore_owed() -> Option<ForegroundInput> {
+    match crate::player::SHARED.restore_owed.load(Relaxed) {
+        1 => Some(ForegroundInput::DidForeground),
+        2 => Some(ForegroundInput::PlayKey),
+        _ => None, // 0: nothing is owed; `LEFT`
+    }
+}
+
+fn set_owed(input: Option<ForegroundInput>) {
+    let code = match input {
+        None => 0,
+        Some(ForegroundInput::DidForeground) => 1,
+        Some(ForegroundInput::PlayKey) => 2,
+    };
+    crate::player::SHARED.restore_owed.store(code, Relaxed);
+}
+
+/// Owe the parked session a restore for `input`. A Play key outranks the foreground edge: it asks
+/// for a playing clock.
+pub(crate) fn owe_restore(input: ForegroundInput) {
+    set_owed(Some(if restore_owed() == Some(ForegroundInput::PlayKey) { ForegroundInput::PlayKey } else { input }));
+}
+
+pub(crate) fn give_up_restore() {
+    set_owed(None);
+}
+
+/// [`leave_parked`]'s mark, kept with what is owed: neither outlives a new suspend.
+const LEFT: u8 = 3;
+
+/// Playback was left: a session parked for a restore is over, and nothing is owed to it. The exit
+/// has no hold of the [`ForegroundLifecycle`], which ends it on the next frame
+/// ([`ForegroundLifecycle::end_if_left`]). Having no route does not say this: a Home pressed while
+/// a play is still resolving parks a session that has none.
+pub(crate) fn leave_parked() {
+    crate::player::SHARED.restore_owed.store(LEFT, Relaxed);
+}
+
 /// Viewer clock intent carried independently of the native Engine's current clock state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForegroundClock {
@@ -183,13 +224,30 @@ pub(crate) enum ForegroundState<Attempt = crate::route::RouteStartAttempt> {
 pub(crate) struct ForegroundLifecycle<Attempt = crate::route::RouteStartAttempt> {
     pub(crate) state: ForegroundState<Attempt>,
     pub(crate) next_id: u64,
+    /// How far before the parked position the restore starts: a film left playing is replayed a
+    /// little, one left paused or a place the viewer chose while parked is not.
+    rewind_ns: i64,
 }
 
 impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
     pub(crate) const IDLE: Self = Self {
         state: ForegroundState::Idle,
         next_id: 0,
+        rewind_ns: 0,
     };
+
+    /// PAUSE while parked: the restore, when it comes, leaves the picture still.
+    pub(crate) fn pause_parked(&mut self) {
+        if let ForegroundState::Suspended { clock, .. } | ForegroundState::Prepared { clock, .. } = &mut self.state {
+            *clock = ForegroundClock::Paused;
+            // The transport too: the preroll that shows the frame, and the pause after it, read it,
+            // and there is no Engine to ask for the pause.
+            set_paused(true);
+        }
+        if restore_owed().is_some() {
+            set_owed(Some(ForegroundInput::DidForeground));
+        }
+    }
 
     pub(crate) fn suspend(&mut self, saved_ns: i64, clock: ForegroundClock) {
         self.next_id = self.next_id.wrapping_add(1);
@@ -201,6 +259,36 @@ impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
             saved_ns,
             clock,
         };
+        self.rewind_ns = if matches!(clock, ForegroundClock::Paused) { 0 } else { RESUME_REWIND_NS };
+        set_owed(None);
+    }
+
+    pub(crate) fn end_if_left(&mut self) {
+        if crate::player::SHARED.restore_owed.compare_exchange(LEFT, 0, Relaxed, Relaxed).is_ok() {
+            self.replace_with_new_playback();
+        }
+    }
+
+    /// A parked session has one place, the one it will start at, returned here (`None` when none
+    /// is parked). A seek asked for meanwhile (a jump, a scrub, a chapter, a skip) has no Engine
+    /// to go to: it moves that place, and is not left pending for the Engine the restore brings.
+    pub(crate) fn settle_parked_place(&mut self) -> Option<i64> {
+        let (id, clock) = match self.state {
+            ForegroundState::Suspended { id, clock, .. } | ForegroundState::Prepared { id, clock, .. } => (id, clock),
+            _ => return None,
+        };
+        let asked = crate::player::TX.seek_to_ns.swap(-1, Relaxed);
+        if asked >= 0 {
+            crate::player::abandon_seek();
+            // Back to `Suspended`, also from `Prepared`: the Load must be prepared for this place.
+            self.state = ForegroundState::Suspended { id, saved_ns: asked, clock };
+            self.rewind_ns = 0;
+        }
+        match self.state {
+            ForegroundState::Suspended { saved_ns, .. } => Some(saved_ns.saturating_sub(self.rewind_ns).max(0)),
+            ForegroundState::Prepared { resume_ns, .. } => Some(resume_ns),
+            _ => None,
+        }
     }
 
     /// The physical clock can remain Paused after a refused foreground Play. Preserve the
@@ -267,6 +355,7 @@ impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
             return false;
         }
         self.state = ForegroundState::Idle;
+        set_owed(None);
         true
     }
 
@@ -284,11 +373,7 @@ impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
                 } else {
                     saved_clock
                 };
-                let resume_ns = if matches!(saved_clock, ForegroundClock::Paused) {
-                    saved_ns
-                } else {
-                    saved_ns.saturating_sub(RESUME_REWIND_NS).max(0)
-                };
+                let resume_ns = saved_ns.saturating_sub(self.rewind_ns).max(0);
                 self.state = ForegroundState::Claimed {
                     id,
                     claim: ForegroundClaim::Prepare {
