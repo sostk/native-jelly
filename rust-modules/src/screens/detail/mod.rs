@@ -148,20 +148,15 @@ pub(crate) struct DetailScreen {
     /// [`Spring`] rather than the linear [`ease`] the alpha scalars above use — `nj_machine::idle` sees it
     /// for free through `Spring::step`'s own `note_spring` call.
     preview_logo: Spring,
-    /// The `preview_cache_rk()` this hero already autoplayed a trailer to COMPLETION for, this
-    /// visit. Single slot, not a history — bouncing between two items and back within one visit can
-    /// re-arm each once more per return, which is accepted as reasonable rather than a gap (eng
-    /// review, `docs/trailer-ux-plan.md` §8.2 issue 1B). Reset on `WillLeave`/`Unmount` alongside
-    /// `preview_dwell`/`preview_promoted`, so re-entering the same item's page autoplays again.
-    preview_played_for: Option<String>,
-    /// The `preview_cache_rk()` captured at the MOMENT [`request_preview`](Self::request_preview)
-    /// actually starts a Load — never re-resolved later. Marking `preview_played_for` from this
-    /// captured value (rather than a fresh `preview_cache_rk()` read at EOS time) is what keeps an
-    /// item swap underneath a live full-trailer session from attributing "played" to the wrong item.
-    preview_started_for: Option<String>,
-    /// Last tick's `view.picture`, so `preview_tick` can detect the true→false edge that means a
-    /// trailer just stopped — the only way to tell "it finished" from "nothing is playing yet".
-    preview_had_picture: bool,
+    /// The `preview_cache_rk()` this hero autoplays no trailer for any more, this visit: the trailer
+    /// is over (`player::preview::take_over`), the viewer sent it away with BACK, or started
+    /// playback over it ([`dismiss_preview`](Self::dismiss_preview)). A trailer that anything else
+    /// interrupted starts again. Single slot, not a history — bouncing between two items and back
+    /// within one visit can re-arm each once more per return, which is accepted as reasonable
+    /// rather than a gap (`docs/trailer-ux-plan.md` §8.2 issue 1B). Reset on `WillLeave`/`Unmount`
+    /// alongside `preview_dwell`/`preview_promoted`, so re-entering the same item's page autoplays
+    /// again.
+    preview_done_for: Option<String>,
     /// Full-trailer mode's transport (auto-hide timer, its fade, and the UP hint's fade) and the
     /// UP hint that leads to it — [`trailer`]. Presentation only, like the `preview_*` scalars
     /// above, so it is not hashed into `SHAPE`.
@@ -404,9 +399,7 @@ impl DetailScreen {
             preview_field: 1.0,
             preview_base_scrim: 1.0,
             preview_logo: Spring::at(0.0),
-            preview_played_for: None,
-            preview_started_for: None,
-            preview_had_picture: false,
+            preview_done_for: None,
             trailer_ctl: trailer::Transport::IDLE,
             open_at: None,
             away: true,
@@ -1840,7 +1833,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                     if self.collapse_full_trailer(fx) {
                         return Handled::Yes;
                     }
-                    if self.collapse_background_preview(fx) {
+                    if self.collapse_background_preview(fx, meta) {
                         return Handled::Yes;
                     }
                     self.content(fx, ContentReq::Back);
@@ -1937,8 +1930,8 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                 self.preview_dwell = 0.0;
                 self.preview_promoted = false;
                 self.trailer_ctl.dismiss();
-                self.preview_played_for = None;
-                self.preview_started_for = None;
+                self.preview_done_for = None;
+                crate::player::preview::take_over(); // an end this page never saw says nothing about the next visit
                 self.content(fx, ContentReq::PreviewStop);
                 self.open_at = None;
                 Handled::Yes
@@ -2700,22 +2693,6 @@ impl DetailScreen {
     }
 }
 
-/// Whether a `view.picture` true→false transition this tick means the trailer finished on its own
-/// (play-once suppression, `docs/trailer-ux-plan.md` §8.2) — pure, so it is unit-testable without
-/// the live `player::preview` singleton. `had_picture`/`has_picture` are `preview_had_picture` and
-/// `view.picture`; `promoted` is `self.preview_promoted`'s value from the END of last tick (read
-/// BEFORE `preview_tick`'s own end-of-function clear); `hero_active` is `hero && !scrolled_off`.
-fn preview_completed_naturally(had_picture: bool, has_picture: bool, promoted: bool, hero_active: bool) -> bool {
-    had_picture && !has_picture && (promoted || hero_active)
-}
-
-/// Whether this item's trailer already autoplayed to completion this visit — pure string
-/// comparison, split out so `can_dwell`'s gate is testable independent of `preview_cache_rk`'s own
-/// item-resolution logic.
-fn preview_already_played(played_for: Option<&str>, current_cache_rk: &str) -> bool {
-    played_for == Some(current_cache_rk)
-}
-
 /// The preview-shrunk logo's own extra scroll fade, multiplied onto `chrome` in `draw_hero`.
 /// `t` is `preview_logo.pos` (0 = full hero position, 1 = pinned in the top-left corner while a
 /// trailer plays) and `hero_extent` is the scroll distance the caller already uses to fully reveal
@@ -3217,39 +3194,26 @@ impl DetailScreen {
         let hero = matches!(focused, Some(Located::Hero(_)));
         let view = crate::player::preview::view();
         let scrolled_off = self.scroll.pos >= crate::player::preview::COVER_SCROLL;
-        // "Is the viewer still actively engaged with this hero" — shared by the abandon trigger,
-        // `can_dwell` and the natural-completion check below, which all used to repeat this same
-        // two-term condition independently (eng review, `docs/trailer-ux-plan.md` §8.2 issue 2A).
+        // "Is the viewer still actively engaged with this hero" — shared by the abandon trigger
+        // and `can_dwell` below (`docs/trailer-ux-plan.md` §8.2 issue 2A).
         let hero_active = hero && !scrolled_off;
         if crate::player::preview::occupies() && !hero_active && !self.preview_promoted {
             self.preview_dwell = 0.0;
             self.content(fx, ContentReq::PreviewStop);
         }
-        // Natural-completion detection for play-once suppression (`docs/trailer-ux-plan.md` §8.2).
-        // `preview_completed_naturally` is a pure function precisely so it is unit-testable
-        // without driving the live, process-wide `player::preview` singleton (the original plan's
-        // §5 rejected a live-Machine integration test for exactly the fragility that would bring —
-        // session-file coupling and shared global state — and this extraction gets the same
-        // regression coverage without either). Must read `self.preview_promoted`'s value from the
-        // END of last tick — i.e. BEFORE this tick's own clear further down — which is exactly "was
-        // full-trailer mode active". While promoted, the abandon trigger above can never fire (it
-        // requires `!preview_promoted`), so ANY picture-loss while promoted can only be natural EOS
-        // or an item swap underneath, and `preview_started_for`'s captured-at-start key (set in
-        // `request_preview`) makes even that swap case attribute to the right item rather than
-        // whatever is current by the time EOS is observed here.
-        if preview_completed_naturally(self.preview_had_picture, view.picture, self.preview_promoted, hero_active) {
-            if let Some(started_for) = self.preview_started_for.take() {
-                self.preview_played_for = Some(started_for);
-            }
+        // Play once per visit (`docs/trailer-ux-plan.md` §8.2). The picture going away does not say
+        // why: a panel, a menu or another page stops the trailer too, and it starts again after them.
+        if let Some(rk) = crate::player::preview::take_over() {
+            self.preview_done_for = Some(rk);
         }
-        self.preview_had_picture = view.picture;
-        let blocked = crate::player::preview::blocked(self.sid, &self.preview_cache_rk(meta));
-        let already_played = preview_already_played(self.preview_played_for.as_deref(), &self.preview_cache_rk(meta));
+        let current = self.preview_cache_rk(meta);
+        let blocked = crate::player::preview::blocked(self.sid, &current);
+        let done = self.preview_done_for.as_deref() == Some(current.as_str());
         let can_dwell = hero_active
             && !self.preview_promoted
             && !view.playing
             && !crate::player::preview::occupies()
-            && !already_played
+            && !done
             && !blocked;
         if can_dwell {
             crate::ui::dwell::accumulate(&mut self.preview_dwell, dt, &mut |event| {
@@ -3340,7 +3304,6 @@ impl DetailScreen {
     }
 
     fn request_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>, meta: crate::metadata::MetadataView<'_>) {
-        self.preview_started_for = Some(self.preview_cache_rk(meta));
         let extra = self.preview_extra(meta);
         let (rk, part, vcodec, acodec, title) = match extra {
             Some(e) => (
@@ -3469,13 +3432,23 @@ impl DetailScreen {
         fx.invalidate(Provenance::Input);
     }
 
+    /// The viewer turns away from the trailer on screen: it does not autoplay again this visit.
+    /// Returns whether one was on screen.
+    fn dismiss_preview(&mut self, meta: crate::metadata::MetadataView<'_>) -> bool {
+        let picture = crate::player::preview::view().picture;
+        if picture {
+            self.preview_done_for = Some(self.preview_cache_rk(meta));
+        }
+        picture
+    }
+
     /// BACK's second stage, after `collapse_full_trailer`: while a trailer is autoplaying in the
     /// background (picture up, not promoted), BACK stops the preview so `preview_tick` animates
     /// the logo, identity line and ratings back to their normal resting position — staying on the
     /// page rather than leaving it. A second BACK press, with no preview left to collapse, falls
     /// through to the ordinary `ContentReq::Back` navigation below. Returns whether it fired.
-    fn collapse_background_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>) -> bool {
-        if !crate::player::preview::view().picture {
+    fn collapse_background_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>, meta: crate::metadata::MetadataView<'_>) -> bool {
+        if !self.dismiss_preview(meta) {
             return false;
         }
         self.preview_dwell = 0.0;
@@ -3692,6 +3665,10 @@ impl DetailScreen {
         meta: crate::metadata::MetadataView<'_>,
     ) {
         let measure = cx.measure;
+        if matches!(ctl, hero::HeroCtl::Play | hero::HeroCtl::Restart | hero::HeroCtl::Shuffle | hero::HeroCtl::Trailer) {
+            self.preview_dwell = 0.0; // no trailer comes up on the way to the player
+            self.dismiss_preview(meta);
+        }
         match ctl {
             hero::HeroCtl::Play if self.retry_rect(meta, measure).is_some() => {
                 fx.push(Fx::App(AppFx::Store(StoreId::Metadata, StoreCmd::Metadata(MetadataCmd::Open {

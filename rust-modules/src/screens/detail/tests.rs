@@ -104,9 +104,7 @@ fn bare(_guard: &nj_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailSc
         preview_field: 1.0,
         preview_base_scrim: 1.0,
         preview_logo: Spring::at(0.0),
-        preview_played_for: None,
-        preview_started_for: None,
-        preview_had_picture: false,
+        preview_done_for: None,
         trailer_ctl: trailer::Transport::IDLE,
         drawn_flow: std::cell::Cell::new(None),
         open_at: None, away: true,
@@ -1956,8 +1954,7 @@ fn the_collapse_key_resumes_the_transport_when_it_was_left_paused() {
 }
 
 /// BACK's second stage, `collapse_background_preview`: with no live trailer picture up (the
-/// default host-test state — driving the live `player::preview` singleton is deliberately avoided
-/// here, same as `preview_completed_naturally`'s extraction reasons above), BACK must not be
+/// default host-test state), BACK must not be
 /// swallowed by the new arm and must still reach ordinary `ContentReq::Back` navigation exactly as
 /// before this stage existed.
 #[test]
@@ -1987,39 +1984,75 @@ fn back_falls_through_to_navigation_when_no_background_preview_is_up() {
     clear();
 }
 
-/// `preview_completed_naturally` is the pure core of §8.2's play-once suppression, extracted
-/// specifically so it is testable without driving the live, process-wide `player::preview`
-/// singleton (which needs `plex::session::peek()` file I/O to even start a Load — exactly the
-/// fragility the original plan's §5 rejected a live-Machine integration test over). This table
-/// pins the outside-voice-found ordering bug: the check must fire when full-trailer mode was
-/// active (`promoted=true`) even though `hero_active` is irrelevant there, AND when the viewer is
-/// simply sitting still (`hero_active=true`, `promoted=false`) — and must NOT fire on abandonment
-/// (`hero_active=false`, `promoted=false`) or when there was no picture to lose.
+/// **Autoplay starts a trailer again after anything that only interrupted it**, a panel or a menu
+/// above all, and not once it is over, sent away with BACK, or left for playback (play once per
+/// visit, `docs/trailer-ux-plan.md` §8.2).
 #[test]
-fn preview_completed_naturally_covers_both_full_trailer_and_sitting_still() {
-    // (had_picture, has_picture, promoted, hero_active) -> expected
-    let cases = [
-        (true, false, true, false, true, "full-trailer-mode completion — the ordering bug's case"),
-        (true, false, false, true, true, "sitting still, unpromoted completion"),
-        (true, false, false, false, false, "abandonment (scrolled off / hero lost) must not count"),
-        (true, true, false, true, false, "still playing — no transition yet"),
-        (false, false, false, true, false, "nothing was playing to begin with"),
-        (true, false, true, true, true, "full-trailer AND still hero-active — either reason suffices"),
-    ];
-    for (had, has, promoted, hero_active, expected, why) in cases {
-        assert_eq!(
-            super::preview_completed_naturally(had, has, promoted, hero_active),
-            expected,
-            "{why}"
-        );
+fn an_interrupted_trailer_autoplays_again_and_a_finished_or_dismissed_one_does_not() {
+    enum End { Interrupted, Over(&'static str), Back, Press(hero::HeroCtl) }
+    let sid = ServerId::UNSET;
+    let _guard = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("detail-preview-again");
+    crate::catalog::session::save(&crate::catalog::session::Session {
+        client_id: "cid-detail-preview-again".into(),
+        trailer_autoplay: true,
+        ..Default::default()
+    });
+    for (end, again, why) in [
+        (End::Interrupted, true, "a panel, a menu or another page stopped it"),
+        (End::Over("trailer"), false, "it played to its end"),
+        (End::Over("other"), true, "another item's trailer is the one that ended"),
+        (End::Back, false, "BACK sent it away"),
+        (End::Press(hero::HeroCtl::Play), false, "the film was started over it"),
+        (End::Press(hero::HeroCtl::MarkWatched), true, "a control that leaves it alone, then a panel"),
+    ] {
+        crate::metadata::set_current_for_test(test_store().state_mut(), Some(Detail {
+            sid, rk: "film".into(), kind: "movie".into(), dur_ms: 120_000,
+            extras: vec![crate::metadata::Extra {
+                rk: "trailer".into(), part: "/library/parts/trailer".into(), subtype: "trailer".into(), extra_type: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut screen = bare(&_guard, sid, "film");
+        crate::player::preview::reset_for_test();
+        crate::player::preview::force_playing_for_test();
+        let mut effects = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        let mut run = |screen: &mut DetailScreen, frames: u32| {
+            let mut sink = Effects::new(
+                &mut effects,
+                nj_machine::machine::MachineId::Instance(nj_machine::machine::InstanceId(1)),
+                &mut present,
+            );
+            for frame in 1..=frames {
+                screen.preview_tick::<TestHost>(frame * 16, 0.016, Some(Located::Hero(hero::HeroCtl::Play)), &mut sink, test_store().view());
+            }
+        };
+        run(&mut screen, 1); // the page has seen the picture
+        match end {
+            End::Interrupted | End::Over(_) => {}
+            End::Back => {
+                let back = ScreenEvent::Input(InputEvent {
+                    at: Default::default(),
+                    source: nj_machine::machine::Source::Script,
+                    kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false, held_ms: 0 },
+                });
+                step(&mut screen, &back, Some(hero::HeroCtl::Play.elem()));
+            }
+            End::Press(ctl) => { step(&mut screen, &ScreenEvent::Activate(ctl.elem()), Some(ctl.elem())); }
+        }
+        match end {
+            End::Over(rk) => crate::player::preview::end_for_test(rk, true),
+            _ => crate::player::preview::end_for_test("trailer", false),
+        }
+        run(&mut screen, (crate::player::preview::DWELL_S / 0.016) as u32 + 10);
+        let started = effects.iter().any(|effect| matches!(&effect.fx,
+            Fx::App(AppFx::Content(ContentReq::PreviewStart { rk, .. })) if rk == "trailer"));
+        assert_eq!(started, again, "{why}");
     }
-}
-
-#[test]
-fn preview_already_played_is_a_plain_key_match() {
-    assert!(!super::preview_already_played(None, "rk1"));
-    assert!(!super::preview_already_played(Some("rk2"), "rk1"));
-    assert!(super::preview_already_played(Some("rk1"), "rk1"));
+    crate::player::preview::reset_for_test();
+    clear();
 }
 
 /// The preview logo's own scroll fade: untouched at `t=0` (a normal hero has no preview to pin
@@ -2082,7 +2115,7 @@ fn preview_logo_scroll_alpha_only_fades_the_shrunk_logo_past_the_hero() {
     );
 }
 
-/// Closes the outside-voice-found gap: `preview_played_for`/`preview_started_for` must reset on
+/// Closes the outside-voice-found gap: `preview_done_for` must reset on
 /// leave, matching the existing `preview_dwell`/`preview_promoted` convention at the same call
 /// site, or §8.2's own "resets whenever you leave and re-enter" decision silently does not hold.
 #[test]
@@ -2091,13 +2124,11 @@ fn leaving_the_page_resets_play_once_state_alongside_the_existing_preview_fields
     let mut screen = bare(&_guard, ServerId::UNSET, "show");
     screen.preview_dwell = 1.5;
     screen.preview_promoted = true;
-    screen.preview_played_for = Some("some-rk".into());
-    screen.preview_started_for = Some("some-rk".into());
+    screen.preview_done_for = Some("some-rk".into());
     step(&mut screen, &ScreenEvent::Unmount, None);
     assert_eq!(screen.preview_dwell, 0.0);
     assert!(!screen.preview_promoted);
-    assert_eq!(screen.preview_played_for, None);
-    assert_eq!(screen.preview_started_for, None);
+    assert_eq!(screen.preview_done_for, None);
     clear();
 }
 

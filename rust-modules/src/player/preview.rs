@@ -172,6 +172,9 @@ pub(crate) struct Machine {
     picture_ms: Option<u32>,
     last_num: u32,
     key: Option<(u32, String)>,
+    /// The item whose session came to an end of its own after showing a picture ([`note_over`](Self::note_over)),
+    /// until somebody takes it ([`take_over`]) or the next session starts.
+    over: Option<String>,
     /// Where this session's picture shows; `None` is the whole screen. Set by [`start_live`].
     ///
     /// [`start_live`]: Self::start_live
@@ -195,6 +198,7 @@ impl Default for Machine {
             picture_ms: None,
             last_num: 0,
             key: None,
+            over: None,
             window: None,
             live: false,
             told: None,
@@ -234,6 +238,7 @@ impl Machine {
         self.last_num = 0;
         self.started_ms = now_ms;
         self.key = Some((u32::from(sid.raw()), rk.to_owned()));
+        self.over = None;
         self.window = None;
         self.live = false;
         Start::Accepted
@@ -309,6 +314,7 @@ impl Machine {
 
     /// `sf_load` refused while a slot was still live. Expected under Abandoning. Not a failure.
     pub(crate) fn refuse_admission(&mut self) {
+        self.note_over();
         self.nops += 1;
         self.phase = Phase::Idle;
         self.admitted = false;
@@ -362,6 +368,7 @@ impl Machine {
         } else if self.admitted && !self.breaker && self.picture_ms.is_none() {
             self.breaker = true;
         }
+        self.note_over();
         self.last_num = num;
         self.nops += 1;
         self.phase = Phase::Idle;
@@ -426,9 +433,26 @@ impl Machine {
     }
 
     pub(crate) fn eos(&mut self) {
+        self.note_over();
         if self.phase == Phase::Playing {
             self.phase = Phase::Stopping;
         }
+    }
+
+    /// The session is over by itself: it played to its end, or it broke after its first picture.
+    /// Not called when somebody stops it ([`abandon`](Self::abandon)): that one is only
+    /// interrupted, and only this machine can tell the two apart once the picture is gone. A Live TV
+    /// channel has no end to report.
+    fn note_over(&mut self) {
+        if !self.live && self.picture_ms.is_some() {
+            self.over = self.key.as_ref().map(|(_, rk)| rk.clone());
+        }
+    }
+
+    /// The session's engine is gone without this machine having stopped it.
+    pub(crate) fn lost(&mut self) {
+        self.note_over();
+        self.stopped();
     }
 
     pub(crate) fn stopped(&mut self) {
@@ -525,6 +549,12 @@ fn with_mut<T>(f: impl FnOnce(&mut Machine) -> T) -> T {
 
 pub(crate) fn view() -> View {
     with_mut(|m| m.view())
+}
+
+/// The item whose preview came to an end of its own since the last call, once. `None` after a stop:
+/// a page may start that one again.
+pub(crate) fn take_over() -> Option<String> {
+    with_mut(|m| m.over.take())
 }
 
 /// Run one machine transition and log it when the phase actually moved — the only record a
@@ -680,6 +710,17 @@ pub(crate) fn force_playing_for_test() {
     with_mut(|m| m.picture_ms = Some(0));
 }
 
+/// Test-only: the session `force_playing_for_test` set up, for item `rk`, ends — by itself, or
+/// because somebody stopped it.
+#[cfg(test)]
+pub(crate) fn end_for_test(rk: &str, by_itself: bool) {
+    with_mut(|m| {
+        m.key = Some((0, rk.to_owned()));
+        if by_itself { m.eos() } else { m.abandon() }
+        m.stopped();
+    });
+}
+
 /// Test-only: undo [`force_playing_for_test`] (or any other singleton mutation) back to a fresh
 /// `Machine`.
 #[cfg(test)]
@@ -825,7 +866,7 @@ pub(crate) fn after_pump(
             // Never the engine: when the session is not a preview it is someone else's.
             transition(
                 if preview { "engine gone" } else { "session replaced" },
-                Machine::stopped,
+                Machine::lost,
             );
             if preview {
                 crate::route::clear_preview(ps);
@@ -969,6 +1010,45 @@ mod tests {
 
     fn sid() -> ServerId {
         ServerId::from_raw(3)
+    }
+
+    /// Only an end of the session's own is reported, once, and only after a picture: a stop is an
+    /// interruption, and a session that never showed anything has not been watched.
+    #[test]
+    fn a_session_reports_its_own_end_and_not_a_stop() {
+        type End = fn(&mut Machine);
+        let ends: [(&str, bool, End, bool); 7] = [
+            ("played to its end", true, |m| { m.eos(); m.halted(false) }, true),
+            ("broke after the picture", true, |m| m.fail_admitted(601), true),
+            ("a seek's reload did not start", true, Machine::refuse_admission, true),
+            ("the engine went away", true, Machine::lost, true),
+            ("stopped", true, |m| { m.abandon(); m.halted(false) }, false),
+            ("stopped while its Load was out", true, |m| { m.abandon(); m.halted(true); m.halted(false) }, false),
+            ("ended before any picture", false, |m| { m.eos(); m.halted(false) }, false),
+        ];
+        for (why, picture, end, reported) in ends {
+            let mut m = Machine::default();
+            assert_eq!(m.start(sid(), "rk", 1000, true), Start::Accepted);
+            m.admit();
+            m.bound();
+            if picture {
+                m.picture(2000);
+            }
+            assert_eq!(m.over, None, "{why}: running");
+            end(&mut m);
+            assert_eq!(m.phase(), Phase::Idle, "{why}");
+            assert_eq!(m.over.as_deref(), reported.then_some("rk"), "{why}");
+            m.breaker = false;
+            m.start(sid(), "next", 3000, true);
+            assert_eq!(m.over, None, "{why}: a new session starts clean");
+        }
+        let mut m = Machine::default();
+        m.start_live(sid(), "channel", 1000, true, Window { x: 0, y: 0, w: 640, h: 360 });
+        m.admit();
+        m.bound();
+        m.picture(2000);
+        m.eos();
+        assert_eq!(m.over, None, "a channel that drops says nothing about a trailer");
     }
 
     #[test]
