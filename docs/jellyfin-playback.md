@@ -41,7 +41,7 @@ jf::playback::negotiate
    source = the one whose Id == MediaSourceId (else the first, logged)
    SupportsDirectPlay && asked      → DirectPlay, /Videos/{id}/stream.{ext}?static=true
                                       &MediaSourceId&PlaySessionId&ApiKey
-   else TranscodingUrl              → Transcode (lanes copied or encoded from TranscodeReasons)
+   else TranscodingUrl              → Transcode (lanes copied or encoded: see PlayMethod below)
                                       + the subtitle's DeliveryMethod (see Subtitles below)
    else                             → Refused(NoDeliveryMethod)
    file PlaySessionId/MediaSourceId/indexes under the app's session key; log one line
@@ -189,6 +189,15 @@ Reported exactly as the server and web decide it:
 | Audio-only conversion | `TranscodingUrl` | `Transcode` | `contract.remux = true` (video copied) |
 | Video re-encode | `TranscodingUrl` | `Transcode` | `contract.remux = false` |
 
+The answer does not state whether a lane is copied. A `TranscodeReasons` entry about a lane means
+it is encoded, but none about the video proves nothing: the server compares the video's size, depth
+and range with the profile only when it considers direct play, before 12.0 its codec too, and its
+stream endpoint decides again (`EncodingHelper.CanStreamCopyVideo`).
+`jf::playback::url_admits_video_copy` applies that function's rule to the codecs and limits the
+profile put into the URL, and a subtitle that was asked for and is burned counts as an encode. The answer does not show everything the server decides by: for an
+account whose administrator forbids converting video, it copies the video whatever the URL asks for
+(`EncodingHelper.TryStreamCopy`), and it never copies H.264 without AVC framing out of an AVI file.
+
 Server: when it hands out a `TranscodingUrl` it sets `PlayMethod = Transcode`; on Playing/Progress
 reports whose method is not `Transcode` it calls `ClearTranscodingInfo`, which is what the
 dashboard derives "Remux"/"Direct Stream" from. `DirectStream` (a static stream of a source the
@@ -300,6 +309,7 @@ Automated (host, `make check`; loopback Jellyfin in `route/decision_test_support
 | HDR10/HLG probe and `VideoRangeType` | `webos::caps::tests::hdr_and_dv_are_graded_…`, `capabilities::tests::video_ranges_follow_the_measured_panel`, `jf::playback::tests::the_profile_states_the_measured_panels_video_ranges` |
 | Volume and mute reported once read | `webos::volume::tests::*`, `jf::playback::tests::the_report_states_the_sets_volume_only_once_read` |
 | `RequiredHttpHeaders` | `jf_session_tests::a_remote_source_needing_a_header_…`, `a_remote_source_needing_only_a_user_agent_…` |
+| Video outside the URL's limits is encoded | `jf::playback::tests::a_video_outside_the_urls_limits_is_not_copied`, `jf_session_tests::a_film_larger_than_the_step_…` |
 | Encoded lanes name the codec the server encodes | `jf::playback::tests::an_encoded_lane_is_the_codec_the_server_encodes`, `capabilities::tests::direct_play_video_is_the_pipeline_set_the_soc_decodes` |
 | A conversion continuing nothing names the item's source | `jf_session_tests::a_conversion_that_continues_nothing_still_names_the_items_source` |
 | HLS contract: profile, master URL kept, no copy | `jf::playback::tests::an_hls_ask_offers_an_hls_conversion`, `jf_session_tests::an_hls_contract_asks_for_hls_and_keeps_the_masters_own_url` |

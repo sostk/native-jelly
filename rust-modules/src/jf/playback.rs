@@ -568,16 +568,49 @@ fn audio_reason(r: &str) -> bool {
     r.starts_with("Audio") || r == "SecondaryAudioNotSupported"
 }
 
-/// Whether the server may still COPY the video under the URL's `VideoBitrate`. No reason says so:
-/// a source over the ceiling is answered `ContainerBitrateExceedsLimit` alone, and the stream
-/// endpoint then refuses the copy in `EncodingHelper.CanStreamCopyVideo` (12.4: "Video bitrate must
-/// fall within requested value" — a stream whose bitrate is unknown or above the request is
-/// re-encoded). Missing that sent a 4K HEVC remux over an Auto ceiling to a pipeline loaded for
-/// HEVC while the server encoded H.264 (live 12.4, 2026-10-29).
-fn video_bitrate_admits_copy(url: &str, v: Option<&MediaStream>) -> bool {
-    match query_param(url, "VideoBitrate").and_then(|b| b.parse::<i64>().ok()) {
-        None => true,
-        Some(limit) => v.and_then(|s| s.bit_rate).is_some_and(|rate| rate <= limit),
+/// Whether the server may COPY the video to the URL it answered, by the rule of its stream endpoint
+/// (`EncodingHelper.CanStreamCopyVideo`, 12.4). The reasons do not say so: a conversion asked for
+/// without direct play, or of a source over the bitrate limit, never has its video compared with the
+/// profile (`StreamBuilder.BuildVideoItem`), so a 4K HEVC film asked for at 1080p was answered
+/// `DirectPlayError` alone and arrived as H.264 on a pipeline loaded for HEVC.
+///
+/// A codec off the URL's list is named on every conversion from 12.0 on (`VideoCodecNotSupported`);
+/// 10.10 and 10.11 answer a VC-1 film without a video reason too.
+///
+/// Checked are the codecs and limits `device_profile` puts into the URL, and the copy the server itself forbids
+/// for a remote source of an account that must convert those. Size and bitrate must be known, except
+/// for a live stream's bitrate; an unknown bit depth passes.
+fn url_admits_video_copy(url: &str, v: Option<&MediaStream>) -> bool {
+    let unknown = MediaStream::default();
+    let v = v.unwrap_or(&unknown);
+    let codec = v.codec.as_deref().unwrap_or("");
+    let limit = |key: &str| query_param(url, key).and_then(|n| n.parse::<i64>().ok());
+    let within = |key: &str, value: Option<i64>, unknown_passes: bool| {
+        limit(key).is_none_or(|max| value.map_or(unknown_passes, |n| n <= max))
+    };
+    let live = query_param(url, "LiveStreamId").is_some_and(|id| !id.is_empty());
+    let listed = query_param(url, "VideoCodec")
+        .is_none_or(|list| list.replace("%2C", ",").split(',').any(|c| c.eq_ignore_ascii_case(codec)));
+    listed
+        && !query_param(url, "allowVideoStreamCopy").is_some_and(|a| a.eq_ignore_ascii_case("false"))
+        && within("VideoBitrate", v.bit_rate, live)
+        && within("MaxWidth", v.width, false)
+        && within("MaxHeight", v.height, false)
+        && within(&format!("{codec}-videobitdepth"), v.bit_depth, true)
+        && query_param(url, &format!("{codec}-rangetype"))
+            .is_none_or(|asked| ranges_admit_video_copy(&asked.replace("%2C", ","), v.video_range_type.as_deref().unwrap_or("Unknown")))
+}
+
+/// The dynamic range part of [`url_admits_video_copy`]. A Dolby Vision layer over another range is
+/// copied even where neither was asked for, with the Dolby Vision data removed when need be, unless
+/// the server's ffmpeg cannot remove it, which a client cannot read.
+fn ranges_admit_video_copy(asked: &str, range: &str) -> bool {
+    let asked: Vec<&str> = asked.split(',').collect();
+    match range {
+        _ if asked.contains(&range) => true,
+        "Unknown" | "HDR10" | "HLG" | "DOVI" => false,
+        "HDR10Plus" => asked.contains(&"HDR10"),
+        _ => asked != ["SDR"],
     }
 }
 
@@ -980,8 +1013,11 @@ impl Jf<'_> {
             (PlayMethod::DirectPlay, path, lane(v), lane(a))
         } else if let Some(mut url) = src.transcoding_url.clone().filter(|u| !u.is_empty()) {
             reasons = transcode_reasons(&url);
-            let video_copy =
-                ask.video_copy && !reasons.iter().any(|r| video_reason(r)) && video_bitrate_admits_copy(&url, v);
+            let burned = matches!(subtitle_delivery(src, ask.subtitle_index, &url, ask.burn), Ok(Some(SubtitleDelivery::Burned)));
+            let video_copy = ask.video_copy
+                && !burned
+                && !reasons.iter().any(|r| video_reason(r))
+                && url_admits_video_copy(&url, v);
             let audio_copy = !reasons.iter().any(|r| audio_reason(r));
             // An HLS master lists the whole film from zero and the player starts on the segment
             // covering the offset; the server refuses a segment request carrying StartTimeTicks.
@@ -1909,20 +1945,53 @@ mod tests {
         assert_eq!(lane_codec("/x?AudioCodec=dts", "AudioCodec", Some(&dts), true), "dca", "the app's spelling");
     }
 
-    /// The bitrate rule of `CanStreamCopyVideo`: the URL's `VideoBitrate` bounds the copy, an
-    /// unknown stream bitrate fails it, and no `VideoBitrate` leaves the copy to the reasons.
+    /// The rule of `CanStreamCopyVideo` over the limits the URL carries.
     #[test]
-    fn a_video_over_the_requested_bitrate_is_not_copied() {
-        let url = "/videos/x/stream.mkv?VideoCodec=h264,hevc,vp9,av1&VideoBitrate=77242000&TranscodeReasons=ContainerBitrateExceedsLimit";
-        let hevc = |bit_rate| MediaStream { kind: "Video".into(), codec: Some("hevc".into()), bit_rate, ..Default::default() };
-        assert!(!video_bitrate_admits_copy(url, Some(&hevc(Some(84_130_112)))));
-        assert!(video_bitrate_admits_copy(url, Some(&hevc(Some(77_242_000)))), "equal is within");
-        assert!(video_bitrate_admits_copy(url, Some(&hevc(Some(40_000_000)))));
-        assert!(!video_bitrate_admits_copy(url, Some(&hevc(None))), "unknown is refused");
-        assert!(video_bitrate_admits_copy("/videos/x/stream.mkv?VideoCodec=hevc", Some(&hevc(None))));
-        assert!(!transcode_reasons(url).iter().any(|r| video_reason(r)), "no reason names the video");
-        let copied = video_bitrate_admits_copy(url, Some(&hevc(Some(84_130_112))));
-        assert_eq!(lane_codec(url, "VideoCodec", Some(&hevc(Some(84_130_112))), copied), "h264");
+    fn a_video_outside_the_urls_limits_is_not_copied() {
+        const STEP: &str = "MaxWidth=1280&MaxHeight=720&VideoBitrate=3808000";
+        const HDR_PANEL: &str = "hevc-rangetype=SDR,HDR10,HDR10Plus,HLG,DOVIWithSDR,DOVIWithHDR10,DOVIWithHLG&h264-rangetype=SDR";
+        const SDR_PANEL: &str = "hevc-rangetype=SDR,DOVIWithSDR&h264-rangetype=SDR";
+        let video = |codec: &str, size: Option<(i64, i64)>, bit_rate, bit_depth, range: Option<&str>| MediaStream {
+            kind: "Video".into(),
+            codec: Some(codec.into()),
+            width: size.map(|s| s.0),
+            height: size.map(|s| s.1),
+            bit_rate,
+            bit_depth,
+            video_range_type: range.map(Into::into),
+            ..Default::default()
+        };
+        let sized = |size, bit_rate| video("hevc", size, bit_rate, Some(8), Some("SDR"));
+        let ranged = |codec, range| video(codec, None, None, Some(10), range);
+        for (query, v, copied, why) in [
+            (STEP, sized(Some((1280, 720)), Some(3_808_000)), true, "equal is within"),
+            (STEP, sized(Some((1920, 1080)), Some(3_000_000)), false, "the bitrate fits and the picture does not"),
+            (STEP, sized(Some((960, 720)), Some(3_808_001)), false, "the picture fits and the bitrate does not"),
+            (STEP, sized(Some((1280, 960)), Some(3_000_000)), false, "the height alone is over"),
+            (STEP, sized(None, Some(3_000_000)), false, "an unknown size is refused"),
+            (STEP, sized(Some((1280, 720)), None), false, "an unknown bitrate is refused"),
+            ("LiveStreamId=a_b&VideoBitrate=3808000", sized(None, None), true, "a live stream's may be unknown"),
+            ("LiveStreamId=a_b&VideoBitrate=3808000", sized(None, Some(3_808_001)), false, "a known one counts there too"),
+            ("VideoCodec=hevc", sized(None, None), true, "no limit, nothing to fit"),
+            ("VideoCodec=h264,hevc", video("vc1", None, None, None, None), false, "VC-1 is not among the targets"),
+            ("VideoCodec=h264,hevc", video("mpeg2video", None, None, None, None), false, "nor is MPEG-2"),
+            ("VideoCodec=h264,hevc", video("HEVC", None, None, None, None), true, "a codec's case does not matter"),
+            ("VideoCodec=hevc&allowVideoStreamCopy=false", sized(None, None), false, "the server forbids the copy"),
+            ("hevc-videobitdepth=10", video("hevc", None, None, Some(12), None), false, "12 bits over 10"),
+            ("hevc-videobitdepth=10", video("hevc", None, None, None, None), true, "an unknown depth passes"),
+            ("vp9-videobitdepth=8", video("hevc", None, None, Some(10), None), true, "another codec's limit"),
+            (HDR_PANEL, ranged("hevc", Some("HDR10")), true, "a range asked for"),
+            (HDR_PANEL, ranged("hevc", Some("DOVI")), false, "Dolby Vision without a fallback"),
+            (HDR_PANEL, ranged("hevc", None), false, "an unknown range is refused"),
+            (SDR_PANEL, ranged("hevc", Some("HDR10")), false, "HDR is converted for an SDR panel"),
+            (SDR_PANEL, ranged("hevc", Some("HDR10Plus")), false, "as is HDR10+"),
+            (SDR_PANEL, ranged("hevc", Some("DOVIWithHDR10")), true, "the server copies a layered Dolby Vision file"),
+            (SDR_PANEL, ranged("h264", Some("DOVIWithHDR10")), false, "unless SDR is all that was asked for"),
+            ("hevc-rangetype=SDR,HDR10", ranged("hevc", Some("HDR10Plus")), true, "HDR10+ is HDR10 to an HDR10 panel"),
+        ] {
+            assert_eq!(url_admits_video_copy(&format!("/videos/x/stream.mkv?{query}"), Some(&v)), copied, "{why}: {query}");
+        }
+        assert!(!url_admits_video_copy(&format!("/videos/x/stream.mkv?{STEP}"), None), "no video stream stated");
     }
 
     /// The server moves codecs it will not pick to the end of the list before taking the head

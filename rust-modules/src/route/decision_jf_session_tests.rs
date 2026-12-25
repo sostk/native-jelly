@@ -496,6 +496,35 @@ fn an_external_subtitle_outside_the_server_is_asked_again_as_a_burn() {
     assert_eq!(asks[0]["AlwaysBurnInSubtitleWhenTranscoding"], false);
     assert_eq!(asks[1]["AlwaysBurnInSubtitleWhenTranscoding"], true);
     assert_eq!(n.subtitle, Some(crate::catalog::SubtitleDelivery::Burned));
+    assert!(!n.video.copied, "a burn is drawn into the picture");
+}
+
+/// A film whose bitrate already fits the quality step and whose picture is larger: Jellyfin 12.4
+/// names no video reason and scales it. An HEVC film arrives as H.264, which the Load must say
+/// (`the Load declared H265 but the file is h264`); an H.264 film is a conversion too, not the
+/// Direct Stream its unchanged codec made of it.
+#[test]
+fn a_film_larger_than_the_step_is_converted_although_its_bitrate_fits() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let step = crate::catalog::Ceiling { max_kbps: 4_000, max_w: 1280, max_h: 720 };
+    let lanes = [
+        ("hevc", "ac3", "DirectPlayError"),
+        ("h264", "truehd", "AudioCodecNotSupported,ContainerBitrateExceedsLimit"),
+    ]
+    .map(|(video, audio, reasons)| {
+        let url = format!("/videos/{JF_GUID}/stream.mkv?VideoCodec=h264,hevc&AudioCodec=ac3,eac3,aac&VideoBitrate=3360000&MaxWidth=1280&MaxHeight=720&TranscodeReasons={reasons}&PlaySessionId=ps-loopback");
+        let streams = format!(r#"{{"Type":"Video","Codec":"{video}","Index":0,"Width":1920,"Height":1080,"BitRate":3000000,"BitDepth":8,"VideoRangeType":"SDR"}},{{"Type":"Audio","Codec":"{audio}","Index":1,"Channels":6}}"#);
+        let lb = loopback(playback_info(false, "mkv", &streams, Some(&url)));
+        let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
+        let rk = jf_rk();
+        let contract = crate::catalog::EncodeContract { ceiling: Some(step), ..Default::default() };
+        let spec = transcode_spec(&rk, "jf-step", "jf-step", "", crate::catalog::TranscodeOffset::from_seconds(8), 2, 0, contract, nj_platform::devcaps::caps());
+        let n = client.transcode(&spec).playable().expect("playable");
+        let _ = lb.finish();
+        (n.video.source, n.video.output, n.video.copied)
+    });
+    assert_eq!(lanes, [("hevc".into(), "h264".into(), false), ("h264".into(), "h264".into(), false)]);
 }
 
 /// Jellyfin 12.0 as measured on 2026-10-18: offered a bitmap `Embed` profile, it delivers a SubRip
