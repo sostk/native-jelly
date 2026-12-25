@@ -5075,6 +5075,36 @@ mod lifecycle_regression_tests {
         }
     }
 
+    /// The Next Up a show's Play starts can be in a season its page has not opened. The page that is gone
+    /// back to reveals it there.
+    #[test]
+    fn the_shows_page_reveals_a_next_up_of_a_season_that_was_not_open() {
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::serving(false) else {
+            eprintln!("SKIPPED the_shows_page_reveals_a_next_up_of_a_season_that_was_not_open: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let show = crate::jf::ids::rating_key(LIFECYCLE_SERIES);
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        super::super::bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, &show, None, None);
+        settle(&mut rig.app, &mut t);
+        let episode = |rk: &str, season| crate::metadata::Episode { rk: rk.into(), season, index: 1, ..Default::default() };
+        crate::metadata::set_current_for_test(rig.app.bridge.metadata_mut().state_mut(), Some(crate::metadata::Detail {
+            sid: rig.sid, rk: show, kind: "show".into(), is_show: true,
+            episodes: vec![episode("9", 1)], on_deck: Some(episode("1", 3)), ..Default::default()
+        }));
+        play_with_a_landing_inside_the_dip(&mut rig, &mut t);
+        let back = back_key(t + 16);
+        step(&mut rig.app, &mut t, vec![back]);
+        let revealed = (0..24).find_map(|_| {
+            step(&mut rig.app, &mut t, vec![]);
+            rig.app.refresh_detail_after_playback.as_ref().map(|(_, reveal)| reveal.clone())
+        });
+        assert_eq!(revealed, Some(Some((3, "1".into()))));
+    }
+
     fn press_ok(app: &mut App, t: &mut u32) {
         for edge in [nj_machine::machine::Edge::Down, nj_machine::machine::Edge::Up] {
             let mut ok = crate::ui::fixture::key(nj_machine::machine::Key::Ok, crate::ui::fixture::tick(*t + 16));

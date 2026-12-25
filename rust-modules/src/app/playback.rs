@@ -339,7 +339,6 @@ impl PlaybackResources for LivePlaybackResources {
     }
     fn describe_movie(&mut self, meta: &mut crate::stores::metadata::MetadataStore,
         sid: crate::catalog::ServerId, rk: &str) {
-        meta.run(crate::stores::metadata::MetadataCmd::SetNowPlaying(None));
         meta.run(crate::stores::metadata::MetadataCmd::RequestPlaying { sid, rk: rk.to_string() });
     }
     fn prepare_start(&mut self, ps: &mut crate::route::PlaybackSession,
@@ -452,12 +451,6 @@ pub(crate) fn request_loaded_episode(ps: &mut crate::route::PlaybackSession, met
 }
 
 fn request_episode(ps: &mut crate::route::PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, d: &crate::metadata::Detail, ep: &crate::metadata::Episode, resume_ns: i64) -> bool {
-    meta.run(crate::stores::metadata::MetadataCmd::SetNowPlaying(Some(crate::metadata::NowPlaying {
-        is_episode: true, is_real_episode: true, title: d.title.clone(), ep_title: ep.title.clone(),
-        season: ep.season, index: ep.index, summary: ep.summary.clone(),
-        year: ep.aired.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0),
-        dur_ms: ep.dur_ms, rating: ep.rating.clone(), thumb: ep.thumb.clone(), detail_rk: d.rk.clone(),
-    })));
     let title = if ep.title.is_empty() { &d.title } else { &ep.title };
     let context = format!("{}  ·  {}", d.title, crate::ui::fmt::episode_ordinal(ep.season, ep.index));
     crate::route::request_play(ps, meta, crate::route::item_sid(d.sid), &ep.rk, &ep.part,
@@ -991,11 +984,9 @@ pub(super) fn request_cinema_item(
     true
 }
 
-/// Name a playback that replaces the one playing by its own item: retire the old descriptor, so
-/// the HUD caption and Info card stop naming it during the pre-roll, and fetch `rk`'s detail off
-/// the loop.
+/// Fetch the detail of a playback that replaces the one playing off the loop, for the HUD caption and
+/// the Info card.
 pub(super) fn follow_new_playing(meta: &mut crate::stores::metadata::MetadataStore, sid: crate::catalog::ServerId, rk: String) {
-    meta.run(crate::stores::metadata::MetadataCmd::RetirePlaying);
     meta.run(crate::stores::metadata::MetadataCmd::RequestPlaying { sid, rk });
 }
 
@@ -1018,17 +1009,17 @@ fn play_queue_episode(
         u.rk.clone(),
         crate::metadata::resume_ns(u.resume_ms, u.dur_ms),
     );
+    // Read BEFORE the request drops the store: the successor is a row of the queue
+    // the finished episode created, so it lives on that episode's server.
+    let sid = bridge.metadata_view().playing()
+        .map(|p| p.sid)
+        .unwrap_or_else(crate::catalog::current_server);
     close_player_overlays(pages);
     crate::player::stop_bufferfeed(ps, pa);
     let ctx = crate::ui::fmt::episode_kicker(u.season, u.index, &u.ep_title);
     if !crate::route::request_play_up_next(ps, bridge.metadata_mut(), u, &ctx, resume) {
         return false;
     }
-    // Read BEFORE `retire_playing` drops the store: the successor is a row of the queue
-    // the finished episode created, so it lives on that episode's server.
-    let sid = bridge.metadata_view().playing()
-        .map(|p| p.sid)
-        .unwrap_or_else(crate::catalog::current_server);
     follow_new_playing(bridge.metadata_mut(), sid, rk.to_string());
     start_playback(
         ps,
@@ -1094,11 +1085,6 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
     // menu reads metadata::playing(), which the resolve worker installs. The one consumer
     // is sync_now_playing()'s descriptor for the HUD caption and Info card, so a landing a
     // beat later costs a few frames of missing caption, never a wrong play.
-    // Retire the old descriptor first: it describes the PREVIOUSLY played item, and the
-    // HUD caption + Info card read it every frame — leaving it up would label this
-    // playback with the last one's title for the whole pre-roll. None is honest (the
-    // route's own TITLE/CTXLINE, set synchronously by request_play_movie, still carry
-    // this item), and the landing refills it via sync_now_playing.
     resources.describe_movie(bridge.metadata_mut(), mm.sid, &mm.rk);
     start_playback_with(
         ps,

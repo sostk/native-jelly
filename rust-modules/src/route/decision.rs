@@ -5022,6 +5022,11 @@ pub(crate) fn source_acodec(ps: &PlaybackSession) -> String {
 pub(crate) fn title_cptr(ps: &PlaybackSession) -> *const c_char {
     ps.title.as_ptr()
 }
+/// The title the play was asked for with.
+pub(crate) fn play_title(ps: &PlaybackSession) -> String {
+    // SAFETY: a fixed buffer of the session that `set_c` always ends with a NUL.
+    unsafe { std::ffi::CStr::from_ptr(title_cptr(ps)) }.to_string_lossy().into_owned()
+}
 pub(crate) fn ctxline_cptr(ps: &PlaybackSession) -> *const c_char {
     ps.ctxline.as_ptr()
 }
@@ -6708,9 +6713,10 @@ fn request_play_inner(
         s.resolve_failed = None;
     } };
     // …and the outgoing item's track/marker/chapter store, for exactly the reason above: it stays
-    // the PREVIOUS leaf's until this resolve lands. See `metadata::retire_playing_item`.
+    // the PREVIOUS leaf's until this resolve lands. Its description goes with it, and the new one's
+    // takes its place where an open title has it. See `metadata::ask_for`.
     if !request.preview {
-        meta.run(crate::stores::metadata::MetadataCmd::RetirePlayingItem);
+        meta.run(crate::stores::metadata::MetadataCmd::AskFor { sid: request.sid, rk: request.rk.clone() });
         reset_track_selection(request.sid, &request.rk, retry);
     }
     // Capture the reducer revision BEFORE projecting the environment. Both happen on the main

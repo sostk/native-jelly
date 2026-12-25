@@ -3854,9 +3854,8 @@ impl DetailScreen {
         fx: &mut Effects<'_, H>,
     ) -> bool {
         let Some(ep) = episode else { return false };
-        // Clone the complete command/request payload before the store write. `Detail` and
-        // `Episode` live in the metadata store's replaceable slot; no borrow of either may cross a
-        // mutation, even when this particular command currently replaces only NowPlaying.
+        // The request owns its payload: `Detail` and `Episode` live in the metadata store's
+        // replaceable slot, and no borrow of either may cross a mutation.
         let sid = d.sid;
         let play_rk = ep.rk.clone();
         let part = ep.part.clone();
@@ -3869,28 +3868,6 @@ impl DetailScreen {
         };
         let context = format!("{}  \u{b7}  {}", d.title, crate::ui::fmt::episode_ordinal(ep.season, ep.index));
         let resume_ns = play_resume_ns(from_start, ep.resume_ms, ep.dur_ms);
-        let now_playing = crate::metadata::NowPlaying {
-            is_episode: true,
-            is_real_episode: true,
-            title: d.title.clone(),
-            ep_title: ep.title.clone(),
-            season: ep.season,
-            index: ep.index,
-            summary: ep.summary.clone(),
-            year: ep
-                .aired
-                .get(0..4)
-                .and_then(|year| year.parse::<i64>().ok())
-                .unwrap_or(0),
-            dur_ms: ep.dur_ms,
-            rating: ep.rating.clone(),
-            thumb: ep.thumb.clone(),
-            detail_rk: d.rk.clone(),
-        };
-        fx.push(Fx::App(AppFx::Store(
-            StoreId::Metadata,
-            StoreCmd::Metadata(MetadataCmd::SetNowPlaying(Some(now_playing))),
-        )));
         let play = PlayIntent::Item {
             sid: crate::route::item_sid(sid),
             rk: play_rk,

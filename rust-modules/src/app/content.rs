@@ -321,17 +321,6 @@ fn hold_feature_with(
     });
 }
 
-/// After `request_play` accepts, extras (trailers included) install an Info-card descriptor so
-/// the card names the extra rather than the parent. Feature plays leave `now_playing` alone.
-fn note_extra_now_playing(meta: &mut crate::stores::metadata::MetadataStore, sid: crate::catalog::ServerId, rk: &str, context: &str) {
-    if crate::metadata::context_omits_queue_continuous(context) {
-        let now_playing = crate::metadata::trailer_now_playing(meta.state(), sid, rk);
-        meta.run(
-            crate::stores::metadata::MetadataCmd::SetNowPlaying(now_playing),
-        );
-    }
-}
-
 pub(super) fn request_play_intent(
     session: &mut crate::route::PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
@@ -353,13 +342,9 @@ fn request_play_intent_with(
         crate::screens::registry::PlayIntent::Item {
             sid, rk, part, vcodec, acodec, title, context,
         } => {
-            let ok = crate::route::request_play_with(
+            crate::route::request_play_with(
                 session, meta, *sid, rk, part, vcodec, acodec, title, context, resume_ns, tracks,
-            );
-            if ok {
-                note_extra_now_playing(meta, *sid, rk, context);
-            }
-            ok
+            )
         }
         crate::screens::registry::PlayIntent::Movie(m) =>
             crate::route::request_play_movie_with(session, meta, m, &super::playback::movie_ctx(m), resume_ns, tracks),
@@ -588,16 +573,16 @@ mod held_feature_tests {
         hold_feature(play, 0, Some(ReturnState::default()));
     }
 
-    /// The post-accept half of [`request_play_intent`] / [`drain_held_feature`]. A full
-    /// `request_play` would leave the process-wide player in Resolving and poison parallel tests.
+    /// [`drain_held_feature`]'s request without its start. The player is given back at once, because its
+    /// phase is the process's own.
     fn drain_held_play_now_playing() {
         if crate::player::preview::occupies() {
             return;
         }
         let Some(held) = HELD_FEATURE.with(|slot| slot.borrow_mut().take()) else { return };
-        if let PlayIntent::Item { sid, rk, context, .. } = &held.play {
-            note_extra_now_playing(test_store(), *sid, rk, context);
-        }
+        let mut session = crate::route::PlaybackSession::default();
+        assert!(request_play_intent(&mut session, test_store(), &held.play, held.resume_ns));
+        crate::route::cancel_play(&mut session);
     }
 
     #[test]
@@ -664,21 +649,92 @@ mod held_feature_tests {
         crate::metadata::set_current_for_test(test_store().state_mut(), None);
     }
 
+    /// Ask for `play` through the door every page uses, as after an episode, and give the player back:
+    /// (the description, the Info card's second action, the request's own title).
+    fn asked_after_an_episode(open: Option<crate::metadata::Detail>, play: PlayIntent)
+        -> (Option<crate::metadata::NowPlaying>, crate::appkit::info_panel::InfoAction, String) {
+        let mut session = crate::route::PlaybackSession::default();
+        crate::metadata::set_current_for_test(test_store().state_mut(), Some(crate::metadata::Detail {
+            rk: "show".into(), kind: "show".into(), is_show: true, title: "Show".into(),
+            episodes: vec![crate::metadata::Episode { rk: "pilot".into(), title: "Pilot".into(), season: 1, index: 1, ..Default::default() }],
+            ..Default::default()
+        }));
+        let mut ask = |play: &PlayIntent| {
+            assert!(request_play_intent(&mut session, test_store(), play, 0));
+            crate::route::cancel_play(&mut session);
+        };
+        ask(&PlayIntent::Item { sid: crate::catalog::ServerId::UNSET, rk: "pilot".into(), part: "/p".into(),
+            vcodec: String::new(), acodec: String::new(), title: "Pilot".into(), context: String::new() });
+        test_store().run(crate::stores::metadata::MetadataCmd::SetNowPlaying(Some(leftover_episode_now_playing())));
+        if let Some(open) = open {
+            crate::metadata::set_current_for_test(test_store().state_mut(), Some(open));
+        }
+        ask(&play);
+        let mut card = crate::appkit::info_panel::InfoPanelState::new();
+        card.set_focus(1);
+        let title = unsafe { std::ffi::CStr::from_ptr(crate::route::title_cptr(&session)) }.to_string_lossy().into_owned();
+        let seen = (test_store().view().now_playing().cloned(), card.on_ok(test_store().view()), title);
+        test_store().run(crate::stores::metadata::MetadataCmd::Reset);
+        seen
+    }
+
+    /// The transport names an episode only from the description, and without one the request's title.
     #[test]
-    fn a_held_feature_play_does_not_replace_now_playing() {
+    fn a_channel_opened_after_an_episode_is_not_described_by_it() {
         let _g = nj_base::testlock::serial();
-        crate::metadata::set_current_for_test(test_store().state_mut(), Some(parent_with_extra()));
-        test_store().run(
-            crate::stores::metadata::MetadataCmd::SetNowPlaying(Some(leftover_episode_now_playing())),
-        );
-        install_held(trailer_play(""));
-        drain_held_play_now_playing();
-        assert!(
-            test_store().view().now_playing().is_some_and(|n| n.detail_rk == "show"),
-            "ordinary Play must not install a trailer descriptor"
-        );
-        test_store().run(crate::stores::metadata::MetadataCmd::SetNowPlaying(None));
-        crate::metadata::set_current_for_test(test_store().state_mut(), None);
+        let channel = crate::catalog_fetch::PmsMovie { rk: "channel".into(), title: "Channel 1".into(), part: "/live".into(),
+            kind: crate::catalog_fetch::KIND_CHANNEL, ..Default::default() };
+        let (described, go_to, title) = asked_after_an_episode(None, PlayIntent::Movie(channel));
+        assert!(described.is_none(), "{described:?}");
+        assert_eq!(go_to, crate::appkit::info_panel::InfoAction::None, "the show's page is not the channel's");
+        assert_eq!(title, "Channel 1");
+    }
+
+    /// A film from a page that shows another title: its trailer was played before it, or a menu
+    /// on a card started it.
+    #[test]
+    fn a_film_and_a_trailer_are_described_by_their_own_title_only() {
+        let _g = nj_base::testlock::serial();
+        let film = || crate::metadata::Detail { rk: "movie".into(), dur_ms: 5_400_000, ..parent_with_extra() };
+        let play = || PlayIntent::Movie(crate::catalog_fetch::PmsMovie { rk: "movie".into(), title: "Movie".into(), part: "/p".into(), ..Default::default() });
+        let go = |rk: &str| crate::appkit::info_panel::InfoAction::GoToDetail(rk.into());
+
+        let (described, go_to, _) = asked_after_an_episode(Some(film()), trailer_play(crate::metadata::TRAILER_CONTEXT));
+        assert_eq!((described.map(|n| (n.ep_title, n.dur_ms)), go_to), (Some(("Official Trailer".into(), 120_000)), go("movie")));
+        let (described, go_to, _) = asked_after_an_episode(Some(film()), play());
+        assert_eq!((described.map(|n| (n.ep_title, n.dur_ms)), go_to), (Some((String::new(), 5_400_000)), go("movie")));
+
+        let another = || crate::metadata::Detail { rk: "another".into(), kind: "movie".into(), title: "Another".into(), ..Default::default() };
+        for play in [play(), trailer_play(crate::metadata::TRAILER_CONTEXT)] {
+            let (described, go_to, _) = asked_after_an_episode(Some(another()), play);
+            assert!(described.is_none());
+            assert_eq!(go_to, crate::appkit::info_panel::InfoAction::None);
+        }
+    }
+
+    /// Play on a show starts its Next Up, on its page as on its card, and that one can be in a season
+    /// that is not open.
+    #[test]
+    fn a_next_up_of_a_season_that_is_not_open_is_described_by_its_show() {
+        let _g = nj_base::testlock::serial();
+        let episode = |rk: &str, season| crate::metadata::Episode { rk: rk.into(), part: "/p".into(), title: rk.into(),
+            season, index: 1, resume_ms: 60_000, dur_ms: 1_800_000, ..Default::default() };
+        let show = || crate::metadata::Detail { rk: "started".into(), kind: "show".into(), is_show: true, title: "Started".into(),
+            episodes: vec![episode("opening", 1)], on_deck: Some(episode("next up", 3)), ..Default::default() };
+        let of_its_show = |described: Option<crate::metadata::NowPlaying>| {
+            let seen = described.map(|n| (n.is_real_episode, n.title, n.season, n.ep_title, n.dur_ms, n.detail_rk));
+            assert_eq!(seen, Some((true, "Started".into(), 3, "next up".into(), 1_800_000, "started".into())));
+        };
+        let from_the_page = PlayIntent::Item { sid: crate::catalog::ServerId::UNSET, rk: "next up".into(), part: "/p".into(),
+            vcodec: String::new(), acodec: String::new(), title: "next up".into(), context: String::new() };
+        of_its_show(asked_after_an_episode(Some(show()), from_the_page).0);
+
+        crate::metadata::set_current_for_test(test_store().state_mut(), Some(show()));
+        let mut session = crate::route::PlaybackSession::default();
+        assert!(crate::app::playback::request_loaded_hero(&mut session, test_store()).is_some());
+        crate::route::cancel_play(&mut session);
+        of_its_show(test_store().view().now_playing().cloned());
+        test_store().run(crate::stores::metadata::MetadataCmd::Reset);
     }
 
     /// [`HeldFeature::ret`] widened to `Option<ReturnState<..>>` so `app::input::apply_item_action`

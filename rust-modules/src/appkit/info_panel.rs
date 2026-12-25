@@ -84,7 +84,7 @@ impl InfoPanelState {
             .now_playing()
             .map(|n| n.detail_rk.clone())
             .filter(|s| !s.is_empty())
-            .or_else(|| meta.current().map(|d| d.rk.clone()))
+            .or_else(|| meta.current_playing().map(|d| d.rk.clone()))
             .unwrap_or_default();
         if rk.is_empty() {
             InfoAction::None
@@ -123,10 +123,7 @@ impl InfoPanelState {
         meta: metadata::MetadataView<'_>,
     ) {
         let np = meta.now_playing();
-        let d = meta.current();
-        if np.is_none() && d.is_none() {
-            return;
-        }
+        let d = meta.current_playing();
         // no scrim — the card floats over the transport; reproduces exactly what
         // `Popover::painter(0.0, 20.0)` (i.e. no scrim + `Popover::content_painter(20.0)`) drew.
         let p = Painter::root()
@@ -139,7 +136,7 @@ impl InfoPanelState {
         let big_title = np
             .map(|n| n.title.clone())
             .or_else(|| d.map(|x| x.title.clone()))
-            .unwrap_or_default();
+            .unwrap_or_else(|| crate::route::play_title(ps));
         let ep_name = np.map(|n| n.ep_title.clone()).unwrap_or_default();
         let summary = np
             .map(|n| n.summary.clone())
@@ -586,12 +583,11 @@ where
 }
 
 /// whether the playing item is an episode (→ "Go to Show") rather than a movie ("Go to Movie").
-/// A trailer session does not install a playing-leaf descriptor, so with `now_playing` absent
-/// the loaded page is the parent — a show's trailer still says Go to Show.
+/// Without a `now_playing` the page on top answers, where it is about what plays.
 fn is_episode(meta: metadata::MetadataView<'_>) -> bool {
     meta.now_playing()
         .map(|n| n.is_episode)
-        .unwrap_or_else(|| meta.current().is_some_and(|d| d.is_show))
+        .unwrap_or_else(|| meta.current_playing().is_some_and(|d| d.is_show))
 }
 
 /// the action-button labels for the playing item. An ARRAY, not a `Vec`: the count is fixed at
@@ -1152,8 +1148,7 @@ mod focus_tests {
             }],
             ..Default::default()
         }));
-        let trailer = crate::metadata::trailer_now_playing(test_store().state(), crate::catalog::ServerId::UNSET, "9");
-        test_store().run(crate::stores::metadata::MetadataCmd::SetNowPlaying(trailer));
+        test_store().run(crate::stores::metadata::MetadataCmd::AskFor { sid: crate::catalog::ServerId::UNSET, rk: "9".into() });
         let mut playing = InfoPanelState::new();
         playing.set_focus(1);
         assert_eq!(playing.on_ok(test_store().view()), InfoAction::GoToDetail("parent-show".into()));

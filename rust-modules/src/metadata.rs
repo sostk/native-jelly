@@ -38,6 +38,12 @@ impl<'a> MetadataView<'a> {
     pub(crate) fn now_playing(&self) -> Option<&'a NowPlaying> {
         self.state.now.as_ref()
     }
+    /// The current item where it is what plays: the item itself, the show of the episode, the title of
+    /// the extra. A page of another title can lie under the player, and that one says nothing about it.
+    pub(crate) fn current_playing(&self) -> Option<&'a Detail> {
+        let Some((sid, rk)) = &self.state.asked else { return self.current() };
+        self.current().filter(|d| d.describes(*sid, rk))
+    }
     pub(crate) fn playing(&self) -> Option<&'a PlayingItem> {
         self.state.playing.as_ref()
     }
@@ -121,6 +127,8 @@ pub(crate) struct MetadataState {
     /// One for each title that is open, the one asked for last at the end. A page is here as long
     /// as the navigation has it ([`keep_pages`]), so Back finds it as it was left.
     pages: Vec<Page>,
+    /// The leaf the player was asked for last ([`ask_for`]). `now` is about this one.
+    asked: Option<(crate::catalog::ServerId, String)>,
     now: Option<NowPlaying>,
     playing: Option<PlayingItem>,
     /// Segments the user has already skipped in THIS playback — see the retired `SKIPPED` static's
@@ -2132,6 +2140,7 @@ fn clear(state: &mut MetadataState, adapter: &MetadataAdapter) {
 /// targeting the retired `Arc` can land into this state.
 fn reset(state: &mut MetadataState, adapter: &MetadataAdapter) {
     clear(state, adapter);
+    state.asked = None;
     state.now = None;
     state.playing = None;
     state.skipped.clear();
@@ -2168,8 +2177,8 @@ pub(crate) fn set_playing_markers_for_test(state: &mut MetadataState, markers: V
 /// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
 /// `current()` (which stays on the detail page's show/movie), this always describes the playing
 /// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
-/// movie title + landscape art. Set by the play paths — `sync_now_playing()` after a leaf load, or
-/// explicitly by show-page episode play (where `current()` is still the show).
+/// movie title + landscape art. Written in two places only: when the player is asked for a leaf
+/// ([`ask_for`]), and when that leaf lands ([`sync_now_playing`]).
 #[derive(Clone, Debug)]
 pub(crate) struct NowPlaying {
     /// Whether the "Go to X" target (`detail_rk`) is a show rather than a movie, and whether the
@@ -2195,14 +2204,57 @@ pub(crate) struct NowPlaying {
     pub(crate) thumb: String, // 16:9 still (episode) / landscape art (movie)
     pub(crate) detail_rk: String, // "Go to Show"/"Go to Movie" target
 }
+#[cfg(test)]
 fn set_now_playing(state: &mut MetadataState, np: Option<NowPlaying>) {
     state.now = np;
 }
-/// Refresh `now_playing` from the item `(sid, rk)` that just landed — call after a leaf `load_detail` (Continue-Watching /
-/// off-catalog play, where `current()` becomes the played leaf). A show/season load leaves it None.
-fn sync_now_playing(state: &mut MetadataState, sid: crate::catalog::ServerId, rk: &str) {
-    let landed = state.page(sid, rk).and_then(|page| page.detail.as_ref());
-    let np = landed.and_then(|d| match d.kind.as_str() {
+/// The player was asked for `(sid, rk)`. Every play request comes through here
+/// ([`crate::route::request_play`]), so whatever was playing before is described no longer, whichever
+/// way the new one was started. An open title that has the item describes it at once; otherwise the
+/// player shows the request's own title until the item lands ([`sync_now_playing`]).
+fn ask_for(state: &mut MetadataState, sid: crate::catalog::ServerId, rk: String) {
+    state.now = describe(state, sid, &rk);
+    state.asked = Some((sid, rk));
+    retire_playing_item(state);
+}
+
+/// Describe the leaf `(sid, rk)` from the titles that are open: its own page, the show it is an episode
+/// of, or the title it is an extra of.
+fn describe(state: &MetadataState, sid: crate::catalog::ServerId, rk: &str) -> Option<NowPlaying> {
+    let open = state.pages.iter().rev().filter_map(|page| page.detail.as_ref());
+    open.filter(|d| d.describes(sid, rk)).find_map(|d| {
+        if d.rk == rk {
+            return as_playing(d);
+        }
+        let episode = d.listed_episodes().find(|ep| ep.rk == rk).map(|ep| NowPlaying::episode_of(d, ep));
+        episode.or_else(|| trailer_of(d, sid, rk))
+    })
+}
+
+/// [`same_item`](crate::catalog::same_item) for what the player was asked for: a row that was read
+/// before a server was registered names none, and its request goes to the server in use.
+fn same_leaf(a: (crate::catalog::ServerId, &str), b: (crate::catalog::ServerId, &str)) -> bool {
+    a.1 == b.1 && (a.0 == b.0 || !a.0.is_set() || !b.0.is_set())
+}
+
+impl Detail {
+    /// The episodes this title can start: the open season's, and its Next Up, which can be in another.
+    fn listed_episodes(&self) -> impl Iterator<Item = &Episode> {
+        self.episodes.iter().chain(&self.on_deck)
+    }
+
+    /// Is `(sid, rk)` this item, or an episode or an extra of it?
+    fn describes(&self, sid: crate::catalog::ServerId, rk: &str) -> bool {
+        std::iter::once(&self.rk)
+            .chain(self.listed_episodes().map(|ep| &ep.rk))
+            .chain(self.extras.iter().map(|extra| &extra.rk))
+            .any(|own| same_leaf((self.sid, own), (sid, rk)))
+    }
+}
+
+/// An item as what plays; `None` for a show, a season, and an extra, which its title describes.
+fn as_playing(d: &Detail) -> Option<NowPlaying> {
+    match d.kind.as_str() {
         "episode" => Some(NowPlaying {
             is_episode: true,
             is_real_episode: true,
@@ -2236,24 +2288,40 @@ fn sync_now_playing(state: &mut MetadataState, sid: crate::catalog::ServerId, rk
             detail_rk: d.rk.clone(),
         }),
         _ => None, // show / season → not a playing leaf
-    });
-    state.now = np;
+    }
 }
 
-/// Info-card descriptor for a trailer extra: parent identity (Go to Movie/Show, art, summary)
-/// with the extra's own duration and title. `None` when `current()` is not that extra's parent.
-/// Call only after `request_play` accepted the session, so a refused play cannot wipe a leftover
-/// episode descriptor.
-pub(crate) fn trailer_now_playing(
-    state: &MetadataState,
-    sid: crate::catalog::ServerId,
-    extra_rk: &str,
-) -> Option<NowPlaying> {
-    let d = current(state)?;
-    let extra = d
-        .extras
-        .iter()
-        .find(|e| crate::catalog::same_item((d.sid, e.rk.as_str()), (sid, extra_rk)))?;
+/// `(sid, rk)` has landed: describe it, if it is what the player was asked for.
+fn sync_now_playing(state: &mut MetadataState, sid: crate::catalog::ServerId, rk: &str) {
+    if state.asked.as_ref().is_some_and(|(server, leaf)| same_leaf((*server, leaf), (sid, rk))) {
+        state.now = describe(state, sid, rk);
+    }
+}
+
+impl NowPlaying {
+    /// An episode, from the page of its show.
+    fn episode_of(d: &Detail, ep: &Episode) -> Self {
+        Self {
+            is_episode: true,
+            is_real_episode: true,
+            title: d.title.clone(),
+            ep_title: ep.title.clone(),
+            season: ep.season,
+            index: ep.index,
+            summary: ep.summary.clone(),
+            year: ep.aired.get(..4).and_then(|year| year.parse().ok()).unwrap_or(0),
+            dur_ms: ep.dur_ms,
+            rating: ep.rating.clone(),
+            thumb: ep.thumb.clone(),
+            detail_rk: d.rk.clone(),
+        }
+    }
+}
+
+/// Info-card descriptor for an extra of `d`: parent identity (Go to Movie/Show, art, summary) with the
+/// extra's own duration and title. `None` when `d` has no such extra.
+fn trailer_of(d: &Detail, sid: crate::catalog::ServerId, extra_rk: &str) -> Option<NowPlaying> {
+    let extra = d.extras.iter().find(|e| same_leaf((d.sid, &e.rk), (sid, extra_rk)))?;
     Some(NowPlaying {
         is_episode: d.is_show,
         // An extra is never a real episode leaf, whatever kind its parent is — `season`/`index`
@@ -2770,29 +2838,14 @@ pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: 
     })
 }
 
-/// Retire BOTH descriptions of the item that was playing, together.
+/// Retire the track/marker/chapter store at a new play REQUEST ([`ask_for`]), beside the same
+/// retirement of `UP_NEXT`.
 ///
-/// They have to move as one. `NOW` feeds the HUD caption and Info card; `PLAYING` feeds the track
-/// menu and — since markers landed here — the skip/Up Next controls. Clearing only `NOW` (which is
-/// what each play path used to do by hand) leaves the FINISHED episode's markers live for the whole
-/// resolve + pre-roll of the next one, and a `final` credits marker is deliberately open-ended to
-/// `i64::MAX`, so a stale one matches any playhead: the new episode would offer to skip its own
-/// credits seconds after starting. Nothing fires today, but only by incidental ordering — this
-/// makes it a contract instead.
-fn retire_playing(state: &mut MetadataState) {
-    set_now_playing(state, None);
-    retire_playing_item(state);
-}
-
-/// Retire ONLY the track/marker/chapter store, leaving the `NowPlaying` caption alone — what a NEW
-/// play REQUEST does at its start ([`crate::route::request_play`]), beside the same retirement of
-/// `UP_NEXT`.
-///
-/// The caption cannot be retired there because `detail::play_episode_at` sets it just BEFORE
-/// requesting the play. The store must be, though: it is the PREVIOUS leaf's for the whole resolve
-/// window (0.5-3 s, longer through a `/decision` handshake) and the HUD is up for all of it. With
-/// chapters in here that became user-reachable — the transport advertised a Chapters tab whose OK
-/// seeked the NEW episode to some other item's offset.
+/// It is the PREVIOUS leaf's for the whole resolve window (0.5-3 s, longer through a `/decision`
+/// handshake) and the HUD is up for all of it. A `final` credits marker is deliberately open-ended to
+/// `i64::MAX`, so a stale one matches any playhead: the new episode would offer to skip its own credits
+/// seconds after starting. With chapters in here the transport advertised a Chapters tab whose OK seeked
+/// the NEW episode to some other item's offset.
 fn retire_playing_item(state: &mut MetadataState) {
     state.playing = None;
     state.skipped.clear();
@@ -4032,6 +4085,7 @@ pub(crate) fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAd
             load_season_now(state, i);
             true
         }
+        #[cfg(test)]
         MetadataCmd::SetNowPlaying(np) => {
             set_now_playing(state, np);
             true
@@ -4053,12 +4107,8 @@ pub(crate) fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAd
             mark_skipped(state, m);
             true
         }
-        MetadataCmd::RetirePlaying => {
-            retire_playing(state);
-            true
-        }
-        MetadataCmd::RetirePlayingItem => {
-            retire_playing_item(state);
+        MetadataCmd::AskFor { sid, rk } => {
+            ask_for(state, sid, rk);
             true
         }
         #[cfg(test)]
@@ -5557,8 +5607,32 @@ mod trailer_tests {
         assert_eq!(untitled.hud_title("Movie"), "Movie");
     }
 
+    /// A title's page whose read was still out when something else was started, and the item that was
+    /// started: only the second one's landing says what plays.
     #[test]
-    fn trailer_now_playing_keeps_the_parent_and_the_extra_duration() {
+    fn a_landing_describes_the_playback_only_when_it_is_what_plays() {
+        let _g = nj_base::testlock::serial();
+        let sid = crate::catalog::ServerId::UNSET;
+        let film = |rk: &str| Detail { rk: rk.into(), kind: "movie".into(), title: rk.into(), ..Default::default() };
+        let mut state = MetadataState::default();
+        ask_for(&mut state, sid, "asked".into());
+        for (landed, described) in [("another", None), ("asked", Some("asked"))] {
+            set_current_for_test(&mut state, Some(film(landed)));
+            sync_now_playing(&mut state, sid, landed);
+            assert_eq!(state.now.as_ref().map(|n| n.title.as_str()), described);
+        }
+        // An extra that is read for itself has less to say than the page of its title.
+        let extra = Extra { rk: "extra".into(), title: "Trailer".into(), dur_ms: 1, part: "/p".into(), ..Default::default() };
+        set_current_for_test(&mut state, Some(Detail { extras: vec![extra], ..film("asked") }));
+        state.bring_forward(sid, "extra").detail = Some(Detail { kind: "clip".into(), ..film("extra") });
+        ask_for(&mut state, sid, "extra".into());
+        sync_now_playing(&mut state, sid, "extra");
+        assert_eq!(state.now.as_ref().map(|n| (n.title.as_str(), n.ep_title.as_str())), Some(("asked", "Trailer")));
+        set_current_for_test(&mut state, None);
+    }
+
+    #[test]
+    fn a_playing_trailer_keeps_the_parent_and_the_extra_duration() {
         let _g = nj_base::testlock::serial();
         let mut state = MetadataState::default();
         set_current_for_test(&mut state, Some(Detail {
@@ -5579,7 +5653,7 @@ mod trailer_tests {
             }],
             ..Default::default()
         }));
-        let np = trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "9").unwrap();
+        let np = trailer_of(current(&state).unwrap(), crate::catalog::ServerId::UNSET, "9").unwrap();
         assert!(!np.is_episode);
         assert!(!np.is_real_episode, "an extra is never a real episode leaf");
         assert_eq!(np.title, "Movie");
@@ -5587,7 +5661,7 @@ mod trailer_tests {
         assert_eq!(np.dur_ms, 120_000);
         assert_eq!(np.detail_rk, "movie");
         assert_eq!(np.thumb, "/art");
-        assert!(trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "other").is_none());
+        assert!(trailer_of(current(&state).unwrap(), crate::catalog::ServerId::UNSET, "other").is_none());
         set_current_for_test(&mut state, Some(Detail {
             sid: crate::catalog::ServerId::UNSET,
             rk: "show".into(),
@@ -5603,7 +5677,7 @@ mod trailer_tests {
             }],
             ..Default::default()
         }));
-        let show = trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "9").unwrap();
+        let show = trailer_of(current(&state).unwrap(), crate::catalog::ServerId::UNSET, "9").unwrap();
         assert!(show.is_episode, "a show parent labels Go to Show");
         assert!(
             !show.is_real_episode,

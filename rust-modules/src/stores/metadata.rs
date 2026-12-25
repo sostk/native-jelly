@@ -68,7 +68,6 @@
 //! - `LoadSeason{sid, rk, index}` → `metadata::load_season` — flip the season strip optimistically, fetch
 //!   the episodes off-thread (debounced landing through `pump_season`).
 //! - `LoadSeasonNow(usize)` → `metadata::load_season_now` — the BLOCKING season load.
-//! - `SetNowPlaying(Option<NowPlaying>)` → `metadata::set_now_playing`.
 //! - `SetWatchedLocal{sid, rk, on}` → `metadata::set_watched_local` — the optimistic half of a
 //!   view-state write, answers whether it actually changed anything.
 //! - `SelectVersion{sid, rk, part}` → `Detail::select_version` on the loaded item — the version
@@ -78,9 +77,8 @@
 //! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
 //!   (`route.rs`).
 //! - `MarkSkipped(Marker)` → `metadata::mark_skipped`.
-//! - `RetirePlaying` → `metadata::retire_playing`, `RetirePlayingItem` → `metadata::retire_playing_item`
-//!   — see that function's doc for why the two descriptions of "what was playing" must retire
-//!   together.
+//! - `AskFor{sid, rk}` → `metadata::ask_for` — every play request: `now_playing()` is about this item
+//!   from here on, and the track store of the one before is gone.
 //!
 //! Two route-unconditional per-frame landings sit beside `MetadataCmd` rather than inside it,
 //! because they are PUMPS (drain a mailbox, install what has landed) rather than requests a screen
@@ -185,6 +183,7 @@ pub(crate) enum MetadataCmd {
     LoadSeason { sid: ServerId, rk: String, index: usize },
     /// The BLOCKING season load, for a caller that indexes the episodes in the same frame.
     LoadSeasonNow(usize),
+    #[cfg(test)]
     SetNowPlaying(Option<crate::metadata::NowPlaying>),
     /// The optimistic half of a view-state write on the loaded item, its episodes and Related.
     SetWatchedLocal { sid: ServerId, rk: String, on: bool },
@@ -197,8 +196,8 @@ pub(crate) enum MetadataCmd {
     /// The playback plan's leaf (`route.rs`).
     InstallPlaying(Option<crate::metadata::PlayingItem>),
     MarkSkipped(crate::metadata::Marker),
-    RetirePlaying,
-    RetirePlayingItem,
+    /// The player was asked for `(sid, rk)`: describe that one and forget the one before.
+    AskFor { sid: ServerId, rk: String },
     /// Install the copies resolved for `(sid, rk)` by the alt-sources worker — the Also-Available
     /// panel's own store, addressed separately from the loaded item because a resolve lands one
     /// round trip later than the page mounts (D3: `metadata::alt_install` had no `Cmd` at all
