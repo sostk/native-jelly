@@ -160,21 +160,15 @@ impl<H: Host> Navigation<H> {
         self.modals.instance_mut(id).or_else(|| self.covered_modals.iter_mut().find_map(|(_, m)| m.instance_mut(id)))
     }
 
-    /// Everything that is open: the pages of the stack bottom-to-top, the surfaces over the top page
-    /// until they have closed, and those set aside with a page further down. An evicted entry, which
-    /// has no body until Back reaches it, is one of them.
-    pub fn entries(&self) -> impl Iterator<Item = &Entry<H>> {
+    /// Every entry with a body, bottom-to-top: the page stack, then the surfaces.
+    pub fn bodies(&self) -> impl Iterator<Item = &Entry<H>> {
         self.tabs
             .stack
             .entries
             .iter()
             .chain(self.modals.surfaces.iter().map(|s| &s.entry))
             .chain(self.covered_modals.iter().flat_map(|(_, m)| m.surfaces.iter().map(|s| &s.entry)))
-    }
-
-    /// The [`entries`](Self::entries) that have a body.
-    pub fn bodies(&self) -> impl Iterator<Item = &Entry<H>> {
-        self.entries().filter(|e| e.inst.is_some())
+            .filter(|e| e.inst.is_some())
     }
 
     /// The live index (§5.2): an address is deliverable iff its instance is live and the
@@ -344,6 +338,12 @@ impl<H: Host> Navigation<H> {
         }).collect();
         let current = self.top_page().map(|e| e.id);
         if previous != current {
+            // A surface already dismissed leaves now: set aside with its page it would come back
+            // with it, still fading.
+            let closing: Vec<EntryId> = self.modals.surfaces.iter()
+                .filter(|s| s.phase == modal::Phase::Closing).map(|s| s.entry.id).collect();
+            for id in closing { self.modals.hide(id); }
+            out.extend(self.modals.prune());
             if let Some(host) = previous {
                 if !self.modals.surfaces.is_empty() || !self.modals.retired.is_empty() {
                     let modal = std::mem::take(&mut self.modals);

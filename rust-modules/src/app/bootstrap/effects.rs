@@ -193,7 +193,6 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
     use crate::screens::registry::{ContentPanel, ContentReq};
     Ok(match request {
         ContentReq::Push(arg) => json!({"push":content(arg)}),
-        ContentReq::Present(arg) => json!({"present":content(arg)}),
         ContentReq::Back => json!("back"),
         ContentReq::MainTab(tab) => json!({"main_tab":tab.strip_elem()}),
         ContentReq::Account => json!("account"),

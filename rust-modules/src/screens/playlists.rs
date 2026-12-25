@@ -555,7 +555,7 @@ impl PlaylistsScreen {
 
     fn open_member<H: AppLike>(&self, fx: &mut Effects<'_, H>) {
         if let Some((_, e)) = self.member().filter(|(_, e)| !e.rating_key.is_empty()) {
-            fx.push(Fx::App(AppFx::Content(ContentReq::Present(ContentArg::Detail {
+            fx.push(Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Detail {
                 sid: self.sid, rk: e.rating_key.clone(),
             }))));
         }
@@ -1126,7 +1126,7 @@ mod tests {
         let detail = press(&mut s, Action::Entry("b".into()));
         assert_eq!(s.page, Page::Entries);
         assert!(detail.iter().any(|fx| matches!(fx,
-            Fx::App(AppFx::Content(ContentReq::Present(ContentArg::Detail { rk, .. }))) if rk == "42")));
+            Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Detail { rk, .. }))) if rk == "42")));
         assert_eq!(s.selected.as_deref(), Some("b"));
         press(&mut s, Action::Edit);
         assert_eq!(s.page, Page::Edit);

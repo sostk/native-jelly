@@ -21,7 +21,7 @@ Two consequences worth stating, because both look like the obvious thing to do:
 
 - **Reaching another screen is a message, not a call.** *Also available* reports its destination
   rather than navigating: it delivers `AppMsg::AltSourceOpen` to the Detail instance named on its
-  argument, and the mounted `DetailScreen` turns that into a `ContentReq::Present`.
+  argument, and the mounted `DetailScreen` turns that into a `ContentReq::Push`.
 - **A screen keeps no focus of its own.** The `FocusEngine` in `Input` holds THE current focus and
   every group's remembered cursor (spec §7.3). There is no per-screen `move_focus`, `top_focus` or
   `key(sym)` ladder any more, and adding one back is how the old twelve-ladder tangle started.

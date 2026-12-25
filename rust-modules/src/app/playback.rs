@@ -742,7 +742,7 @@ fn channel_row(row: crate::catalog::QueueRow) -> crate::catalog_fetch::PmsMovie 
 // always `content::restore_played_entry`'s, which addresses the uncovered entry and delivers
 // `AppMsg::DetailReveal`.)
 
-/// Shared return decision after playback ends; resource teardown belongs to `exit_player`.
+/// Shared return decision after playback ends; resource teardown belongs to `end_playback`.
 pub(super) fn return_from_player(
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
@@ -771,10 +771,30 @@ pub(super) fn return_from_player(
     }
 }
 
-/// The ONE leave-playback ritual (Stop key, BACK, EOS): close the overlays, stop the
-/// engine, put the page the session was LAUNCHED FROM back on screen, and arm the deferred
-/// hub refresh so Continue Watching reflects the session that just ended. A new exit path
-/// that skips this quietly re-introduces the stale-CW bug.
+/// **The Info card's *Go to Show/Movie*, once playback has ended**: the title's page takes the
+/// player's place on the stack, so BACK from it goes to the page the session was started from. When
+/// that page already shows this title, it comes back as it was, instead of a second copy of it.
+///
+/// The stack keeps ONE pending operation and the newest wins, so leaving the player and opening the
+/// title is a single request.
+fn leave_player_for_title(
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    title: AppArg,
+) {
+    use crate::ui::screen::ScreenArg;
+    let started_on_title = super::bridge::player(pages)
+        .and_then(|p| p.origin)
+        .and_then(|origin| pages.nav.entry(origin.entry))
+        .is_some_and(|page| page.arg.same_instance(&title));
+    if started_on_title {
+        return_from_player(pages);
+    } else {
+        super::bridge::nav_replace(pages, title);
+    }
+}
+
+/// The ONE way out of playback (Stop key, BACK, EOS): [`end_playback`], then the page the session
+/// was LAUNCHED FROM back on screen.
 ///
 /// The return target is [`crate::screens::player::Origin`]'s `entry` — the container entry that was on top when Play was
 /// pressed, seeded at the player's own mount by [`enter_player`] and read back off the mounted
@@ -783,6 +803,27 @@ pub(super) fn return_from_player(
 /// does. There is no re-derivation and no second history to reconcile: `App.play_from: Node` plus
 /// `enter_node` plus `Trail::ensure` are all deleted (D1).
 pub(crate) fn exit_player(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    refresh_hubs_at: &mut u32,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+) {
+    end_playback(ps, pa, refresh_hubs_at, pages);
+    // **The return is a `PopTo` of the ORIGIN ENTRY** (§5.1) — the page that was on top when the
+    // push was asked for, captured at the player's own mount and read back off the instance. It
+    // replaces `App.play_from: Node` plus `enter_node` plus `Trail::ensure`, which between them
+    // said "re-derive a page from a remembered description, then make the history agree". An
+    // entry needs no re-deriving and there is no second history to reconcile. A stale entry falls
+    // through `nav_pop_to`'s Home floor; a live Content entry with no identity takes the explicit
+    // Home floor in `return_from_player`, preserving `return_page`'s old anti-strand contract.
+    return_from_player(pages);
+}
+
+/// Every exit's teardown, without the navigation: close the overlays, stop the engine, and arm the
+/// deferred hub refresh so Continue Watching reflects the session that just ended. A new exit path
+/// that skips this quietly re-introduces the stale-CW bug. The player's page is still on top
+/// afterwards, and the caller asks for the ONE operation that takes it off the stack.
+fn end_playback(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut crate::player::adapter::PlayerAdapter,
     refresh_hubs_at: &mut u32,
@@ -801,14 +842,6 @@ pub(crate) fn exit_player(
     // lives on `ps.jail_load_blocked`, and `cancel_play` at the top of this function clears it
     // via `clear_play_verdict` the same way it clears a `/decision` refusal — see that function's
     // doc for why a verdict left standing described the item the user walked away from.
-    // **The return is a `PopTo` of the ORIGIN ENTRY** (§5.1) — the page that was on top when the
-    // push was asked for, captured at the player's own mount and read back off the instance. It
-    // replaces `App.play_from: Node` plus `enter_node` plus `Trail::ensure`, which between them
-    // said "re-derive a page from a remembered description, then make the history agree". An
-    // entry needs no re-deriving and there is no second history to reconcile. A stale entry falls
-    // through `nav_pop_to`'s Home floor; a live Content entry with no identity takes the explicit
-    // Home floor in `return_from_player`, preserving `return_page`'s old anti-strand contract.
-    return_from_player(pages);
     *refresh_hubs_at = clock::now().wrapping_add(800).max(1);
 }
 
@@ -1149,15 +1182,8 @@ fn apply_info_action(
             resume_if_paused(pa);
         }
         crate::appkit::info_panel::InfoAction::GoToDetail(rk) => {
-            // Leave playback through THE exit ritual, then override where it landed. This arm used
-            // to hand-roll the exit — overlays + stop_bufferfeed — which is three quarters of
-            // `exit_player` and silently dropped the other quarter: `route::cancel_play()` (a jump
-            // taken while a play resolve was still in flight left it to land later on Detail,
-            // starting audio the user cannot reach) and the armed hub refresh (Continue Watching
-            // kept the resume point from BEFORE this session — exactly the stale-CW bug
-            // `exit_player`'s doc warns a new exit path re-introduces). The override is the one
-            // real difference: the Info card's "Go to Show/Movie" always lands on THIS rk's page,
-            // whatever origin route the ritual would otherwise have chosen.
+            // End playback the way every exit does ([`end_playback`]); only the landing differs:
+            // the Info card's "Go to Show/Movie" opens THIS rk's page.
             if !rk.is_empty() {
                 // The played leaf's server, read BEFORE the exit ritual — `detail_rk` is that
                 // item's own show, so it is on the same machine, and the store this reads is torn
@@ -1165,13 +1191,8 @@ fn apply_info_action(
                 let sid = bridge.metadata_view().playing()
                     .map(|p| p.sid)
                     .unwrap_or_else(crate::catalog::current_server);
-                exit_player(ps, pa, refresh_hubs_at, pages);
-                // A LANDING, not a navigation, so the page is SHOWN rather than pushed blindly:
-                // the exit above has usually already put this very page on top (the show playback
-                // started from), and `show_page` is a no-op there. It is also strictly better than
-                // the flag it replaces — a Library -> detail -> play -> "Go to Show" returns to
-                // the Library instead of to Home.
-                super::bridge::show_page(pages, AppArg::Content(
+                end_playback(ps, pa, refresh_hubs_at, pages);
+                leave_player_for_title(pages, AppArg::Content(
                     crate::screens::registry::ContentArg::Detail { sid, rk: rk.clone() },
                 ));
             }

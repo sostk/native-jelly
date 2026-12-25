@@ -204,14 +204,15 @@ pub(crate) fn execute_session_command(d: &mut Dispatcher<AppHost>, command: crat
 }
 
 /// Tell the stores of content pages which pages there are. The navigation is the one owner of a page's
-/// data, on the stack or over another page (a title opened from a playlist): whatever ends a page
+/// data: whatever ends a page
 /// (Back, a tab, a sign-out, a deletion, the player closing), its data goes in the same frame, and no
 /// page has to ask for that itself.
 pub(crate) fn keep_open_pages(d: &Dispatcher<AppHost>, rig: &mut Bridge) {
     use crate::screens::registry::ContentArg;
-    let any = |shows: &dyn Fn(&ContentArg) -> bool| d.nav.entries()
+    let pages = &d.nav.tabs.stack.entries;
+    let any = |shows: &dyn Fn(&ContentArg) -> bool| pages.iter()
         .any(|entry| matches!(&entry.arg, AppArg::Content(arg) if shows(arg)));
-    let player = d.nav.entries().any(|entry| matches!(entry.arg, AppArg::Player));
+    let player = pages.iter().any(|entry| matches!(entry.arg, AppArg::Player));
     rig.stores.metadata.keep(|sid, rk| any(&|arg| matches!(arg, ContentArg::Detail { sid: s, rk: r } if *s == sid && r == rk)), player);
     rig.stores.person.keep(|sid, key| any(&|arg| matches!(arg, ContentArg::Person { sid: s, key: k, .. } if *s == sid && k == key)));
     rig.stores.collection.keep(|id| any(&|arg| matches!(arg, ContentArg::Collection(c) if c.same_collection(id))));
@@ -1168,6 +1169,15 @@ impl Bridge {
     ) {
         self.stores.browse.borrow_mut().seed_registered_table_for_test(sids);
         self.refresh_browse_directory();
+    }
+
+    /// One server's library holding `count` titles, as the Library's grid shows them.
+    #[cfg(all(test, feature = "hostsim"))]
+    pub(crate) fn seed_library_for_test(&mut self, sid: crate::catalog::ServerId, count: usize) {
+        self.stores.browse.borrow_mut().seed_registered_table_for_test([sid, sid]);
+        self.refresh_browse_directory();
+        self.browse_run(crate::stores::browse::BrowseCmd::SetCur(0));
+        self.stores.browse.borrow_mut().seed_items_for_test(count);
     }
 
     /// Test hook: seed this owner's Hubs store directly — `stores` is private outside this file's
@@ -2648,9 +2658,11 @@ pub(crate) fn nav_select_tab(d: &mut Dispatcher<AppHost>, arg: AppArg) {
 ///
 /// The three-line decision `sync_page` made EVERY FRAME off the loop's route mirror, kept as an
 /// explicit operation called at the handful of moments that really mean "land on this page,
-/// whatever the history is": the Info card's *Go to Show*, the dev boot targets, and the auth
-/// landings. It is a LANDING rather than a navigation, which is why it reuses: pushing blindly
-/// would put a second copy of a page the user is already standing on over the first.
+/// whatever the history is": today, the player put back in front of a playback that runs without its
+/// page. It is a LANDING rather than a navigation, which is why it reuses: pushing blindly would put
+/// a second copy of a page the user is already standing on over the first. It must not follow another
+/// page operation in the same frame: it reads the committed stack, and its request replaces the
+/// pending one.
 pub(crate) fn show_page(d: &mut Dispatcher<AppHost>, want: AppArg) {
     use crate::ui::screen::ScreenArg;
     if d.nav.top_page().map(|e| e.arg.same_instance(&want)).unwrap_or(false) { return; }
@@ -2677,6 +2689,11 @@ pub(crate) fn nav_push_with_return(
     d: &mut Dispatcher<AppHost>, arg: AppArg, ret: ReturnState<u32, PageMemory>,
 ) {
     d.request_with_return(MachineId::Nav, NavOp::Push(arg), ret);
+}
+
+/// **Put a page in the top one's place**: the top leaves for good, and BACK goes to what was under it.
+pub(crate) fn nav_replace(d: &mut Dispatcher<AppHost>, arg: AppArg) {
+    d.request(MachineId::Nav, NavOp::Replace(arg));
 }
 
 /// **Which PILL of the shared strip a page argument is**, for the pending selection the capsule

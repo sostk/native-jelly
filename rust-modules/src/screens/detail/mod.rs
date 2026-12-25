@@ -1891,7 +1891,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
             // The *Also available* surface committed a row. It names the destination; this page
             // performs the navigation, exactly as it did while the panel reported an `Action`.
             ScreenEvent::App(AppMsg::AltSourceOpen(arg)) => {
-                self.content(fx, ContentReq::Present(arg.clone()));
+                self.content(fx, ContentReq::Push(arg.clone()));
                 Handled::Yes
             }
             // The *Version* surface committed a row. The store swaps which version this page's

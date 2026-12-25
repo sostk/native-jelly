@@ -501,7 +501,7 @@ eviction/remount. Person neither stores nor forwards input to that surface. Like
 *Also available* still reports the destination rather than navigating to it, but it is a SURFACE
 since phase 10 (`screens/alt_sources.rs`): it delivers `AppMsg::AltSourceOpen` to the Detail
 instance named on its argument and the mounted `DetailScreen` turns that into
-`ContentReq::Present(ContentArg::Detail { ... })` — there is no `detail::open_alt_copy` latch and no
+`ContentReq::Push(ContentArg::Detail { ... })` — there is no `detail::open_alt_copy` latch and no
 `Action` returned across a module boundary.
 
 ## Phase-12 ownership and replay boundary

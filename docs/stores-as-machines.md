@@ -168,8 +168,7 @@ about to establish. That fact is what decides §3 below.
 7. **A content page's data lives as long as the page.** The Metadata, Person and Collection stores
    hold one item for each title, person or collection that is open, and a page reads its own by its
    identity (`MetadataView::of`, `PersonView::of`, `CollectionView::of`). The navigation is the
-   owner of what stays, the page stack and the surfaces over its pages alike
-   (`Navigation::entries`): `app::bridge::keep_open_pages` asks it every frame and the stores let
+   owner of what stays, its page stack: `app::bridge::keep_open_pages` asks it every frame and the stores let
    the rest go, so no page sends a command when it is left, and Back shows a page as it was. The one
    exception is a title that is open twice: both pages read one item, so the lower one shows the
    season, version or tracks chosen on the upper one. A detail page that comes back is read again

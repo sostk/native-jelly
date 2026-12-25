@@ -1098,7 +1098,6 @@ pub(crate) enum ContentReq {
     MainTab(HomeTab),
     Account,
     Push(ContentArg),
-    Present(ContentArg),
     Back,
     /// `tracks` is the Detail page's pre-play audio/subtitle choice (`metadata::TrackChoice`);
     /// `None` for every other play, which follows the automatic pick.

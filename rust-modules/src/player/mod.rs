@@ -350,7 +350,7 @@ static PTYPE: AtomicI32 = AtomicI32::new(10); // g_ptype (PLAYER_TYPE_MSE)
 // refusal onto `ps.jail_load_blocked` — a `PlaybackSession` field, not a process-wide static —
 // so `state()` derives `PlaybackState::Error` for exactly the attempt that was refused and
 // `crate::route::cancel_play`'s `clear_play_verdict` (the same ritual that retires a `/decision`
-// refusal on leaving the player, called from `app.rs`'s `exit_player`) retires it precisely the
+// refusal on leaving the player, called from `app::playback`'s `end_playback`) retires it precisely the
 // same way. See `engine.rs`'s `start_bufferfeed`/`start_bufferfeed_tracked` for the gate itself.
 /// `PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM` (0x1c): the last numbered type before the
 /// renumbering between webOS 4 and 5+, so the same on both. See `Shared::pipeline_eos`.

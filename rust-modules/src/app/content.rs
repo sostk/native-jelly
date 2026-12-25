@@ -224,7 +224,7 @@ fn drain_shuffle(app: &mut App) {
 /// Does `request` start or open something else, so a Shuffle still being drawn must not play
 /// over it when it lands?
 fn supersedes_pending_shuffle(request: &ContentReq) -> bool {
-    matches!(request, ContentReq::Play { .. } | ContentReq::Push(_) | ContentReq::Present(_))
+    matches!(request, ContentReq::Play { .. } | ContentReq::Push(_))
 }
 
 fn halt_preview(app: &mut App) {
@@ -249,7 +249,7 @@ pub(super) fn preview_must_halt(active: bool, abandoning: bool, host_owns_input:
 /// detail page — Home, another title, the Account and Settings overlays, the item menu, a panel,
 /// BACK — ends with some other entry (or surface) owning input, so this one check, run every
 /// frame after the navigation commit, is the hook all of them pass through; the page's own
-/// `ContentReq::PreviewStop` and the halts beside `Push`/`Present`/`Panel` only get there sooner.
+/// `ContentReq::PreviewStop` and the halts beside `Push`/`Panel` only get there sooner.
 /// An app suspend is the one exit that leaves input where it was, and the lifecycle arm halts
 /// the preview itself.
 fn halt_preview_off_its_page(app: &mut App) {
@@ -761,17 +761,10 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 // BACK must return them to where they pressed.
                 bridge::nav_push_with_return(&mut app.pages, AppArg::Content(arg), ret);
             }
-            ContentReq::Present(arg) => {
-                halt_preview(app);
-                app.pages.nav.next_style = crate::ui::containers::modal::Style::Opaque { snapshot: true };
-                app.pages.request_with_return(source, NavOp::Present(AppArg::Content(arg)), ret);
-            }
             ContentReq::Back if {
                 halt_preview(app);
                 bridge::nav_cancel(&mut app.pages)
             } => {}
-            ContentReq::Back if app.pages.nav.is_surface(entry) =>
-                app.pages.request_with_return(source, NavOp::Dismiss(entry), ret),
             ContentReq::Back if matches!(app.route(), AppArg::Playlists { item: None, .. }) =>
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Playlists), Some(ret)),
             ContentReq::Back if matches!(app.route(), AppArg::LiveTv { .. }) =>
@@ -1376,18 +1369,6 @@ mod library_publication_tests {
         frame(pages, rig, frame_no);
     }
 
-    /// Open a title over the page on top the way a playlist and *Also available* do
-    /// ([`ContentReq::Present`]): a surface, and no page of the stack. Its item has landed.
-    fn present(pages: &mut crate::ui::dispatch::Dispatcher<bridge::AppHost>, rig: &mut bridge::Bridge, frame_no: &mut u32, rk: &str) -> EntryId {
-        pages.nav.next_style = crate::ui::containers::modal::Style::Opaque { snapshot: true };
-        pages.request(MachineId::Nav, NavOp::Present(detail_arg(rk)));
-        frame(pages, rig, frame_no);
-        let surface = pages.nav.modals.top().map(|surface| (surface.entry.arg.clone(), surface.entry.id));
-        let Some((_, title)) = surface.filter(|(arg, _)| *arg == detail_arg(rk)) else { panic!("{rk} is open") };
-        land(pages, rig, frame_no, rk);
-        title
-    }
-
     /// The engine's key of an episode's still on the top page.
     fn episode_key(pages: &crate::ui::dispatch::Dispatcher<bridge::AppHost>, episode: &str) -> nj_machine::machine::FocusKey<u32> {
         let PageMemory::Detail(memory) = pages.return_state().memory else { panic!("a detail page") };
@@ -1483,51 +1464,21 @@ mod library_publication_tests {
         drain_detail_workers(&mut rig);
     }
 
-    /// A title opened from a playlist lies over it and is on no stack. It has its data as long as it is
-    /// there, on its way out too.
+    /// A title opened from a playlist is a page on it: it has its data as long as it is there, and
+    /// gives it up when BACK has left it.
     #[test]
-    fn a_title_over_a_playlist_keeps_its_data_until_it_is_gone() {
+    fn a_title_on_a_playlist_keeps_its_data_until_it_is_gone() {
         let _guard = nj_base::testlock::serial();
         let (mut pages, mut rig, mut frame_no) = opened(&[]);
         bridge::nav_select_tab(&mut pages, AppArg::Playlists { sid: crate::catalog::ServerId::UNSET, item: None });
         frame(&mut pages, &mut rig, &mut frame_no);
-        let title = present(&mut pages, &mut rig, &mut frame_no, "a");
+        push(&mut pages, &mut rig, &mut frame_no, "a");
+        land(&mut pages, &mut rig, &mut frame_no, "a");
         for _ in 0..30 { frame(&mut pages, &mut rig, &mut frame_no); }
         assert_eq!(titles(&mut rig, &["a"]), [Some("a".to_string())]);
-        pages.request(MachineId::Nav, NavOp::Dismiss(title));
+        back(&mut pages, &mut rig, &mut frame_no);
         frame(&mut pages, &mut rig, &mut frame_no);
-        let mut closing = 0;
-        while pages.nav.entry(title).is_some() {
-            assert_eq!(titles(&mut rig, &["a"]), [Some("a".to_string())], "it still fades");
-            closing += 1;
-            assert!(closing < 200, "it never goes");
-            frame(&mut pages, &mut rig, &mut frame_no);
-        }
-        assert!(closing > 0, "it fades");
         assert_eq!(titles(&mut rig, &["a"]), [None]);
-        drain_detail_workers(&mut rig);
-    }
-
-    /// Pages over a presented title set it aside with the page below it, and enough of them take the
-    /// body of both. It keeps its data all the while, and Back finds it.
-    #[test]
-    fn a_title_over_a_page_keeps_its_data_under_the_pages_on_top() {
-        let _guard = nj_base::testlock::serial();
-        let (mut pages, mut rig, mut frame_no) = opened(&["a"]);
-        let title = present(&mut pages, &mut rig, &mut frame_no, "b");
-        let both = ["a", "b"].map(|rk| Some(rk.to_string()));
-        bridge::nav_push(&mut pages, AppArg::Content(ContentArg::Person { sid: crate::catalog::ServerId::UNSET,
-            key: "p".into(), guid: "tag://p".into(), name: String::new(), thumb: String::new() }));
-        frame(&mut pages, &mut rig, &mut frame_no);
-        assert_eq!(titles(&mut rig, &["a", "b"]), both, "a person's page is on top");
-        for i in 0..crate::ui::containers::stack::CAP { push(&mut pages, &mut rig, &mut frame_no, &format!("over-{i}")); }
-        assert!(pages.nav.entry(title).is_some_and(|entry| entry.inst.is_none()), "it has no body any more");
-        assert_eq!(titles(&mut rig, &["a", "b"]), both, "it has no body any more");
-        while pages.nav.top_page().is_some_and(|top| top.arg != detail_arg("a")) { back(&mut pages, &mut rig, &mut frame_no); }
-        frame(&mut pages, &mut rig, &mut frame_no); // the page below gets its body first, then what lies over it
-        assert!(pages.nav.modals.surface(title).is_some_and(|surface| surface.entry.inst.is_some()), "it is on top again");
-        assert_eq!(titles(&mut rig, &["a", "b"]), both, "it is on top again");
-        assert_eq!(rig.metadata_mut().view().current().map(|d| d.rk.as_str()), Some("b"));
         drain_detail_workers(&mut rig);
     }
 
@@ -1600,10 +1551,10 @@ fn activate_home_item(app: &mut App, source: MachineId, entry: EntryId,
 /// the episode on screen was over and the next one held back, so the page reveals that next one,
 /// and one press goes on from there.
 pub(crate) fn restore_played_entry(app: &mut App, next_held: bool) {
-    // **The origin entry has just been uncovered by `exit_player`'s `PopTo`**, so the page to
-    // address is the top one and the `Spot` to restore is its OWN `ReturnState` — the state the
-    // container captured when the Play was requested. It was `App.play_from`'s `Node::Detail`
-    // spot, a copy of the same thing kept beside the tree.
+    // **The page to address is the top one.** After `exit_player` it is the origin entry, and the
+    // `Spot` to restore is its OWN `ReturnState` — the state the container captured when the Play
+    // was requested. After the Info card's *Go to Show/Movie* it can be the title's new page, which
+    // has no `Spot` yet: its item is still fetched again below, and no episode is revealed on it.
     let Some(entry) = app.pages.nav.top_page() else { return };
     let AppArg::Content(ContentArg::Detail { sid, rk }) = &entry.arg else { return };
     let meta = app.bridge.metadata_view();

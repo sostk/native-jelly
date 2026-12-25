@@ -705,9 +705,9 @@ pub(crate) fn idle_session_for_test() -> &'static PlaybackSession {
 /// **Test-only, and that is a statement about the app rather than about scoping.** No production
 /// path ends a session by clearing all of it: a real teardown clears the transcode session, its
 /// remux flag and the URL ([`scrobble_stop`] then [`clear_url`], both from `engine::teardown`) and
-/// deliberately leaves the rest standing, because callers read it AFTER the stop — `app.rs`'s
-/// `exit_player` calls `stop_bufferfeed` and then asks [`cur_rk`] for the episode to open the show
-/// page at.
+/// deliberately leaves the rest standing, because callers read it AFTER the stop —
+/// `app::playback`'s `end_playback` calls `stop_bufferfeed`, and `app::content`'s
+/// `restore_played_entry` then asks [`cur_rk`] for the episode to reveal on the show's page.
 /// Widening teardown into a full reset would hand it an empty string. So the reset serves the case
 /// where a session really does end with nothing left to read: a test that installed a plan owes the
 /// next one an idle module, exactly as `fresh_registry` owes it an empty server table.

@@ -1650,6 +1650,33 @@ fn root_over_a_stacked_page_replaces_everything_and_sweeps_its_covered_surface()
     );
 }
 
+/// A surface that dismisses itself as it sends the page somewhere else (*Also available* naming a
+/// copy) is over: it is not set aside with the page, so BACK does not bring its fade back.
+#[test]
+fn a_surface_dismissed_as_the_page_changes_does_not_come_back_with_it() {
+    let (mut d, mut rig, _) = booted();
+    let surface = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    let mut ms = 32;
+    macro_rules! frames {
+        ($n:expr) => {
+            for _ in 0..$n {
+                let report = d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+                d.prune(&report.unmounted);
+                ms += 16;
+            }
+        };
+    }
+    frames!(60); // it has faded in, so its fade out takes a while
+    d.request(MachineId::Nav, NavOp::Dismiss(surface));
+    d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(9)));
+    frames!(1);
+    assert!(d.nav.entry(surface).is_none_or(|_| d.nav.covered_modals.iter().all(|(_, m)| m.surface(surface).is_none())),
+        "it is not set aside with the page");
+    d.request(MachineId::Nav, NavOp::Pop);
+    frames!(1);
+    assert!(d.nav.modals.surfaces.is_empty() && d.nav.covered_modals.is_empty(), "nothing of it comes back");
+}
+
 /// **A `Root`/`SelectTab`/`PopTo` the settled stack already satisfies is dropped before it
 /// touches `pending` OR the transition.** Without that dedup, a per-frame re-request does not
 /// quietly do nothing — it still COMMITS, in the sense that matters here: `request()` overwrites
