@@ -148,43 +148,31 @@ fn a_local_write_pops_on_its_receipt_and_a_refusal_keeps_the_page() {
     crate::route::restore_quality(previous);
 }
 
+/// Force Direct Play and the HBR plugin are asked about before anything is written, and only a yes to
+/// the page's own question writes: the one save command, which the application runs.
 #[test]
-fn force_requires_acknowledgement_and_cancel_never_saves() {
+fn force_and_the_hbr_install_are_written_only_after_a_yes() {
     let _serial = nj_base::testlock::serial();
-    let _session = crate::catalog::session::TempSession::new("force-confirm-cancel");
-    crate::route::restore_direct_play_mode(DirectPlayMode::Auto);
-    let mut page = PickerPage::new(EntryId(0), PickerKind::DirectPlay);
-    let forced = key_of(&page, &Value::DirectPlay(DirectPlayMode::Forced));
-    let emitted = drive(&mut page, ScreenEvent::Activate(forced), forced);
-    assert!(page.alert.is_open());
-    assert!(!page.alert.choice(), "Cancel is the default answer");
-    assert_eq!(preference_commands(&emitted), 0, "opening the warning must not persist Force");
-    assert!(page.txn.pending.is_none());
-    assert_eq!(crate::route::direct_play_mode(), DirectPlayMode::Auto);
-    let cancel = ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::RemoteFifo,
-        kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } });
-    let emitted = drive(&mut page, cancel, ALERT);
-    assert!(!page.alert.is_open());
-    assert_eq!(preference_commands(&emitted), 0);
-    assert!(page.txn.pending.is_none());
-    assert_eq!(crate::route::direct_play_mode(), DirectPlayMode::Auto);
-}
-
-#[test]
-fn confirming_force_emits_a_preference_effect_without_executing_it() {
-    let _serial = nj_base::testlock::serial();
-    let _session = crate::catalog::session::TempSession::new("force-confirm-yes");
+    let _session = crate::catalog::session::TempSession::new("picker-asks-first");
     let previous = crate::route::direct_play_mode();
     crate::route::restore_direct_play_mode(DirectPlayMode::Auto);
-    let mut page = PickerPage::new(EntryId(0), PickerKind::DirectPlay);
-    let forced = key_of(&page, &Value::DirectPlay(DirectPlayMode::Forced));
-    drive(&mut page, ScreenEvent::Activate(forced), forced);
-    let emitted = drive(&mut page, ScreenEvent::PressCommit(nj_machine::machine::PressId(1)), ALERT + 1);
-    assert!(page.state.io.busy);
-    assert!(emitted.iter().any(|event| matches!(&event.fx,
-        Fx::App(AppFx::Preferences(PreferenceCmd::DirectPlay { mode: DirectPlayMode::Forced, .. })))));
-    assert_eq!(crate::route::direct_play_mode(), DirectPlayMode::Auto,
-        "only an admitted app executor can persist and activate Force");
+    let forced = Value::DirectPlay(DirectPlayMode::Forced);
+    for (field, value, question) in [
+        (PickerKind::DirectPlay, forced, Question::ForceDirectPlay),
+        (PickerKind::HbrSupport, Value::HbrSupport(true), Question::InstallHbr),
+    ] {
+        let mut page = PickerPage::new(EntryId(0), field);
+        let key = key_of(&page, &value);
+        let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+        assert!(emitted.iter().any(|e| matches!(e.fx, Fx::App(AppFx::Ask(q)) if q == question)), "{question:?}");
+        assert_eq!(preference_commands(&emitted), 0, "{question:?}: asking writes nothing");
+        for (asked, yes, writes) in [(question, false, 0), (Question::Restart, true, 0), (question, true, 1)] {
+            let emitted = drive(&mut page, ScreenEvent::App(AppMsg::Answered { question: asked, yes }), key);
+            assert_eq!(preference_commands(&emitted), writes, "{question:?}: {asked:?} yes={yes}");
+            assert_eq!(page.state.io.busy, writes == 1);
+        }
+    }
+    assert_eq!(crate::route::direct_play_mode(), DirectPlayMode::Auto, "the application persists it, not the page");
     crate::route::restore_direct_play_mode(previous);
 }
 

@@ -31,7 +31,6 @@ pub(crate) mod containers; // RESTRUCTURE (spec §6.2): Navigation = TabContaine
 pub(crate) mod collection_tile; // the neutral tile a thumb-less collection draws on every surface
 pub mod consts;
 pub(crate) mod decision_alert;
-pub(crate) mod decision_prompt;
 pub(crate) mod detail_layout;
 pub(crate) mod dispatch; // RESTRUCTURE spike (spec §3.3): the one frame algorithm, generic over `machine::Host`
 pub(crate) mod adapters; // RESTRUCTURE (spec §2.2): the one door out of the machine world, and its test stub

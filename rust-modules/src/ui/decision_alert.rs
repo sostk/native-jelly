@@ -33,19 +33,14 @@
 //! and retain any still-valid selection; they never restart the entrance or steal focus for a
 //! newly available action. The host's focus engine reconciles a removed action to that selection.
 //!
-//! **Every interactive exit — confirm, cancel, or BACK — takes [`DecisionAlert::dismiss`], never
-//! [`DecisionAlert::close`].** `close` is [`Popover::close`]'s case: a subject that vanished out
-//! from under the alert, or a defensive reset before opening it fresh (`consent`'s `open`/
-//! `open_settings` both call it for exactly that, unconditionally, before the alert has ever shown
-//! anyone anything). A person's OWN answer is not that case, however destructive: the alert has
-//! already been seen and already been answered, and the caller learns the choice from
-//! [`DecisionAlert::choice`] before anything the answer authorizes runs — so there is always a
-//! frame in which fading it out costs nothing but a few frames of a panel already leaving. Reported
-//! off `consent.rs`'s "Delete all local data" flow (2026-09-03): confirming jumped straight to an
-//! instant hide because the confirm arm reused the screen's own defensive `close()` reset instead
-//! of `dismiss()` — this alert had the same appearance animation `exit_alert` shares, and none
-//! leaving. An answer that takes time to carry out keeps the alert up instead, with
-//! [`Answers::None`], and it leaves with the page that asked: what that delete flow does now.
+//! **The alert is drawn in one of two places.** As the body of a surface
+//! ([`DecisionAlert::for_surface`], `screens::question`) it is up while the surface is, and the
+//! container fades it. Inside its own page, which only the player still does, the owner opens it and
+//! ends it with [`DecisionAlert::dismiss`], so that an answer fades the panel out;
+//! [`DecisionAlert::close`] hides it at once and is for a subject that has gone from under it.
+//!
+//! An answer that takes time to carry out keeps the alert up, with [`Answers::None`], until its owner
+//! goes: what deleting all local data does.
 
 use std::borrow::Cow;
 
@@ -161,7 +156,11 @@ pub(crate) fn layout_with(question_h: f32, body_h: f32, answers: Answers) -> Lay
 }
 
 pub(crate) struct DecisionAlert {
+    /// The appear motion and what is counted while the alert is up. Under [`for_surface`](Self::for_surface)
+    /// both are the container's, and this one only carries the appear fraction it is told.
     pop: Popover,
+    /// The alert is the whole body of a `ModalStack` surface: up for as long as its owner exists.
+    surface: bool,
     choice: Choice,
     controls: CtlPop<2>,
     /// Stored with the body so draw and pointer hit-testing use the same measured wrapping even on
@@ -187,9 +186,9 @@ pub(crate) struct DecisionAlert {
     /// The panel's material: the page under the alert, latched ONCE per open from the framebuffer
     /// at the head of [`draw_scrim`](Self::draw_scrim), before the alert's own dim touches it —
     /// the same field `containers::modal::ModalUnderlay` latches for a surface, owned here because
-    /// this alert is drawn from inside its page rather than as a `ModalStack` surface, so no
-    /// container field describes what is actually behind it (over Privacy & data, the stack's
-    /// field is HOME's, one surface further down). Over the video plane (the player's repair
+    /// no container field describes what is actually behind an alert: one drawn from inside its page
+    /// has no container, and under one over Settings the stack's field is the page's that Settings
+    /// has replaced. Over the video plane (the player's repair
     /// alert) the sample refuses and the panel draws the flat sheet — what the old glass did there.
     field: crate::ui::underlay::UnderlayField,
 }
@@ -199,11 +198,9 @@ impl DecisionAlert {
         Self {
             // The page under a decision alert is frozen into the shared host snapshot
             // (`popover::host`) — the alert's own contents are a question and two answers, and
-            // what made "Cancel / Delete" lag was the full page being re-rendered under it on every
-            // frame its focus spring moved. Over the Settings family (the delete-data alert) the
-            // page closure is already skipped and nothing is captured, which costs nothing; over
-            // Home (the exit alert) it is the difference between the page's ~50 ms and one quad.
+            // re-rendering the full page on every frame its focus spring moves is what made it lag.
             pop: Popover::new().caching_host(),
+            surface: false,
             choice: Choice::Cancel,
             controls: CtlPop::new(),
             question: "",
@@ -215,13 +212,24 @@ impl DecisionAlert {
             field: crate::ui::underlay::UnderlayField::new(),
         }
     }
+    /// The alert as the body of a `ModalStack` surface (`screens::question`). The container opens,
+    /// fades and closes the surface and accounts for the page under it, so this alert is up from
+    /// its first draw to its drop and takes its appear fraction from
+    /// [`set_appear`](Self::set_appear).
+    pub(crate) fn for_surface() -> Self {
+        Self { pop: Popover::new(), surface: true, ..Self::new() }
+    }
+    /// The surface's appear fraction this frame, before [`draw_scrim`](Self::draw_scrim).
+    pub(crate) fn set_appear(&mut self, appear: f32) {
+        self.pop.set_appear(appear);
+    }
     /// Set the second answer's face. Called once, outside the draw loop — a tone is a property of
     /// what the alert is FOR, not something that changes frame to frame.
     pub(crate) fn set_tone(&mut self, tone: Tone) {
         self.tone = tone;
     }
     pub(crate) fn is_open(&self) -> bool {
-        self.pop.is_open()
+        self.surface || self.pop.is_open()
     }
     /// **Has the sheet finished arriving?** A key acts on the logical state, but a POINTER hit is
     /// positional and [`Self::frames`] tests FINAL coordinates while the sheet is still drawn
@@ -302,7 +310,9 @@ impl DecisionAlert {
         self.scroll.jump(0.0);
         // A fresh open is a fresh page under it: re-latch at the next `draw_scrim`.
         self.field.reset();
-        self.pop.open();
+        if !self.surface {
+            self.pop.open();
+        }
         nj_machine::idle::invalidate();
     }
     /// Measure retained content through the caller's capability, before paint or during replay.
@@ -357,7 +367,7 @@ impl DecisionAlert {
     }
     /// Open or still fading out — the DRAW gate, never the input gate.
     pub(crate) fn visible(&self) -> bool {
-        self.pop.visible()
+        self.surface || self.pop.visible()
     }
     pub(crate) fn choice(&self) -> Choice {
         self.choice
@@ -395,9 +405,9 @@ impl DecisionAlert {
                 crate::ui::underlay::Grade::Dim,
                 crate::ui::popover::host::page_tex(),
             );
-            // The DECISION role's weight, as the flat ink (`Popover::scrim`): this alert is a
-            // `Popover` drawn from inside its page (consent, and the player's repair alert over the
-            // video plane), not a `ModalStack` surface, so its DIM has no container field to inherit.
+            // The DECISION role's weight, as the flat ink (`Popover::scrim`): the container paints
+            // no dim here, since the page pass it paints them in does not run under Settings and
+            // an alert drawn from inside its page is no surface at all.
             self.pop.scrim(theme::underlay::DIM_DECISION);
         }
     }

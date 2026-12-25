@@ -170,12 +170,16 @@ fn poll(page: &mut LanguagePage) -> (bool, Vec<Stamped<InnerHost>>) {
     (landed, out)
 }
 
-fn press(page: &mut LanguagePage, ev: ScreenEvent<InnerHost>, elem: u32) -> Vec<Stamped<InnerHost>> {
+fn answer(page: &mut LanguagePage, yes: bool) -> Vec<Stamped<InnerHost>> {
     let mut out = Vec::new();
     let mut present = Present::new();
     let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
-    page.step(&ev, &cx(Some(FocusKey { entry: EntryId(0), elem })), &mut fx);
+    page.step(&ScreenEvent::App(AppMsg::Answered { question: Question::Restart, yes }), &cx(None), &mut fx);
     out
+}
+
+fn asks_to_restart(effects: &[Stamped<InnerHost>]) -> bool {
+    effects.iter().any(|e| matches!(e.fx, Fx::App(AppFx::Ask(Question::Restart))))
 }
 
 fn restart_requested(effects: &[Stamped<InnerHost>]) -> bool {
@@ -189,11 +193,12 @@ fn another_language(but: Preference) -> Preference {
 }
 
 /// A page whose saved pick (a language other than the running one) has just landed.
-fn page_with_restart_offer() -> (LanguagePage, Vec<Stamped<InnerHost>>) {
+fn page_after_a_saved_change() -> (LanguagePage, Vec<Stamped<InnerHost>>) {
     let mut page = LanguagePage::new(EntryId(0));
     let target = another_language(page.state.selected);
-    let (_, reply) = save_request(activate(&mut page, lang(target)));
-    assert!(!page.alert.is_open(), "queue admission is not a saved language");
+    let admitted = activate(&mut page, lang(target));
+    assert!(!asks_to_restart(&admitted), "queue admission is not a saved language");
+    let (_, reply) = save_request(admitted);
     reply.send(true).unwrap();
     let (landed, effects) = poll(&mut page);
     assert!(landed);
@@ -201,18 +206,16 @@ fn page_with_restart_offer() -> (LanguagePage, Vec<Stamped<InnerHost>>) {
 }
 
 #[test]
-fn a_saved_language_change_offers_to_restart() {
+fn a_saved_language_change_asks_whether_to_restart() {
     let _guard = nj_base::testlock::serial();
     let _saved = SavedLanguage::new(nj_platform::i18n::current().preference());
-    let (page, effects) = page_with_restart_offer();
-    assert!(page.alert.is_open(), "the receipt of a different language asks about restarting");
-    assert!(page.state.restart_offered);
-    assert!(effects.iter().any(|e| matches!(e.fx, Fx::Seat(FocusTarget::ContainerGroup(g)) if g == ALERT_GROUP)), "focus moves to the alert");
-    assert!(!restart_requested(&effects), "the offer itself restarts nothing");
+    let (_, effects) = page_after_a_saved_change();
+    assert!(asks_to_restart(&effects), "the receipt of a different language asks about restarting");
+    assert!(!restart_requested(&effects), "asking restarts nothing");
 }
 
 #[test]
-fn saving_the_running_language_or_failing_offers_nothing() {
+fn saving_the_running_language_or_failing_asks_nothing() {
     let _guard = nj_base::testlock::serial();
     let running = nj_platform::i18n::current().preference();
     let _saved = SavedLanguage::new(another_language(running));
@@ -220,33 +223,48 @@ fn saving_the_running_language_or_failing_offers_nothing() {
     let (_, reply) = save_request(activate(&mut page, lang(running)));
     reply.send(true).unwrap();
     let (landed, effects) = poll(&mut page);
-    assert!(landed && !page.alert.is_open() && effects.is_empty(), "back to the running language: nothing to restart for");
+    assert!(landed && effects.is_empty(), "back to the running language: nothing to restart for");
     let (_, reply) = save_request(activate(&mut page, lang(another_language(running))));
     reply.send(false).unwrap();
-    let (landed, _) = poll(&mut page);
-    assert!(landed && page.state.failed && !page.alert.is_open(), "an unsaved pick offers no restart");
+    let (landed, effects) = poll(&mut page);
+    assert!(landed && page.state.failed && !asks_to_restart(&effects), "an unsaved pick asks nothing");
 }
 
 #[test]
-fn restart_now_requests_a_restart() {
+fn only_a_yes_restarts_and_a_no_keeps_the_change_for_the_next_start() {
     let _guard = nj_base::testlock::serial();
     let _saved = SavedLanguage::new(nj_platform::i18n::current().preference());
-    let (mut page, _) = page_with_restart_offer();
-    let effects = press(&mut page, ScreenEvent::PressCommit(nj_machine::machine::PressId(1)), super::super::registry::ALERT + 1);
-    assert!(restart_requested(&effects));
-    assert!(!page.alert.is_open() && !page.state.restart_offered);
+    let (mut page, _) = page_after_a_saved_change();
+    assert!(!restart_requested(&answer(&mut page, false)));
+    assert!(page.pending());
+    assert!(restart_requested(&answer(&mut page, true)));
 }
 
+/// The receipt can land after the person has moved on. With the guide pushed on top, the page still
+/// asks and hears the answer; once BACK has left the page, there is nobody to hear it and it does not
+/// ask, although it is still sliding out.
 #[test]
-fn later_or_back_dismisses_without_restarting() {
+fn a_receipt_asks_from_under_another_page_but_not_from_a_page_that_is_leaving() {
     let _guard = nj_base::testlock::serial();
+    let _session = scratch_session("language-late-receipt");
     let _saved = SavedLanguage::new(nj_platform::i18n::current().preference());
-    for ev in [ScreenEvent::PressCommit(nj_machine::machine::PressId(1)), back_key()] {
-        let (mut page, _) = page_with_restart_offer();
-        let effects = press(&mut page, ev, super::super::registry::ALERT);
-        assert!(!restart_requested(&effects));
-        assert!(!page.alert.is_open() && !page.state.restart_offered);
-        assert!(page.pending(), "the change still applies at the next start");
-        assert!(effects.iter().any(|e| matches!(e.fx, Fx::Seat(FocusTarget::Elem(_)))), "focus returns to the list");
+    for left in [false, true] {
+        let mut surface = RouteSurface::new(EntryId(0), InstanceId(0), Family::Settings, SettingsPage::Root, crate::catalog_fetch::HubsSnapshot::empty_for_test().view());
+        step(&mut surface, ScreenEvent::Mount, None);
+        step(&mut surface, ScreenEvent::Activate(root_key(RootId::Language)), None);
+        settle(&mut surface);
+        let target = another_language(nj_platform::i18n::current().preference());
+        let (_, reply) = save_request(step(&mut surface, ScreenEvent::Activate(lang(target)), None));
+        if left {
+            step(&mut surface, back_key(), None);
+            assert!(surface.push.leaving.is_some());
+        } else {
+            step(&mut surface, ScreenEvent::Activate(contribute()), None);
+        }
+        reply.send(true).unwrap();
+        let landed = step(&mut surface, ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), None);
+        assert_eq!(asks_to_restart(&landed), !left);
+        let answered = AppMsg::Answered { question: Question::Restart, yes: true };
+        assert_eq!(restart_requested(&step(&mut surface, ScreenEvent::App(answered), None)), !left);
     }
 }

@@ -125,6 +125,7 @@ pub(crate) fn apply_more_action(ps: &mut crate::route::PlaybackSession, pa: &mut
                 crate::route::set_quality(ps, q);
             }
         }
+        crate::appkit::more_menu::Action::SetZoom(z) => crate::route::select_picture_zoom(z),
         // Lab builds only. Nothing about playback changes: the snapshot is taken and the toast
         // reports, over whatever the player is doing.
         crate::appkit::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps),

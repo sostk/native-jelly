@@ -401,11 +401,28 @@ fn place_exported(mt: &MainThread, eng: &mut super::engine::Engine) {
     if super::sink().window_mode() != super::VP_EXPORTED {
         return;
     }
+    place_plane(mt, eng);
+}
+
+/// The source region for what is playing: never one for a preview, which has no menu to change it.
+fn wanted_region() -> Option<super::ZoomRegion> {
+    if super::preview::occupies() { None } else { super::zoom_region() }
+}
+
+fn place_plane(mt: &MainThread, eng: &mut super::engine::Engine) {
     let (w, h) = SHARED.video_raster();
     let src = if w > 0 && h > 0 { (w, h) } else { (1920, 1080) };
     let (x, y, w, h, _) = plane_rect();
-    let rv = unsafe { super::sink().place_window(mt, src.0, src.1, x, y, w, h) };
+    let region = wanted_region();
+    let src = region.map_or(src, |(frame, _)| frame);
+    let rv = match region {
+        None => unsafe { super::sink().place_window(mt, src.0, src.1, x, y, w, h) },
+        Some((_, r)) => unsafe {
+            super::sink().crop_window(mt, src.0, src.1, r.x, r.y, r.width, r.height, x, y, w, h)
+        },
+    };
     eng.placed_src = src;
+    eng.placed_region = region;
     // RECORD it, do not merely log it. These three fields had no writer anywhere in the tree, so
     // `dg_place_rv` sat at its `i32::MIN` "never called" sentinel for the life of the process and
     // the diagnostics read-out rendered `Placed: not placed` in DANGER bold on every webOS 5+ set
@@ -416,7 +433,8 @@ fn place_exported(mt: &MainThread, eng: &mut super::engine::Engine) {
     SHARED.dg_placed_w.store(src.0, Relaxed);
     SHARED.dg_placed_h.store(src.1, Relaxed);
     super::log(&format!(
-        "vplane: exported window placed src={}x{} rv={rv}",
+        "vplane: {} placed src={}x{} rv={rv}",
+        if super::sink().window_mode() == super::VP_EXPORTED { "exported window" } else { "display window" },
         src.0, src.1
     ));
 }
@@ -1926,11 +1944,16 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // became known after Load. The demuxer publishes the coded size when it opens the stream,
     // which races the load thread — so the placement above may have used the fallback. Re-placing
     // costs one call, and Kodi re-places on every render-area change anyway.
+    // Both bindings: re-place when the picture zoom, or the shape it is worked out from, moved.
     // ----------
-    if eng.stage >= Stage::Playing && eng.placed_src != (0, 0) {
+    let exported = super::sink().window_mode() == super::VP_EXPORTED;
+    let placed = if exported { eng.placed_src != (0, 0) } else { eng.video_info_sent };
+    if eng.stage >= Stage::Playing && placed {
         let now = SHARED.video_raster();
-        if now.0 > 0 && now.1 > 0 && now != eng.placed_src {
-            place_exported(mt, eng);
+        let region = wanted_region();
+        let raster_moved = exported && region.is_none() && now.0 > 0 && now.1 > 0 && now != eng.placed_src;
+        if raster_moved || region != eng.placed_region {
+            place_plane(mt, eng);
         }
     }
 
@@ -2387,6 +2410,81 @@ mod native_seek_pump_tests {
             }
             panic!("the pump never armed the seek");
         }
+    }
+
+    /// **A zoom pick re-places the plane on the next frame, once, paused or not**, a raster that
+    /// moves re-crops, and Fit goes back to the whole frame. Untouched, the setting places nothing.
+    #[test]
+    fn a_zoom_pick_replaces_the_plane_once_and_fit_restores_it() {
+        use crate::route::{restore_picture_zoom, PictureZoom};
+        let _serial = nj_base::testlock::serial();
+        struct Restore(PictureZoom);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                restore_picture_zoom(self.0);
+            }
+        }
+        let _restore = Restore(crate::route::picture_zoom());
+        restore_picture_zoom(PictureZoom::Fit);
+        let mut rig = Rig::new(None);
+        let pipeline_reports = |w: i32, h: i32| {
+            let info = format!(r#"{{"video":{{"width":{w},"height":{h}}}}}"#);
+            let video = crate::player::video_geometry::source_video(info.as_bytes()).unwrap();
+            SHARED.source_video.store(video.pack(), Release);
+        };
+        SHARED.publish_video_raster(1440, 1080);
+        pipeline_reports(1440, 1080);
+        rig.eng().placed_src = (1440, 1080);
+        let taken = || std::mem::take(&mut *ffi_host::PLANE_LOG.lock().unwrap_or_else(|e| e.into_inner()));
+        taken();
+        rig.frame();
+        assert_eq!(taken(), [], "Fit is what is already placed");
+        for (zoom, want) in [
+            (PictureZoom::Crop, Some([0, 134, 1440, 810])),
+            (PictureZoom::Stretch, Some([0, 0, 1440, 1080])),
+            (PictureZoom::Fit, None),
+        ] {
+            restore_picture_zoom(zoom);
+            rig.frame();
+            rig.frame();
+            assert_eq!(taken(), [want], "{zoom:?}");
+        }
+        assert!(crate::player::pause(&mut rig.pa));
+        restore_picture_zoom(PictureZoom::Crop);
+        rig.frame();
+        assert_eq!(taken(), [Some([0, 134, 1440, 810])], "while paused");
+        // an adaptive stream changes size: the demuxer is a whole buffer ahead of the screen
+        SHARED.publish_video_raster(960, 720);
+        rig.frame();
+        assert_eq!(taken(), [], "the frames on screen are still the old size");
+        pipeline_reports(960, 720);
+        rig.frame();
+        assert_eq!(taken(), [Some([0, 90, 960, 540])], "the new size has reached the screen");
+        SHARED.publish_video_raster(1920, 1080);
+        pipeline_reports(1920, 1080);
+        rig.frame();
+        assert_eq!(taken(), [None], "a 16:9 picture has nothing to crop");
+    }
+
+    /// Authored subtitles stay on the panel in every zoom: over the whole picture when it is
+    /// stretched, in the fitted rect when it is cropped.
+    #[test]
+    fn authored_subtitles_stay_on_screen_in_every_zoom() {
+        use crate::player::video_geometry::Viewport;
+        use crate::route::{picture_zoom, restore_picture_zoom, PictureZoom};
+        let _serial = nj_base::testlock::serial();
+        let before = picture_zoom();
+        SHARED.reset_session();
+        SHARED.publish_video_raster(1440, 1080);
+        let fitted = Viewport { x: 240, y: 0, width: 1440, height: 1080 };
+        let whole = Viewport { x: 0, y: 0, width: 1920, height: 1080 };
+        let got = PictureZoom::LADDER.map(|zoom| {
+            restore_picture_zoom(zoom);
+            crate::player::video_viewport(1920, 1080)
+        });
+        restore_picture_zoom(before);
+        SHARED.reset_session();
+        assert_eq!(got, [fitted, fitted, whole]);
     }
 
     impl Drop for Rig {

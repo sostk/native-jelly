@@ -213,6 +213,20 @@ pump, the feed loop and `pushEOS` are untouched; seek takes LG's public `Seek` (
 implementations agree — ss4s stubs them all to `return true`, Kodi guards each with `if (acb)`.
 All that remains is placing the rect.
 
+**Placing part of the frame** (the player's Aspect ratio choice) is `vp_crop`, on both bindings:
+`SDL_webOSExportedSetCropRegion` with the coded frame, the source region and the on-screen rect, or
+`AcbAPI_setCustomDisplayWindow` with the last two. Kodi zooms and stretches with the same two calls.
+`SDL_webOSSetExportedWindow` also takes a source rect, but LG's open-source compositor
+(luna-surfacemanager, `webosforeign.cpp`) sends only the crop request down its crop path; there the
+ordinary placement ends a crop. The rect is always the whole panel and the region carries the
+proportions (`player::video_geometry::source_region`), so nothing is placed off screen. The frame
+size is the one the pipeline reports in `sourceInfo`, which it sends again when an adaptive stream
+reaches its new size (`measurements/p1b-logs/pipe_abr_oscillating_link.log` on webOS 4, and the same
+on webOS 11); until the first report the picture is fitted. Fit makes neither call. The symbols are
+in every inventoried release that has the binding. On webOS 11.2.0 (LG G6) screen captures showed
+the right picture for Fit, Crop and Stretch in SDR, HDR10 and Dolby Vision Profile 8.1, also paused,
+after a seek and across an adaptive size change. The ACB call is not device-verified.
+
 `vp_mode()` resolves which era this television is, once, by trying to `dlopen`/`dlsym` each.
 Neither is linked in either direction: naming `libAcbAPI` kills the process on webOS 5, and naming
 `SDL_webOSCreateExportedWindow` would do the same on webOS 4.5.

@@ -375,7 +375,7 @@ fn settings_opens_on_the_list_after_a_first_run_left_focus_in_the_answer_band() 
 /// runs, "not an optimization"). Settling THAT half needs `ui-sim` or a device. What stays
 /// this screen's own to prove, and provable with no drawing at all, is that the EVENT a
 /// hover produces — `ScreenEvent::FocusMoved` — never itself reaches `row_commit`/
-/// `band_commit`/`alert_answer`: only `Activate` and `PressCommit` may.
+/// `band_commit`: only `Activate` and `PressCommit` may.
 ///
 /// **The name is deliberately narrower than the sentence at the top of this comment**, and
 /// the re-green pass that audited these pins is why. An earlier spelling of it —
@@ -699,7 +699,7 @@ fn overflowing_disclosure_scrolls_before_draw_with_visible_choice_focus_and_repl
     use crate::ui::focus::{FocusEngine, Outcome};
     use nj_machine::machine::Measure;
     use crate::ui::rec::{Measurements, TableMeasure};
-    use crate::ui::screen::By;
+    use crate::ui::screen::{By, GroupKind};
     // Expand only BODY text: titles and links remain normal, while a future long disclosure
     // cannot fit even after its column has used all available width.
     struct ExpandedBody;

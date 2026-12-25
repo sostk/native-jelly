@@ -17,7 +17,6 @@
 use std::borrow::Cow;
 
 use crate::telemetry::consent::{self, Consent};
-use crate::ui::decision_alert::{Answers, Choice as AlertChoice, DecisionAlert};
 use crate::ui::document_reader::DocumentReader;
 use crate::ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKeys, RowKind};
 use crate::ui::frame::Budget;
@@ -27,17 +26,16 @@ use nj_machine::machine::{
 };
 use crate::ui::route_screen::RouteLayout;
 use crate::ui::screen::{
-    Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, FocusSource, FocusTarget,
-    Focusable, GroupKind, GroupSpec, HitSource, Hover, Part, Placed, RenderStrategy, Screen,
-    ScreenEvent, Seat, Step, Stop,
+    At, Dir, DrawFrame, FocusSource, FocusTarget, Focusable, GroupSpec, HitSource, Part,
+    Placed, RenderStrategy, Screen, ScreenEvent, Step,
 };
 use crate::ui::table::{Row, TableView};
 use crate::ui::table_screen::{BandPart, DocumentFocus, DocumentScreen, Header, TableScreen};
 use crate::ui::widgets::CtlPop;
 use crate::ui::{theme, Rect};
 
-use super::family::{form_activate, form_focus, form_right_target, palette, InnerHost, SettingsPage, ALERT_GROUP, BAND_GROUP, TABLE_GROUP};
-use super::registry::{alert_index, band_index, word, AppFx, ConsentCmd, LoopReq, ALERT};
+use super::family::{form_activate, form_focus, form_right_target, palette, InnerHost, SettingsPage, BAND_GROUP, TABLE_GROUP};
+use super::registry::{band_index, word, AppFx, AppMsg, ConsentCmd, LoopReq, Question};
 
 // ---- the words -------------------------------------------------------------------------------
 
@@ -114,7 +112,7 @@ enum Act {
     Open,
     FlipErrors,
     FlipUsage,
-    /// Ask "Delete all local data?" (the alert).
+    /// Ask "Delete all local data?".
     Delete,
 }
 
@@ -133,9 +131,6 @@ pub(crate) struct ConsentPage {
     /// The Settings draft (`errors`, `usage`) and what was stored when the page opened.
     draft: (bool, bool),
     base: (bool, bool),
-    alert: DecisionAlert,
-    /// The alert's two answers as drawn last (the map is the last DRAWN frame's, §7.6).
-    alert_frames: std::cell::Cell<Option<(Rect, Rect)>>,
     pop: CtlPop<2>,
     disclosure: DocumentReader,
     /// Measured at mount through Cx, so focus and draw use identical, replayable columns.
@@ -146,18 +141,16 @@ pub(crate) struct ConsentPage {
 struct ConsentState {
     mode: u8,
     draft: (bool, bool),
-    alert: bool,
     /// Canonical f32 target bits, not the number of scroll keys pressed.
     disclosure_pos: u32,
-    alert_scroll: u32,
 }
 
 impl LogicalState for ConsentState {
     fn write(&self, w: &mut Canon) {
-        w.u32(self.mode as u32).bool(self.draft.0).bool(self.draft.1).bool(self.alert).u32(self.disclosure_pos).u32(self.alert_scroll);
+        w.u32(self.mode as u32).bool(self.draft.0).bool(self.draft.1).u32(self.disclosure_pos);
     }
     fn probe(&self, out: &mut String) {
-        out.push_str(&format!("consent mode={} draft={:?} alert={} disclosure_pos={} alert_scroll={}", self.mode, self.draft, self.alert, self.disclosure_pos, self.alert_scroll));
+        out.push_str(&format!("consent mode={} draft={:?} disclosure_pos={}", self.mode, self.draft, self.disclosure_pos));
     }
 }
 
@@ -253,9 +246,8 @@ impl ConsentPage {
         // same screen's own Settings mode) really does want to land on its list — and the
         // container's generic mount path always asks for exactly `ContainerGroup(GroupId(0))`
         // on a fresh entry (`ModalStack::present`'s own `Life::Ev`). So this is the one page in
-        // the family that has to correct its own entry point, the way `row_commit`'s Delete arm
-        // traps focus on the alert: `RouteSurface::forward` hands the seat to the outer engine,
-        // which resolves it against THIS page's `groups()`.
+        // the family that has to correct its own entry point: `RouteSurface::forward` hands the seat to
+        // the outer engine, which resolves it against THIS page's `groups()`.
         fx.seat(FocusTarget::ContainerGroup(BAND_GROUP));
         s
     }
@@ -267,8 +259,6 @@ impl ConsentPage {
             form: FormTable::new(super::registry::BAND),
             draft: base,
             base,
-            alert: DecisionAlert::new(),
-            alert_frames: std::cell::Cell::new(None),
             pop: CtlPop::new(),
             disclosure: DocumentReader::new().with_size(theme::size::BODY),
             layout: RouteLayout::screen(),
@@ -279,9 +269,7 @@ impl ConsentPage {
                     Mode::FirstRun { product: true, .. } => 2,
                 },
                 draft: base,
-                alert: false,
                 disclosure_pos: 0,
-                alert_scroll: 0,
             },
         }
     }
@@ -380,9 +368,6 @@ impl ConsentPage {
             entry: self.entry,
             labels,
             scales: [self.pop.scale(0), self.pop.scale(1)],
-            alert_open: self.alert.is_open(),
-            alert_frames: self.alert_frames.get(),
-            alert_choice: self.alert.choice(),
             uncommitted: self.uncommitted(),
         }
     }
@@ -465,38 +450,14 @@ impl ConsentPage {
             }
             None | Some(Act::Open) => {}
             Some(Act::Delete) => {
-                self.alert.open_with_body(nj_platform::i18n::msg::settings_consent_delete_question_c(), nj_platform::i18n::msg::settings_consent_delete_scope());
-                self.state.alert_scroll = 0;
-                self.state.alert = true;
-                // the alert traps focus: seat the engine on its answers
-                fx.seat(FocusTarget::ContainerGroup(ALERT_GROUP));
+                fx.push(Fx::App(AppFx::Ask(Question::DeleteLocalData)));
             }
         }
         fx.invalidate(nj_machine::present::Provenance::Input);
     }
-
-    /// The deletion was confirmed and runs: the alert says so and takes no more input, until the loop
-    /// drops this page with the data (`app::run::finish_local_erasure`). Not in [`ConsentState`]: a
-    /// recording ends with the confirmation, and a replay deletes nothing.
-    fn deleting(&self) -> bool {
-        self.alert.answers() == Answers::None
-    }
-
-    fn alert_answer(&mut self, destructive: bool, fx: &mut Effects<'_, InnerHost>) {
-        if destructive {
-            fx.push(Fx::App(AppFx::Loop(LoopReq::DeleteAllLocalData)));
-            self.alert.reconcile_card(nj_platform::i18n::msg::settings_consent_deleting_c(), Vec::new(), Answers::None);
-            return;
-        }
-        self.alert.dismiss();
-        self.state.alert = false;
-        fx.seat(FocusTarget::ContainerGroup(TABLE_GROUP));
-        fx.invalidate(nj_machine::present::Provenance::Input);
-    }
 }
 
-/// The page's focus composition: the table, the band (when it has controls) and — while the
-/// delete alert is open — the alert's two answers ALONE (a modal traps focus, §7.3 step 7).
+/// The page's focus composition: the table, and the band when it has controls.
 struct ConsentView<'a> {
     layout: RouteLayout,
     table: &'a TableView,
@@ -508,12 +469,6 @@ struct ConsentView<'a> {
     title: &'static str,
     has_crumb: bool,
     scales: [f32; 2],
-    alert_open: bool,
-    alert_frames: Option<(Rect, Rect)>,
-    /// The alert's own current answer (Cancel or Destructive), read alongside `alert_open` so
-    /// `reconcile` can bounce a stray focus key back to wherever the alert ALREADY stood rather
-    /// than to a hardcoded default — see that method's doc for the bug this closes.
-    alert_choice: AlertChoice,
     uncommitted: bool,
 }
 
@@ -542,108 +497,25 @@ impl<'a> ConsentView<'a> {
         let top = self.screen().band.as_ref().map(|b| b.extent(measure).y).unwrap_or(self.layout.action.y);
         self.layout.narrative_copy_frame(self.has_crumb, self.title, top, measure)
     }
-    fn alert_key(&self, i: usize) -> FocusKey<u32> {
-        FocusKey {
-            entry: self.entry,
-            elem: ALERT + i as u32,
-        }
-    }
-    fn alert_rect(&self, i: usize) -> Rect {
-        match (self.alert_frames, i) {
-            (Some((c, _)), 0) => c,
-            (Some((_, d)), _) => d,
-            (None, _) => Rect::new(0.0, 0.0, 0.0, 0.0),
-        }
-    }
 }
 
 impl Focusable<InnerHost> for ConsentView<'_> {
     fn groups(&self, cx: &Cx<'_, InnerHost>, out: &mut Vec<GroupSpec>) {
-        if self.alert_open {
-            out.push(GroupSpec {
-                id: ALERT_GROUP,
-                kind: GroupKind::Row { wrap: false },
-                seat: Seat::First,
-                reachable: AxisMask::BOTH,
-                edge: [EdgeRule::Stop; 4],
-                extent: self.alert_rect(0).union(self.alert_rect(1)),
-                len: 2,
-                elem: ElemKind::Control,
-            });
-            return;
-        }
         Focusable::<InnerHost>::groups(&self.screen(), cx, out);
     }
     fn group_of(&self, key: &u32, cx: &Cx<'_, InnerHost>) -> Option<GroupId> {
-        if self.alert_open {
-            return alert_index(*key).map(|_| ALERT_GROUP);
-        }
         Focusable::<InnerHost>::group_of(&self.screen(), key, cx)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, InnerHost>) -> Step<u32> {
-        if self.alert_open {
-            return match (alert_index(key.elem), dir) {
-                (Some(0), Dir::Right) => Step::Move(self.alert_key(1)),
-                (Some(1), Dir::Left) => Step::Move(self.alert_key(0)),
-                _ => Step::Edge,
-            };
-        }
         Focusable::<InnerHost>::neighbour(&self.screen(), key, dir, cx)
     }
     fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, at: At) -> Option<Placed> {
-        if self.alert_open {
-            let i = alert_index(*key)?;
-            let r = self.alert_rect(i);
-            return Some(Placed {
-                rect: r,
-                rest_rect: r,
-                clip: Rect::FULL,
-                index: Some(i as u32),
-            });
-        }
         Focusable::<InnerHost>::place(&self.screen(), key, cx, at)
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        if self.alert_open {
-            // Whatever `want` names, focus must land back on ONE of the alert's two keys
-            // while it is up — but WHICH one is the bug this branch used to get wrong.
-            // `want` can legitimately be a stray non-alert key here: `FocusEngine::set`
-            // (`ui/focus.rs`) parks ANY resolved pointer hit into the engine's persisted
-            // scope unconditionally — its own doc describes a hover as "the engine records
-            // it and answers the move for the owner to act on", with no mention of consulting
-            // `Focusable::groups` first — and the table's own row stops keep registering on
-            // every draw regardless of the scrim (see the `Activate` arm's doc above for why
-            // a hit still resolves there). So a pointer sitting anywhere over the table, not
-            // even clicked, reliably produces exactly this call with a non-alert `want`.
-            // Before this fix the fallback for that case was the LITERAL constant 0 (Cancel),
-            // which silently overwrote whatever the person had actually selected: a keyboard
-            // user who arrow-key'd onto "Delete" and then only MOVED THE MOUSE over the page
-            // underneath — no click, just a hover recomputing the pointer's nearest stop —
-            // would find their choice reset to Cancel on the very next frame, for a reason
-            // nothing on screen explained. The honest answer is the alert's OWN currently
-            // selected choice (`alert_choice`, mirrored from `DecisionAlert::choice` in
-            // `view()`): a stray `want` simply bounces off the alert exactly where it already
-            // stood, rather than at whichever answer happens to be element 0.
-            return self.alert_key(match alert_index(want.elem) {
-                Some(i) => i,
-                None => match self.alert_choice {
-                    AlertChoice::Cancel => 0,
-                    AlertChoice::Destructive => 1,
-                },
-            });
-        }
-        if alert_index(want.elem).is_some() {
-            return FocusKey {
-                entry: self.entry,
-                elem: self.keys.key_at(self.table.sel.max(0) as usize).map_or(0, |k| k.0),
-            };
-        }
         Focusable::<InnerHost>::reconcile(&self.screen(), want, cx)
     }
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        if self.alert_open {
-            return self.alert_key(0);
-        }
         Focusable::<InnerHost>::seat(&self.screen(), g, from, cx)
     }
 }
@@ -657,110 +529,36 @@ impl Machine<InnerHost> for ConsentPage {
             ScreenEvent::Tick(t) => {
                 let dt = t.dt();
                 self.form.table.update(dt, self.list_frame().h);
-                self.alert.update(dt);
                 self.disclosure.update(dt);
                 let band = cx.focus.current.and_then(|k| band_index(k.elem));
                 self.pop.step(band, dt);
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } => {
-                if let Some(i) = alert_index(to.elem) {
-                    self.alert.set_choice(if i == 1 { AlertChoice::Destructive } else { AlertChoice::Cancel });
-                } else {
-                    form_focus(&mut self.form, to.elem);
-                }
+                form_focus(&mut self.form, to.elem);
                 Handled::Yes
             }
             ScreenEvent::Activate(e) => {
-                // **The alert traps the pointer.** A row is `Activate::Direct` (`ui/table_screen.rs`'s
-                // `TablePart::draw`), so a click anywhere on the table underneath the alert's scrim
-                // still resolves a hit and reaches here — the engine's hit map has no notion of a
-                // modal scrim, only of which stop drew on top. `ui/focus.rs`'s `set()` will even have
-                // already written that row as `cx.focus.current` by the time this arrives. Refusing
-                // the COMMIT here, unconditionally, is what actually stops a click from toggling a
-                // switch, opening a preview or reaching Done while "Delete all local data?" is up —
-                // reproducing legacy `pointer_focus`'s refusal (`!menu_open() || … || delete_alert()
-                // .is_open() || …`) at the one point that matters, since this file cannot register or
-                // un-register the library's own hit stops (`ui/table_screen.rs` is not ours to touch).
-                //
-                // **Gated on `visible()`, not `is_open()`.** `Popover::dismiss` — run the
-                // instant ANY answer commits, Cancel included — flips `is_open()` false at
-                // once, but the panel and its scrim keep drawing at falling alpha for the
-                // whole exit fade, roughly half a second (`decision_alert.rs`'s own doc:
-                // `visible()` is "open, or still fading out"; `Popover`'s module doc tells
-                // callers in general to gate INPUT on `is_open()` and DRAWING on `visible()`,
-                // which is right for a popover whose dismissal hands input back to something
-                // that was already live underneath — a sheet over a page that never stopped
-                // scrolling). That general rule is wrong for THIS caller specifically: the
-                // alert's underneath is this same screen's own switches, Done and the Delete
-                // row that opens this very alert again, so trusting `is_open()` here reopened
-                // exactly the bug this whole arm exists to close — a click landing during the
-                // fade could toggle a switch, open a document preview, or walk straight back
-                // into "Delete all local data?" while its predecessor was still visibly
-                // dissolving on screen.
-                if self.alert.visible() {
-                    return Handled::Yes;
-                }
-                if alert_index(*e).is_none() && band_index(*e).is_none() {
+                if band_index(*e).is_none() {
                     self.row_commit(*e, fx);
                 }
                 Handled::Yes
             }
             ScreenEvent::PressCommit(_) => {
-                let Some(k) = cx.focus.current else {
-                    return Handled::Yes;
-                };
-                if let Some(i) = alert_index(k.elem) {
-                    // **Gate on the alert still being OPEN — `k.elem` naming one of its two
-                    // keys is not, by itself, proof the alert is live.** `cx.focus.current` is
-                    // the dispatcher's own steady-state record, and it can go stale for exactly
-                    // one frame: the press machine's `Commit` events are appended to `head`
-                    // AFTER a frame's own key-down events (`ui/dispatch.rs::frame_with`, steps
-                    // 2 then 4), and a step's own emissions — including `alert_answer`'s re-seat
-                    // onto `TABLE_GROUP` — join the BACK of the queue rather than running
-                    // in-place (`Dispatcher::absorb`). So a BACK press that lands in the same
-                    // (or an earlier) frame's FIFO ahead of an ALREADY-ARMED `PressCommit`
-                    // against "Delete" runs first, dismisses the alert via the `Key::Back` arm
-                    // below (`is_open()` flips false at once), and only THEN does the stale
-                    // commit fire — still carrying `focus.current == ALERT + 1`, a closed
-                    // alert's last-known selection, because the re-seat that would have moved
-                    // it off that key is still waiting behind it in the queue. Answering
-                    // unconditionally here read that stale selection and erased the
-                    // television's local data after the person had already cancelled — a
-                    // keyboard-only, narrow-window defect, but a destructive one, and the
-                    // regression test below (`a_stale_presscommit_after_the_alert_was_already_
-                    // dismissed_deletes_nothing`) reproduces the exact ordering rather than
-                    // taking this reasoning on faith.
-                    if self.alert.is_open() && !self.deleting() {
-                        self.alert_answer(i == 1, fx);
-                    }
-                } else if !self.alert.visible() {
-                    // Twin of the `Activate` guard above, for the band's own commit kind
-                    // (`Activate::Press`, armed on key-down and committed on release) — gated
-                    // on `visible()` rather than `is_open()` for the same reason that guard
-                    // gives: the alert's dismissal FADE (`Popover::dismiss`, ~0.5 s) leaves
-                    // `is_open()` false while the panel and its scrim are still on screen, and
-                    // a stray band commit landing in that window — Done, or a first-run answer
-                    // on the page underneath — must not fire while the alert is still visibly
-                    // dissolving.
-                    if let Some(i) = band_index(k.elem) {
-                        self.band_commit(i, fx);
-                    }
+                if let Some(i) = cx.focus.current.and_then(|k| band_index(k.elem)) {
+                    self.band_commit(i, fx);
+                }
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::Answered { question: Question::DeleteLocalData, yes }) => {
+                if *yes {
+                    fx.push(Fx::App(AppFx::Loop(LoopReq::DeleteAllLocalData)));
                 }
                 Handled::Yes
             }
             ScreenEvent::Input(InputEvent {
                 kind: InputKind::Key { key: key @ (Key::Up | Key::Down), edge, .. }, ..
-            }) if *edge != nj_machine::machine::Edge::Up && self.alert.is_open() => {
-                self.state.alert_scroll = self.alert.scroll_by(
-                    cx.measure,
-                    if *key == Key::Up { -1 } else { 1 });
-                Handled::Yes
-            }
-            ScreenEvent::Input(InputEvent {
-                kind: InputKind::Key { key: key @ (Key::Up | Key::Down), edge, .. }, ..
             }) if *edge != nj_machine::machine::Edge::Up
-                && !self.alert.visible()
                 && cx.focus.current.is_some_and(|key| band_index(key.elem).is_some())
                 && matches!(self.mode, Mode::FirstRun { .. }) => {
                 let frame = self.view().disclosure_frame(cx.measure);
@@ -776,35 +574,6 @@ impl Machine<InnerHost> for ConsentPage {
                 kind: InputKind::Key { key, edge: nj_machine::machine::Edge::Down, at_edge, .. },
                 ..
             }) => {
-                if self.deleting() {
-                    return Handled::Yes;
-                }
-                if self.alert.is_open() {
-                    // the alert answers its own keys: BACK dismisses, OK is the press
-                    if *key == Key::Back {
-                        self.alert_answer(false, fx);
-                        return Handled::Yes;
-                    }
-                    return Handled::No;
-                }
-                if self.alert.visible() {
-                    // **Trap the dismissal FADE too, not only the logically open alert.**
-                    // `is_open()` above already went false the instant something answered it —
-                    // this frame's own BACK arm just above, an earlier frame's OK against one
-                    // of its two answers, or a stray click through the `Activate`/`PressCommit`
-                    // guards elsewhere in this `step` — but `dismiss()`'s exit choreography
-                    // leaves the panel and its scrim drawing at falling alpha for roughly half
-                    // a second more (`decision_alert.rs`'s `visible()`: "open, or still fading
-                    // out"). Falling through to the `match key` below during that window would
-                    // let a RIGHT press at the table's trailing edge run `row_commit` on
-                    // whatever row focus already sits on — opening a document preview, or,
-                    // worse, RE-OPENING this very alert if focus is still on "Delete all local
-                    // data" — while its predecessor is still visibly dissolving on screen.
-                    // There is nothing left for the alert ITSELF to answer here (that already
-                    // happened, above, on the frame `is_open()` went false), so this is a pure
-                    // trap and nothing more: every key is swallowed until the fade lands.
-                    return Handled::Yes;
-                }
                 match key {
                     // **A synthetic BACK is not a person's BACK.** `ui/dispatch.rs`'s edge-rule
                     // redelivery manufactures exactly this shape — `Key::Back`, `Edge::Down`,
@@ -880,7 +649,6 @@ impl Screen<InnerHost> for ConsentPage {
                 .with_copy_size(self.copy_size()).paint(p, f.measure);
         }
         let labels = self.band_labels();
-        let alert_open = self.alert.is_open();
         // Rule 9's guard (see `Self::uncommitted`'s doc), threaded through the SAME two builder
         // sites `view()` feeds `ConsentView` — this `draw()` reconstructs an equivalent
         // `TableScreen`/`BandPart` by hand rather than going through `ConsentView::screen()`
@@ -907,40 +675,6 @@ impl Screen<InnerHost> for ConsentPage {
             Part::<InnerHost>::draw(&mut ts.table, f, self.list_frame());
             if let Some(b) = ts.band.as_mut() {
                 Part::<InnerHost>::draw(b, f, layout.action);
-            }
-        }
-        // the delete alert over everything, its own scrim first; its answers are the stops the
-        // engine seats on while it is open
-        if self.alert.visible() {
-            self.alert.draw_scrim();
-            self.alert.draw(nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_delete_c(), f.measure);
-            let frames = self.alert.frames(f.measure);
-            self.alert_frames.set(Some(frames));
-            // **Register the two hit stops only once the entrance spring has actually arrived.**
-            // `frames()` is the FINAL layout — the panel `settled()` documents itself as reaching
-            // — but `self.alert.draw` above paints it through the popover's own appear spring, so
-            // for the first several frames after `open_with_body` the panel drawn on screen is
-            // still displaced and nearly transparent. Registering a stop at the final rect on
-            // frame one would let an impatient click land on "Delete" at a point where the panel
-            // has not visually arrived yet — `ui::decision_alert`'s own doc names this as rule 11
-            // and says every pointer caller gates on it; this is that gate, applied here.
-            if alert_open && self.alert.settled() && !self.deleting() {
-                for (i, r) in [frames.0, frames.1].into_iter().enumerate() {
-                    f.stop(
-                        crate::ui::Painter::root(),
-                        Stop {
-                            key: FocusKey {
-                                entry: self.entry,
-                                elem: ALERT + i as u32,
-                            },
-                            rect: r,
-                            rest_rect: r,
-                            clip: Rect::FULL,
-                            hover: Hover::Focus,
-                            activate: Activate::Press,
-                        },
-                    );
-                }
             }
         }
     }
@@ -1446,10 +1180,6 @@ mod document_tests;
 #[cfg(test)]
 #[path = "consent_focus_tests.rs"]
 mod focus_tests;
-
-#[cfg(test)]
-#[path = "consent_delete_alert_tests.rs"]
-mod delete_alert_tests;
 
 #[cfg(test)]
 #[path = "consent_text_fit_tests.rs"]

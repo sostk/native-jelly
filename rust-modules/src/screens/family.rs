@@ -278,7 +278,7 @@ pub(crate) fn inner_cx<'o, 'a: 'o, H: DirectoryLike>(cx: &Cx<'a, H>) -> Cx<'o, I
 
 /// Seat a form-backed page's table on the engine's focus: a row key parks the selection on that row
 /// and lights the list; the elem is a row's [`RowKey`] number, not its index. A key the form does
-/// not know (the band, the alert, a row that left) dims the list. Every page answers `FocusMoved`
+/// not know (the band, a row that left) dims the list. Every page answers `FocusMoved`
 /// with this, so the drawn selection and the engine never disagree.
 pub(crate) fn form_focus<Id, A, Dest>(form: &mut FormTable<Id, A, Dest>, elem: u32)
 where
@@ -297,10 +297,9 @@ where
     }
 }
 
-/// The band's group in every page of the family; the table is `GroupId(0)`, an alert `GroupId(2)`.
+/// The band's group in every page of the family; the table is `GroupId(0)`.
 pub(crate) const TABLE_GROUP: GroupId = GroupId(0);
 pub(crate) const BAND_GROUP: GroupId = GroupId(1);
-pub(crate) const ALERT_GROUP: GroupId = GroupId(2);
 
 /// **The ONE activation path of every form page in the family** (docs/settings-form.md,
 /// "Navigation"): resolve the focus key to its row and either push the row's destination — a

@@ -171,9 +171,12 @@ pub(crate) struct Engine {
     pub release_after_error: bool,
     pub stage: Stage,
     pub video_info_sent: bool, // videoInfoSent
-    /// webOS 5+ only: the source size the exported window was last placed with, so a corrective
-    /// re-place happens exactly once if the demuxer publishes the real one later. 0 = never placed.
+    /// The source size the plane was last placed with. On webOS 5+ it decides whether a corrective
+    /// re-place is due, once, when the demuxer publishes the real one later. 0 = never placed.
     pub placed_src: (c_int, c_int),
+    /// The source region the plane was last placed with ([`super::zoom_region`]); `None` = the whole
+    /// frame, fitted.
+    pub placed_region: Option<super::ZoomRegion>,
     pub eos_pushed: bool, // Kodi VIDEO_DRAIN: pushEOS() sent once at true EOF
     pub rebase_pending: bool, // g_rebase_pending
     /// The rebase above also anchors `disp_base` at the landed keyframe ([`arm_offset_rebase`]):
@@ -1959,6 +1962,7 @@ fn start_bufferfeed_inner(
         stage: Stage::Loading,
         video_info_sent: false,
         placed_src: (0, 0),
+        placed_region: None,
         eos_pushed: false,
         rebase_pending,
         anchor_at_rebase,
@@ -4440,6 +4444,7 @@ mod prime_livelock_tests {
             stage: Stage::Streaming,
             video_info_sent: true,
             placed_src: (0, 0),
+            placed_region: None,
             eos_pushed: false,
             rebase_pending: false,
             anchor_at_rebase: false,

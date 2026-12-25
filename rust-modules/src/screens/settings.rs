@@ -50,10 +50,9 @@ use crate::ui::table::Row;
 use crate::ui::table_screen::{Header, TableScreen};
 use crate::ui::{theme, Painter, Rect};
 
-use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, SettingsPage, ALERT_GROUP};
+use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, SettingsPage};
 use super::plaintext_question;
-use crate::ui::decision_prompt::{DecisionPrompt, PromptStep};
-use super::registry::{word, AppFx, DirectoryLike};
+use super::registry::{word, AppFx, AppMsg, DirectoryLike, Question};
 
 /// Which ceremony the surface carries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -304,7 +303,7 @@ impl RouteSurface {
                 // an inner page's Dismiss is the SURFACE's dismissal (consent's final answer)
                 Fx::Nav(NavOp::Dismiss(_)) => fx.push(Fx::Nav(NavOp::Dismiss(self.entry))),
                 Fx::Nav(op) => self.request(op, cx, fx),
-                // an inner page moving its focus (a row that opened an alert): the engine is the
+                // an inner page moving its focus: the engine is the
                 // outer one, and forwarding re-stamps the request as this surface's
                 Fx::Seat(target) => fx.seat(target),
                 // the keyboard belongs to the surface's instance for the same reason; the input it
@@ -313,6 +312,14 @@ impl RouteSurface {
                     MachineId::Instance(self.id),
                     Delivery::Keyboard { up },
                 )),
+                // A page that is sliding out would never hear the answer, so it no longer asks.
+                Fx::App(AppFx::Ask(question)) => {
+                    if self.inner.entries.iter().filter_map(|e| e.inst.as_ref())
+                        .any(|i| s.from == MachineId::Instance(i.id))
+                    {
+                        fx.push(Fx::App(AppFx::Ask(question)));
+                    }
+                }
                 Fx::App(a) => fx.push(Fx::App(a)),
                 Fx::Log(l) => fx.push(Fx::Log(l)),
                 Fx::Press(arm) => fx.push(Fx::Press(arm)),
@@ -498,10 +505,9 @@ fn mount_page(
 ///  * `PreferencesPage` (Playback, Audio & subtitle languages): the selected field's `RowKey`, confirmed
 ///    values and pending/error presentation. See `screens::preferences::SHAPE`.
 ///  * `PickerPage` (one preference's choice list, `SettingsPage::Picker`): which field, the
-///    selected option's position, the checked option, pending/error presentation and the Force
-///    acknowledgement state. See `screens::preferences::PICKER_SHAPE`.
+///    selected option's position, the checked option and pending/error presentation. See `screens::preferences::PICKER_SHAPE`.
 ///  * `ConsentPage` (Privacy & data, and each first-run stage) → `ConsentState`: the mode, both
-///    halves of the draft decision, and whether the delete alert is up.
+///    halves of the draft decision and the reading position of the first-run disclosure.
 ///  * `OnboardScreen` (Favorite libraries) → `OnboardState`: whether it is the Settings or the
 ///    first-run instance, whether it currently HAS an action band (the group set the engine is
 ///    reasoning about, cached at `rebuild` for the reason that field's own doc gives), and the
@@ -690,6 +696,15 @@ impl<H: DirectoryLike> Machine<H> for RouteSurface {
             ScreenEvent::StoreChanged(o, g) => {
                 for eid in self.inner.entries.iter().map(|e| e.id).collect::<Vec<_>>() {
                     self.deliver(eid, ScreenEvent::StoreChanged(*o, *g), cx, fx);
+                }
+                Handled::Yes
+            }
+            // To every page: a language save can land, and ask, while another page is on top of it.
+            // Each page takes the answers to its own questions.
+            ScreenEvent::App(AppMsg::Answered { question, yes }) => {
+                for eid in self.inner.entries.iter().map(|e| e.id).collect::<Vec<_>>() {
+                    let answer = AppMsg::Answered { question: *question, yes: *yes };
+                    self.deliver(eid, ScreenEvent::App(answer), cx, fx);
                 }
                 Handled::Yes
             }
@@ -1718,9 +1733,6 @@ struct LanguagePage {
     form: FormTable<LangId, LangAction, SettingsPage>,
     state: LanguageState,
     save: Option<(nj_platform::i18n::Preference, std::sync::mpsc::Receiver<bool>)>,
-    /// *Restart to change the language?* — offered when a pick that differs from the running
-    /// language has been SAVED; *Restart now* asks the loop to restart the app in place.
-    alert: DecisionPrompt,
 }
 
 struct LanguageState {
@@ -1729,17 +1741,15 @@ struct LanguageState {
     sel: RowKey,
     failed: bool,
     busy: bool,
-    restart_offered: bool,
 }
 
 impl LogicalState for LanguageState {
     fn write(&self, w: &mut Canon) {
-        w.u32(self.sel.0).u8(LANGUAGES.iter().position(|p| *p == self.selected).unwrap_or(0) as u8).bool(self.failed).bool(self.busy)
-            .bool(self.restart_offered);
+        w.u32(self.sel.0).u8(LANGUAGES.iter().position(|p| *p == self.selected).unwrap_or(0) as u8).bool(self.failed).bool(self.busy);
     }
     fn probe(&self, out: &mut String) {
-        out.push_str(&format!("language selected={} sel={} failed={} busy={} restart_offered={}", self.selected.tag(), self.sel.0,
-            self.failed, self.busy, self.restart_offered));
+        out.push_str(&format!("language selected={} sel={} failed={} busy={}", self.selected.tag(), self.sel.0,
+            self.failed, self.busy));
     }
 }
 
@@ -1747,10 +1757,8 @@ impl LanguagePage {
     fn new(entry: EntryId) -> Self {
         let selected = nj_platform::i18n::saved_preference();
         let sel = LangId::Choice(selected).key();
-        let alert = DecisionPrompt::new(ALERT_GROUP, super::registry::ALERT, super::registry::ALERT + 1,
-            nj_platform::i18n::msg::settings_language_restart_later_c(), nj_platform::i18n::msg::settings_language_restart_now_c());
         let mut page = Self { entry, form: FormTable::new(super::registry::BAND),
-            state: LanguageState { selected, sel, failed: false, busy: false, restart_offered: false }, save: None, alert };
+            state: LanguageState { selected, sel, failed: false, busy: false }, save: None };
         page.rebuild();
         page
     }
@@ -1797,7 +1805,7 @@ impl LanguagePage {
     }
 
     /// The save's receipt, when it has landed. A saved pick that differs from the running
-    /// language offers the restart; returning to the running language has nothing to apply.
+    /// language asks whether to restart now; returning to the running language has nothing to apply.
     fn poll_save(&mut self, fx: &mut Effects<'_, InnerHost>) -> bool {
         let Some((preference, receipt)) = &self.save else { return false; };
         let success = match receipt.try_recv() {
@@ -1811,46 +1819,15 @@ impl LanguagePage {
         self.save = None;
         self.rebuild();
         if success && self.pending() {
-            self.offer_restart(fx);
+            fx.push(Fx::App(AppFx::Ask(Question::Restart)));
         }
         true
-    }
-
-    /// Open the alert seated on *Later*, so an OK held through the save never restarts.
-    fn offer_restart(&mut self, fx: &mut Effects<'_, InnerHost>) {
-        self.alert.open(nj_platform::i18n::msg::settings_language_restart_question_c(),
-            nj_platform::i18n::msg::settings_language_restart_body());
-        self.state.restart_offered = true;
-        self.focus(fx, ALERT_GROUP);
-    }
-
-    /// Hand the engine's focus to `group`: the alert's answers, or back to the focused row.
-    fn focus(&self, fx: &mut Effects<'_, InnerHost>, group: GroupId) {
-        let focus = if group == ALERT_GROUP {
-            FocusTarget::ContainerGroup(group)
-        } else {
-            FocusTarget::Elem(FocusKey { entry: self.entry, elem: self.state.sel.0 })
-        };
-        fx.seat(focus);
     }
 }
 
 impl Machine<InnerHost> for LanguagePage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
-        match self.alert.step(ev, cx) {
-            PromptStep::Pass => {}
-            PromptStep::Done(handled) => return handled,
-            PromptStep::Answer(restart) => {
-                self.state.restart_offered = false;
-                if restart {
-                    fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::Restart)));
-                }
-                self.focus(fx, GroupId(0));
-                fx.invalidate(Provenance::Input);
-                return Handled::Yes;
-            }
-        }
         match ev {
             ScreenEvent::Mount => {
                 // The generic modal Enter runs before queued mount effects. Remembering a
@@ -1861,7 +1838,6 @@ impl Machine<InnerHost> for LanguagePage {
                 Handled::Yes
             }
             ScreenEvent::Tick(t) => {
-                self.alert.update(t.dt());
                 if self.poll_save(fx) { fx.invalidate(nj_machine::present::Provenance::Input); }
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
                 Handled::Yes
@@ -1872,6 +1848,12 @@ impl Machine<InnerHost> for LanguagePage {
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
+            ScreenEvent::App(AppMsg::Answered { question: Question::Restart, yes }) => {
+                if *yes {
+                    fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::Restart)));
+                }
+                Handled::Yes
+            }
             ScreenEvent::Input(nj_machine::machine::InputEvent { kind: nj_machine::machine::InputKind::Key {
                 key: Key::Right, at_edge: true, .. }, .. }) => {
                 if let Some(key) = cx.focus.current.and_then(|k| form_right_target(&self.form, k.elem)) {
@@ -1884,47 +1866,7 @@ impl Machine<InnerHost> for LanguagePage {
     }
 }
 
-/// The list's focus, unless the restart alert is open: then its two answers alone (§7.3 step 7).
-impl Focusable<InnerHost> for LanguagePage {
-    fn groups(&self, cx: &Cx<'_, InnerHost>, out: &mut Vec<GroupSpec>) {
-        if !self.alert.groups(out, cx.measure) {
-            Focusable::<InnerHost>::groups(&self.view(), cx, out)
-        }
-    }
-    fn group_of(&self, key: &u32, cx: &Cx<'_, InnerHost>) -> Option<GroupId> {
-        match self.alert.group_of(*key) {
-            Some(answer) => answer,
-            None => Focusable::<InnerHost>::group_of(&self.view(), key, cx),
-        }
-    }
-    fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, InnerHost>) -> Step<u32> {
-        match self.alert.neighbour(key, dir) {
-            Some(step) => step,
-            None => Focusable::<InnerHost>::neighbour(&self.view(), key, dir, cx),
-        }
-    }
-    fn place(&self, key: &u32, cx: &Cx<'_, InnerHost>, at: At) -> Option<Placed> {
-        match self.alert.place(*key, cx.measure) {
-            Some(placed) => placed,
-            None => Focusable::<InnerHost>::place(&self.view(), key, cx, at),
-        }
-    }
-    fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        if let Some(key) = self.alert.reconcile(want) {
-            return key;
-        }
-        if self.alert.owns(want.elem) {
-            return FocusKey { entry: self.entry, elem: self.state.sel.0 };
-        }
-        Focusable::<InnerHost>::reconcile(&self.view(), want, cx)
-    }
-    fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, InnerHost>) -> FocusKey<u32> {
-        match self.alert.seat(g, self.entry) {
-            Some(key) => key,
-            None => Focusable::<InnerHost>::seat(&self.view(), g, from, cx),
-        }
-    }
-}
+crate::focusable_via_view!(LanguagePage, InnerHost, view);
 
 impl Screen<InnerHost> for LanguagePage {
     fn name(&self) -> &'static str { "language" }
@@ -1933,7 +1875,6 @@ impl Screen<InnerHost> for LanguagePage {
     fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, InnerHost>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, InnerHost>) {
         crate::ui::screen::Part::<InnerHost>::draw(&mut self.view(), f, Rect::FULL);
-        self.alert.draw(f, self.entry);
     }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
     fn focus_source(&self) -> FocusSource { FocusSource::Engine }

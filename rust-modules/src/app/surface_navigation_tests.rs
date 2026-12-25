@@ -462,6 +462,106 @@ fn the_settings_surface_owns_input_and_walks_its_own_stack() {
     assert_eq!(d.nav.tabs.stack.depth(), 1, "the app's page never moved");
 }
 
+/// A question over Settings, on the real tree and with the pointer: the list behind it gets nothing,
+/// neither a hover nor a click, the answer reaches the page that asked, and focus is on the row that
+/// asked afterwards.
+#[test]
+fn a_question_over_settings_keeps_the_list_behind_it_still_and_returns_to_the_row_that_asked() {
+    use crate::ui::screen::{Activate, Hover, Stop};
+    use crate::ui::Rect;
+    let _g = nj_base::testlock::serial();
+    for (last, yes) in [(Key::Ok, false), (Key::Back, false), (Key::Ok, true)] {
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
+        open_settings_at(&mut d, SettingsPage::Privacy);
+        frame(&mut d, &mut rig, AppArg::Home, tick(1), vec![]);
+        let settings = d.nav.modals.top().expect("Settings is up").entry.id;
+        let mut t = 2;
+        let mut run = |d: &mut Dispatcher<AppHost>, rig: &mut Bridge, kinds: Vec<InputKind<u32>>, frames: u32| {
+            let inputs = kinds.into_iter()
+                .map(|kind| InputEvent { at: tick(t), source: Source::Script, kind }).collect();
+            frame(d, rig, AppArg::Home, tick(t), inputs);
+            t += 1;
+            for _ in 1..frames {
+                frame(d, rig, AppArg::Home, tick(t), vec![]);
+                t += 1;
+            }
+        };
+        let press = |key| script_key(key, tick(0)).into_iter().map(|e| e.kind).collect::<Vec<_>>();
+        // Delete all local data is the page's last row.
+        for _ in 0..12 {
+            run(&mut d, &mut rig, press(Key::Down), 2);
+        }
+        let asked_from = d.focus().expect("a focused row");
+        assert_eq!(asked_from.entry, settings);
+        run(&mut d, &mut rig, press(Key::Ok), 40);
+        assert_eq!(overlay_word(&d), Some("question"));
+        let question = d.nav.modals.top().expect("the question is up").entry.id;
+        assert_eq!(d.focus(), Some(FocusKey { entry: question, elem: 0 }), "it opens on Cancel");
+
+        // The first row's stop, on the map as the page behind registers it.
+        let rect = Rect::new(900.0, 200.0, 600.0, 80.0);
+        d.input.hit.fill(vec![Stop { key: FocusKey { entry: settings, elem: 0 }, rect, rest_rect: rect,
+            clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Direct }]);
+        d.input.hit.swap();
+        d.input.hit.dpad_mode = false;
+        let behind = |d: &Dispatcher<AppHost>| {
+            d.nav.entry(settings).unwrap().inst.as_ref().unwrap().screen.state().hash()
+        };
+        let before = behind(&d);
+        for kind in [
+            InputKind::Pointer { x: rect.cx(), y: rect.cy(), hit: None },
+            InputKind::Click { x: rect.cx(), y: rect.cy(), hit: None },
+        ] {
+            run(&mut d, &mut rig, vec![kind], 2);
+            assert_eq!(behind(&d), before, "the page behind took the pointer");
+            assert_eq!(d.focus(), Some(FocusKey { entry: question, elem: 0 }));
+        }
+
+        let _ = rig.take_reqs();
+        if yes {
+            run(&mut d, &mut rig, press(Key::Right), 2);
+        }
+        run(&mut d, &mut rig, press(last), 60);
+        assert_eq!(rig.take_reqs(), if yes { vec![LoopReq::DeleteAllLocalData] } else { vec![] });
+        if yes {
+            assert_eq!(overlay_word(&d), Some("question"), "it says that the deletion runs");
+            continue;
+        }
+        assert_eq!(overlay_word(&d), Some("privacy"), "the question has left");
+        assert_eq!(d.focus(), Some(asked_from), "back on the row that asked");
+    }
+}
+
+/// A question whose asker no longer has the input is not asked: here a second one, under the first.
+#[test]
+fn a_question_is_not_asked_under_another_one() {
+    use crate::screens::registry::Question;
+    let _g = nj_base::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
+    open_settings(&mut d);
+    frame(&mut d, &mut rig, AppArg::Home, tick(1), vec![]);
+    let settings = d.nav.instance_of(d.nav.modals.top().unwrap().entry.id).unwrap();
+    let mut t = 2;
+    for questions in [[Question::Restart, Question::DeleteLocalData], [Question::InstallHbr, Question::ForceDirectPlay]] {
+        for question in questions {
+            d.emit(MachineId::Instance(settings), Fx::App(AppFx::Ask(question)));
+        }
+        for _ in 0..2 {
+            frame(&mut d, &mut rig, AppArg::Home, tick(t), vec![]);
+            t += 1;
+        }
+    }
+    let asked: Vec<_> = d.nav.modals.surfaces.iter().filter_map(|s| match &s.entry.arg {
+        AppArg::Question(arg) => Some(arg.question),
+        _ => None,
+    }).collect();
+    assert_eq!(asked, [Question::Restart]);
+}
+
 /// **Phase 10: the profile menu is a SURFACE over the page whose chip was pressed.**
 ///
 /// `Route::Account { over: BarHost }` existed to answer three questions the container answers

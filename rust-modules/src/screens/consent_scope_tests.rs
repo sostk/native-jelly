@@ -138,9 +138,8 @@ fn the_product_stage_combines_both_answers_into_one_record_and_dismisses_the_sur
 
 /// A pointer click on a table row is `ScreenEvent::Activate`, dispatched by the engine
 /// (`ui/dispatch.rs`'s pointer-resolve, `Activate::Direct`) — every OTHER test in this file
-/// drives the row's effect through `row_commit` directly, which leaves the guard just added
-/// to `Machine::step`'s `Activate` arm (and the `alert_index`/`band_index` routing beside it)
-/// entirely ungraded by anything that looks like a real press.
+/// drives the row's effect through `row_commit` directly, which leaves `Machine::step`'s
+/// `Activate` arm ungraded by anything that looks like a real press.
 #[test]
 fn a_settings_toggle_commits_through_the_activate_event() {
     let _g = nj_base::testlock::serial();
@@ -162,7 +161,7 @@ fn a_settings_toggle_commits_through_the_activate_event() {
 
 /// The band's twin of the test above: a real OK press or pointer release on a control is
 /// `ScreenEvent::PressCommit`, routed by `cx.focus.current` — every other first-run test
-/// drives `band_commit` directly. The alert's own mapping is pinned separately, above.
+/// drives `band_commit` directly.
 #[test]
 fn a_first_run_answer_commits_through_the_presscommit_event() {
     let m = FixtureMeasure;
@@ -222,4 +221,32 @@ fn first_run_separates_crash_and_product_consent() {
     }
     assert!(nj_platform::i18n::msg::settings_consent_product_body().contains("exact viewing history"));
     assert_ne!(nj_platform::i18n::msg::settings_consent_crash_title(), nj_platform::i18n::msg::settings_consent_product_title());
+}
+
+// ---- deleting everything is asked first -----------------------------------------------
+
+/// OK on the Delete row asks; the page deletes nothing itself, and only a yes to its own question
+/// asks the loop to.
+#[test]
+fn only_a_yes_to_the_delete_question_asks_the_loop_to_delete() {
+    let _g = nj_base::testlock::serial();
+    let m = FixtureMeasure;
+    let c = test_cx(&m);
+    let (mut out, mut present) = sink();
+    let mut page = ConsentPage::settings(EntryId(1), &c, &mut mk_fx(&mut out, &mut present));
+    let deletes = |out: &[Stamped<InnerHost>]| out.iter()
+        .filter(|s| matches!(s.fx, Fx::App(AppFx::Loop(LoopReq::DeleteAllLocalData)))).count();
+    out.clear();
+    page.step(&ScreenEvent::Activate(page.key_of(RowId::Delete)), &c, &mut mk_fx(&mut out, &mut present));
+    assert!(out.iter().any(|s| matches!(s.fx, Fx::App(AppFx::Ask(Question::DeleteLocalData)))));
+    assert_eq!(deletes(&out), 0, "asking deletes nothing");
+    for (question, yes, want) in [
+        (Question::DeleteLocalData, false, 0),
+        (Question::Restart, true, 0),
+        (Question::DeleteLocalData, true, 1),
+    ] {
+        out.clear();
+        page.step(&ScreenEvent::App(AppMsg::Answered { question, yes }), &c, &mut mk_fx(&mut out, &mut present));
+        assert_eq!(deletes(&out), want, "{question:?} yes={yes}");
+    }
 }

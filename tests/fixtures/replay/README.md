@@ -392,3 +392,11 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**Settings' questions as a surface (25 December 2026):** the yes/no questions in Settings left their
+pages for `AppArg::Question`, so the shape moved from `5702851558509959791` to
+`15162016685624555359` and all three anchors were refused. They were captured afresh against the seed-1
+mock server in the Linux simulator, with the pacing above, imported with `tools/nativejelly-rec import`
+and marked `anchor: true` again. The Home, Settings and Person flows contain 502, 1364 and 909 frames, and
+all three replayed SAME in Targets and Resolve on two consecutive runs of `tests/replay_fixtures.py`.
+Nothing was hand-edited.

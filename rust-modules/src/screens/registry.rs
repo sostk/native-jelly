@@ -179,6 +179,9 @@ pub(crate) enum AppFx {
     Player(PlayerReq),
     /// The item context menu's committed row (phase 10) — see [`ItemMenuReq`].
     ItemMenu(ItemMenuReq),
+    /// Ask the person a yes/no question over the surface that emits this. The bridge presents it as
+    /// a surface of its own, and the answer comes back as [`AppMsg::Answered`].
+    Ask(Question),
     /// The Jellyfin sign-in screen's network steps and its handoff — see [`JfAuthCmd`].
     JfAuth(JfAuthCmd),
     RemoteSubtitle(crate::metadata::subtitle_download::Command),
@@ -1364,6 +1367,35 @@ pub(crate) enum AppMsg {
     /// The *Audio & Subtitles* surface committed a row: Play on the page on `(sid, rk)` starts on
     /// `choice` while the page describes the version whose part is `part`.
     TracksChosen { sid: crate::catalog::ServerId, rk: String, part: String, choice: crate::metadata::TrackChoice },
+    /// The answer to an [`AppFx::Ask`], delivered to the surface that asked.
+    Answered { question: Question, yes: bool },
+}
+
+/// The yes/no questions a page can ask ([`AppFx::Ask`]). `screens::question` holds their words; what
+/// a yes does is the asking page's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Question {
+    /// Settings → Language: restart now, so a saved language applies?
+    Restart,
+    /// Privacy & data: delete all local data?
+    DeleteLocalData,
+    /// Playback → Direct Play: force it?
+    ForceDirectPlay,
+    /// Playback → HBR audio: download and install the kernel module?
+    InstallHbr,
+}
+
+/// [`AppArg::Question`]'s payload: what is asked, and the instance the answer is delivered to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct QuestionArg {
+    pub(crate) host: nj_machine::machine::InstanceId,
+    pub(crate) question: Question,
+}
+
+impl QuestionArg {
+    pub(crate) fn write(&self, c: &mut Canon) {
+        c.u32(self.host.0).u8(self.question as u8);
+    }
 }
 
 /// What the consent machine is told (§2.3): a person's answer to both questions at once.
@@ -1475,6 +1507,8 @@ pub(crate) mod word {
     pub(crate) const PICKER: &str = "picker";
     pub(crate) const CONSENT: &str = "consent";
     pub(crate) const ONBOARD: &str = "onboard";
+    /// A yes/no question over Settings (`screens::question`), whichever one it is.
+    pub(crate) const QUESTION: &str = "question";
     /// The QR sign-in (`screens::login::LoginScreen`). Same spelling as `app::words::route_word`'s
     /// `AppArg::Login` arm — see this module's doc for why that equality is load-bearing.
     pub(crate) const LOGIN: &str = "login";
@@ -1490,13 +1524,11 @@ pub(crate) mod word {
 /// `ui/` never names `screens/`), so the one place that actually MINTS a band element
 /// (`BandPart::key`) carries its own copy of this literal with a comment pointing back here. The
 /// assertion below is what keeps that a documented duplication rather than a silent one: if a
-/// future edit moves this constant without moving its twin, `band_index`/`alert_index` would
+/// future edit moves this constant without moving its twin, `band_index` would
 /// misresolve every control in the family's action row (Privacy & data's Share/Don't Share, every
 /// screen's Done/Try again) the next time anyone TYPED the mismatch, rather than the next time
 /// anyone ran the app on a television.
 pub(crate) const BAND: u32 = 0x4000_0000;
-/// The decision alert's two answers (Cancel, Delete), above the band.
-pub(crate) const ALERT: u32 = 0x4000_0100;
 
 const _: () = assert!(
     BAND == crate::ui::table_screen::BAND_BASE,
@@ -1535,10 +1567,7 @@ pub(crate) fn band_elem(i: usize) -> u32 {
 /// `None`. So the bug was invisible on the television and fatal in `make check` — the reverse of
 /// the usual direction, and not something to re-derive from the diff.
 pub(crate) fn band_index(elem: u32) -> Option<usize> {
-    (elem >= BAND && elem < ALERT).then(|| (elem - BAND) as usize)
-}
-pub(crate) fn alert_index(elem: u32) -> Option<usize> {
-    (elem >= ALERT && elem < ALERT + 2).then(|| (elem - ALERT) as usize)
+    (elem >= BAND).then(|| (elem - BAND) as usize)
 }
 
 #[cfg(test)]
@@ -1547,35 +1576,21 @@ mod tests {
 
     /// A row index stays itself under `band_elem`/`band_index` for the whole practical range of
     /// an action row (never more than two controls in this family today, but the round trip is
-    /// asserted well past that so a widened band does not silently wrap into the alert's space).
+    /// asserted well past that).
     #[test]
     fn band_elem_and_band_index_round_trip() {
         for i in 0..64usize {
             let e = band_elem(i);
-            assert!(e >= BAND && e < ALERT, "band_elem({i}) = {e:#x} left the band's own range");
             assert_eq!(band_index(e), Some(i));
         }
     }
 
-    /// A raw table-row index (always far below [`BAND`]) is never mistaken for a band or alert
-    /// control — the three ranges the family's `u32` namespace is carved into must not overlap.
+    /// A raw table-row index (always far below [`BAND`]) is never mistaken for a band control.
     #[test]
-    fn a_table_row_index_is_neither_a_band_nor_an_alert_element() {
+    fn a_table_row_index_is_not_a_band_element() {
         for row in [0u32, 1, 2, 41, 4095] {
             assert_eq!(band_index(row), None, "row {row} must not resolve as a band control");
-            assert_eq!(alert_index(row), None, "row {row} must not resolve as an alert answer");
         }
-    }
-
-    /// The alert's two answers (Cancel, Delete) are the only two elements in its range, and the
-    /// band's own top control does not spill into it.
-    #[test]
-    fn the_alert_range_holds_exactly_two_answers_just_above_the_band() {
-        assert_eq!(alert_index(ALERT), Some(0));
-        assert_eq!(alert_index(ALERT + 1), Some(1));
-        assert_eq!(alert_index(ALERT + 2), None, "the alert's range is exactly two elements wide");
-        assert_eq!(band_index(ALERT - 1), Some((ALERT - 1 - BAND) as usize), "the band's range runs right up to the alert's");
-        assert_eq!(band_index(ALERT), None, "…and stops there — the two ranges must not overlap");
     }
 }
 
@@ -1664,6 +1679,8 @@ pub(crate) enum AppArg {
     /// The Collection page's summary sheet — the About panel over `collection::current()`. **It
     /// carries nothing**, for `PersonBio`'s reasons.
     CollectionAbout,
+    /// A yes/no question over the surface that asked it (`screens::question`).
+    Question(QuestionArg),
     /// plex.tv sign-in (QR) — shown when there is no usable session.
     Login,
     /// The "who's watching" Plex Home picker.
@@ -1705,7 +1722,8 @@ pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,S
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool},\
      Versions{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4],playing_part:opt<str>}}";
+     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4],playing_part:opt<str>},\
+     Question{host:u32,question:u8}}";
 
 impl LogicalState for AppArg {
     fn write(&self, c: &mut Canon) {
@@ -1732,6 +1750,7 @@ impl LogicalState for AppArg {
             }
             Self::LiveTv { sid } => { c.u32(37).u32(u32::from(sid.raw())); }
             Self::Favourites { sid } => { c.u32(38).u32(u32::from(sid.raw())); }
+            Self::Question(arg) => { c.u32(39); arg.write(c); }
             Self::AccountMenu => { c.u32(8); }
             Self::ItemMenu(arg) => { c.u32(9); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
@@ -1781,7 +1800,8 @@ impl crate::ui::screen::ScreenArg for AppArg {
             | AppArg::TracksPanel(_)
             | AppArg::AboutPanel
             | AppArg::PersonBio
-            | AppArg::CollectionAbout => Chrome::None,
+            | AppArg::CollectionAbout
+            | AppArg::Question(_) => Chrome::None,
         }
     }
     fn id(&self) -> ScreenId {
@@ -1807,6 +1827,7 @@ impl crate::ui::screen::ScreenArg for AppArg {
             AppArg::Playlists { .. } => 36,
             AppArg::LiveTv { .. } => 37,
             AppArg::Favourites { .. } => 38,
+            AppArg::Question(_) => 39,
             AppArg::AccountMenu => 19,
             // One id for all three entry points (a card, an episode still, a season tab): they are
             // three row sets of ONE screen, and `same_instance` must never let the container think
@@ -1936,6 +1957,7 @@ where
             AppArg::LiveTv { sid } => Box::new(crate::screens::livetv::LiveTvScreen::new(entry, *sid)),
             AppArg::Favourites { sid } => Box::new(crate::screens::favourites::FavouritesScreen::new(entry, *sid)),
             AppArg::AccountMenu => Box::new(crate::screens::account_menu::AccountMenuScreen::new(entry)),
+            AppArg::Question(arg) => Box::new(crate::screens::question::QuestionScreen::new(entry, *arg)),
             AppArg::ItemMenu(arg) => Box::new(crate::screens::item_menu::ItemMenuScreen::new(entry, arg.clone())),
             AppArg::PlayerOverlay(arg) => Box::new(
                 crate::screens::player::overlay::PlayerOverlayScreen::new(H::session(cx), H::metadata(cx), entry, arg.kind),
@@ -2132,6 +2154,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
         AppArg::AboutPanel,
         AppArg::PersonBio,
         AppArg::CollectionAbout,
+        AppArg::Question(QuestionArg { host: nj_machine::machine::InstanceId(1), question: Question::Restart }),
     ];
     // The player's panels are ONE screen with several kinds, and each answers a different
     // `Screen::name` — so every kind is listed, not one representative.
@@ -2150,6 +2173,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::AboutPanel
             | AppArg::PersonBio
             | AppArg::CollectionAbout
+            | AppArg::Question(_)
             | AppArg::PlayerOverlay(_)
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_) => {}
@@ -2217,7 +2241,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::tracks_panel::SHAPE,
     crate::screens::about_panel::SHAPE,
     crate::screens::person_bio::SHAPE,
-    "LocalizationSettingsV4{Root:{language:system|en|es|be},Language:{selected:system|en|es|be,focus:u32,busy:bool,failed:bool},Contribute:QrLink,LoginReportAlert:{send:bool,scroll_target_bits:u32},ConsentDisclosure:{scroll_target_bits:u32,scroll_owner:answer_band},ConsentDeleteDisclosure:{scroll_target_bits:u32},BandPart:MeasuredRowOrColumn}",
+    "LocalizationSettingsV5{Root:{language:system|en|es|be},Language:{selected:system|en|es|be,focus:u32,busy:bool,failed:bool},Contribute:QrLink,LoginReportAlert:{send:bool,scroll_target_bits:u32},ConsentDisclosure:{scroll_target_bits:u32,scroll_owner:answer_band},BandPart:MeasuredRowOrColumn}",
     crate::screens::preferences::SHAPE,
     crate::screens::preferences::PICKER_SHAPE,
     crate::screens::jf_login::SHAPE,
@@ -2229,6 +2253,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::playlists::SHAPE,
     crate::screens::livetv::SHAPE,
     crate::screens::favourites::SHAPE,
+    crate::screens::question::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -2392,7 +2417,10 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // what it was to restore; the detail page records the season and episode it is to be opened at, and
 // whether another page was on top.
 // Previous pin: 0x4634c5009fe21e42.
-const SCREEN_SHAPES_PIN: u64 = 0x50c61dd10460e53d;
+// Settings' yes/no questions are a surface of their own: `AppArg` gains `Question`,
+// `screens::question::SHAPE` joins the inventory, and the Language, picker and Privacy & data pages
+// record no question any more. Previous pin: 0x50c61dd10460e53d.
+const SCREEN_SHAPES_PIN: u64 = 0xe12f1eda65fa3033;
 
 #[cfg(test)]
 mod arg_tests {

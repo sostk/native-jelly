@@ -19,9 +19,7 @@
 //!   were registered on the last presented frame.
 //!
 //! Screens that must not be clickable through their own fade therefore have to say so themselves
-//! for now — `screens/consent.rs` gates its commit arms on `DecisionAlert::visible()` rather than
-//! `is_open()` for exactly this reason, and says so at each guard. Wiring the container phase in
-//! here would let those screens drop that defence; it is a library change with a blast radius
+//! for now. Wiring the container phase in here would spare them that; it is a library change with a blast radius
 //! across every surface, so it belongs to the phase that owns the hit map's remaining work
 //! (spec §7.5-§7.6) rather than to the screen migration that found it (2026-09-07).
 

@@ -406,6 +406,11 @@ impl Popover {
         self.enter_closing();
         nj_machine::idle::invalidate();
     }
+    /// The appear fraction of a panel the CONTAINER opens and fades: its own spring drives the
+    /// motion, and this popover is never opened, so it holds no counter and only draws.
+    pub(crate) fn set_appear(&mut self, appear: f32) {
+        self.appear = Spring::at(appear);
+    }
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
@@ -575,22 +580,15 @@ impl Popover {
 /// process — which is why this impl did not exist and was not missed.
 ///
 /// **Restructure phase 5b made popovers droppable, and with them this leak reachable.** An owned
-/// screen (`screens::consent`'s `ConsentPage`, which holds a `DecisionAlert`, which holds one of
-/// these) lives inside a `ModalStack` entry and is DROPPED when its surface is torn down. So:
-/// open Privacy & data, press "Delete all local data?", then dismiss the whole Settings surface
-/// while that alert is up — BACK at the family's root, or the loop's `dismiss_surfaces_now` on an
-/// app-switch — and the page is dropped with `open == true`. `OPEN_COUNT` never returns to zero,
-/// and since its one consumer is [`any_open`], the glass tab bar concludes a modal is up and stops
-/// drawing its backdrop **for the rest of the session**, with nothing in any log.
+/// screen that holds a `DecisionAlert`, which holds one of these, is DROPPED when its entry goes, and
+/// it can go with the alert up. Then `OPEN_COUNT` never returns to zero, and since its one consumer is
+/// [`any_open`], the glass tab bar concludes a modal is up and stops drawing its backdrop **for the
+/// rest of the session**, with nothing in any log.
 ///
 /// `close` rather than `dismiss` is the right call here, and deliberately: a dismiss starts a FADE,
 /// and there is nothing left to fade — the object is going away this instant. `close` is already
 /// the "release everything now" path and is a no-op on a panel that holds nothing, so this is
 /// exact for the common case of a closed popover being dropped.
-///
-/// The host suite found it as cross-test pollution three modules away: `screens::consent`'s two
-/// alert tests end with the alert open, and `ui::popover`'s counter tests then failed on
-/// `!any_open()` — passing alone, failing in a full run.
 impl Drop for Popover {
     fn drop(&mut self) {
         self.close();

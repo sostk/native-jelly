@@ -22,7 +22,9 @@
 //! **Quality leads.** It is the primary playback control this popover exists to reach — a rung
 //! picked here re-routes the picture that is on screen right now (see below). On the ROOT it is one
 //! headerless drill-in row ([`MoreRow::OpenQuality`]) whose value is the current rung's label;
-//! RIGHT or OK pushes the **Quality page** (a title band, then the rungs). **Options** trails it on
+//! RIGHT or OK pushes the **Quality page** (a title band, then the rungs). **Aspect ratio**
+//! ([`MoreRow::OpenZoom`]) is the same kind of row for [`PictureZoom`], present only where the
+//! television can show part of a frame ([`crate::player::picture_zoom`]). **Options** trails them on
 //! the root: the diagnostics switch is an overflow affordance, something a viewer reaches for once,
 //! to photograph a bug, not a control anyone returns to.
 //!
@@ -82,6 +84,7 @@ use crate::ui::page_stack::{
 };
 use crate::ui::panel_motion::PanelMotion;
 use crate::ui::table::Row;
+use crate::route::PictureZoom;
 use crate::ui::{theme, Rect};
 use crate::route::{SleepChoice, SleepTimer, SLEEP_MINUTES};
 
@@ -93,6 +96,8 @@ pub enum Action {
     ToggleStats,
     /// select a rung of the playback-quality ladder ([`crate::route::set_quality`])
     SetQuality(crate::route::Quality),
+    /// choose how the picture fills the panel ([`crate::route::select_picture_zoom`])
+    SetZoom(PictureZoom),
     /// set, restart or turn off the sleep timer ([`crate::route::SleepTimer`])
     SetSleep(SleepChoice),
     /// **Lab builds only** — snapshot and upload the diagnostic ring (`crate::lab`). Here as well
@@ -108,6 +113,8 @@ pub(crate) enum MorePage {
     /// The playback-quality ladder: one checked-rung row per rung ([`MoreRow::Act`] of a
     /// [`Action::SetQuality`]).
     Quality,
+    /// The picture zoom choices, one checked row each ([`Action::SetZoom`]).
+    Zoom,
     /// The sleep timer's choices, the active one checked ([`Action::SetSleep`]).
     Sleep,
 }
@@ -117,6 +124,7 @@ impl MorePage {
     fn title(self) -> String {
         match self {
             Self::Quality => nj_platform::i18n::msg::widgets_menu_quality().to_string(),
+            Self::Zoom => nj_platform::i18n::msg::widgets_menu_zoom().to_string(),
             Self::Sleep => nj_platform::i18n::msg::widgets_menu_sleep_timer().to_string(),
         }
     }
@@ -125,6 +133,7 @@ impl MorePage {
     fn code(self) -> u32 {
         match self {
             Self::Quality => 1,
+            Self::Zoom => 2,
             Self::Sleep => 3,
         }
     }
@@ -136,6 +145,8 @@ impl MorePage {
 pub(crate) enum MoreRow {
     /// The root's Quality row ([`MorePage::Quality`]): reads out the current rung.
     OpenQuality,
+    /// The root's Aspect ratio row ([`MorePage::Zoom`]): reads out the current choice.
+    OpenZoom,
     /// The root's Sleep timer row ([`MorePage::Sleep`]): reads out the time left.
     OpenSleep,
     Act(Action),
@@ -175,6 +186,9 @@ pub(crate) struct MoreMenuState {
     forced: bool,
     /// The rung the root's Quality row reads out and the Quality page checks, as of the last build.
     current: crate::route::Quality,
+    /// The picture zoom as of the last build, or `None` where the television offers no choice
+    /// ([`crate::player::picture_zoom`]).
+    zoom: Option<PictureZoom>,
     /// The sleep timer, and whether its page offers End of current video, as of the last build.
     sleep: (SleepTimer, bool),
     /// The pages pushed above the root, outermost first (empty = the root): each remembers the row
@@ -203,6 +217,9 @@ impl FormId for Action {
             Action::SetQuality(Quality::P720) => 14,
             Action::SetQuality(Quality::P720Low) => 15,
             Action::SetQuality(Quality::P480) => 16,
+            Action::SetZoom(PictureZoom::Fit) => 20,
+            Action::SetZoom(PictureZoom::Crop) => 21,
+            Action::SetZoom(PictureZoom::Stretch) => 22,
             Action::SetSleep(SleepChoice::Off) => 23,
             Action::SetSleep(SleepChoice::EndOfEpisode) => 24,
             Action::SetSleep(SleepChoice::Minutes(m)) => 100 + m,
@@ -213,8 +230,9 @@ impl FormId for Action {
 impl FormId for MoreRow {
     fn key(&self) -> RowKey {
         match self {
-            // free in `Action`'s key space (0..=2, 10..=16, 23..=24 and 100 up)
+            // free in `Action`'s key space (0..=2, 10..=16, 20..=24 and 100 up)
             MoreRow::OpenQuality => RowKey(3),
+            MoreRow::OpenZoom => RowKey(4),
             MoreRow::OpenSleep => RowKey(5),
             MoreRow::Act(a) => a.key(),
         }
@@ -228,19 +246,20 @@ fn quality_offered(rows: &[Action], forced: bool) -> bool {
     !forced && rows.iter().any(|a| matches!(a, Action::SetQuality(_)))
 }
 
-/// The ROOT as a pure form: the Quality and Sleep timer drill-ins (headerless, like the Subtitles
-/// root's Style — each reads out its current setting as its value), then Options.
+/// The ROOT as a pure form: the Quality, Sleep timer and Aspect ratio drill-ins (headerless, like the
+/// Subtitles root's Style — each reads out its current setting as its value), then Options.
 fn root_form(
     ps: &crate::route::PlaybackSession,
     rows: &[Action],
     forced: bool,
     current: crate::route::Quality,
+    zoom: Option<PictureZoom>,
 ) -> MoreForm {
     let mut options = FormSection::new(nj_platform::i18n::msg::widgets_menu_options());
     for a in rows.iter().copied().filter(|a| !matches!(a, Action::SetQuality(_))) {
         options = options.item(MoreRow::Act(a), RowKind::Button, a, row_for(ps, a));
     }
-    let pages = FormSection::new("").item_if(
+    let mut drill_ins = FormSection::new("").item_if(
         quality_offered(rows, forced),
         MoreRow::OpenQuality,
         RowKind::Nav(MorePage::Quality),
@@ -252,7 +271,32 @@ fn root_form(
         Action::None,
         Row::new(nj_platform::i18n::msg::widgets_menu_sleep_timer()).value(sleep_value(ps.sleep)),
     );
-    Form::new().section(pages).section(options)
+    if let Some(zoom) = zoom {
+        drill_ins = drill_ins.item(
+            MoreRow::OpenZoom,
+            RowKind::Nav(MorePage::Zoom),
+            Action::None,
+            Row::new(nj_platform::i18n::msg::widgets_menu_zoom()).value(zoom_label(zoom)),
+        );
+    }
+    Form::new().section(drill_ins).section(options)
+}
+
+/// The Aspect ratio PAGE: every choice, the current one checked.
+fn zoom_form(ps: &crate::route::PlaybackSession, current: PictureZoom) -> MoreForm {
+    let sec = PictureZoom::LADDER.into_iter().map(Action::SetZoom).fold(FormSection::new(""), |sec, a| {
+        sec.choice(MoreRow::Act(a), a, row_for(ps, a), |id| *id == MoreRow::Act(Action::SetZoom(current)))
+    });
+    Form::new().section(sec)
+}
+
+fn zoom_label(zoom: PictureZoom) -> &'static str {
+    use nj_platform::i18n::msg;
+    match zoom {
+        PictureZoom::Fit => msg::widgets_menu_zoom_fit(),
+        PictureZoom::Crop => msg::widgets_menu_zoom_crop(),
+        PictureZoom::Stretch => msg::widgets_menu_zoom_stretch(),
+    }
 }
 
 /// The sleep timer's read-out on the root: the time left, or the choice itself where there is none.
@@ -304,11 +348,12 @@ impl MoreMenuState {
         let forced = crate::route::forced_direct_play(ps);
         let rows = rows_for(forced);
         let current = crate::route::quality();
+        let zoom = crate::player::picture_zoom();
         let mut form = FormTable::new(crate::ui::table_screen::BAND_BASE);
         form.table.compact = true; // a short action list — BODY labels, like the profile menu
         form.table.min_panel_w = theme::layout::PLAYER_MENU_MIN_W;
-        form.set_or_open(root_form(ps, &rows, forced, current), None);
-        let mut st = MoreMenuState { form, rows, forced, current, sleep: sleep_of(ps), pages: PageStack::new(), motion: PanelMotion::new() };
+        form.set_or_open(root_form(ps, &rows, forced, current, zoom), None);
+        let mut st = MoreMenuState { form, rows, forced, current, zoom, sleep: sleep_of(ps), pages: PageStack::new(), motion: PanelMotion::new() };
         // A quality entry (the failure screen's OK) opens straight on the Quality page with the
         // active rung focused, no slide: the viewer is fixing a bad decision, not browsing. Under
         // Force Direct Play there is no ladder, so it is the ordinary root.
@@ -335,6 +380,7 @@ impl MoreMenuState {
     fn page_form(&self, ps: &crate::route::PlaybackSession, page: MorePage) -> MoreForm {
         match page {
             MorePage::Quality => quality_form(ps, &self.rows, self.current),
+            MorePage::Zoom => zoom_form(ps, self.zoom.unwrap_or_default()),
             MorePage::Sleep => sleep_form(ps, self.sleep),
         }
     }
@@ -343,6 +389,7 @@ impl MoreMenuState {
     fn page_initial(&self, page: MorePage) -> Option<MoreRow> {
         match page {
             MorePage::Quality => Some(MoreRow::Act(Action::SetQuality(self.current))),
+            MorePage::Zoom => self.zoom.map(|z| MoreRow::Act(Action::SetZoom(z))),
             MorePage::Sleep => Some(MoreRow::Act(Action::SetSleep(self.sleep.0.choice()))),
         }
     }
@@ -367,7 +414,7 @@ impl MoreMenuState {
         let Some(saved) = self.pages.pop() else { return false };
         let leaving = page_stack::leave_page(&mut self.form);
         self.motion.begin_slide(leaving, -1.0);
-        let form = root_form(ps, &self.rows, self.forced, self.current);
+        let form = root_form(ps, &self.rows, self.forced, self.current, self.zoom);
         self.form.restore(form, Some(&saved.return_id), saved.scroll);
         self.form.table.set_title(None);
         true
@@ -426,7 +473,8 @@ impl MoreMenuState {
         self.sleep = sleep;
         if let Some(first) = self.pages.first().copied() {
             let page = self.pages.top().unwrap_or(MorePage::Quality);
-            if page == MorePage::Sleep || quality_offered(&self.rows, self.forced) {
+            // the zoom's offer is a fact about the television, so only the ladder can go away
+            if page != MorePage::Quality || quality_offered(&self.rows, self.forced) {
                 let fallback = self.page_initial(page);
                 let form = self.page_form(ps, page);
                 self.form.refresh_with(form, None, fallback.as_ref());
@@ -434,14 +482,14 @@ impl MoreMenuState {
                 // the ladder is gone under the viewer: back to the root, restoring the opener and
                 // scroll the stack saved at its first push
                 self.pages.clear();
-                let form = root_form(ps, &self.rows, self.forced, self.current);
+                let form = root_form(ps, &self.rows, self.forced, self.current, self.zoom);
                 self.form.restore(form, Some(&first.return_id), first.scroll);
                 self.form.table.set_title(None);
                 self.motion.cancel_slide();
             }
         } else {
             let keep = self.form.selected_id().copied();
-            self.form.set_or_open(root_form(ps, &self.rows, self.forced, self.current), keep.as_ref());
+            self.form.set_or_open(root_form(ps, &self.rows, self.forced, self.current, self.zoom), keep.as_ref());
         }
         true
     }
@@ -696,6 +744,7 @@ fn label(a: Action) -> std::borrow::Cow<'static, str> {
         // the rung names itself — rate and frame in one string, because the row already carries
         // the picker's leading mark (see this module's doc)
         Action::SetQuality(q) => q.label().into(),
+        Action::SetZoom(z) => zoom_label(z).into(),
         Action::SendDiagnostics => nj_platform::i18n::msg::widgets_menu_diagnostics().into(),
         Action::SetSleep(SleepChoice::Off) => nj_platform::i18n::msg::widgets_toggle_off().into(),
         Action::SetSleep(SleepChoice::Minutes(m)) => nj_platform::i18n::msg::core_duration_long_minutes(i64::from(m)).into(),
@@ -731,7 +780,7 @@ fn is_on(a: Action) -> bool {
     match a {
         Action::ToggleStats => stats_on(),
         // a page's choice is not a switch — see `row_for`: it takes the leading mark instead
-        Action::SetQuality(_) | Action::SetSleep(_) | Action::SendDiagnostics | Action::None => false,
+        Action::SetQuality(_) | Action::SetSleep(_) | Action::SetZoom(_) | Action::SendDiagnostics | Action::None => false,
     }
 }
 
@@ -772,6 +821,7 @@ fn quality_detail(q: crate::route::Quality, source_decodable: bool) -> &'static 
 fn row_for(ps: &crate::route::PlaybackSession, a: Action) -> Row {
     match a {
         Action::SetQuality(q) => Row::new(label(a)).detail(quality_detail(q, crate::route::source_decodable(ps))),
+        Action::SetZoom(_) => Row::new(label(a)),
         Action::SetSleep(_) => Row::new(label(a)),
         _ => Row::new(label(a)).toggle(is_on(a)),
     }
@@ -883,8 +933,8 @@ mod tests {
         let rows = rows_for(forced);
         let mut form = FormTable::new(crate::ui::table_screen::BAND_BASE);
         form.table.compact = true;
-        form.set_or_open(root_form(&ps, &rows, forced, current), None);
-        MoreMenuState { form, rows, forced, current, sleep: (SleepTimer::OFF, false), pages: PageStack::new(), motion: PanelMotion::new() }
+        form.set_or_open(root_form(&ps, &rows, forced, current, None), None);
+        MoreMenuState { form, rows, forced, current, zoom: None, sleep: (SleepTimer::OFF, false), pages: PageStack::new(), motion: PanelMotion::new() }
     }
 
     /// The same menu with the Quality page pushed (and its slide skipped).
@@ -1055,6 +1105,7 @@ mod tests {
             rows: rows.clone(),
             forced: false,
             current: Quality::Auto,
+            zoom: None,
             sleep: (SleepTimer::OFF, false),
             pages: PageStack::new(),
             motion: PanelMotion::new(),
@@ -1233,6 +1284,8 @@ mod tests {
         all.extend([SleepChoice::Off, SleepChoice::EndOfEpisode].into_iter().chain(SLEEP_MINUTES.map(SleepChoice::Minutes))
             .map(|c| MoreRow::Act(Action::SetSleep(c))));
         all.push(MoreRow::OpenSleep);
+        all.extend(PictureZoom::LADDER.map(|z| MoreRow::Act(Action::SetZoom(z))));
+        all.push(MoreRow::OpenZoom);
         let mut keys: Vec<u32> = all.iter().map(|a| a.key().0).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -1259,6 +1312,33 @@ mod tests {
         let mut moved = quality_page(Quality::P1080);
         moved.focus_key(Action::SetQuality(Quality::P480).key().0);
         assert_ne!(fp(&page), fp(&moved), "the selected KEY is in the canon");
+    }
+
+    /// **The Aspect ratio row is a drill-in beside Quality**: it reads out the current choice, opens
+    /// on it, and a pick commits. It stays under Force Direct Play, which only the ladder depends
+    /// on, and a television without the crop call has no row at all.
+    #[test]
+    fn the_aspect_ratio_row_opens_on_the_current_choice_and_commits_a_pick() {
+        let _serial = nj_base::testlock::serial();
+        let ps = crate::route::PlaybackSession::default();
+        assert!(menu(false, Quality::Original).form.index_of(&MoreRow::OpenZoom).is_none());
+        for forced in [false, true] {
+            let mut st = menu(forced, Quality::Original);
+            st.zoom = Some(PictureZoom::Crop);
+            let form = root_form(&ps, &st.rows, forced, st.current, st.zoom);
+            st.form.set_or_open(form, None);
+            assert_eq!(value_of(&mut st, MoreRow::OpenZoom), Some(zoom_label(PictureZoom::Crop).to_string()));
+            assert!(st.focus_key(MoreRow::OpenZoom.key().0));
+            assert_eq!(st.on_ok(&ps), MoreOk::Navigated);
+            assert_eq!(st.page(), Some(MorePage::Zoom));
+            assert_eq!(st.sel_id(), Some(MoreRow::Act(Action::SetZoom(PictureZoom::Crop))));
+            assert_eq!(st.keys().len(), PictureZoom::LADDER.len());
+            assert!(checked(&mut st, MoreRow::Act(Action::SetZoom(PictureZoom::Crop))));
+            st.focus_key(Action::SetZoom(PictureZoom::Stretch).key().0);
+            assert_eq!(st.on_ok(&ps), MoreOk::Action(Action::SetZoom(PictureZoom::Stretch)));
+            assert!(st.pop(&ps));
+            assert_eq!(st.sel_id(), Some(MoreRow::OpenZoom));
+        }
     }
 
     /// **A push slides the page and a pop slides it back; both rest.** The panel reports motion each
@@ -1394,6 +1474,7 @@ mod focus_tests {
             rows: Vec::new(),
             forced: false,
             current: crate::route::Quality::Auto,
+            zoom: None,
             sleep: (SleepTimer::OFF, false),
             pages: PageStack::new(),
             motion: PanelMotion::new(),
@@ -1496,8 +1577,10 @@ mod focus_tests {
             let _guard = language_on_this_thread_for_test(language);
             for q in crate::route::QUALITY_LADDER {
                 let mut root = MoreMenuState::new(&ps);
-                root.form.set(root_form(&ps, &rows, false, q), None);
-                check(language.tag(), &root.form);
+                for zoom in PictureZoom::LADDER {
+                    root.form.set(root_form(&ps, &rows, false, q, Some(zoom)), None);
+                    check(language.tag(), &root.form);
+                }
                 let mut page = MoreMenuState::new(&ps);
                 page.current = q;
                 page.rows = rows.clone();
@@ -1505,6 +1588,10 @@ mod focus_tests {
                 page.push(&ps, MorePage::Quality);
                 check(language.tag(), &page.form);
             }
+            let mut zoom = MoreMenuState::new(&ps);
+            zoom.zoom = Some(PictureZoom::Crop);
+            zoom.push(&ps, MorePage::Zoom);
+            check(language.tag(), &zoom.form);
             for choice in SLEEP_MINUTES.map(SleepChoice::Minutes).into_iter().chain([SleepChoice::Off, SleepChoice::EndOfEpisode]) {
                 let ps = with_sleep(choice);
                 let mut root = MoreMenuState::new(&ps);

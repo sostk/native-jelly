@@ -364,26 +364,12 @@ pub(crate) struct PreferencesPage {
     state: State,
     copy: String,
     txn: Txn,
-    /// The caption Size/Position the rows were last built from. Not canonical state: it only
-    /// notices a pick made elsewhere (the player's Style pages, or this page's picker, which
-    /// publish the live value before their write lands) so the cached read-outs are rebuilt.
-    look: (SubtitleSize, SubtitlePosition),
-    /// The font list and choice the rows were last built from.
-    font: (u32, String),
-    /// The playback-title pick the rows were last built from.
-    player_title: PlayerTitle,
-    /// The next-episode mode and skip interval the rows were last built from (not canonical
-    /// state, like `look`).
-    next_episode: NextEpisodeMode,
-    still_watching: StillWatching,
-    skip_interval: SkipInterval,
-    episode_navigation: EpisodeNavigation,
-    instant_dpad_seeking: InstantDpadSeeking,
-    back_hides_controls: BackHidesControls,
-    dts_passthrough: DtsPassthrough,
-    truehd_passthrough: DtsPassthrough,
-    /// Whether HBR support was present when the rows were last built (`es_carrier::hbr_available`).
-    hbr: bool,
+    /// The rows on show and the values they were built from, so a value that moves elsewhere (a save
+    /// landing, a pick in the player, a picker of this page) rebuilds the cached read-outs. Not
+    /// canonical state.
+    shown: Vec<(PickerKind, Value)>,
+    /// The server's font list the Subtitle font read-out was resolved against.
+    font_list: u32,
 }
 impl PreferencesPage {
     pub(crate) fn new(entry: EntryId, kind: Kind) -> Self {
@@ -391,10 +377,7 @@ impl PreferencesPage {
             state: State { kind, selected: 0, io: Io { busy: false, status: String::new() },
                 quality: crate::route::quality(), direct_play: crate::route::direct_play_mode(), values: Vec::new() },
             copy: String::new(), txn: Txn::new(false),
-            look: (crate::route::subtitle_size(), crate::route::subtitle_position()),
-            font: Default::default(),
-            player_title: PlayerTitle::Text,
-            next_episode: crate::route::next_episode_mode(), still_watching: crate::route::still_watching(), skip_interval: crate::route::skip_interval(), instant_dpad_seeking: crate::route::instant_dpad_seeking(), back_hides_controls: crate::route::back_hides_controls(), dts_passthrough: crate::route::dts_passthrough(), truehd_passthrough: crate::route::truehd_passthrough(), hbr: crate::player::es_carrier::hbr_available(), episode_navigation: crate::route::episode_navigation() };
+            shown: Vec::new(), font_list: 0 };
         if kind == Kind::Playback { crate::player::sub_font::refresh_list(); }
         s.rebuild(None);
         s
@@ -418,29 +401,28 @@ impl PreferencesPage {
     fn rebuild(&mut self, keep: Option<RowId>) {
         self.state.quality = crate::route::quality();
         self.state.direct_play = crate::route::direct_play_mode();
-        self.look = (crate::route::subtitle_size(), crate::route::subtitle_position());
-        self.font = (crate::player::sub_font::list_generation(), crate::player::sub_font::choice());
-        self.player_title = crate::player::title_art::title();
-        self.next_episode = crate::route::next_episode_mode();
-        self.still_watching = crate::route::still_watching();
-        self.instant_dpad_seeking = crate::route::instant_dpad_seeking();
-        self.back_hides_controls = crate::route::back_hides_controls();
-        self.dts_passthrough = crate::route::dts_passthrough();
-        self.truehd_passthrough = crate::route::truehd_passthrough();
-        self.hbr = crate::player::es_carrier::hbr_available();
-        self.episode_navigation = crate::route::episode_navigation();
-        self.skip_interval = crate::route::skip_interval();
+        self.font_list = crate::player::sub_font::list_generation();
         self.copy = copy_text(Subject::Page(self.state.kind), &self.state.io.status, self.state.direct_play).into_owned();
         let inputs = FieldListInputs {
             kind: self.state.kind, quality: self.state.quality, direct_play: self.state.direct_play,
             prefs: self.txn.prefs(), busy: self.state.io.busy, show_retry: !self.state.io.status.is_empty(),
-            hbr_row: (self.dts_passthrough.is_on() || self.truehd_passthrough.is_on()) && crate::player::hbr_support::offered(),
+            hbr_row: (crate::route::dts_passthrough().is_on() || crate::route::truehd_passthrough().is_on()) && crate::player::hbr_support::offered(),
         };
+        self.shown = fields_of(&inputs).iter()
+            .map(|&f| (f, resolve_value(f, inputs.quality, inputs.direct_play, inputs.prefs))).collect();
         self.state.values = fields_of(&inputs).iter()
             .map(|&f| field_readout(f, inputs.quality, inputs.direct_play, inputs.prefs)).collect();
         self.form.table.compact = false; self.form.table.header_ink = theme::TEXT_READING; self.form.table.list_focused = true;
         self.form.set(field_form(&inputs), keep.as_ref());
         self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
+    }
+    /// Whether anything the rows were built from has changed since. Every row on show is asked for its
+    /// value, so a new one is covered by being listed in [`fields_of`].
+    fn outdated(&self) -> bool {
+        let (quality, direct_play) = (crate::route::quality(), crate::route::direct_play_mode());
+        self.state.quality != quality || self.state.direct_play != direct_play
+            || self.font_list != crate::player::sub_font::list_generation()
+            || self.shown.iter().any(|(f, v)| *v != resolve_value(*f, quality, direct_play, self.txn.prefs()))
     }
     fn rebuild_keeping(&mut self) {
         let keep = self.form.selected_id().copied();
@@ -717,20 +699,7 @@ impl Machine<InnerHost> for PreferencesPage {
                 let adopted = self.txn.adopt_shared();
                 let had_rows = self.form.table.n_rows() > 0;
                 let landed = self.txn.poll(&mut self.state.io, fx) != Landed::Nothing;
-                if landed || stale || started || adopted || self.state.quality != crate::route::quality()
-                    || self.state.direct_play != crate::route::direct_play_mode()
-                    || self.look != (crate::route::subtitle_size(), crate::route::subtitle_position())
-                    || self.font != (crate::player::sub_font::list_generation(), crate::player::sub_font::choice())
-                    || self.player_title != crate::player::title_art::title()
-                    || self.next_episode != crate::route::next_episode_mode()
-                    || self.still_watching != crate::route::still_watching()
-                    || self.instant_dpad_seeking != crate::route::instant_dpad_seeking()
-                    || self.back_hides_controls != crate::route::back_hides_controls()
-                    || self.dts_passthrough != crate::route::dts_passthrough()
-                    || self.truehd_passthrough != crate::route::truehd_passthrough()
-                    || self.hbr != crate::player::es_carrier::hbr_available()
-                    || self.episode_navigation != crate::route::episode_navigation()
-                    || self.skip_interval != crate::route::skip_interval() {
+                if landed || stale || started || adopted || self.outdated() {
                     self.rebuild_keeping();
                     // An empty loading table had no engine seat. Give its first landing (or
                     // Retry row) one so OK works immediately, without moving an existing

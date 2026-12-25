@@ -45,6 +45,11 @@ A screen mounted as a modal surface is the same trait with a different `Style`; 
 instantiates the same screens a second time for its own inner stack, which is how one
 `OnboardScreen` mounts twice (§6.2).
 
+A page that needs a yes or no asks with `AppFx::Ask` and gets `AppMsg::Answered`
+(`screens/question.rs`). The question is a surface, so the page keeps its cursor and has no input to
+refuse while it is up. The player draws its two questions itself: a surface would freeze the page
+under it.
+
 ## A landing must not move ground somebody is looking at
 
 The Library's seven reported bugs in 2026-09 had one cause, and the shape recurs on every screen

@@ -21,7 +21,8 @@ controls. Embedded restyles share event/font allocations. Conversion and expande
 run without holding the source-store lock; publication rechecks the media generation and
 keeps the latest header if a style pick changes during the build. Large external scripts are
 rejoined on a worker; the old look remains until the new revision publishes. Text captions
-use the UI canvas while authored ASS uses the video viewport. With the transport open,
+use the UI canvas while authored ASS uses the video viewport, so neither leaves the screen when the
+picture is cropped (`player::video_viewport`). With the transport open,
 bottom text moves up; top/middle cues stay. A compositor region merging top and bottom
 content conservatively stays still. Native parsing, font loading and rasterization stay off
 the UI thread, and unchanged native regions retain their texture uploads.

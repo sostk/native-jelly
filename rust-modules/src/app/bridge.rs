@@ -372,6 +372,8 @@ pub(crate) struct Bridge {
     /// …and what the item context menu asked, drained by `content::content_requests` — which holds
     /// the route, the trail and the playback session's `&mut` that its dispatch needs.
     item_menu_reqs: Vec<crate::screens::registry::ItemMenuReq>,
+    /// The questions screens asked this frame, presented at its end ([`Self::present_questions`]).
+    questions: Vec<(MachineId, crate::screens::registry::Question)>,
     #[cfg(test)]
     keyboard_calls: Vec<bool>,
     #[cfg(test)]
@@ -579,6 +581,7 @@ impl Bridge {
             search_reqs: Vec::new(),
             player_reqs: Vec::new(),
             item_menu_reqs: Vec::new(),
+            questions: Vec::new(),
             #[cfg(test)]
             keyboard_calls: Vec::new(),
             #[cfg(test)]
@@ -642,6 +645,23 @@ impl Bridge {
 
     pub(crate) fn take_player_reqs(&mut self) -> Vec<crate::screens::registry::PlayerReq> {
         std::mem::take(&mut self.player_reqs)
+    }
+
+    /// Present the question a screen asked this frame (`AppFx::Ask`) over the surface that asked, as
+    /// long as that one still has the input: one question at a time, and none about something the
+    /// person has left.
+    fn present_questions(&mut self, d: &mut Dispatcher<AppHost>) {
+        for (from, question) in std::mem::take(&mut self.questions) {
+            let MachineId::Instance(host) = from else { continue };
+            let asker = d.nav.entry_of_instance(host).map(InputOwner::Entry);
+            if asker.is_none() || asker != d.nav.input_owner() {
+                continue;
+            }
+            d.nav.next_style = Style::Alert;
+            d.request(MachineId::Nav, NavOp::Present(AppArg::Question(
+                crate::screens::registry::QuestionArg { host, question })));
+            break;
+        }
     }
 
     pub(crate) fn take_item_menu_reqs(&mut self) -> Vec<crate::screens::registry::ItemMenuReq> {
@@ -1584,6 +1604,7 @@ impl Bridge {
             AppFx::Search(req) => self.search_reqs.push((from, req, self.effect_return.clone())),
             AppFx::Player(req) => self.player_reqs.push(req),
             AppFx::ItemMenu(req) => self.item_menu_reqs.push(req),
+            AppFx::Ask(question) => self.questions.push((from, question)),
             AppFx::JfAuth(command) => super::jf_login::execute(self, command),
             AppFx::RemoteSubtitle(command) => self.metadata_mut().remote_subtitle(command),
         }
@@ -1914,6 +1935,7 @@ fn frame_ingest(
         .expect("Session ingest requires an exactly addressed, admitted transfer batch");
     let report = nj_base::diag::spans::span("dframe", || d.frame_with(rig, tick, inputs, results, tap, false));
     d.prune(&report.unmounted);
+    rig.present_questions(d);
     keep_open_pages(d, rig);
     nj_base::diag::spans::span("dsync", || rig.sync_host(d));
     // On the simulator, a frame the video plane alone presented is not reported as damage: the
@@ -2531,26 +2553,7 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
         // A sign-out followed by a fresh sign-in can replace the session without restarting the
         // process. Re-read only at this one credentials handoff so the old account's in-memory
         // preference cannot leak into the new session.
-        let saved = crate::catalog::session::peek();
-        crate::route::restore_quality(
-            crate::dev::playback_quality_override().unwrap_or_else(|| saved.playback_quality()),
-        );
-        crate::route::restore_direct_play_mode(saved.direct_play_mode());
-        crate::route::restore_subtitle_size(saved.subtitle_size());
-        crate::route::restore_subtitle_position(saved.subtitle_position());
-        crate::player::sub_font::restore(saved.subtitle_font());
-        crate::player::title_art::restore(saved.player_title());
-        crate::route::restore_next_episode_mode(saved.next_episode_mode());
-        crate::route::restore_still_watching(saved.still_watching());
-        crate::route::restore_skip_interval(saved.skip_interval());
-        crate::route::restore_root_back(saved.root_back());
-        crate::route::restore_instant_dpad_seeking(saved.instant_dpad_seeking());
-        crate::route::restore_back_hides_controls(saved.back_hides_controls());
-        crate::route::restore_dts_passthrough(saved.dts_passthrough());
-        crate::route::restore_truehd_passthrough(saved.truehd_passthrough());
-        crate::route::restore_episode_navigation(saved.episode_navigation());
-        crate::player::restore_subtitle_tone(saved.subtitle_tone());
-        crate::player::restore_audio_enhancements(saved.audio_enhancements());
+        super::preferences::restore_saved(&crate::catalog::session::peek(), true);
         let endpoints = super::boot::install_pms_owned(bridge, &c.origin,
             &c.address, &c.token, c.tier, c.pin.as_ref(), &c.install);
         execute_endpoint_outcomes(pages, endpoints);

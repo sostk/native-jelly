@@ -986,30 +986,8 @@ pub(crate) unsafe fn construct(
     let mut pages = crate::ui::dispatch::Dispatcher::with_transition(Box::new(
         crate::ui::containers::transition::PageDip::new(),
     ));
-    // Install-wide playback preference, restored before any route can resolve a stream.
-    // A legacy file with no value resolves to Original; a new file can choose Auto only
-    // through route's explicit readiness gate (session::load records that decision once).
-    crate::route::restore_quality(
-        if controlled { session.playback_quality() }
-        else { crate::dev::playback_quality_override().unwrap_or_else(|| session.playback_quality()) },
-    );
-    crate::route::restore_direct_play_mode(session.direct_play_mode());
-    crate::route::restore_subtitle_size(session.subtitle_size());
-    crate::route::restore_subtitle_position(session.subtitle_position());
-    crate::player::sub_font::restore(session.subtitle_font());
-    crate::player::title_art::restore(session.player_title());
-    crate::route::restore_next_episode_mode(session.next_episode_mode());
-    crate::route::restore_still_watching(session.still_watching());
-    crate::route::restore_skip_interval(session.skip_interval());
-    crate::route::restore_root_back(session.root_back());
-    crate::route::restore_instant_dpad_seeking(session.instant_dpad_seeking());
-    crate::route::restore_back_hides_controls(session.back_hides_controls());
-    crate::route::restore_dts_passthrough(session.dts_passthrough());
-    crate::route::restore_truehd_passthrough(session.truehd_passthrough());
-    crate::route::restore_episode_navigation(session.episode_navigation());
-    // The subtitle tone rides the same file and the same moment: a preference, restored once.
-    crate::player::restore_subtitle_tone(session.subtitle_tone());
-    crate::player::restore_audio_enhancements(session.audio_enhancements());
+    // Before any route can resolve a stream.
+    super::preferences::restore_saved(&session, !controlled);
     // dev: /tmp/nativejelly-audioenh=off|boost|loudness — force the PERSISTED enhancement
     // preference right after it was restored from whatever the install actually has saved, so a
     // harness case's starting preference never depends on what an earlier run's pick left behind.

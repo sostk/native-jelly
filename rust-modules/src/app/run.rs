@@ -2133,17 +2133,11 @@ fn loop_requests(app: &mut App) {
             // so the surface goes with the screen under it: there is no host left for its
             // dismissal fade to run over, which is what `settings::hide()` used to say by hand.
             //
-            // **Both halves of that old `settings::hide()` matter, and this arm dropped both for
-            // a while.** `dismiss_surfaces_now` (not the ordinary, spring-driven
-            // `dismiss_surfaces`) is `ModalStack::hide`'s caller — see that function's doc for why
-            // a queued fade is actively wrong here: `delete_all_local_data_and_sign_out` above has
-            // already flipped `app.route` to `Route::Login`, so a Settings surface that took even
-            // one more frame to start fading, let alone the several a spring takes to settle,
-            // would composite its cached snapshot of the now-gone Settings/Home page over the
-            // freshly-mounted sign-in screen. The confirmed answer's own decision alert
-            // (`screens::consent.rs`'s `DecisionAlert`, nested inside this same surface) says
-            // *Deleting* until then and goes with the surface; it had frozen the page under it, so
-            // `blur_invalidate()` forces a recapture of what is on screen now.
+            // The question that was just answered is a surface too, over Settings. It says *Deleting*
+            // until the sweep has landed and goes with Settings then:
+            // `finish_local_erasure` hides every surface at once (`dismiss_surfaces_now`'s doc says
+            // why a fade is wrong here) and `blur_invalidate()`s, so that nothing is drawn from a
+            // picture of the screen the sweep erased.
             crate::screens::registry::LoopReq::DeleteAllLocalData => {
                 if request_local_erasure(&mut app.rec, &mut app.bridge, &mut app.pages) {
                     app.boot_initial = None;
@@ -2836,7 +2830,8 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 | AppArg::TracksPanel(_)
                 | AppArg::AboutPanel
                 | AppArg::PersonBio
-                | AppArg::CollectionAbout => crate::focusprobe::Screen::Home,
+                | AppArg::CollectionAbout
+                | AppArg::Question(_) => crate::focusprobe::Screen::Home,
         };
         // The probe reads the OWNER, and answers the resting cursor when no player is mounted —
         // which is what every non-player screen used to read off `App`'s second copy.

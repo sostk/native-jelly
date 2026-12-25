@@ -558,11 +558,46 @@ pub(crate) fn video_raster() -> (i32, i32) {
     SHARED.video_raster()
 }
 
-/// The picture inside the full-screen video window, including non-square pixels.
-pub(crate) fn video_viewport(width: i32, height: i32) -> video_geometry::Viewport {
+/// The pipeline's own description of the stream, or `None` until it has given one.
+fn source_video() -> Option<video_geometry::SourceVideo> {
+    video_geometry::SourceVideo::unpack(SHARED.source_video.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// The picture's displayed shape, non-square pixels included; square pixels until the pipeline
+/// has described the stream.
+fn picture_aspect() -> Option<video_geometry::Aspect> {
     let (w, h) = SHARED.video_raster();
-    video_geometry::Aspect::unpack(SHARED.video_aspect.load(std::sync::atomic::Ordering::Acquire))
+    source_video()
+        .map(video_geometry::SourceVideo::aspect)
         .or_else(|| video_geometry::Aspect::from_raster(w, h))
+}
+
+/// The picture zoom in force, or `None` on a set whose video plane takes no source region, where
+/// the choice is not offered.
+pub(crate) fn picture_zoom() -> Option<crate::route::PictureZoom> {
+    sink().can_crop().then(crate::route::picture_zoom)
+}
+
+/// A placement of part of the frame: the frame's raster, and the region of it to show.
+type ZoomRegion = ((i32, i32), video_geometry::Viewport);
+
+/// The part of the frame the zoom shows over the whole panel; `None` is the ordinary fit, also until
+/// the pipeline has described the stream. Both the raster and the shape are the pipeline's own
+/// (`Shared::source_video`), so the region belongs to the frames on screen.
+fn zoom_region() -> Option<ZoomRegion> {
+    let video = source_video()?;
+    let region = video_geometry::source_region(picture_zoom()?, video.aspect(), video.raster(), (1920, 1080))?;
+    Some((video.raster(), region))
+}
+
+/// Where authored (ASS/SSA) subtitles are laid out: the picture inside the full-screen video
+/// window, including non-square pixels. A stretched picture covers the window. A cropped one
+/// overhangs it, so its subtitles keep the fitted rect, which is always on screen.
+pub(crate) fn video_viewport(width: i32, height: i32) -> video_geometry::Viewport {
+    if picture_zoom() == Some(crate::route::PictureZoom::Stretch) {
+        return video_geometry::Viewport { x: 0, y: 0, width, height };
+    }
+    picture_aspect()
         .unwrap_or_else(|| video_geometry::Aspect::from_raster(width, height).unwrap())
         .fit(width, height)
 }
@@ -2428,8 +2463,8 @@ fn sf_on_event_inner(ty: c_int, num: i64, s: *const c_char, scope: shared::Event
         SHARED.video_fps_milli.store(fps_milli, Relaxed);
     }
     if find(b, b"\"video\"") {
-        if let Some(aspect) = video_geometry::source_aspect(b) {
-            SHARED.video_aspect.store(aspect.pack(), std::sync::atomic::Ordering::Release);
+        if let Some(video) = video_geometry::source_video(b) {
+            SHARED.source_video.store(video.pack(), std::sync::atomic::Ordering::Release);
         }
     }
 

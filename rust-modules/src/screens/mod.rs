@@ -37,6 +37,7 @@ pub(crate) mod jf_users;
 pub(crate) mod onboard;
 pub(crate) mod plaintext_question;
 pub(crate) mod player;
+pub(crate) mod question;
 pub(crate) mod registry;
 pub(crate) mod settings;
 pub(crate) mod preferences;

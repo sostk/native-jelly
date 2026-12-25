@@ -94,6 +94,8 @@ pub(super) struct SurfaceRig {
     /// How many times BACK reached the root of the ROOT stack (the platform's Home).
     roots: u32,
     pub(super) preference_commands: Vec<registry::PreferenceCmd>,
+    /// What the pages asked. The question itself is an application surface this host cannot mount.
+    questions: Vec<registry::Question>,
     keyboards: Vec<bool>,
 }
 
@@ -106,6 +108,7 @@ impl SurfaceRig {
             directory: Default::default(),
             roots: 0,
             preference_commands: Vec::new(),
+            questions: Vec::new(),
             keyboards: Vec::new(),
         }
     }
@@ -144,7 +147,11 @@ impl Rig<InnerHost> for SurfaceRig {
         _parts: &CxParts<u32>,
         _out: &mut Effects<'_, InnerHost>,
     ) {
-        if let AppFx::Preferences(command) = effect { self.preference_commands.push(command); }
+        match effect {
+            AppFx::Preferences(command) => self.preference_commands.push(command),
+            AppFx::Ask(question) => self.questions.push(question),
+            _ => {}
+        }
     }
     fn system_keyboard(&mut self, up: bool) {
         self.keyboards.push(up);
@@ -614,10 +621,10 @@ fn account_preference_landing_seats_the_first_rows_and_retry_landing() {
     }
 }
 
-/// The warning uses engine-owned Control presses, not bare table activation. A complete OK
-/// down/up pair must confirm its focused answer, after entering through the real table flow.
+/// OK on *Forced* asks and leaves the cursor on it; the answer goes to the surface, which hands it to
+/// the picker.
 #[test]
-fn force_warning_engine_focus_confirms_only_the_chosen_answer() {
+fn the_answer_to_force_reaches_the_picker_through_the_surface() {
     use nj_machine::machine::{Edge, InputKind};
     let _g = nj_base::testlock::serial();
     let _sess = scratch_session("composed-force-warning");
@@ -629,35 +636,24 @@ fn force_warning_engine_focus_confirms_only_the_chosen_answer() {
         if let InputKind::Key { edge, .. } = &mut up.kind { *edge = Edge::Up; }
         vec![down, up]
     };
-    for confirm in [false, true] {
+    for yes in [false, true] {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::Playback);
         frame(&mut d, &mut rig, 32, vec![key(Key::Down, tick(32))]);
-        assert_eq!(d.focus(), Some(FocusKey { entry: id, elem: 1 }));
         frame(&mut d, &mut rig, 48, ok(48));
         assert!(path(&d, id).contains("picker DirectPlay"), "{}", path(&d, id));
         frame(&mut d, &mut rig, 64, vec![key(Key::Down, tick(64))]);
         frame(&mut d, &mut rig, 80, ok(80));
-        assert_eq!(d.focus(), Some(FocusKey { entry: id, elem: registry::ALERT }),
-            "opening Force always seats Cancel and consumes the picker input");
+        let question = registry::Question::ForceDirectPlay;
+        assert_eq!(rig.questions, [question]);
         assert!(rig.preference_commands.is_empty());
-        if confirm {
-            frame(&mut d, &mut rig, 96, vec![key(Key::Right, tick(96))]);
-            assert_eq!(d.focus(), Some(FocusKey { entry: id, elem: registry::ALERT + 1 }));
-        }
-        frame(&mut d, &mut rig, 112, ok(112));
-        // A Control's pressed animation may defer its commit until it has reached its dip.
-        for ms in (128..=448).step_by(16) { frame(&mut d, &mut rig, ms, vec![]); }
-        assert_eq!(d.focus(), Some(FocusKey { entry: id, elem: 1 }), "the picker's Forced option");
-        assert!(!path(&d, id).contains("confirm=true"), "the chosen answer closes the warning");
-        if confirm {
-            assert!(matches!(rig.preference_commands.pop(), Some(registry::PreferenceCmd::DirectPlay {
-                mode: crate::route::DirectPlayMode::Forced, ..
-            })), "Enable Force emits the admitted persistence request");
-        } else {
-            assert!(rig.preference_commands.is_empty(), "Cancel must never request persistence");
-        }
-        assert_eq!(crate::route::direct_play_mode(), crate::route::DirectPlayMode::Auto,
-            "the composed fixture executes no live persistence");
+        let instance = d.nav.instance_of(id).unwrap();
+        d.emit(MachineId::Nav, Fx::Deliver(MachineId::Instance(instance),
+            Delivery::Screen(ScreenEvent::App(AppMsg::Answered { question, yes }))));
+        frame(&mut d, &mut rig, 96, vec![]);
+        assert_eq!(d.focus(), Some(FocusKey { entry: id, elem: 1 }), "still on the Forced option");
+        let forced = rig.preference_commands.iter().filter(|c| matches!(c,
+            registry::PreferenceCmd::DirectPlay { mode: crate::route::DirectPlayMode::Forced, .. })).count();
+        assert_eq!((forced, rig.preference_commands.len()), if yes { (1, 1) } else { (0, 0) });
     }
     crate::route::restore_direct_play_mode(previous);
 }

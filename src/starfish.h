@@ -54,10 +54,17 @@ int vp_mode(void);
  * MUST be called before Load: the id travels inside the Load payload as option.windowId, and on
  * webOS 5 that string is the entire binding. The returned pointer is owned by this seam. */
 const char *vp_create_window(void);
-/* VP_EXPORTED counterpart of acb_start's setDisplayWindow: source frame size -> on-screen rect. */
 /* The exported windowId we hold, or "" when none was created. Diagnostics only; never NULL. */
 const char *vp_window_id(void);
+/* Fit the whole source frame into the on-screen rect. On VP_ACB it needs a started plane
+ * (acb_start does the first placement there). */
 int  vp_place(int src_w, int src_h, int dst_x, int dst_y, int dst_w, int dst_h);
+/* Show only the src part of an org_w x org_h frame, over ALL of the on-screen rect: the caller owns
+ * the proportions. vp_place ends it (seen on webOS 11.2.0 for VP_EXPORTED, unproven on
+ * VP_ACB). vp_can_crop says whether this television has the call. */
+int  vp_can_crop(void);
+int  vp_crop(int org_w, int org_h, int src_x, int src_y, int src_w, int src_h,
+             int dst_x, int dst_y, int dst_w, int dst_h);
 void vp_destroy_window(void);
 
 /* ACB (App Common Binding) — VP_ACB only; every verb is a no-op in the other modes, so callers

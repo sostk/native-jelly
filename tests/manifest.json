@@ -838,13 +838,13 @@
       "name": "decision-alert",
       "tier": "ui",
       "route": "home",
-      "overlay": "privacy",
+      "overlay": "question",
       "loop_floor": 30,
       "run_secs": 18,
       "warmup_s": 5,
       "fps_ceiling": 5,
       "worst_ceiling_ms": 40,
-      "comment": "The shared yes/no alert (Delete all local data?, nativejelly-alert) over the privacy panel over Settings over Home — three modal layers, the deepest composition a bar page carries. Opening it deletes nothing. BASELINE 2026-09-06 panel-ON (TV session 1): worst robust_max=3.0 ms (max=3.7); the ceiling stands.",
+      "comment": "The shared yes/no alert (Delete all local data?, nativejelly-alert) over the privacy panel over Settings over Home: a surface over a surface, the deepest composition a bar page carries. Opening it deletes nothing. BASELINE 2026-09-06 panel-ON (TV session 1): worst robust_max=3.0 ms (max=3.7); the ceiling stands.",
       "triggers": {
         "nativejelly-settings": "privacy",
         "nativejelly-alert": true
