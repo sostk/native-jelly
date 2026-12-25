@@ -9,13 +9,17 @@
 //!
 //! **The transaction.** The page owns it end to end: it adopts the parent's confirmed snapshot (or
 //! loads one when there is none), asks the Direct Play *Forced* question before persisting it, and
-//! asks for permission before *Download and install* fetches and loads the HBR kernel module,
+//! asks for permission before *Install* fetches and loads the HBR kernel module,
 //! submits through the same `AppFx::Preferences` paths, and pops on a DURABLE receipt. Choosing the
 //! checked option pops without a write — except Size and Position,
 //! which publish their live value before the write lands: there the checked row must also match the
 //! STORED value, so OK on it after a failed write retries instead of popping over an unsaved pick. A failed write keeps the
 //! page, shows the status and — for the account fields — a Retry row. BACK is held while an account
 //! write is in flight, so the receipt always lands on a page that can publish it to its parent.
+//!
+//! **One multi-select.** eARC multichannel sample rates ticks any number of rows: OK toggles the
+//! row's check and stays, BACK saves the set when it changed (and pops on the durable receipt). A
+//! failed save keeps the page with its status; a second BACK leaves without it.
 use super::*;
 use crate::ui::decision_prompt::{DecisionPrompt, PromptStep};
 use crate::ui::form::Binding;
@@ -61,6 +65,15 @@ pub(crate) struct PickerPage {
     awaiting: Option<Value>,
     /// The font-list generation the rows were last built from.
     fonts_seen: u32,
+    /// Whether the audio check had finished when the options were last built.
+    tv_checked: bool,
+    /// The multi-select's ticks (`devcaps::rate_bits`), saved on BACK; the stored set until then.
+    ticked: u8,
+    /// Audio output: what the focused option is, beside the list (`option_panel`).
+    panel: Option<crate::ui::route_screen::CursorPanel>,
+    /// The sound output reading the panel was built from (`sound_output::seq`; its round's link came
+    /// with it): a newer one rebuilds it, so the receiver line follows the set's answers.
+    heard: Heard,
 }
 
 /// An audio or subtitle language picker's rows after "No preference", built on demand: the
@@ -123,15 +136,22 @@ fn language_form(prefs: Option<&AudioPreferences>, current: &Value, busy: bool, 
     (Form::new().section(choices).section(retry_section(retry)), checked)
 }
 
-/// The picker's rows as a [`Form`], from plain inputs: one `Choice` per option (checked when it is
-/// `current`), then — only after a failed account write — the Retry button in its own section.
-fn option_form(options: Vec<(String, Value)>, current: &Value, busy: bool, retry: bool) -> Form<OptionId, PickAction, SettingsPage> {
+/// The picker's rows as a [`Form`], from plain inputs: one `Choice` per option (checked when
+/// `checked` says so; with the line `detail` gives under it; greyed out, still focusable and not
+/// selectable, when `unavailable` names a condition this TV does not meet), then — only after a
+/// failed account write — the Retry button in its own section.
+fn option_form(options: Vec<(String, Value)>, checked: &dyn Fn(&Value) -> bool, busy: bool, retry: bool,
+               unavailable: &dyn Fn(&Value) -> Option<&'static str>,
+               detail: &dyn Fn(&Value) -> Option<String>) -> Form<OptionId, PickAction, SettingsPage> {
     let mut choices = FormSection::new("");
     for (i, (label, value)) in options.into_iter().enumerate() {
-        let mut row = Row::new(&label).checked(value == *current).dim(busy);
+        let why = unavailable(&value);
+        let mut row = Row::new(&label).checked(checked(&value)).dim(busy);
+        if let Some(line) = detail(&value) { row = row.detail(line); }
         // A language's name is the server's text, not the app's.
         if matches!(&value, Value::Language(v) | Value::SubtitleFont(v) if !v.is_empty()) { row = row.server_label(); }
-        choices = choices.item_keyed(OptionId::Choice(value.clone()), RowKey(i as u32), RowKind::Choice, PickAction::Pick(value), row);
+        choices = choices.item_keyed(OptionId::Choice(value.clone()), RowKey(i as u32), RowKind::Choice, PickAction::Pick(value), row)
+            .disabled(why.is_some());
     }
     Form::new().section(choices).section(retry_section(retry))
 }
@@ -149,7 +169,9 @@ impl PickerPage {
                 quality: crate::route::quality(), direct_play: crate::route::direct_play_mode(),
                 checked: u32::MAX, confirming: false, affirmative: false, alert_scroll: 0 },
             copy: String::new(), txn: Txn::new(true),
-            alert: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_playback_enable_force_c()), awaiting: None, fonts_seen: 0 };
+            alert: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_playback_enable_force_c()), awaiting: None,
+            fonts_seen: 0, tv_checked: false, ticked: nj_platform::devcaps::rate_bits(&crate::route::earc_rates()), panel: None,
+            heard: Heard::open(field.kind()) };
         s.rebuild(true);
         s
     }
@@ -170,7 +192,24 @@ impl PickerPage {
     }
     fn view(&self) -> TableScreen<'_> {
         TableScreen::new(Header::new(RouteLayout::screen(), Some(self.state.field.kind().title()),
-            self.state.field.title(), &self.copy), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
+            self.state.field.title(), &self.copy).with_panel(self.panel.as_ref()), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
+    }
+    /// A newer sound output reading (and the link of its round) rebuilds the panel.
+    fn follow_readings(&mut self) {
+        if self.heard.newer() {
+            self.refresh_panel();
+        }
+    }
+    /// Audio output follows the cursor: the focused option's panel, while no status takes the copy.
+    fn refresh_panel(&mut self) {
+        self.panel = None;
+        if self.state.field.kind() != Kind::AdvancedAudio || !self.state.io.status.is_empty() {
+            return;
+        }
+        let Some(OptionId::Choice(value)) = self.form.selected_id().cloned() else { return };
+        let options = field_options(self.state.field, self.state.quality, self.state.direct_play, self.txn.prefs());
+        let label = options.iter().find(|(_, v)| *v == value).map_or_else(String::new, |(l, _)| l.clone());
+        self.panel = Some(option_panel(self.state.field, &label, &value));
     }
     fn focus(&self, fx: &mut Effects<'_, InnerHost>, group: GroupId) {
         fx.seat(if group == GroupId(0) {
@@ -178,6 +217,15 @@ impl PickerPage {
         } else { FocusTarget::ContainerGroup(group) });
     }
     fn account(&self) -> bool { self.state.field.kind() == Kind::AudioSubtitles }
+    /// The multi-select (eARC multichannel sample rates).
+    fn multi(&self) -> bool { self.state.field == PickerKind::EarcRates }
+    /// Whether the multi-select's ticks differ from the stored set.
+    fn unsaved(&self) -> bool {
+        self.multi() && self.ticked != nj_platform::devcaps::rate_bits(&crate::route::earc_rates())
+    }
+    fn is_ticked(&self, value: &Value) -> bool {
+        matches!(value, Value::EarcRate(rate) if nj_platform::devcaps::rate_bits(&[*rate]) & self.ticked != 0)
+    }
     fn start_initial_load(&mut self, fx: &mut Effects<'_, InnerHost>) -> bool {
         if self.account() && self.txn.request.is_none() && self.txn.snapshot.is_none()
             && self.txn.pending.is_none() && self.state.io.status.is_empty() {
@@ -206,14 +254,39 @@ impl PickerPage {
         self.state.confirming = self.alert.is_open(); self.state.affirmative = self.alert.choice();
         self.state.alert_scroll = self.alert.scroll_target_bits();
         self.fonts_seen = crate::player::sub_font::list_generation();
+        // Read before the options are built, so a check that finishes meanwhile rebuilds them again.
+        self.tv_checked = nj_platform::devcaps::readiness::finished();
         let busy = self.state.io.busy;
         let show_retry = self.account() && !busy && !self.state.io.status.is_empty();
-        let (form, checked) = match self.state.field {
-            PickerKind::AudioLanguage | PickerKind::SubtitleLanguage => language_form(self.txn.prefs(), &current, busy, show_retry),
+        let (form, checked, current) = match self.state.field {
+            PickerKind::AudioLanguage | PickerKind::SubtitleLanguage => {
+                let (form, checked) = language_form(self.txn.prefs(), &current, busy, show_retry);
+                (form, checked, current)
+            }
             field => {
                 let options = field_options(field, self.state.quality, self.state.direct_play, self.txn.prefs());
-                let checked = options.iter().position(|(_, v)| *v == current).map_or(u32::MAX, |i| i as u32);
-                (option_form(options, &current, busy, show_retry), checked)
+                // The multi-select's canonical "checked" is its tick set, and it opens on its first row.
+                let current = if self.multi() {
+                    options.first().map_or(Value::EarcRates(0), |(_, v)| v.clone())
+                } else {
+                    current
+                };
+                let checked_pos = if self.multi() { u32::from(self.ticked) } else {
+                    options.iter().position(|(_, v)| *v == current).map_or(u32::MAX, |i| i as u32)
+                };
+                let checked = |v: &Value| if self.multi() { self.is_ticked(v) } else { *v == current };
+                let unavailable = |v: &Value| option_unavailable(v);
+                // A rate of the multi-select says what it is sent at with the ticks as they stand.
+                let notes: Vec<(Value, String)> = options.iter()
+                    .filter_map(|(_, v)| match v { Value::EarcRate(rate) => Some((v.clone(), earc_rate_note(*rate, self.ticked))), _ => None })
+                    .collect();
+                let detail = |v: &Value| -> Option<String> {
+                    match v {
+                        Value::EarcRate(_) => notes.iter().find(|(n, _)| n == v).map(|(_, note)| note.clone()),
+                        v => option_detail(v).map(str::to_owned),
+                    }
+                };
+                (option_form(options, &checked, busy, show_retry, &unavailable, &detail), checked_pos, current)
             }
         };
         self.state.checked = checked;
@@ -222,6 +295,7 @@ impl PickerPage {
         self.form.table.compact = false; self.form.table.header_ink = theme::TEXT_READING; self.form.table.list_focused = true;
         if seat_current { self.form.open(form, Some(&keep)); } else { self.form.set(form, Some(&keep)); }
         self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
+        self.refresh_panel();
         true
     }
     fn pop(&self, fx: &mut Effects<'_, InnerHost>) {
@@ -242,6 +316,14 @@ impl PickerPage {
         }
     }
     fn pick(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
+        // The multi-select: OK toggles the row and stays; BACK saves.
+        if let Value::EarcRate(rate) = value {
+            self.ticked ^= nj_platform::devcaps::rate_bits(&[rate]);
+            self.state.io.status.clear();
+            self.rebuild(false);
+            fx.invalidate(nj_machine::present::Provenance::Input);
+            return;
+        }
         // OK on the checked row is not a change, and writes nothing to the server.
         if self.current() == value && self.durable(&value) { self.pop(fx); return; }
         if value == Value::DirectPlay(DirectPlayMode::Forced) && self.state.direct_play != DirectPlayMode::Forced {
@@ -269,7 +351,7 @@ impl PickerPage {
     }
     fn commit(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         match value {
-            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::AudioRoute(..) | Value::DolbyNote | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) | Value::EarcRate(_) | Value::EarcRates(_) | Value::Eac3Rate(_) => self.txn.save_local(&mut self.state.io, value, fx),
             value => {
                 let mut update = PreferenceUpdate::default();
                 match (self.state.field, value) {
@@ -326,8 +408,10 @@ impl Machine<InnerHost> for PickerPage {
                     self.pop(fx);
                     return Handled::Yes;
                 }
-                // The server's font names arrive after the page is up.
-                if self.state.field == PickerKind::SubtitleFont && self.fonts_seen != crate::player::sub_font::list_generation() {
+                // The server's font names arrive after the page is up, and so may the audio check's
+                // result (which routes are greyed out).
+                if (self.state.field == PickerKind::SubtitleFont && self.fonts_seen != crate::player::sub_font::list_generation())
+                    || self.tv_checked != nj_platform::devcaps::readiness::finished() {
                     self.rebuild(false);
                     fx.invalidate(nj_machine::present::Provenance::Landing(MachineId::Session));
                 }
@@ -360,10 +444,22 @@ impl Machine<InnerHost> for PickerPage {
             ScreenEvent::FocusMoved { to, .. } => {
                 form_focus(&mut self.form, to.elem);
                 self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
+                self.refresh_panel();
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
             ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) if self.writing_account() => Handled::Yes,
+            // The multi-select saves its ticks on BACK and pops on the durable receipt; BACK is held
+            // while that write is in flight. After a failed save, BACK leaves without it.
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. })
+                if self.multi() && (self.state.io.busy || (self.unsaved() && self.state.io.status.is_empty())) => {
+                if !self.state.io.busy {
+                    self.txn.save_local(&mut self.state.io, Value::EarcRates(self.ticked), fx);
+                    self.rebuild(false);
+                    fx.invalidate(nj_machine::present::Provenance::Input);
+                }
+                Handled::Yes
+            }
             _ => Handled::No,
         }
     }
@@ -421,7 +517,9 @@ impl Screen<InnerHost> for PickerPage {
     fn crumb(&self, _cx: &Cx<'_, InnerHost>) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(nj_platform::i18n::msg::settings_title()))
     }
-    fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, InnerHost>) {}
+    fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, InnerHost>) {
+        self.follow_readings();
+    }
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, InnerHost>) {
         crate::ui::screen::Part::<InnerHost>::draw(&mut self.view(), f, Rect::FULL);
         self.alert.draw(f, self.entry);

@@ -191,7 +191,7 @@ impl InfoPanelState {
 
         // still (16:9), left — the *episode's* thumbnail (or the movie's landscape art). `ch` is sized
         // so (ch - sh)/2 == pad, giving the still an equal `pad` margin on every side.
-        let sw = 320.0f32;
+        let sw = STILL_W;
         let sh = 180.0f32;
         let sx = cx + pad;
         let sy = cyt + (ch - sh) * 0.5;
@@ -245,10 +245,8 @@ impl InfoPanelState {
         // text block (between the still and the buttons): title + synopsis + tags, cap-band centred as a
         // group. Title is the playing leaf's own name (episode name / movie title) — the show-title +
         // SxEy treatment lives on the transport HUD under the playbar, not this card.
-        let bx = button_rect(0, measure).x; // the action column's own left edge, every row shares it
-        let tx = sx + sw + 34.0;
-        let tright = bx - 34.0;
-        let tw = tright - tx;
+        // between the still and the action column's own left edge, which every row shares
+        let (tx, tw) = text_column(measure);
         let white = theme::TEXT_PRIMARY;
         let dim = theme::TEXT_SECONDARY;
 
@@ -268,6 +266,9 @@ impl InfoPanelState {
             crate::route::is_remux(ps),
             &crate::route::stream_vcodec(ps),
         );
+        // What is playing, one line for each lane (`line_labels`); nothing before a stream is there.
+        let lines: [Option<String>; 1] = [now_fact.as_ref().and_then(|_| lane_line(audio_stages(ps)))];
+        let n_lines = lines.iter().flatten().count();
         // metadata line (genres · year · duration) + capability badges. Built and FIT here, before the
         // title/synopsis layout below, rather than inside its own draw block further down — see
         // `chips_that_fit`'s doc for issue #26 itself; the reason this part specifically has to happen
@@ -285,8 +286,7 @@ impl InfoPanelState {
             || d.map(|x| !x.genres.is_empty()).unwrap_or(false)
             || !subs.is_empty()
             || audio.iter().any(|s| s.ad)
-            || now_fact.is_some()
-            || audio.first().and_then(|s| audio_badge(&s.codec)).is_some();
+            || now_fact.is_some();
 
         // `has_tags` is the cheap pre-filter (a handful of comparisons, no allocation) that skips this
         // entirely for the common "nothing at all to report" case; once it's true the row still might
@@ -371,12 +371,10 @@ impl InfoPanelState {
                     },
                 );
             }
-            // badges: rating (from the leaf), top-audio Dolby tag, CC/SDH/AD (from the loaded streams)
+            // badges: rating (from the leaf), CC/SDH/AD (from the loaded streams); the audio format has
+            // a line of its own
             if !rating.is_empty() {
                 push(rating.clone(), ChipKind::Badge);
-            }
-            if let Some(tag) = audio.first().and_then(|s| audio_badge(&s.codec)) {
-                push(tag, ChipKind::Badge);
             }
             if !subs.is_empty() {
                 push(nj_platform::i18n::msg::widgets_badge_cc().to_string(), ChipKind::Badge);
@@ -430,7 +428,8 @@ impl InfoPanelState {
         // different questions once a fit can drop every candidate.
         let span = title_h
             + if syn_h > 0.0 { gap_title + syn_h } else { 0.0 }
-            + if n > 0 { gap_tags + tag_h } else { 0.0 };
+            + if n > 0 { gap_tags + tag_h } else { 0.0 }
+            + if n_lines > 0 { lines_h(n_lines) } else { 0.0 };
         let mut ty = cyt + (ch - span) * 0.5;
         title_v.draw(p, Rect::new(tx, ty, tw, 0.0));
         ty += title_h;
@@ -443,14 +442,14 @@ impl InfoPanelState {
         // `chips`/`n` were already measured and fit above, so this is draw-only.
         //
         // **Issue #26.** This row used to draw every candidate unconditionally and let `mx` run past
-        // the action column whenever an item had enough facts — a rating, a premium audio tag, CC, SDH
+        // the action column whenever an item had enough facts — a rating, CC, SDH
         // and AD can all be true of one stream at once — so the chips drew straight under "From
         // Beginning"/"Go to Show". The fix constrains the row to `tw`, the SAME right edge the title
         // and synopsis above it already respect, and decides what fits by measuring every candidate
         // BEFORE drawing any of it, in a fixed priority order: the item's own facts (genres/year/
         // duration) first, then the live playback fact (what the server is actually sending — the
         // technical heart of this panel, and the one thing here that can surprise a viewer), then the
-        // rating badge, then the premium-audio badge, then the accessibility badges CC/SDH/AD — each
+        // rating badge, then the accessibility badges CC/SDH/AD — each
         // rarer, and each a smaller part of why this panel got opened, than the one before it. Dropped
         // chips are hidden outright rather than faded: each one is a discrete fact (a word, a bordered
         // badge), and a badge sliced in half by a fade band reads as a rendering bug, not as "there was
@@ -478,8 +477,98 @@ impl InfoPanelState {
                 }
                 mx += chip.w;
             }
+            ty += tag_h;
+        }
+        // What is playing, label and value, under the tag row.
+        if n_lines > 0 {
+            ty += theme::space::SM;
+            let label_w = line_label_w(measure);
+            for (label, value) in line_labels().iter().zip(&lines) {
+                let Some(value) = value else { continue };
+                let y = nj_gfx::text::text_vcenter_y(theme::size::CAPTION, 0, ty + LINE_H * 0.5);
+                if let Ok(cs) = CString::new(*label) {
+                    p.text(cs.as_ptr(), tx, y, theme::size::CAPTION, theme::TEXT_TERTIARY, 0, 0);
+                }
+                if let Ok(cs) = CString::new(value.as_str()) {
+                    p.text(cs.as_ptr(), tx + label_w, y, theme::size::CAPTION, dim, 0, 0);
+                }
+                ty += LINE_H;
+            }
         }
     }
+}
+
+/// The still's width (16:9 at 180 high).
+const STILL_W: f32 = 320.0;
+
+/// The labels of the lines under the tag row, one line for each lane of what is playing.
+fn line_labels() -> [&'static str; 1] {
+    [nj_platform::i18n::msg::widgets_info_audio()]
+}
+
+/// One format of a lane, in three parts; a part that is not known is empty.
+type Stage = [String; 3];
+
+/// A lane's line: the format in the file, then the one the server converts it to and the one that is
+/// played, each only where it differs from the one before it and with only the parts that changed. A
+/// part that a stage does not state is no difference; the next stage that states it fills it in. The
+/// line begins with the first stage that is known, `None` without any: of a live channel nothing says
+/// what the server receives, only what it sends.
+fn lane_line(lane: [Option<Stage>; 3]) -> Option<String> {
+    let mut stages: Vec<Stage> = Vec::new();
+    for next in lane.into_iter().flatten().filter(|stage| stage.iter().any(|part| !part.is_empty())) {
+        match stages.last_mut() {
+            Some(last) if !last.iter().zip(&next).any(|(a, b)| !a.is_empty() && !b.is_empty() && a != b) => {
+                last.iter_mut().zip(next).filter(|(part, _)| part.is_empty()).for_each(|(part, stated)| *part = stated);
+            }
+            _ => stages.push(next),
+        }
+    }
+    let mut shown = Stage::default();
+    let mut text = |stage: Stage| {
+        let mut changed = Vec::new();
+        for (part, shown) in stage.into_iter().zip(&mut shown) {
+            if !part.is_empty() && part != *shown {
+                changed.push(part.clone());
+                *shown = part;
+            }
+        }
+        changed.join(" \u{b7} ")
+    };
+    let line = stages.into_iter().map(&mut text).collect::<Vec<_>>().join(" \u{2192} ");
+    (!line.is_empty()).then_some(line)
+}
+
+/// One line's advance.
+const LINE_H: f32 = 32.0;
+
+/// The height of `n` lines with the gap before them.
+fn lines_h(n: usize) -> f32 {
+    theme::space::SM + n as f32 * LINE_H
+}
+
+/// The lines' label column: the widest label, then the gap to its value.
+fn line_label_w(measure: &dyn nj_machine::machine::Measure) -> f32 {
+    let widest = line_labels().iter().map(|l| measure.width_str(l, theme::size::CAPTION, false)).fold(0.0f32, f32::max);
+    widest + theme::space::MD
+}
+
+/// The text column's left edge and width: between the still and the action buttons.
+fn text_column(measure: &dyn nj_machine::machine::Measure) -> (f32, f32) {
+    let (card, pad) = card_geometry();
+    let tx = card.x + pad + STILL_W + 34.0;
+    (tx, button_rect(0, measure).x - 34.0 - tx)
+}
+
+/// The audio lane (`lane_line`): the track as the source has it, what the server sends by the route,
+/// and what goes out by the pipeline.
+fn audio_stages(ps: &crate::route::PlaybackSession) -> [Option<Stage>; 3] {
+    use crate::appkit::track_menu::audio_format_parts;
+    let source = crate::route::source_audio_track(ps)
+        .map(|(name, channels, rate)| audio_format_parts(&name, channels, rate));
+    let server = audio_format_parts(&crate::route::stream_audio_name(ps), 0, 0);
+    let played = crate::player::audio_format().map(|f| audio_format_parts(&f.codec, f.channels, f.rate));
+    [source, Some(server), played]
 }
 
 /// **The Engine-shaped view of this card** (restructure phase 12): one `Column` focus group over
@@ -616,7 +705,8 @@ fn actions(meta: metadata::MetadataView<'_>) -> [&'static str; 2] {
 fn card_geometry() -> (Rect, f32) {
     let cx = 80.0f32;
     let cw = SCR_W - 160.0;
-    let ch = 236.0f32;
+    // Room for every line from the start, so that the card keeps its size when a value arrives.
+    let ch = 236.0f32 + lines_h(line_labels().len());
     let cyt = SCR_H - 176.0 - ch; // sit just above the Info/Chapters tabs (tabs at SCR_H-128)
     (Rect::new(cx, cyt, cw, ch), 28.0f32)
 }
@@ -643,16 +733,6 @@ fn button_rect(i: usize, measure: &dyn nj_machine::machine::Measure) -> Rect {
 }
 
 // ---- helpers ----
-
-/// A premium audio format worth badging on the meta line, named by the ONE codec map
-/// ([`metadata::friendly_codec`]); everyday codecs (AAC/MP3/…) get no badge.
-fn audio_badge(codec: &str) -> Option<String> {
-    matches!(
-        codec.to_ascii_lowercase().as_str(),
-        "truehd" | "eac3" | "ec-3" | "ac3" | "dts" | "dca"
-    )
-    .then(|| metadata::friendly_codec(codec))
-}
 
 /// the shared outlined chip in this panel's colours (TEXT_HEADING border/label over the card)
 fn meta_badge(
@@ -799,7 +879,7 @@ fn chip_gap(prev: Option<ChipKind>, cur: ChipKind) -> f32 {
 /// `nj_gfx::text::text_width` — that needs a live SDL2_ttf font the host test binary never loads
 /// (see `text.rs::text_width`'s own doc on why measurement is the "impure half"). `draw` measures
 /// every candidate chip FIRST — meta text (genres/year/duration), then the live playback fact,
-/// then the rating/audio/CC/SDH/AD badges, in that fixed priority order (see the call site for why
+/// then the rating/CC/SDH/AD badges, in that fixed priority order (see the call site for why
 /// that order) — and hands the resulting `(width, gap_before)` pairs here, still in priority order,
 /// as an ITERATOR rather than a collected slice: this card sits on the one route exempt from the
 /// idle present gate (see `now_fact`'s own doc), so `draw` runs at ~60/s, and a temporary `Vec`
@@ -836,6 +916,59 @@ fn chips_that_fit(items: impl Iterator<Item = (f32, f32)>, avail_w: f32) -> usiz
 
 #[cfg(test)]
 mod tests {
+    /// The audio line fits the text column beside its label in every shipped language: the longest
+    /// track with everything changed, and with three stages.
+    #[test]
+    fn the_audio_line_fits_the_text_column_in_every_language() {
+        use super::{lane_line, line_label_w, text_column, theme};
+        use crate::appkit::track_menu::audio_format_parts;
+        use nj_base::fontcov::advances::ShippedMeasure;
+        use nj_machine::machine::Measure;
+        let _serial = nj_base::testlock::serial();
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            let room = text_column(&ShippedMeasure).1 - line_label_w(&ShippedMeasure);
+            let f = |codec: &str, channels, rate| Some(audio_format_parts(codec, channels, rate));
+            for stages in [
+                [f("Dolby TrueHD Atmos", 8, 192_000), None, f("E-AC-3", 6, 48_000)],
+                [f("Dolby TrueHD Atmos", 8, 48_000), f("E-AC-3", 6, 48_000), f("PCM", 6, 48_000)],
+            ] {
+                let line = lane_line(stages).unwrap();
+                let w = ShippedMeasure.width_str(&line, theme::size::CAPTION, false);
+                assert!(w <= room, "{}: {line:?} is {w}px in {room}px", language.tag());
+            }
+        }
+    }
+
+    /// One line, each stage of the sound once: the track of the file, the server's transcode, and
+    /// what the app sends, with only the parts that changed.
+    #[test]
+    fn the_audio_line_names_each_stage_that_differs_from_the_one_before() {
+        use super::lane_line;
+        let f = |codec: &str, channels, rate| Some(crate::appkit::track_menu::audio_format_parts(codec, channels, rate));
+        const THD: &str = "Dolby TrueHD Atmos";
+        for (stages, line) in [
+            // no audio at all, and a live channel, whose source nothing describes
+            ([None, f("", 0, 0), None], None),
+            ([None, f("AC-3", 0, 0), f("AC-3", 2, 48_000)], Some("AC-3 \u{b7} 2 ch \u{b7} 48 kHz")),
+            ([f(THD, 8, 48_000), f(THD, 0, 0), None], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz")),
+            ([f(THD, 8, 48_000), f(THD, 0, 0), f(THD, 8, 48_000)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz")),
+            ([f("E-AC-3", 6, 0), f("E-AC-3", 0, 0), f("E-AC-3", 6, 48_000)], Some("E-AC-3 · 6 ch · 48 kHz")),
+            ([f(THD, 8, 48_000), f(THD, 0, 0), f("AC-3", 6, 48_000)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz → AC-3 · 6 ch")),
+            ([f("DTS:X", 8, 48_000), f("DTS:X", 0, 0), f("DTS:X", 8, 48_000)], Some("DTS:X · 8 ch · 48 kHz")),
+            ([f("DTS:X", 8, 48_000), f("DTS:X", 0, 0), f("DTS", 6, 48_000)], Some("DTS:X · 8 ch · 48 kHz → DTS · 6 ch")),
+            ([f("DTS-HD MA", 8, 96_000), f("DTS-HD MA", 0, 0), f("DTS", 6, 48_000)], Some("DTS-HD MA · 8 ch · 96 kHz → DTS · 6 ch · 48 kHz")),
+            ([f(THD, 8, 48_000), f(THD, 0, 0), f("PCM", 8, 48_000)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz → PCM")),
+            ([f("FLAC", 2, 48_000), f("FLAC", 0, 0), f("PCM", 2, 48_000)], Some("FLAC · 2 ch · 48 kHz → PCM")),
+            ([f("PCM", 2, 44_100), f("PCM", 0, 0), f("PCM", 2, 48_000)], Some("PCM · 2 ch · 44.1 kHz → 48 kHz")),
+            ([f(THD, 8, 48_000), f("E-AC-3", 0, 0), f("E-AC-3", 0, 0)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz → E-AC-3")),
+            ([f(THD, 8, 48_000), f("E-AC-3", 0, 0), f("E-AC-3", 6, 48_000)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz → E-AC-3 · 6 ch")),
+            ([f(THD, 8, 48_000), f("E-AC-3", 6, 48_000), f("PCM", 6, 48_000)], Some("Dolby TrueHD Atmos · 8 ch · 48 kHz → E-AC-3 · 6 ch → PCM")),
+        ] {
+            assert_eq!(lane_line(stages).as_deref(), line);
+        }
+    }
+
     use super::{chip_gap, chips_that_fit, playback_now, ChipKind};
 
     /// The row's spacing rule, checked directly rather than only through [`chips_that_fit`]'s
@@ -865,7 +998,8 @@ mod tests {
     /// **Issue #26, reproduced.** The exact geometry `draw` computes for a real card: `bx` (the
     /// action column's left edge) at 1460, this panel's own 34px gutter in front of it, and the
     /// text column starting (`tx`) at 462 — so `avail_w` below is the literal `tw` a real frame
-    /// would pass to [`chips_that_fit`]. The chip list is what the issue names: an item with a
+    /// would pass to [`chips_that_fit`]. The chip list is what the issue names, from when the row
+    /// still had a badge for the audio format: an item with a
     /// meta line, a live playback fact, a rating, a premium audio tag and all three of CC/SDH/AD —
     /// "enough chips/actions... that they overlap the main CTA." Before this fix `draw` had no
     /// bound at all here, so every one of these drew and the row reached roughly 1060px into a
@@ -879,7 +1013,7 @@ mod tests {
         let avail_w = (cta_x - gutter) - text_x; // == `tw`, 964.0
         assert_eq!(avail_w, 964.0);
 
-        // (width, gap_before) in this row's fixed priority order — meta, fact, rating, audio,
+        // (width, gap_before) in the row's fixed priority order — meta, fact, rating, audio,
         // CC, SDH, AD — mirroring real measured widths at `size::CAPTION`.
         let items = [
             (400.0, 0.0),  // "Action, Adventure   ·   2019   ·   1h 32m"

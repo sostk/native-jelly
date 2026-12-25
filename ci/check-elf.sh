@@ -44,7 +44,7 @@ ok "ELF32 / ARM / soft-float / ARMv7"
 echo "== Starfish callback interposer =="
 # libplayerAPIs' fixed libpf thunk calls this exact C++ symbol through an R_ARM_JUMP_SLOT. A normal
 # executable-private definition is absent from .dynsym and therefore cannot preempt that slot; the
-# link must export exactly this one symbol. Conversely, Load-with-context is resolved and owner-
+# link must export this symbol (the other interposers are checked below). Conversely, Load-with-context is resolved and owner-
 # checked with dlsym so a firmware which lacks the overload refuses playback instead of killing the
 # app in the dynamic loader before main.
 SMP_HOOK='_ZN17StarfishMediaAPIs20callbackFunctionHookEixPKc'
@@ -85,6 +85,20 @@ ACCESS_DEFINED=$(awk '$8 == "access" && $4 == "FUNC" && $5 == "GLOBAL" && $6 == 
 [ "$ACCESS_ROWS" -eq 1 ] && [ "$ACCESS_DEFINED" -eq 1 ] \
   || fail "access interposer: .dynsym must define access exactly once (FUNC GLOBAL DEFAULT) and import no access@..."
 ok "access exported GLOBAL/DEFAULT and not imported"
+
+echo "== audio bypass hooks =="
+# src/audio_bypass.c defines gst_pipeline_new (libpf's call binds here, which is how the audio
+# bypass finds Starfish's pipeline) and module_appsrc_push_event (LG's audiosink format event).
+# Same rule as ioctl: only exported definitions preempt the libraries' PLT slots (Makefile:
+# SMP_INTERPOSER_LDFLAG), or the bypass never finds a pipeline to run on.
+for sym in gst_pipeline_new module_appsrc_push_event; do
+  ROWS=$(awk -v s="$sym" '$NF == s && $7 != "UND" { print }' <<<"$DYN_SYMS")
+  [ "$(wc -l <<<"$ROWS" | tr -d ' ')" -eq 1 ] && [ -n "$ROWS" ] \
+    || fail "$sym hook is not defined exactly once in .dynsym"
+  awk '$4 == "FUNC" && $5 == "GLOBAL" && $6 == "DEFAULT" { ok=1 } END { exit !ok }' <<<"$ROWS" \
+    || fail "$sym hook is not a GLOBAL/DEFAULT .dynsym function"
+done
+ok "audio bypass hooks exported GLOBAL/DEFAULT"
 
 echo "== crash-report identity =="
 # Two facts a Sentry crash report is built out of, and BOTH fail silently when wrong: a frame comes

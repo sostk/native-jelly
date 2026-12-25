@@ -82,6 +82,10 @@
     },
     "description": "Shared display formatter: episode_ordinal"
   },
+  "core.list_separator": {
+    "value": ", ",
+    "description": "Stands between the items of a list of names, languages or countries; ends in a space where the language writes one"
+  },
   "core.preview_fault": {
     "value": "C fault fallback",
     "description": "Heading in consent technical report preview"
