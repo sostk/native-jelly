@@ -4503,8 +4503,10 @@ impl Field {
 }
 
 /// Row pitch. Values are [`FIELD_VAL_SZ`]; this is that plus air, and it is what bounds how many
-/// fields the overlay may carry — see `app::diagnostics`'s `LEFT_ROWS`/`RIGHT_ROWS`.
-pub const FIELD_ROW_H: f32 = 26.0;
+/// fields the overlay may carry — see `app::diagnostics`'s `LEFT_ROWS`/`RIGHT_ROWS`. The tallest line of
+/// the shipped face is 23.2 px of ink at this size, an accent on a capital down to a descender, so two
+/// lines never touch; the panel's header has the same pitch.
+pub const FIELD_ROW_H: f32 = 24.0;
 /// The diagnostics instrument's dense type.  It is intentionally smaller than product copy: a
 /// fixed two-column schema is more useful than one large sentence wrapping under another, and the
 /// owner explicitly prefers density as long as every run remains present and readable.

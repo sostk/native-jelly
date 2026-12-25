@@ -131,7 +131,7 @@ fn every_picker_level_fits_its_column_in_every_language() {
         for kind in [Kind::Playback, Kind::AudioSubtitles] {
             let prefs = AudioPreferences::default();
             let fields: &[PickerKind] = match kind {
-                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval],
+                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::HdrInterface, PickerKind::HdrSubtitles],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
             };
             for &field in fields {
@@ -232,7 +232,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     let layout = RouteLayout::screen();
     let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
         PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
-        PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack];
+        PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack, PickerKind::HdrInterface, PickerKind::HdrSubtitles];
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -271,7 +271,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
 fn each_local_picker_has_its_own_explanation_in_every_language() {
     let _serial = nj_base::testlock::serial();
     let fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
-        PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval];
+        PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::HdrInterface, PickerKind::HdrSubtitles];
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();

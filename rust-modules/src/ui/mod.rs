@@ -55,6 +55,8 @@ pub mod lazy; // table rows built on demand from a RowSource: the list window, v
 #[cfg(test)]
 mod form_tests;
 #[cfg(test)]
+mod ink_gain_gl_tests;
+#[cfg(test)]
 mod input_tests; // RESTRUCTURE (spec §15.1): the dispatcher's input path — engine, map, press, keyboard, legacy
 pub(crate) mod input; // RESTRUCTURE (spec §2.2): the Input machine — owner of the press (an `App` field)
 #[cfg(feature = "threadcheck")]
@@ -386,6 +388,27 @@ pub struct Painter {
 }
 thread_local! {
     static RECORD_WALK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static INK_GAIN: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// **While this lives, every [`Painter::root`] starts with this RGB gain**, for what is drawn over an
+/// HDR picture (`player::hdr_light`). Every colour of the app passes [`Painter::c`] on its way to GL and
+/// alphas stay as they are, so this is the frame times the gain, without another pass over it and with
+/// every black scrim as dark over the film as before. The subtitles are drawn first by a painter
+/// outside it (`player_hud::subtitle_pen`) and keep a gain of their own under the controls, because
+/// blending over them takes only the controls' alpha into account.
+pub(crate) struct InkGain(f32);
+
+impl InkGain {
+    pub(crate) fn enter(gain: f32) -> Self {
+        Self(INK_GAIN.replace(gain))
+    }
+}
+
+impl Drop for InkGain {
+    fn drop(&mut self) {
+        INK_GAIN.set(self.0);
+    }
 }
 
 /// **Run `f` as an off-screen recording walk: EVERY painter records, not only the one handed in.**
@@ -481,19 +504,19 @@ impl Painter {
         true
     }
 
-    pub const fn root() -> Self {
+    pub fn root() -> Self {
         Self {
             dx: 0.0,
             dy: 0.0,
             a: 1.0,
-            rgb: 1.0,
+            rgb: INK_GAIN.get(),
             scale: 1.0,
             clip: Rect::FULL,
             text_recorder: false,
             zoom: Zoom::NONE,
         }
     }
-    pub(crate) const fn recording() -> Self {
+    pub(crate) fn recording() -> Self {
         Self { text_recorder: true, ..Self::root() }
     }
     /// This painter records rather than paints: it was made by [`recording`](Self::recording), or
@@ -1735,6 +1758,26 @@ mod tests {
         assert_eq!(c, [0.3, 0.2, 0.1, 0.1]);
         assert_eq!(p.rgb, 0.4);
         assert_eq!(p.a, 0.125);
+    }
+
+    /// The scope reaches every painter made in it, also one made by a widget of its own; the pixels are
+    /// `ink_gain_gl_tests`'.
+    #[test]
+    fn an_ink_gain_reaches_every_painter_of_its_scope_and_ends_with_it() {
+        let white = |p: Painter| p.c([1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(white(Painter::root()), [1.0, 1.0, 1.0, 0.5]);
+        {
+            let _outer = InkGain::enter(0.5);
+            assert_eq!(white(Painter::root()), [0.5, 0.5, 0.5, 0.5], "an alpha is not light");
+            assert_eq!(white(Painter::recording().rgb(0.5)), [0.25, 0.25, 0.25, 0.5]);
+            let _ = std::panic::catch_unwind(|| {
+                let _own = InkGain::enter(1.0);
+                assert_eq!(white(Painter::root()), [1.0, 1.0, 1.0, 0.5], "a part's own replaces it");
+                panic!("a draw may unwind");
+            });
+            assert_eq!(white(Painter::root()), [0.5, 0.5, 0.5, 0.5]);
+        }
+        assert_eq!(white(Painter::root()), [1.0, 1.0, 1.0, 0.5]);
     }
 
     /// Every field of `a` within `eps` of `b`'s.

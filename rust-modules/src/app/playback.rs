@@ -536,6 +536,7 @@ pub(crate) fn commit_track(
             }
         }
         TrackCommit::SubtitleTone(tone) => crate::player::set_subtitle_tone(tone),
+        TrackCommit::HdrLight(light) => crate::player::hdr_light::select(crate::catalog::session::HdrPart::Subtitles, light, None),
         // live first, persisted after, nothing republished on completion (`route::select_subtitle_size`)
         TrackCommit::SubtitleSize(size) => crate::route::select_subtitle_size(size, None),
         TrackCommit::SubtitlePosition(position) => crate::route::select_subtitle_position(position, None),

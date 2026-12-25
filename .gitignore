@@ -167,6 +167,8 @@ tests/fixtures/fixtures.json
 !tests/fixtures/mkv_zlib_subs.mkv
 # 588-byte legacy subtitle packet regression (no audio/video).
 !tests/fixtures/gbk-subrip.mkv
+# 1.5 KB HEVC stream whose light levels stand in its first access unit alone.
+!tests/fixtures/hevc_levels_in_first_unit.mkv
 
 # Python bytecode from the host-side test/tooling scripts.
 __pycache__/

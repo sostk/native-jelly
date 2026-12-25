@@ -725,6 +725,22 @@
     "value": "Logo",
     "description": "Picker option: the artwork logo is shown instead of the text title."
   },
+  "settings.playback.hdr_interface": {
+    "value": "HDR interface brightness",
+    "description": "Row and page title in Settings: how bright the player's controls, menus and dialogs are while HDR10, HLG or Dolby Vision goes to the television. The values are percentages."
+  },
+  "settings.playback.hdr_interface.copy": {
+    "value": "How bright the player's controls are over HDR video, where the TV makes them much brighter than usual. 100% leaves that as it is.",
+    "description": "Explanation under the title of the HDR interface brightness picker."
+  },
+  "settings.playback.hdr_subtitles": {
+    "value": "HDR subtitle brightness",
+    "description": "Row and page title, in Settings and on the Style page of the player's subtitle menu: how bright subtitles are while HDR10, HLG or Dolby Vision goes to the television. The values are percentages."
+  },
+  "settings.playback.hdr_subtitles.copy": {
+    "value": "How bright subtitles are over HDR video, where the TV makes them much brighter than usual. 100% leaves that as it is, and a darker subtitle color is kept. Also under Style in the player's Subtitles menu while HDR video plays.",
+    "description": "Explanation under the title of the HDR subtitle brightness picker. The darker of this and the subtitle color is what shows; the two do not add up."
+  },
   "settings.playback.subtitle_position": {
     "value": "Subtitle position",
     "description": "Settings, consent or sign-in UI: how high above the bottom edge the client-rendered subtitle caption sits."

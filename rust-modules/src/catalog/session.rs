@@ -632,6 +632,13 @@ pub struct Session {
     /// How the player HUD names the playing item — see [`PlayerTitle`].
     #[serde(default, deserialize_with = "de_soft_player_title", skip_serializing_if = "is_default_player_title")]
     pub(crate) player_logo: PlayerTitle,
+    /// **How bright the player's controls and its subtitles are over an HDR picture** — see
+    /// [`HdrLight`]. Install-wide like [`Session::subtitle_tone`], skipped at the default like
+    /// [`Session::subtitle_size`].
+    #[serde(default, skip_serializing_if = "HdrLight::is_default")]
+    pub(crate) hdr_interface_light: HdrLight,
+    #[serde(default, skip_serializing_if = "HdrLight::is_default")]
+    pub(crate) hdr_subtitle_light: HdrLight,
     /// **What the player does when an episode with a successor reaches its credits** — see
     /// [`NextEpisodeMode`]. Install-wide like [`Session::playback_quality`]. Absence is
     /// Countdown, which is what every build before the field did. Skipped at the default so a
@@ -798,6 +805,10 @@ struct CanonicalSessionPreferences {
     subtitle_font: String,
     #[serde(default, deserialize_with = "de_soft_player_title", skip_serializing_if = "is_default_player_title")]
     player_logo: PlayerTitle,
+    #[serde(default, skip_serializing_if = "HdrLight::is_default")]
+    hdr_interface_light: HdrLight,
+    #[serde(default, skip_serializing_if = "HdrLight::is_default")]
+    hdr_subtitle_light: HdrLight,
     #[serde(default, deserialize_with = "de_soft_next_episode_mode", skip_serializing_if = "is_default_next_episode_mode")]
     next_episode_mode: NextEpisodeMode,
     #[serde(default, deserialize_with = "de_soft_still_watching", skip_serializing_if = "is_default_still_watching")]
@@ -860,6 +871,8 @@ impl Default for CanonicalSessionPreferences {
             subtitle_position: SubtitlePosition::Low,
             subtitle_font: String::new(),
             player_logo: PlayerTitle::Text,
+            hdr_interface_light: HdrLight::default(),
+            hdr_subtitle_light: HdrLight::default(),
             next_episode_mode: NextEpisodeMode::Countdown,
             still_watching: StillWatching::Off,
             skip_interval: SkipInterval::Seconds10,
@@ -935,6 +948,8 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         subtitle_position: session.subtitle_position,
         subtitle_font: session.subtitle_font.clone(),
         player_logo: session.player_logo,
+        hdr_interface_light: session.hdr_interface_light,
+        hdr_subtitle_light: session.hdr_subtitle_light,
         next_episode_mode: session.next_episode_mode,
         still_watching: session.still_watching,
         skip_interval: session.skip_interval,
@@ -1022,6 +1037,8 @@ pub(crate) fn join_canonical(
         subtitle_position: preferences.subtitle_position,
         subtitle_font: preferences.subtitle_font,
         player_logo: preferences.player_logo,
+        hdr_interface_light: preferences.hdr_interface_light,
+        hdr_subtitle_light: preferences.hdr_subtitle_light,
         next_episode_mode: preferences.next_episode_mode,
         still_watching: preferences.still_watching,
         skip_interval: preferences.skip_interval,
@@ -1068,6 +1085,8 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         subtitle_position: preferences.subtitle_position,
         subtitle_font: preferences.subtitle_font,
         player_logo: preferences.player_logo,
+        hdr_interface_light: preferences.hdr_interface_light,
+        hdr_subtitle_light: preferences.hdr_subtitle_light,
         next_episode_mode: preferences.next_episode_mode,
         still_watching: preferences.still_watching,
         skip_interval: preferences.skip_interval,
@@ -1420,6 +1439,43 @@ impl PlayerTitle {
     pub(crate) const LADDER: [Self; 5] = [Self::Text, Self::Small, Self::Medium, Self::Large, Self::ExtraLarge];
     pub(crate) fn from_index(i: u8) -> Self { Self::LADDER.get(i as usize).copied().unwrap_or_default() }
     pub(crate) fn index(self) -> u8 { self as u8 }
+}
+
+/// What draws over the picture and has an [`HdrLight`] of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HdrPart {
+    /// The player's controls, menus, dialogs and read-outs.
+    Interface,
+    Subtitles,
+}
+
+/// **How much light the app's white has over an HDR picture, in percent of what the television gives
+/// it by itself** (`player::hdr_light` applies it). Stored as that number. Absence is 30, and so is a
+/// number that is no step of the ladder, which costs nothing else.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(transparent)]
+pub(crate) struct HdrLight(u8);
+
+impl HdrLight {
+    /// Every step, brightest first — the order the pickers list them in.
+    pub(crate) const LADDER: [Self; 10] =
+        [Self(100), Self(90), Self(80), Self(70), Self(60), Self(50), Self(40), Self(30), Self(20), Self(10)];
+    pub(crate) fn of_percent(percent: u64) -> Self {
+        Self::LADDER.into_iter().find(|l| u64::from(l.0) == percent).unwrap_or_default()
+    }
+    pub(crate) fn percent(self) -> u8 { self.0 }
+    pub(crate) fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+impl Default for HdrLight {
+    fn default() -> Self { Self(30) }
+}
+
+impl<'de> Deserialize<'de> for HdrLight {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(d).ok().and_then(|v| v.as_u64());
+        Ok(stored.map_or_else(Self::default, Self::of_percent))
+    }
 }
 
 /// The persisted subtitle vertical placements, lowest first — install-wide like [`SubtitleTone`].
@@ -2938,6 +2994,22 @@ impl Session {
     pub(crate) fn with_subtitle_font(&self, font: &str) -> Self {
         let mut next = self.clone();
         next.subtitle_font = font.to_string();
+        next
+    }
+
+    pub(crate) fn hdr_light(&self, part: HdrPart) -> HdrLight {
+        match part {
+            HdrPart::Interface => self.hdr_interface_light,
+            HdrPart::Subtitles => self.hdr_subtitle_light,
+        }
+    }
+
+    pub(crate) fn with_hdr_light(&self, part: HdrPart, light: HdrLight) -> Self {
+        let mut next = self.clone();
+        match part {
+            HdrPart::Interface => next.hdr_interface_light = light,
+            HdrPart::Subtitles => next.hdr_subtitle_light = light,
+        }
         next
     }
 

@@ -138,7 +138,8 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
     let mut playback = PreferencesPage::new(EntryId(0), Kind::Playback);
     let mut audio = loaded_audio_page(&account);
     for (page, fields) in [
-        (&mut playback, vec![PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval]),
+        (&mut playback, vec![PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval,
+            PickerKind::HdrSubtitles, PickerKind::HdrInterface]),
         (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack]),
     ] {
         for field in fields {

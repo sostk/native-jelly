@@ -25,6 +25,30 @@ Disabled needs no confirmation.
 
 Audio passthrough remains the television's Digital Sound Output setting.
 
+## Brightness over HDR
+
+While a television shows HDR it gives the app's white far more light than in SDR. LG documents
+neither how much nor a control for it, and it differs between sets, so the viewer sets it:
+**HDR interface brightness** for the player's controls, menus and dialogs, and **HDR subtitle
+brightness** for every subtitle the app draws. Each is a percentage of the light the television gives
+by itself, from 100 to 10 in tens, 30 unless changed, saved on this television
+(`hdr_interface_light`, `hdr_subtitle_light`). A colour value is the percentage under a gamma of 2.2.
+30 percent is a factor of 0.58, the default of Kodi's setting for the same purpose on webOS.
+
+They apply in the player while HDR10, HLG or Dolby Vision goes to the television
+(`player::picture::sent_range`), which a server's conversion to SDR ends; a trailer on a title's page
+leaves that page as it is. The rest of the time, and at 100 percent, every pixel is what it was. A
+subtitle is as dark as the darker of its color and this setting; the two do not add up. The subtitles
+keep their own setting under a control too, and the black that dims the film behind the controls is not
+changed.
+
+The light changes with the first picture of a stream and otherwise stays as it was, so nothing flashes
+while a change of quality or the next episode loads (`player::hdr_light::Shown`). Whether that moment
+matches the one in which a television changes its picture mode can only be seen on a television.
+
+The subtitles' setting is also on the Style page of the player's Subtitles menu while HDR plays, to
+compare the steps on the film itself. How the frame is drawn in the chosen light is `ui::InkGain`.
+
 ## Lossless audio to receiver
 
 **Playback → DTS to receiver** and **Playback → Dolby TrueHD to receiver** (off by default, saved on

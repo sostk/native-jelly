@@ -52,7 +52,8 @@
 //!
 //! **What Style can reach depends on the active renderer** ([`SubRenderer`]): only the client's
 //! plain-text caption follows Size and Position, so under an image (PGS/VobSub) or native ASS/SSA
-//! subtitle those two rows are dim, focusable and inert, with a separate note each. Color stays
+//! subtitle those two rows are dim, focusable and inert, with a separate note each. Color, and the
+//! light over an HDR picture (`player::hdr_light`, a row while such a picture is on screen), stay
 //! live under every renderer: the subtitle ink tints bitmaps and ASS alike. Size and Position are
 //! persisted by `route::select_subtitle_size` / `select_subtitle_position` (live value first, a
 //! persist-only write second); Color by `player::set_subtitle_tone`.
@@ -76,7 +77,7 @@
 use crate::metadata;
 use crate::metadata::sub_layout::{self, LangId, OtherLang, RowBadge, RowTarget, SubHeader, SubModel, SubRow, SubTrack};
 use crate::metadata::track_label;
-use crate::catalog::session::{SubtitlePosition, SubtitleSize, SubtitleTone};
+use crate::catalog::session::{HdrLight, HdrPart, SubtitlePosition, SubtitleSize, SubtitleTone};
 use crate::ui::frame::Budget;
 use crate::ui::geom::IndexElem;
 use nj_machine::machine::{Canon, Cx, EntryId, FocusKey, GroupId, Host, Measure};
@@ -156,10 +157,12 @@ pub(crate) enum StyleField {
     /// The text captions' face (#82). Its ladder is the server's list, held by the menu
     /// ([`TrackMenuState::rungs`]); the field alone knows only Inter.
     Font,
+    /// How bright the subtitles are over an HDR picture; offered only while one is on screen.
+    HdrLight,
 }
 
 impl StyleField {
-    pub(crate) const ALL: [StyleField; 4] = [StyleField::Size, StyleField::Position, StyleField::Color, StyleField::Font];
+    pub(crate) const ALL: [StyleField; 5] = [StyleField::Size, StyleField::Position, StyleField::Color, StyleField::Font, StyleField::HdrLight];
 
     fn ordinal(self) -> u32 {
         self as u32
@@ -172,6 +175,7 @@ impl StyleField {
             Self::Position => msg::widgets_tracks_style_position(),
             Self::Color => msg::widgets_tracks_color(),
             Self::Font => msg::widgets_tracks_style_font(),
+            Self::HdrLight => msg::settings_playback_hdr_subtitles(),
         }
     }
 
@@ -182,17 +186,20 @@ impl StyleField {
             Self::Position => SubtitlePosition::LADDER.len(),
             Self::Color => SubtitleTone::LADDER.len(),
             Self::Font => 1,
+            Self::HdrLight => HdrLight::LADDER.len(),
         }
     }
 
     /// The localized name of rung `i` of this field's ladder.
-    fn rung_label(self, i: usize) -> &'static str {
+    fn rung_label(self, i: usize) -> String {
         match self {
             Self::Size => subtitle_size_label(SubtitleSize::from_index(i as u8)),
             Self::Position => subtitle_position_label(SubtitlePosition::from_index(i as u8)),
             Self::Color => tone_label(SubtitleTone::from_index(i as u8)),
             Self::Font => nj_platform::i18n::msg::settings_playback_subtitle_font_default(),
+            Self::HdrLight => return crate::ui::fmt::percent(HdrLight::LADDER[i].percent().into()),
         }
+        .to_string()
     }
 }
 
@@ -200,7 +207,7 @@ impl StyleField {
 /// page stack, not a value of this type (`docs/player-submenus.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackPage {
-    /// Size, Position, Color and Font, each a drill-in showing its current value.
+    /// The fields of [`StyleField`], each a drill-in showing its current value.
     Style,
     /// One field's picker: a checked [`TrackRow::Choice`] per rung.
     Picker(StyleField),
@@ -295,9 +302,12 @@ fn table_natural(table: &TableView, measure: &dyn nj_machine::machine::Measure) 
     // `draw`) can read the count a rebuild left stale. Idempotent and a few short strings.
     table.fit_notes(pw, measure);
     let top_min = 60.0;
-    let ph = table.measured_height().clamp(160.0, bottom - top_min);
-    let py = bottom - ph; // ≥ top_min by construction
-    Rect::new(px, py, pw, ph)
+    let rows = table.measured_height();
+    // A page that misses this by less than its padding gets the few pixels instead of a scroll that has
+    // nothing to show: the ten steps of `HdrLight` under their title band, 716 px. Its text still starts
+    // inside the safe frame.
+    let ph = if rows <= bottom - top_min + crate::ui::table::TOP_PAD { rows.max(160.0) } else { bottom - top_min };
+    Rect::new(px, bottom - ph, pw, ph)
 }
 
 /// The renderer the ACTIVE subtitle is drawn by — what decides whether the caption's Size and
@@ -388,6 +398,10 @@ pub(crate) struct TrackMenuState {
     size: SubtitleSize,
     /// The caption position the Position rows read out and check.
     position: SubtitlePosition,
+    /// The light over an HDR picture its rows read out and check, and whether the Style page offers
+    /// it: while such a picture is on screen (`player::hdr_light`).
+    hdr_light: HdrLight,
+    hdr_offered: bool,
     /// The chosen font's file name (empty = Inter), and the Font page's rows as
     /// [`crate::player::sub_font::options`] answered for list generation `fonts_seen`.
     font: String,
@@ -489,6 +503,8 @@ pub(crate) enum TrackCommit {
     /// The caption's vertical position, picked on the Style > Position page
     /// (`route::select_subtitle_position`).
     SubtitlePosition(SubtitlePosition),
+    /// How bright the subtitles are over an HDR picture (`player::hdr_light`).
+    HdrLight(HdrLight),
     /// The text captions' font, by the server's file name (`player::sub_font::select`).
     SubtitleFont(String),
     /// The caption's timing offset in ms (`player::set_subtitle_offset`) — produced by the Timing
@@ -552,6 +568,8 @@ impl TrackMenuState {
             tone: crate::player::subtitle_tone(),
             size: crate::route::subtitle_size(),
             position: crate::route::subtitle_position(),
+            hdr_light: crate::player::hdr_light::light(HdrPart::Subtitles),
+            hdr_offered: crate::player::hdr_light::on_screen(),
             font: crate::player::sub_font::choice(),
             fonts: Vec::new(),
             fonts_seen: 0,
@@ -1039,11 +1057,14 @@ impl TrackMenuState {
         self.fonts.truncate(256); // a field's block of focus keys
     }
 
-    /// The server's font names arrive after the panel is up: refresh the page that reads them.
-    fn poll_fonts(&mut self) {
-        if self.fonts_seen == crate::player::sub_font::list_generation() {
+    /// What the Style pages show can change while the panel is up, and the page that reads it is
+    /// refreshed: the server's font names arrive, or the picture changes to or from HDR.
+    fn poll_style(&mut self) {
+        let hdr = crate::player::hdr_light::on_screen();
+        if self.fonts_seen == crate::player::sub_font::list_generation() && self.hdr_offered == hdr {
             return;
         }
+        self.hdr_offered = hdr;
         self.snapshot_fonts();
         if let Some(page @ (TrackPage::Style | TrackPage::Picker(StyleField::Font))) = self.pages.top() {
             let form = self.page_form(page);
@@ -1063,8 +1084,8 @@ impl TrackMenuState {
     /// The name of rung `i` of `field`'s ladder in this panel.
     fn rung_label(&self, field: StyleField, i: usize) -> String {
         match field {
-            StyleField::Font => self.fonts.get(i).map_or_else(|| field.rung_label(0).to_string(), |(label, _)| label.clone()),
-            _ => field.rung_label(i).to_string(),
+            StyleField::Font => self.fonts.get(i).map_or_else(|| field.rung_label(0), |(label, _)| label.clone()),
+            _ => field.rung_label(i),
         }
     }
 
@@ -1097,6 +1118,14 @@ impl TrackMenuState {
                 self.tone = tone;
                 TrackCommit::SubtitleTone(tone)
             }
+            StyleField::HdrLight => {
+                let light = HdrLight::LADDER[rung];
+                if light == self.hdr_light {
+                    return TrackOk::Inert;
+                }
+                self.hdr_light = light;
+                TrackCommit::HdrLight(light)
+            }
             StyleField::Font => {
                 let Some((_, file)) = self.fonts.get(rung) else { return TrackOk::Inert };
                 if *file == self.font {
@@ -1121,6 +1150,7 @@ impl TrackMenuState {
             StyleField::Position => self.position.index(),
             StyleField::Color => self.tone.index(),
             StyleField::Font => self.fonts.iter().position(|(_, file)| *file == self.font).unwrap_or(0) as u8,
+            StyleField::HdrLight => return HdrLight::LADDER.iter().position(|l| *l == self.hdr_light).unwrap_or(0),
         };
         rung as usize
     }
@@ -1167,7 +1197,8 @@ impl TrackMenuState {
 
     /// The Style page: one drill-in per field, each reading out its current value. Under an image
     /// or styled subtitle Size, Position and Font are disabled (dim, focusable, inert) and one note names
-    /// why; Color is live under every renderer — the subtitle ink tints bitmaps and ASS alike.
+    /// why; Color and the light over HDR are live under every renderer — the subtitle ink tints bitmaps
+    /// and ASS alike.
     fn style_form(&self) -> TrackForm {
         let field_row = |field: StyleField| {
             Row::new(field.label()).value(self.rung_label(field, self.current_rung(field)))
@@ -1193,6 +1224,13 @@ impl TrackMenuState {
                 RowKind::Nav(TrackPage::Picker(StyleField::Color)),
                 (),
                 field_row(StyleField::Color),
+            )
+            .item_if(
+                self.hdr_offered,
+                TrackRow::OpenField(StyleField::HdrLight),
+                RowKind::Nav(TrackPage::Picker(StyleField::HdrLight)),
+                (),
+                field_row(StyleField::HdrLight),
             )
             .item(
                 TrackRow::OpenField(StyleField::Font),
@@ -1639,7 +1677,7 @@ impl TrackMenuState {
             }
         } else {
             self.poll_subtitle_state(ps, meta);
-            self.poll_fonts();
+            self.poll_style();
         }
         // `update` subtracts its own top/bottom padding now — pass the panel's raw height.
         let natural = self.panel_rect(measure);
@@ -3920,6 +3958,8 @@ mod focus_tests {
             tone: SubtitleTone::White,
             size: SubtitleSize::Medium,
             position: SubtitlePosition::Low,
+            hdr_light: HdrLight::default(),
+            hdr_offered: false,
             font: String::new(),
             fonts: crate::player::sub_font::options(""),
             fonts_seen: 0,
@@ -4386,6 +4426,7 @@ mod style_page_tests {
     #[test]
     fn the_style_page_shows_each_fields_current_value() {
         let _g = nj_base::testlock::serial();
+        let _hdr = crate::player::hdr_light::HdrForTest::new();
         let (mut menu, ps, store) = open_text();
         focus_id(&mut menu, TrackRow::Style);
         menu.on_ok(store.view());
@@ -4395,6 +4436,39 @@ mod style_page_tests {
             assert_eq!(row.value.as_deref(), Some(menu.rung_label(field, menu.current_rung(field)).as_str()));
         }
         teardown(&ps);
+    }
+
+    /// The subtitles' light over an HDR picture: beside Color while such a picture is on screen, under
+    /// every renderer, with all ten steps in view; a pick commits and stays.
+    #[test]
+    fn the_style_page_offers_the_hdr_light_only_over_an_hdr_picture() {
+        let _g = nj_base::testlock::serial();
+        for codec in ["srt", "pgs", "ass"] {
+            let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
+            let row = TrackRow::OpenField(StyleField::HdrLight);
+            menu.push(TrackPage::Style);
+            assert!(menu.form.index_of(&row).is_none(), "{codec}: nothing to set over SDR");
+            let hdr = crate::player::hdr_light::HdrForTest::new();
+            menu.poll_style();
+            let at = menu.form.index_of(&row).expect("the picture became HDR under the open page");
+            assert_eq!(menu.form.index_of(&TrackRow::OpenField(StyleField::Color)), Some(at - 1), "{codec}: beside Color");
+            assert_eq!(row_of(&menu, row).value.as_deref(), Some("30%"));
+            focus_id(&mut menu, row);
+            assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
+            assert_eq!(menu.ids().len(), 10);
+            let panel = table_natural(&menu.form.table, &crate::ui::fixture::FixtureMeasure);
+            assert!(panel.h >= menu.form.table.measured_height(), "{codec}: a scroll with nothing to show");
+            assert!(panel.y + crate::ui::table::TOP_PAD >= crate::ui::consts::SAFE.y, "the title is in the safe frame");
+            focus_id(&mut menu, TrackRow::Choice(StyleField::HdrLight, 0));
+            assert_eq!(menu.on_ok(store.view()),
+                TrackOk::Commit { commit: TrackCommit::HdrLight(HdrLight::of_percent(100)), keep_open: true });
+            assert!(row_of(&menu, TrackRow::Choice(StyleField::HdrLight, 0)).checked);
+            drop(hdr);
+            menu.poll_style();
+            assert!(menu.pop(&ps, store.view()));
+            assert!(menu.form.index_of(&row).is_none(), "{codec}: gone with the picture");
+            teardown(&ps);
+        }
     }
 
     /// #82: the server's fonts arrive after the panel is open, and a pick commits the file name.
@@ -4409,7 +4483,7 @@ mod style_page_tests {
         menu.on_ok(store.view());
         assert_eq!(menu.rungs(StyleField::Font), 1, "only Inter before the answer");
         crate::player::sub_font::set_list(&["Serif.woff2"]);
-        menu.poll_fonts();
+        menu.poll_style();
         assert_eq!(row_of(&menu, TrackRow::Choice(StyleField::Font, 1)).label, "Serif");
         focus_id(&mut menu, TrackRow::Choice(StyleField::Font, 1));
         assert_eq!(
@@ -4589,6 +4663,7 @@ mod style_page_tests {
         for language in nj_platform::i18n::SHIPPED {
             let _g = nj_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
+            let _hdr = crate::player::hdr_light::HdrForTest::new(); // the page with the row only HDR has
             for codec in ["srt", "pgs", "ass"] {
                 let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
                 let mut judge = |menu: &TrackMenuState| {

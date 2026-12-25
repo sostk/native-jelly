@@ -266,6 +266,7 @@ pub(crate) enum PreferenceCmd {
     SubtitlePosition { position: crate::catalog::session::SubtitlePosition, reply: std::sync::mpsc::Sender<bool> },
     SubtitleFont { font: String, reply: std::sync::mpsc::Sender<bool> },
     PlayerTitle { title: crate::catalog::session::PlayerTitle, reply: std::sync::mpsc::Sender<bool> },
+    HdrLight { part: crate::catalog::session::HdrPart, light: crate::catalog::session::HdrLight, reply: std::sync::mpsc::Sender<bool> },
     Language { language: nj_platform::i18n::Preference, reply: std::sync::mpsc::Sender<bool> },
 }
 

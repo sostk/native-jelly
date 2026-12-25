@@ -1895,8 +1895,8 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             // A VP9 stream's PQ lives in the container, which the pipeline never sees, so its own
             // envelope says "hdrType":"none". Say HDR10 here when the demuxer found PQ (see
             // `vp9_hdr`). `/tmp/nativejelly-novp9hdr` sends the envelope as the pipeline made it.
-            let container_hdr = *SHARED.container_hdr.lock().unwrap();
-            if let Some(h) = container_hdr {
+            let vp9 = SHARED.picture.lock().unwrap().filter(|p| p.codec == super::engine::LoadVideo::Vp9);
+            if let Some(h) = vp9.map(|p| p.colour) {
                 if !nj_base::devtrig::flag("novp9hdr") {
                     if let Some(rewritten) = super::vp9_hdr::rewrite_source_info(&bytes, &h) {
                         super::log(&super::vp9_hdr::log_line(&h));

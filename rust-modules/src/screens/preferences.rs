@@ -21,7 +21,7 @@ use std::sync::mpsc::{self, Receiver};
 use crate::jf::preferences::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate, SubtitleMode};
 use crate::player::hbr_support::HbrError;
 use crate::route::{DirectPlayMode, NextEpisodeMode, StillWatching, Quality, SkipInterval, InstantDpadSeeking, BackHidesControls, DtsPassthrough, EpisodeNavigation, SubtitlePosition, SubtitleSize};
-use crate::catalog::session::PlayerTitle;
+use crate::catalog::session::{HdrLight, HdrPart, PlayerTitle};
 use crate::ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -47,6 +47,8 @@ impl PickerKind {
         Self::Quality => nj_platform::i18n::msg::settings_playback_quality(), Self::DirectPlay => nj_platform::i18n::msg::settings_playback_direct_play(),
         Self::SubtitleSize => nj_platform::i18n::msg::settings_playback_subtitle_size(), Self::SubtitlePosition => nj_platform::i18n::msg::settings_playback_subtitle_position(),
         Self::SubtitleFont => nj_platform::i18n::msg::settings_playback_subtitle_font(),
+        Self::HdrInterface => nj_platform::i18n::msg::settings_playback_hdr_interface(),
+        Self::HdrSubtitles => nj_platform::i18n::msg::settings_playback_hdr_subtitles(),
         Self::PlayerTitle => nj_platform::i18n::msg::settings_playback_player_title(),
         Self::NextEpisode => nj_platform::i18n::msg::settings_playback_next_episode(),
         Self::StillWatching => nj_platform::i18n::msg::settings_playback_still_watching(),
@@ -68,6 +70,8 @@ impl PickerKind {
         Self::SubtitleSize => nj_platform::i18n::msg::settings_playback_subtitle_size_copy(),
         Self::SubtitlePosition => nj_platform::i18n::msg::settings_playback_subtitle_position_copy(),
         Self::SubtitleFont => nj_platform::i18n::msg::settings_playback_subtitle_font_copy(),
+        Self::HdrInterface => nj_platform::i18n::msg::settings_playback_hdr_interface_copy(),
+        Self::HdrSubtitles => nj_platform::i18n::msg::settings_playback_hdr_subtitles_copy(),
         Self::PlayerTitle => nj_platform::i18n::msg::settings_playback_player_title_copy(),
         Self::NextEpisode => nj_platform::i18n::msg::settings_playback_next_episode_copy(),
         Self::StillWatching => nj_platform::i18n::msg::settings_playback_still_watching_copy(),
@@ -83,7 +87,7 @@ impl PickerKind {
     /// The field-list page this field belongs to.
     fn kind(self) -> Kind {
         match self {
-            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle => Kind::Playback,
+            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle | Self::HdrInterface | Self::HdrSubtitles => Kind::Playback,
             Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::DefaultAudioTrack => Kind::AudioSubtitles,
         }
     }
@@ -99,7 +103,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
+enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), HdrLight(HdrPart, HdrLight), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -229,6 +233,7 @@ impl Txn {
             Value::SubtitlePosition(position) => PreferenceCmd::SubtitlePosition { position, reply },
             Value::SubtitleFont(font) => PreferenceCmd::SubtitleFont { font, reply },
             Value::PlayerTitle(title) => PreferenceCmd::PlayerTitle { title, reply },
+            Value::HdrLight(part, light) => PreferenceCmd::HdrLight { part, light, reply },
             Value::NextEpisode(mode) => PreferenceCmd::NextEpisode { mode, reply },
             Value::StillWatching(value) => PreferenceCmd::StillWatching { value, reply },
             Value::InstantDpadSeeking(value) => {
@@ -336,6 +341,8 @@ impl FormId for RowId {
             Self::Field(PickerKind::TruehdPassthrough) => 11,
             Self::Field(PickerKind::BackHidesControls) => 14,
             Self::Field(PickerKind::StillWatching) => 15,
+            Self::Field(PickerKind::HdrInterface) => 16,
+            Self::Field(PickerKind::HdrSubtitles) => 17,
             Self::Retry => 6,
         })
     }
@@ -372,6 +379,8 @@ pub(crate) struct PreferencesPage {
     font: (u32, String),
     /// The playback-title pick the rows were last built from.
     player_title: PlayerTitle,
+    /// The light over an HDR picture the rows were last built from ([`hdr_lights`]).
+    hdr_light: [HdrLight; 2],
     /// The next-episode mode and skip interval the rows were last built from (not canonical
     /// state, like `look`).
     next_episode: NextEpisodeMode,
@@ -394,6 +403,7 @@ impl PreferencesPage {
             look: (crate::route::subtitle_size(), crate::route::subtitle_position()),
             font: Default::default(),
             player_title: PlayerTitle::Text,
+            hdr_light: hdr_lights(),
             next_episode: crate::route::next_episode_mode(), still_watching: crate::route::still_watching(), skip_interval: crate::route::skip_interval(), instant_dpad_seeking: crate::route::instant_dpad_seeking(), back_hides_controls: crate::route::back_hides_controls(), dts_passthrough: crate::route::dts_passthrough(), truehd_passthrough: crate::route::truehd_passthrough(), hbr: crate::player::es_carrier::hbr_available(), episode_navigation: crate::route::episode_navigation() };
         if kind == Kind::Playback { crate::player::sub_font::refresh_list(); }
         s.rebuild(None);
@@ -421,6 +431,7 @@ impl PreferencesPage {
         self.look = (crate::route::subtitle_size(), crate::route::subtitle_position());
         self.font = (crate::player::sub_font::list_generation(), crate::player::sub_font::choice());
         self.player_title = crate::player::title_art::title();
+        self.hdr_light = hdr_lights();
         self.next_episode = crate::route::next_episode_mode();
         self.still_watching = crate::route::still_watching();
         self.instant_dpad_seeking = crate::route::instant_dpad_seeking();
@@ -463,8 +474,8 @@ impl PreferencesPage {
 /// Which fields `kind`'s list shows: Audio & subtitle languages has none until a snapshot has loaded.
 fn fields_of(inputs: &FieldListInputs<'_>) -> &'static [PickerKind] {
     match inputs.kind {
-        Kind::Playback if inputs.hbr_row => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough, PickerKind::HbrSupport],
-        Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough],
+        Kind::Playback if inputs.hbr_row => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::HdrSubtitles, PickerKind::HdrInterface, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough, PickerKind::HbrSupport],
+        Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::HdrSubtitles, PickerKind::HdrInterface, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough],
         Kind::AudioSubtitles if inputs.prefs.is_some() => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
         _ => &[],
     }
@@ -479,6 +490,8 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::SubtitlePosition => Value::SubtitlePosition(crate::route::subtitle_position()),
         PickerKind::SubtitleFont => Value::SubtitleFont(crate::player::sub_font::choice()),
         PickerKind::PlayerTitle => Value::PlayerTitle(crate::player::title_art::title()),
+        PickerKind::HdrInterface => Value::HdrLight(HdrPart::Interface, crate::player::hdr_light::light(HdrPart::Interface)),
+        PickerKind::HdrSubtitles => Value::HdrLight(HdrPart::Subtitles, crate::player::hdr_light::light(HdrPart::Subtitles)),
         PickerKind::NextEpisode => Value::NextEpisode(crate::route::next_episode_mode()),
         PickerKind::StillWatching => Value::StillWatching(crate::route::still_watching()),
         PickerKind::InstantDpadSeeking => Value::InstantDpadSeeking(crate::route::instant_dpad_seeking()),
@@ -521,6 +534,8 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
             .map(|p| (subtitle_position_label(p).into(), Value::SubtitlePosition(p))).collect(),
         PickerKind::SubtitleFont => crate::player::sub_font::options(&crate::player::sub_font::choice()).into_iter()
             .map(|(label, file)| (label, Value::SubtitleFont(file))).collect(),
+        PickerKind::HdrInterface => hdr_light_options(HdrPart::Interface),
+        PickerKind::HdrSubtitles => hdr_light_options(HdrPart::Subtitles),
         PickerKind::PlayerTitle => PlayerTitle::LADDER.into_iter()
             .map(|t| (player_title_label(t), Value::PlayerTitle(t))).collect(),
         PickerKind::NextEpisode => NextEpisodeMode::LADDER.into_iter()
@@ -646,6 +661,12 @@ fn mode_label(mode: DirectPlayMode) -> &'static str {
     match mode { DirectPlayMode::Auto => nj_platform::i18n::msg::settings_playback_auto(), DirectPlayMode::Forced => nj_platform::i18n::msg::settings_playback_forced(), DirectPlayMode::Disabled => nj_platform::i18n::msg::settings_playback_disabled() }
 }
 use crate::appkit::track_menu::{subtitle_position_label, subtitle_size_label};
+fn hdr_light_options(part: HdrPart) -> Vec<(String, Value)> {
+    HdrLight::LADDER.into_iter().map(|l| (crate::ui::fmt::percent(l.percent().into()), Value::HdrLight(part, l))).collect()
+}
+fn hdr_lights() -> [HdrLight; 2] {
+    [HdrPart::Interface, HdrPart::Subtitles].map(crate::player::hdr_light::light)
+}
 fn next_episode_label(mode: NextEpisodeMode) -> &'static str {
     match mode {
         NextEpisodeMode::Countdown => nj_platform::i18n::msg::settings_playback_next_episode_countdown(),
@@ -722,6 +743,7 @@ impl Machine<InnerHost> for PreferencesPage {
                     || self.look != (crate::route::subtitle_size(), crate::route::subtitle_position())
                     || self.font != (crate::player::sub_font::list_generation(), crate::player::sub_font::choice())
                     || self.player_title != crate::player::title_art::title()
+                    || self.hdr_light != hdr_lights()
                     || self.next_episode != crate::route::next_episode_mode()
                     || self.still_watching != crate::route::still_watching()
                     || self.instant_dpad_seeking != crate::route::instant_dpad_seeking()

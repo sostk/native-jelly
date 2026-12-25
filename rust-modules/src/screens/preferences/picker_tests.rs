@@ -271,6 +271,27 @@ fn the_size_picker_moves_its_checkmark_when_the_live_value_is_published() {
     crate::route::restore_subtitle_position(position);
 }
 
+/// The light over an HDR picture: ten steps that stand in the panel without scrolling, each written for
+/// its own part.
+#[test]
+fn the_hdr_light_pickers_show_every_step_and_write_their_part() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("picker-hdr-light");
+    for (field, part) in [(PickerKind::HdrInterface, HdrPart::Interface), (PickerKind::HdrSubtitles, HdrPart::Subtitles)] {
+        let mut page = PickerPage::new(EntryId(0), field);
+        assert_eq!(page.form.table.n_rows(), 10);
+        assert_eq!(page.form.table.sel, 7, "opens on 30 percent, the default");
+        let room = RouteLayout::screen().sectioned_table().h;
+        assert!(page.form.table.measured_height() <= room, "{} px of rows in {room}", page.form.table.measured_height());
+        let first = page.form.key_at(0).unwrap().0;
+        let sent = drive(&mut page, ScreenEvent::Activate(first), first).into_iter().find_map(|e| match e.fx {
+            Fx::App(AppFx::Preferences(PreferenceCmd::HdrLight { part, light, .. })) => Some((part, light.percent())),
+            _ => None,
+        });
+        assert_eq!(sent, Some((part, 100)));
+    }
+}
+
 /// A failed Size write leaves the live value (and so the checkmark) on the new rung while the disk
 /// keeps the old one. OK on that checked row must write again, not pop and strand the pick.
 #[test]

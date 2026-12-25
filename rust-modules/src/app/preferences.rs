@@ -117,6 +117,7 @@ pub(super) fn execute(command: PreferenceCmd) {
         PreferenceCmd::SubtitleFont { font, reply } => {
             crate::player::sub_font::select(font, Some(reply))
         }
+        PreferenceCmd::HdrLight { part, light, reply } => crate::player::hdr_light::select(part, light, Some(reply)),
         PreferenceCmd::PlayerTitle { title, reply } => {
             crate::player::title_art::select(title, Some(reply))
         }

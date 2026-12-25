@@ -2540,6 +2540,7 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
         crate::route::restore_subtitle_position(saved.subtitle_position());
         crate::player::sub_font::restore(saved.subtitle_font());
         crate::player::title_art::restore(saved.player_title());
+        crate::player::hdr_light::restore(&saved);
         crate::route::restore_next_episode_mode(saved.next_episode_mode());
         crate::route::restore_still_watching(saved.still_watching());
         crate::route::restore_skip_interval(saved.skip_interval());

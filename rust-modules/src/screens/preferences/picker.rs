@@ -165,6 +165,7 @@ impl PickerPage {
             Value::SubtitlePosition(v) => crate::catalog::session::peek().subtitle_position() == *v,
             Value::SubtitleFont(v) => crate::catalog::session::peek().subtitle_font() == v,
             Value::PlayerTitle(v) => crate::catalog::session::peek().player_title() == *v,
+            Value::HdrLight(part, v) => crate::catalog::session::peek().hdr_light(*part) == *v,
             _ => true,
         }
     }
@@ -269,7 +270,7 @@ impl PickerPage {
     }
     fn commit(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         match value {
-            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) | Value::HdrLight(..) => self.txn.save_local(&mut self.state.io, value, fx),
             value => {
                 let mut update = PreferenceUpdate::default();
                 match (self.state.field, value) {

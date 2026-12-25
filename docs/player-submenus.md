@@ -20,7 +20,7 @@ because the overlay's state shape changed on purpose.
   chevron; it hands off to the timing capsule) and Style. **Other languages:** one row per
   language A-Z; a single-track language is a direct pick row, a multi-track one is a "French, 3
   tracks" drill-in. **Language page:** Full / SDH / Forced / Commentary ranked, identical ones
-  numbered. **Style:** Size, Position, Color and Font drill into picker pages with checkmarks. Font lists Inter and the server's fallback fonts (`player::sub_font`), and locks with Size and Position.
+  numbered. **Style:** Size, Position, Color, Font and, while HDR plays, HDR subtitle brightness drill into picker pages with checkmarks. Font lists Inter and the server's fallback fonts (`player::sub_font`), and locks with Size and Position.
 - **Keys:** UP/DOWN move; OK or RIGHT on a Nav row pushes; on a sub-page LEFT/BACK pops and focus
   returns to the opener by semantic id; on the root LEFT/RIGHT switch tabs as before (RIGHT on a
   Nav row pushes instead); BACK on the root dismisses; clicking the "< TITLE" band pops. A track
@@ -39,8 +39,8 @@ because the overlay's state shape changed on purpose.
 - Style follows Timing's availability: omitted during an ordinary server-side burn (there is no
   client caption to style), dim with the existing locked note only for the app's OWN burn.
 - Per active renderer: image -> Size and Position dim and inert ("Image subtitles keep their own
-  size, position and font."); native ASS/SSA -> the same ("Styled subtitles keep ..."); Color stays live in
-  both, since the subtitle ink tints bitmaps and ASS.
+  size, position and font."); native ASS/SSA -> the same ("Styled subtitles keep ..."); Color and HDR
+  subtitle brightness stay live in both, since the subtitle ink tints bitmaps and ASS.
 - A dim row is focusable so the viewer can read why, and it is INERT at the form layer
   (`FormTable::activate` answers `None` for OK and RIGHT alike), not by a guard in each caller.
 

@@ -46,7 +46,8 @@
 // numbers - GLSL has no way to read a Rust const, so the numbers below are literals and
 // `image_focus_geometry_matches_the_shader_literals` in gfx.rs pins the two together): `u_focus.x`
 // is the caller's pop factor f (0 at rest), the SAME value for every fragment of one draw call, so
-// every `u_focus.x > 0.0` branch below is a uniform branch. Three additive layers, white only:
+// every `u_focus.x > 0.0` branch below is a uniform branch. Three additive layers, white under the
+// draw's tint, so a painter's RGB gain (`ui::InkGain`) dims the light with the picture it lies on:
 // (1) RIM, an inward glow that follows the TRUE rounded outline (a plain box distance is only
 // correct on the straight segments - a circle's corner distance is `length(q)`, not `max(q.x,q.y)`,
 // and CSS inset box-shadow itself follows `border-radius`): the base band (.08, 12px) and the
@@ -154,7 +155,7 @@ void main(){
   bool wide = u_focus.x > 0.0 && (u_card.z - straight) < 12.0;
   if (straight < u_card.w && !wide) {
     if (u_focus.x > 0.0) {
-      tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);
+      tex = mix(tex, u_tint.rgb, clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);
     }
 #ifdef NJ_STILL_GROUND
     gl_FragColor = stillOver(tex, ta, 1.0, ramp);
@@ -181,7 +182,7 @@ void main(){
   bool wide2 = u_focus.x > 0.0 && d > -12.0;
   if (d < -2.0 && !wide2) {
     if (u_focus.x > 0.0) {
-      tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);
+      tex = mix(tex, u_tint.rgb, clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);
     }
 #ifdef NJ_STILL_GROUND
     gl_FragColor = stillOver(tex, ta, 1.0, ramp);
@@ -246,7 +247,7 @@ void main(){
     // GLOSS: linear-gradient(160deg, white .14 0%, transparent 34%) from the top-left corner,
     // `v_gloss` interpolated from `vs_img.vert` rather than re-derived per fragment.
     highp float gloss = clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x;
-    tex = mix(tex, vec3(1.0), clamp(glow * u_focus.x + gloss, 0.0, 1.0));
+    tex = mix(tex, u_tint.rgb, clamp(glow * u_focus.x + gloss, 0.0, 1.0));
   }
 #endif
   float m = 1.0 - smoothstep(-1.0, 1.0, d);

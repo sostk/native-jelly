@@ -179,7 +179,10 @@ void main(){
           + (1.0 - smoothstep(0.0, max(u_glow.z, 0.001), inw)) * u_glow.w * max(gn.y, 0.0)) * aFill;
   }
   a = max(a, max(rim, glow));
-  rgb += u_rimcol.rgb * ((rim + glow) / max(a, 1.0 / 512.0));
+  // The light stops at its own colour. It is the framebuffer's limit for a white lamp, and has to be
+  // said here for one that a painter's RGB gain turned down (`ui::InkGain`): a dimmed face plus a
+  // dimmed lamp would otherwise still add up to white.
+  rgb = min(rgb + u_rimcol.rgb * ((rim + glow) / max(a, 1.0 / 512.0)), max(rgb, u_rimcol.rgb));
   if (u_focus > 0.001) {
     float ring = (1.0 - smoothstep(1.5, 4.0, abs(d - 5.0))) * u_focus;
     float glow = exp(-max(d, 0.0) / 14.0) * 0.40 * u_focus * step(0.0, d);

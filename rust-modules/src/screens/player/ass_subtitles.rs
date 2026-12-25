@@ -4,7 +4,7 @@
 use crate::player::{ass, ass_source, sidecar, text_ass, text_style};
 use crate::ui::{
     consts::{SCR_H, SCR_W},
-    Painter, Rect,
+    Rect,
 };
 use std::sync::Arc;
 
@@ -128,9 +128,9 @@ impl AssSubtitles {
         self.spans.clear();
         self.spans.extend(frame.rects.iter().map(|r| (r.y,r.height)));
         lift_dys(frame.origin, lift, &self.spans, frame.aligns, &mut self.dys);
-        let ink = crate::appkit::player_hud::subtitle_ink();
+        let (p, ink) = crate::appkit::player_hud::subtitle_pen();
         for ((texture, rect), dy) in self.textures.iter().zip(&frame.rects).zip(&self.dys) {
-            Painter::root().tex(
+            p.tex(
                 texture.id,
                 Rect::new(
                     (self.viewport.x + rect.x) as f32,

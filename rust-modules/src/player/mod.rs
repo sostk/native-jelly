@@ -54,6 +54,8 @@ pub(crate) mod sim_audio; // the simulator's sound, through a system ffmpeg (see
 pub(crate) mod threads;
 pub(crate) mod title_art;
 pub(crate) mod video_geometry;
+pub(crate) mod picture; // what the picture is (profile, dynamic range, light levels), read by the demuxer
+pub(crate) mod hdr_light; // how bright the app draws over an HDR picture: the two settings, and whether they apply now
 pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, written into the sourceInfo envelope ACB is sent
 
 use nj_base::task::MainThread;
@@ -556,6 +558,11 @@ pub(crate) fn is_started() -> bool {
 /// independently of the output canvas for anamorphic glyph/blur scaling.
 pub(crate) fn video_raster() -> (i32, i32) {
     SHARED.video_raster()
+}
+
+/// What the opened stream says its picture is; `None` until it has.
+pub(crate) fn picture_now() -> Option<picture::Picture> {
+    *SHARED.picture.lock().unwrap()
 }
 
 /// The picture inside the full-screen video window, including non-square pixels.
@@ -1423,6 +1430,8 @@ pub(crate) struct Diag {
     pub video_w: i32,
     pub video_h: i32,
     pub video_fps_milli: i64,
+    /// What the demuxer found the picture to be; `None` until it has opened the stream.
+    pub picture: Option<picture::Picture>,
     pub pos_ns: i64,
     pub dur_ns: i64,
     /// Whole-file transport requirement from the route resolve. Unlike the ABR fields this also
@@ -1587,6 +1596,7 @@ pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> Diag {
         video_w,
         video_h,
         video_fps_milli: SHARED.video_fps_milli.load(Relaxed),
+        picture: picture_now(),
         pos_ns: SHARED.playpos_ns.load(Relaxed),
         dur_ns: SHARED.duration_ns.load(Relaxed),
         source_kbps: crate::route::transport_kbps(ps),

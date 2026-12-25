@@ -247,9 +247,8 @@ pub(crate) fn draw_subtitle_message(text: &str, hud_up: bool) {
         SUB_BASE_Y - subtitle_position_lift(position)
     };
     let block_top = baseline - n * lh;
-    let ink = subtitle_ink(); // white unless the viewer picked a dimmer tone (track menu)
+    let (p, ink) = subtitle_pen(); // white unless the viewer picked a dimmer tone (track menu)
     let outline = theme::scrim_black(0.85);
-    let p = Painter::root();
     for (i, ln) in lines.iter().enumerate() {
         let top = block_top + i as f32 * lh;
         if let Ok(cs) = CString::new(ln.as_str()) {
@@ -262,11 +261,18 @@ pub(crate) fn draw_subtitle_message(text: &str, hud_up: bool) {
     }
 }
 
-/// The ink both subtitle draws use this frame: the viewer's tone ([`crate::player::subtitle_tone`])
-/// resolved on [`theme::SUBTITLE_INKS`]. A rung the table does not have is white, never a
-/// neighbour.
-pub(crate) fn subtitle_ink() -> [f32; 4] {
-    subtitle_ink_for(crate::player::subtitle_tone())
+/// The painter and the ink every subtitle draw uses this frame: the viewer's tone ([`crate::player::subtitle_tone`])
+/// resolved on [`theme::SUBTITLE_INKS`], and over an HDR picture no lighter than the light chosen for
+/// it (`player::hdr_light`): the darker of the two, since both answer the same glare. A rung the
+/// table does not have is white, never a neighbour. The painter is not in the interface's light.
+pub(crate) fn subtitle_pen() -> (Painter, [f32; 4]) {
+    let _own = crate::ui::InkGain::enter(1.0);
+    let light = crate::player::hdr_light::gain(crate::catalog::session::HdrPart::Subtitles);
+    (Painter::root(), capped(subtitle_ink_for(crate::player::subtitle_tone()), light))
+}
+
+fn capped([r, g, b, a]: [f32; 4], light: f32) -> [f32; 4] {
+    [r.min(light), g.min(light), b.min(light), a]
 }
 
 fn subtitle_ink_for(tone: crate::catalog::session::SubtitleTone) -> [f32; 4] {
@@ -418,8 +424,7 @@ pub(crate) fn draw_subtitle_bitmap(cache: &mut SubtitleBitmaps, hud_up: bool) {
             let lift = hud_lift(set.iter().map(|(_, r)| *r), hud_up);
             // the tone TINTS a bitmap: the image shader multiplies by it, so a PGS cue keeps its
             // authored colours and outline and only gives up light (white is the identity)
-            let tint = subtitle_ink();
-            let p = Painter::root();
+            let (p, tint) = subtitle_pen();
             for (tex, r) in set.iter() {
                 let dy = if overhangs(*r) { lift } else { 0.0 };
                 p.tex(*tex, Rect::new(r.x, r.y - dy, r.w, r.h), 0.0, tint);
@@ -2658,6 +2663,27 @@ mod tests {
             r.w,
             r.h
         );
+    }
+
+    #[test]
+    fn over_hdr_a_subtitle_is_as_dark_as_the_darker_of_its_tone_and_its_light() {
+        use crate::catalog::session::{HdrPart, SubtitleTone};
+        let _serial = nj_base::testlock::serial();
+        // the colour a caption's words reach GL in, inside the interface's own light
+        let ink = |tone| {
+            crate::player::restore_subtitle_tone(tone);
+            let _ui = crate::ui::InkGain::enter(0.4);
+            let runs = crate::ui::draw_census::capture_runs(|| crate::ui::record_walk(|| draw_subtitle_message("A line", false)));
+            runs.last().expect("the words come after their outline").ink
+        };
+        assert_eq!(ink(SubtitleTone::White), [1.0; 4], "SDR keeps the tone alone");
+        let hdr = crate::player::hdr_light::HdrForTest::new();
+        let light = crate::player::hdr_light::gain(HdrPart::Subtitles);
+        assert_eq!(ink(SubtitleTone::White), [light, light, light, 1.0]);
+        assert_eq!(ink(SubtitleTone::DarkGrey), subtitle_ink_for(SubtitleTone::DarkGrey), "already darker: no change");
+        hdr.pick(HdrPart::Subtitles, 100);
+        assert_eq!(ink(SubtitleTone::White), [1.0; 4]);
+        crate::player::restore_subtitle_tone(SubtitleTone::White);
     }
 
     /// **Every tone has an ink, the first is the white every earlier build drew, and each rung

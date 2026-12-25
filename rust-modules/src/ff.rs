@@ -232,6 +232,12 @@ pub struct AVDOVIDecoderConfigurationRecord {
     pub dv_md_compression: u8,             // +8
 }
 
+impl AVDOVIDecoderConfigurationRecord {
+    fn record(&self, converted: bool) -> crate::player::picture::DoviRecord {
+        crate::player::picture::DoviRecord { profile: self.dv_profile, bl_compat: self.dv_bl_signal_compatibility_id, converted }
+    }
+}
+
 // sizeof = 136
 #[repr(C)]
 pub struct AVCodecParameters {
@@ -646,7 +652,8 @@ unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigu
 /// What the container said about a stream's colour: the three H.273 code points from
 /// `AVCodecParameters`, plus the mastering display and content light level from the stream's coded
 /// side data when the demuxer found them (Matroska's `Colour` element fills them; each only when the
-/// file states it). Read for VP9, whose bitstream cannot carry the transfer function.
+/// file states it). `player::picture` reads the rest from the bitstream where one carries it; VP9's
+/// cannot, so there this is all there is.
 unsafe fn container_hdr(cp: *const AVCodecParameters) -> crate::player::vp9_hdr::ContainerHdr {
     use crate::player::vp9_hdr::{parse_cll, parse_mastering, ContainerHdr};
     let mut h = ContainerHdr {
@@ -789,6 +796,21 @@ unsafe fn audio_stream_matching(fmt: *mut AVFormatContext, want: &str) -> Option
         }
     }
     None
+}
+
+/// Take the first packet of stream `vi` among those that the open has read already. Probing keeps
+/// what it reads until `av_read_frame` takes it or a seek drops it, so before the read loop these are
+/// the file's first packets and cost no request. Gives up as soon as libavformat reads on without
+/// returning one.
+unsafe fn probed_packet(fmt: *mut AVFormatContext, vi: c_int, state: *const AvioState, pkt: *mut AVPacket) -> bool {
+    let read_to = (*state).off;
+    while (*state).off == read_to && av_read_frame(fmt, pkt) >= 0 {
+        if (*pkt).stream_index == vi && !(*pkt).data.is_null() {
+            return true;
+        }
+        av_packet_unref(pkt);
+    }
+    false
 }
 
 /// The ffmpeg stream index of the `n`-th audio stream in file order (for native audio-track
@@ -3546,7 +3568,7 @@ fn annexb_parameter_sets(bytes: &[u8], is_hevc: bool) -> Vec<u8> {
 /// length that runs past the packet ends the walk ([`nal_end`]); Annex-B bytes ahead of the first
 /// start code are not a NAL, and the zero bytes that pad a NAL before the next start code are not
 /// part of it.
-fn nal_units(d: &[u8], framing: NalFraming) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn nal_units(d: &[u8], framing: NalFraming) -> impl Iterator<Item = &[u8]> {
     let mut i = match framing {
         NalFraming::Length(_) => 0,
         NalFraming::AnnexB => annexb_start(d, 0).map_or(d.len(), |(at, prefix)| at + prefix),
@@ -3742,7 +3764,7 @@ fn strip_hdr10plus_sei(nal: &[u8]) -> SeiStrip {
 
 /// An SEI payload with its emulation-prevention bytes removed (`00 00 03` reads as `00 00`), so
 /// message sizes count the bytes they describe.
-fn sei_rbsp(ebsp: &[u8]) -> Vec<u8> {
+pub(crate) fn sei_rbsp(ebsp: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ebsp.len());
     let mut zeros = 0;
     for &b in ebsp {
@@ -5192,6 +5214,8 @@ struct HlsSegmentOutput {
     transfer: SegmentTransfer,
     video_width: i32,
     video_height: i32,
+    /// `None` for a fetch that was given up.
+    picture: Option<crate::player::picture::Picture>,
     video_tail_ns: i64,
     audio_tail_ns: Option<i64>,
 }
@@ -5383,6 +5407,13 @@ unsafe fn hls_demux_segment(
     if video_width <= 0 || video_height <= 0 {
         return Err(HlsExit::Failed("HLS segment has invalid video dimensions"));
     }
+    let mut picture = crate::player::picture::Picture::of_container(
+        crate::player::engine::LoadVideo::H264,
+        (*vcp).profile,
+        &[],
+        container_hdr(vcp),
+    );
+    picture.dovi = dovi_conf(vcp).map(|d| d.record(false));
     let mut params = H264ParamSets::default();
     let mut aubuf = Vec::with_capacity(4 * 1024 * 1024);
     let mut video_packets = 0usize;
@@ -5569,6 +5600,7 @@ unsafe fn hls_demux_segment(
         transfer,
         video_width,
         video_height,
+        picture: Some(picture),
         video_tail_ns,
         audio_tail_ns,
     })
@@ -5595,9 +5627,10 @@ fn hls_feed_segment(
     SHARED
         .hls_prime_runway_ms
         .fetch_max(acquisition_ms, Ordering::AcqRel);
-    // A candidate is demuxed before it owns playback. Publish one coherent raster only after its
-    // first video AU is accepted by the active queue; a rejected candidate and a failed first push
-    // must remain invisible to the video-plane actuator.
+    // A candidate is demuxed before it owns playback. Publish one coherent raster, and what the
+    // picture is, only after its first video AU is accepted by the active queue; a rejected candidate
+    // and a failed first push must remain invisible to the video-plane actuator and to the readers of
+    // the picture.
     let mut raster_published = false;
     for au in &output.aus {
         let queue = if au.es == 1 { aq } else { aqa };
@@ -5615,6 +5648,7 @@ fn hls_feed_segment(
         if au.es == 1 {
             if !raster_published {
                 SHARED.publish_video_raster(output.video_width, output.video_height);
+                *SHARED.picture.lock().unwrap() = output.picture;
                 raster_published = true;
             }
             PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -7012,6 +7046,7 @@ fn hls_stall_abort_outcome(
             transfer,
             video_width: 0,
             video_height: 0,
+            picture: None,
             video_tail_ns: -1,
             audio_tail_ns: None,
         },
@@ -9862,10 +9897,19 @@ pub(crate) fn demux(
                         ));
                     }
                 }
-                // A VP9 stream's PQ is in the container only; hand it to the pump, which writes it into
-                // the sourceInfo envelope ACB is sent. Always replaced, so a previous stream's colour
-                // cannot outlive it.
-                *SHARED.container_hdr.lock().unwrap() = if is_vp9 { Some(container_hdr(vcp)) } else { None };
+                // What the picture is, for the diagnostics, the Info card and the pump, which writes a VP9 stream's
+                // PQ into the sourceInfo envelope ACB is sent. Always replaced, so a previous stream's
+                // colour cannot outlive it. The first keyframe completes it below.
+                let mut picture = crate::player::picture::Picture::of_container(
+                    framing.load_video(),
+                    (*vcp).profile,
+                    if is_av1 { av1_ed } else { &[] },
+                    container_hdr(vcp),
+                );
+                picture.dovi = file_dv.map(|d| d.record(dv_p7));
+                *SHARED.picture.lock().unwrap() = Some(picture);
+                let mut picture_complete = false;
+                let hdr10_plus_before = SEI_STRIPPED.load(Ordering::Relaxed);
                 crate::player::log(&format!(
                     "ff: param_sets={} bytes nal_framing={:?} is_hevc={} is_av1={} is_vp9={} av1_cfg={}B",
                     param_blob.len(),
@@ -9893,6 +9937,7 @@ pub(crate) fn demux(
                 let mut headroom = PreAudioHeadroom::default();
                 let mut adts_clock = AdtsClock::default();
                 SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
+                let mut at_start = true;
                 // INNER read loop
                 loop {
                     // Direct-play seek (and the armed resume, which is just a seek published before
@@ -9942,6 +9987,13 @@ pub(crate) fn demux(
                         let ts = av_rescale_q(seek_ns, NS_TB, stream_time_base(vst));
                         // Fence completed renders from the old position before new packets arrive.
                         crate::player::ass_source::seek(ass_generation);
+                        // The light levels describe the whole film and may stand in its first access
+                        // unit alone (`player::picture`), which a resume seeks away from.
+                        if is_hevc && at_start && probed_packet(fmt, vi, &raw const *state, pkt) {
+                            let head = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                            picture.read_keyframe(head, nal_framing);
+                            av_packet_unref(pkt);
+                        }
                         let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
                         crate::player::log(&format!(
                             "ff: seek {}s rv={sr}",
@@ -9957,6 +10009,7 @@ pub(crate) fn demux(
                         adts_clock.reset();
                         crate::player::es_carrier::clear();
                     }
+                    at_start = false;
                     let r = av_read_frame(fmt, pkt);
                     if frame_read_failed(&mut state, r) {
                         // Genuine end of stream, teardown, or an unrecovered I/O error published by
@@ -10000,6 +10053,12 @@ pub(crate) fn demux(
                                 &mut aubuf,
                             )
                         };
+                        if !picture_complete && kf.is_key() {
+                            picture_complete = true;
+                            picture.read_keyframe(&aubuf, NalFraming::AnnexB);
+                            picture.hdr10_plus = SEI_STRIPPED.load(Ordering::Relaxed) != hdr10_plus_before;
+                            *SHARED.picture.lock().unwrap() = Some(picture);
+                        }
                         let pts = pts_ns(pkt, vst);
                         if DIAG_FIRST.swap(false, Ordering::Relaxed) {
                             let n = aubuf.len().min(40);

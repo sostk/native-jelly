@@ -368,6 +368,7 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
     super::adapters::poster::drain_decoded();
 
     fr.player = matches!(app.route(), AppArg::Player);
+    app.player.hdr.observe(fr.player, &app.player.session);
     // ---- the player page's CLOCK-DRIVEN motion report (spec §8.3, §9) ----
     //
     // After the update phase, so this frame's springs and this frame's pump have been seen,
@@ -2511,6 +2512,8 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
             // because a step rollover invalidates the snapshot, which must precede every glass
             // surface drawn by the synthetic dial.
             app.glass.prepare_dial(fr.now);
+            // Over an HDR picture the whole frame is drawn in the light the viewer chose for it.
+            let _light = crate::ui::InkGain::enter(crate::player::hdr_light::gain(crate::catalog::session::HdrPart::Interface));
             // The authored canvas, scaled UNIFORMLY into the drawable and centred. The shaders
             // divide every coordinate by `u_screen` (which stays 1920x1080), so this one call
             // is the entire logical->physical mapping — nothing else in the renderer knows the
@@ -5153,6 +5156,21 @@ mod lifecycle_regression_tests {
         crate::player::SHARED.ended.store(true, std::sync::atomic::Ordering::Relaxed);
         step(&mut rig.app, &mut t, vec![]);
         assert!(crate::route::play_pending() && !asking(&rig.app));
+    }
+
+    /// The Style page's pick is the subtitles' light over an HDR picture and leaves the interface's, and
+    /// what was saved comes back with the preferences.
+    #[test]
+    fn a_style_pick_of_the_hdr_light_is_the_subtitles_own() {
+        use crate::catalog::session::{HdrLight, HdrPart, Session};
+        let _serial = nj_base::testlock::serial();
+        let _hdr = crate::player::hdr_light::HdrForTest::new();
+        let lights = || [HdrPart::Interface, HdrPart::Subtitles].map(|p| crate::player::hdr_light::light(p).percent());
+        commit_track(&mut crate::route::PlaybackSession::default(),
+            crate::appkit::track_menu::TrackCommit::HdrLight(HdrLight::of_percent(20)));
+        assert_eq!(lights(), [30, 20]);
+        crate::player::hdr_light::restore(&Session::default().with_hdr_light(HdrPart::Interface, HdrLight::of_percent(50)));
+        assert_eq!(lights(), [50, 30]);
     }
 
     /// The timer's clock is the replay tick; put back when the test ends.

@@ -52,6 +52,8 @@ pub(crate) struct Player {
     /// Its EDGES are the only source of [`nj_machine::present::PresentEvent::VideoPlane`]; see
     /// [`Player::set_video_plane_bound`].
     pub(crate) video_plane_bound: bool,
+    /// Whether the picture on the television is HDR, for the light the app draws in over it.
+    pub(crate) hdr: super::hdr_light::Shown,
     /// Last frame's [`crate::screens::player::PlayerScreen::clock_fingerprint`] — the machine's
     /// memory of what the player page's clock-driven picture WAS, so a change can be a frame.
     clock_fp: u64,
@@ -64,6 +66,7 @@ impl Player {
             lifecycle: super::lifecycle::ForegroundLifecycle::IDLE,
             now_ms: 0,
             video_plane_bound: false,
+            hdr: Default::default(),
             clock_fp: 0,
         }
     }

@@ -998,6 +998,7 @@ pub(crate) unsafe fn construct(
     crate::route::restore_subtitle_position(session.subtitle_position());
     crate::player::sub_font::restore(session.subtitle_font());
     crate::player::title_art::restore(session.player_title());
+    crate::player::hdr_light::restore(&session);
     crate::route::restore_next_episode_mode(session.next_episode_mode());
     crate::route::restore_still_watching(session.still_watching());
     crate::route::restore_skip_interval(session.skip_interval());

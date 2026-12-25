@@ -393,6 +393,33 @@ fn the_subtitle_tone_survives_the_canonical_split() {
     assert_eq!(public_session(&empty).subtitle_tone(), SubtitleTone::White);
 }
 
+/// The light over an HDR picture: a file from before the setting, and one with a number this build has
+/// no step for, reads 30; every step keeps its number; the default writes nothing; and it survives the
+/// canonical split like the tone.
+#[test]
+fn the_hdr_light_is_thirty_when_absent_or_unknown_and_round_trips_every_step() {
+    use super::{HdrLight, HdrPart};
+    let both = [(HdrPart::Interface, "hdr_interface_light"), (HdrPart::Subtitles, "hdr_subtitle_light")];
+    let old: Session = serde_json::from_str(r#"{"client_id":"c","subtitle_tone":"grey_40"}"#).unwrap();
+    assert!(both.iter().all(|(part, _)| old.hdr_light(*part).percent() == 30));
+    for (part, key) in both {
+        for damaged in ["0", "35", "300", "-30", "30.5", r#""30""#, "null", r#"{"a":1}"#] {
+            let parsed: Session = serde_json::from_str(&format!(r#"{{"client_id":"c","{key}":{damaged}}}"#)).unwrap();
+            assert_eq!((parsed.client_id.as_str(), parsed.hdr_light(part).percent()), ("c", 30), "{key}: {damaged}");
+        }
+        for light in HdrLight::LADDER {
+            let session = Session::default().with_hdr_light(part, light);
+            let json = serde_json::to_value(&session).unwrap();
+            assert_eq!(json.get(key).and_then(|v| v.as_u64()), (light.percent() != 30).then_some(light.percent().into()));
+            let public = split_public(&session).unwrap();
+            for again in [serde_json::from_value(json).unwrap(), join_canonical(&public, MINIMAL_PROTECTED_AUTH).unwrap(), public_session(&public)] {
+                assert!(both.iter().all(|(p, _)| again.hdr_light(*p) == if *p == part { light } else { HdrLight::default() }));
+            }
+        }
+    }
+    assert_eq!(HdrLight::LADDER.map(|l| l.percent()), [100, 90, 80, 70, 60, 50, 40, 30, 20, 10]);
+}
+
 /// Remembered library sorts (#278) live in the PUBLIC preferences half too, so the DB8 path —
 /// not only the plaintext file the host suite writes — must carry them through `split_public` →
 /// `join_canonical` and the locked-bundle snapshot; and a session that never re-sorted anything

@@ -910,10 +910,10 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   `[[silent-instrument-trap]]`: **prove the instrument can see the thing before reading its
   silence.** Two more instruments here are silent by construction — the heartbeat's `vtick=`/`vgap=`
   count a **5 Hz** position callback, not presented frames, and read a flat `vgap=201ms` straight
-  through a visible stutter (and the diagnostics panel's "Picture … fps" is the PIPELINE'S OWN
+  through a visible stutter (and the diagnostics panel's "Video … fps" is the PIPELINE'S OWN
   CLAIM from its `sourceInfo`, which on 2026-09-03 read "30 fps" over a 24p stream it was judder-
-  presenting on a 30 fps lattice — the row now says whose number it is). **The instrument that
-  CAN see presented frames, since 2026-09-03: the app's `sink: displayed=` line** (raw callback
+  presenting on a 30 fps lattice — where the two differ the row adds the declared rate). **The
+  instrument that CAN see presented frames, since 2026-09-03: the app's `sink: displayed=` line** (raw callback
   47 on webOS 4, 49 on 5+), the video sink's
   `non-flushable-displayed-frames` read by libpf every 200 ms once the Load payload says
   `streamQualityInfoNonFlushable` (type 46 is `dropped-frames`, only when non-zero); the

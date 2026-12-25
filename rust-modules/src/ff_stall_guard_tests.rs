@@ -393,6 +393,7 @@ fn the_lookahead_wiring_aborts_through_the_shared_reducer_when_the_guard_is_arme
                     },
                     video_width: 1_920,
                     video_height: 1_080,
+                    picture: None,
                     video_tail_ns: 6_000_000_000,
                     audio_tail_ns: None,
                 })
