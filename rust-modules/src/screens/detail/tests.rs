@@ -112,7 +112,7 @@ fn bare(_guard: &nj_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailSc
         open_at: None, away: true,
         scroll: Spring::at(0.0),
         scroll_target: 0.0,
-        free: false, episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None),
+        episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None),
         tab_scroll: Spring::at(0.0),
         about_card_lift: crate::ui::text_lift::TextLift::new(),
         about_lang_lift: crate::ui::text_lift::TextLift::new(),
@@ -201,6 +201,13 @@ fn step(
     event: &ScreenEvent<TestHost>,
     focus: Option<u32>,
 ) -> (Handled, Vec<nj_machine::machine::Stamped<TestHost>>) {
+    // the dispatcher hands the page to the pointer before it delivers a hover
+    step_held(screen, event, focus, matches!(event, ScreenEvent::FocusMoved { by: By::Pointer, .. }))
+}
+
+/// [`step`], saying whether the pointer holds the page (`FocusRead::page_held`).
+fn step_held(screen: &mut DetailScreen, event: &ScreenEvent<TestHost>, focus: Option<u32>, held: bool)
+    -> (Handled, Vec<nj_machine::machine::Stamped<TestHost>>) {
     screen.sync_keys(test_store().view());
     let focus = focus.and_then(|key| screen.engine_key(key).or(Some(key)));
     let translated;
@@ -217,7 +224,8 @@ fn step(
         _ => event,
     };
     let measure = crate::ui::fixture::FixtureMeasure;
-    let context = cx(&measure, focus);
+    let mut context = cx(&measure, focus);
+    context.focus.page_held = held;
     let mut effects = Vec::new();
     let mut present = nj_machine::present::Present::new();
     let handled = {
@@ -1616,6 +1624,9 @@ fn only_holdable_media_and_season_cards_request_the_item_menu() {
         let mut screen = bare(&_guard, sid, "show");
         let (handled, effects) = step(&mut screen, &event, Some(elem));
         assert_eq!(handled == Handled::Yes, expected.is_some(), "elem={elem}");
+        let key = screen.engine_key(elem).unwrap_or(elem);
+        assert_eq!(Screen::<TestHost>::focus_acts(&screen, &key), elem == season::elem(0).unwrap(),
+            "the focus alone changes the season on its tab, and nothing anywhere else: elem={elem}");
         let menus: Vec<_> = effects.iter().filter_map(|effect| match &effect.fx {
             Fx::App(AppFx::Content(ContentReq::ItemMenu(arg))) => Some((arg.rk.as_str(), arg.focus.map(|key| key.elem), arg.loaded_episode)),
             _ => None,
@@ -3680,7 +3691,7 @@ fn a_landing_does_not_pull_a_glided_detail_page_back() {
     for _ in 0..40 { step(&mut screen, &wheel(-0.05), Some(play)); }
     let glided = screen.scroll_target;
     assert!(glided > 300.0, "premise: the glide moved the page: {glided}");
-    step(&mut screen, &landing, Some(play));
+    step_held(&mut screen, &landing, Some(play), true);
     assert_eq!(screen.scroll_target, glided, "a landing leaves the glided page where it is");
     // a key's move brings the page to the focus, and a landing then follows the focus again
     let related = screen.engine_key(related::elem(0).unwrap()).unwrap();
@@ -3745,7 +3756,7 @@ fn a_row_landing_above_the_focus_does_not_move_what_is_on_screen() {
     let mut screen = bare(&guard, ServerId::UNSET, "m");
     screen.sync_keys(test_store().view());
     let landing = ScreenEvent::StoreChanged(StoreId::Metadata.ord(), 1);
-    for (elem, section, free) in [
+    for (elem, section, held) in [
         (Some(about::CARD_ELEM), section::SectionId::About, false),
         (screen.key_of(Located::Cast(0)), section::SectionId::Cast, false),
         // the pointer moved the page down to About; the focus is still on the hero
@@ -3755,7 +3766,6 @@ fn a_row_landing_above_the_focus_does_not_move_what_is_on_screen() {
     ] {
         crate::metadata::set_current_for_test(test_store().state_mut(), Some(item.clone()));
         let before = screen.ensure_layout(&item, &FixtureMeasure);
-        screen.free = free;
         screen.scroll_target = before.top[section as usize] - crate::ui::detail_layout::TOP_MARGIN;
         screen.scroll = Spring::at(screen.scroll_target);
         screen.drawn_flow.set(Some(before));
@@ -3765,7 +3775,7 @@ fn a_row_landing_above_the_focus_does_not_move_what_is_on_screen() {
         landed.related = vec![crate::metadata::Related { rk: "r".into(), ..Default::default() }];
         landed.extras = vec![crate::metadata::Extra { rk: "x".into(), ..Default::default() }];
         crate::metadata::set_current_for_test(test_store().state_mut(), Some(landed.clone()));
-        step(&mut screen, &landing, elem);
+        step_held(&mut screen, &landing, elem, held);
         let after = screen.ensure_layout(&landed, &FixtureMeasure);
         assert_eq!(after.top[section as usize] - screen.scroll.pos, drawn_at, "{section:?} moved");
         assert_eq!(screen.scroll_target, screen.scroll.pos, "{section:?} would scroll");

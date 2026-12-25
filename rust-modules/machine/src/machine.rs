@@ -281,6 +281,11 @@ pub struct FocusRead<K> {
     pub current: Option<FocusKey<K>>,
     /// Immutable projection minted by the engine for the receiving entry, not another cursor.
     pub remembered: std::sync::Arc<[(GroupId, K)]>,
+    /// **The page stands where the pointer put it**, not where the focus would bring it. A wheel, the
+    /// glide at the top or bottom edge and a hover set it: a hover moves the focus and never the page.
+    /// A key's move of the focus, a restore and a click clear it. While it is set a page leaves its
+    /// scroll alone; otherwise it follows `current`.
+    pub page_held: bool,
 }
 
 impl<K: Copy> FocusRead<K> {
@@ -291,7 +296,7 @@ impl<K: Copy> FocusRead<K> {
 
 impl<K> Default for FocusRead<K> {
     fn default() -> Self {
-        Self { current: None, remembered: std::sync::Arc::from([]) }
+        Self { current: None, remembered: std::sync::Arc::from([]), page_held: false }
     }
 }
 

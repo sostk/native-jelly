@@ -283,6 +283,15 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
             })] }).collect());
     frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]);
     let field = d.focus().unwrap();
+    // the first card of each shelf, met by walking down and back up
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        frame(&mut d, &mut rig, AppArg::Search, tick(0), script_key(Key::Down, tick(0)));
+        results.push(d.focus().unwrap());
+    }
+    for _ in 0..3 { frame(&mut d, &mut rig, AppArg::Search, tick(0), script_key(Key::Up, tick(0))); }
+    assert_eq!(d.focus(), Some(field));
+    for _ in 0..80 { frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]); }
     let field_y = |d: &Dispatcher<AppHost>, rig: &Bridge| {
         let parts = CxParts { tick: tick(0), press: Default::default(),
             focus: d.input.engine.read(InputOwner::Entry(field.entry)), owner: InputOwner::Entry(field.entry) };
@@ -304,9 +313,32 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
         assert_eq!(placed.clip.y, crate::ui::widgets::TOP_BAR_BOTTOM,
             "scrolling under the tab track must not leave an active page hit above its floor");
     }
+    // The field has left the screen: the first direction enters the page next to the pointer.
+    let rect = |d: &Dispatcher<AppHost>, rig: &Bridge, key: FocusKey<u32>| {
+        let parts = CxParts { tick: tick(79), press: Default::default(), focus: Default::default(),
+            owner: InputOwner::Entry(key.entry) };
+        let cx = parts.cx::<AppHost>(rig.views_with(crate::route::idle_session_for_test()), &rig.measure);
+        d.top_screen().unwrap().place(&key.elem, &cx, At::Drawn).unwrap()
+    };
+    assert!(!crate::ui::focus::shown(&rect(&d, &rig, field), crate::ui::Rect::FULL), "premise: the field is off the screen");
+    assert!(d.input.engine.read(InputOwner::Entry(field.entry)).page_held, "the wheel holds the page");
+    let stops: Vec<_> = results.iter().map(|&key| {
+        let placed = rect(&d, &rig, key);
+        crate::ui::screen::Stop { key, rect: placed.rect, rest_rect: placed.rest_rect, clip: placed.clip,
+            hover: crate::ui::screen::Hover::Focus, activate: crate::ui::screen::Activate::Press }
+    }).collect();
+    let show = stops[1];
+    d.input.hit.fill(stops);
+    d.input.hit.swap();
+    d.input.hit.resolve(Some(field.entry), crate::ui::hit::PointerKind::Move, show.rect.cx(), show.rect.cy(), None);
     frame(&mut d, &mut rig, AppArg::Search, tick(80), script_key(Key::Down, tick(80)));
-    frame(&mut d, &mut rig, AppArg::Search, tick(81), script_key(Key::Up, tick(81)));
-    for i in 82..160 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
+    assert_eq!(d.focus(), Some(show.key), "the card at the pointer, not the first below the field");
+    assert!(!d.input.engine.read(InputOwner::Entry(field.entry)).page_held, "a key takes the page back");
+    for i in 0..4 {
+        if d.focus() == Some(field) { break; }
+        frame(&mut d, &mut rig, AppArg::Search, tick(81 + i), script_key(Key::Up, tick(81 + i)));
+    }
+    for i in 85..160 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
     assert_eq!(d.focus(), Some(field));
     assert!((field_y(&d, &rig) - before).abs() < 0.5, "D-pad focus reveals the field again");
     frame(&mut d, &mut rig, AppArg::Search, tick(160), script_key(Key::Ok, tick(160)));

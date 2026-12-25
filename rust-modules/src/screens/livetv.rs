@@ -207,6 +207,8 @@ pub(crate) struct LiveTvScreen {
     wait: widgets::PageWait,
     /// The channel list's vertical scroll (px).
     list_scroll: crate::ui::Spring,
+    /// Where the three come to rest ([`Self::rests`]), as of the last tick or wheel.
+    rest_at: (f32, f32, f32),
     /// How long the selection has rested on one channel, toward its preview.
     rest: Rest,
     /// The channel this page asked to preview ([`ContentReq::LivePreview`]), while that preview
@@ -361,7 +363,7 @@ impl LiveTvScreen {
             receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
-            wait: Default::default(), list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false,
+            wait: Default::default(), list_scroll: crate::ui::Spring::at(0.0), rest_at: (0.0, 0.0, 0.0), rest: Rest::default(), previewing: None, hole: false,
             typing: NumberEntry::default(), jump: None }
     }
 
@@ -777,6 +779,19 @@ impl LiveTvScreen {
         let top = cell.channel.saturating_sub(1).min(self.rows.len().saturating_sub(ROWS));
         let left = window_left(self.cursor(cell) - self.origin());
         (top as f32 * ROW_PITCH, (left / MINUTE_MS) as f32)
+    }
+
+    /// Where the guide's scroll and pan and the list's scroll come to rest: at the selection, or
+    /// where the pointer put them.
+    fn rests(&self, focus: &FocusRead<u32>) -> (f32, f32, f32) {
+        // a channel number takes the page to its channel, also when it is the one selected
+        if focus.page_held && self.jump.is_none() {
+            let last = |shown: usize| self.rows.len().saturating_sub(shown) as f32;
+            return (card_row::held_target(self.rest_at.0, self.scroll.pos, last(ROWS) * ROW_PITCH), self.rest_at.1,
+                card_row::held_target(self.rest_at.2, self.list_scroll.pos, last(LIST_ROWS) * LIST_PITCH));
+        }
+        let (scroll, pan) = self.targets(self.selection(focus));
+        (scroll, pan, self.list_target(self.list_selection(focus)))
     }
 
     fn row_y(&self, channel: usize, scroll: f32) -> f32 { ROWS_TOP + channel as f32 * ROW_PITCH - scroll }
@@ -1213,10 +1228,10 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 if self.landed.is_some() && t.ms.wrapping_sub(self.answered) >= REFRESH_MS { self.request(fx); }
                 // The clock moves the "now" rule and ends programmes: the page redraws each minute.
                 if self.age_ms() / MINUTE_MS != minute { fx.invalidate(Provenance::Input); }
-                let (scroll, pan) = self.targets(self.selection(&cx.focus));
+                self.rest_at = self.rests(&cx.focus);
+                let (scroll, pan, list) = self.rest_at;
                 self.scroll.step(scroll, STYLE.k_scroll, t.dt());
                 self.pan.step(pan, STYLE.k_scroll, t.dt());
-                let list = self.list_target(self.list_selection(&cx.focus));
                 self.list_scroll.step(list, STYLE.k_scroll, t.dt());
                 self.preview_tick(t.dt(), &cx.focus, fx);
                 if self.jump.is_some_and(|at| self.focused_channel(&cx.focus) == Some(at)) { self.jump = None; }
@@ -1249,6 +1264,12 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 }
                 InputKind::Key { key: Key::Back, edge: Edge::Down, .. } => {
                     fx.push(Fx::App(AppFx::Content(ContentReq::Back)));
+                }
+                // The next tick holds the target to the page (`card_row::held_target`).
+                InputKind::Wheel { dy } => {
+                    let rest = if self.view == Show::Channels { &mut self.rest_at.2 } else { &mut self.rest_at.0 };
+                    *rest = card_row::wheel(*rest, *dy, f32::INFINITY);
+                    fx.invalidate(Provenance::Input);
                 }
                 _ => return Handled::No,
             },
@@ -1318,14 +1339,14 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         if let Some(cell) = self.cell(*key) {
             let (scroll, pan) = if at == At::Drawn { (self.scroll.pos, self.pan.pos) }
-                else { self.targets(self.selection(&cx.focus)) };
+                else { let (scroll, pan, _) = self.rests(&cx.focus); (scroll, pan) };
             // A cell off the window places as a sliver at its left edge, so it always has a rect.
             let rect = self.cell_rect(cell, scroll, pan)
                 .unwrap_or_else(|| Rect::new(TIMELINE_X, self.row_y(cell.channel, scroll), SEAM, ROW_H));
             Some(Placed { rect, rest_rect: rect, clip: ROWS_CLIP, index: Some(*key - FIRST) })
         } else if self.group(*key) == Some(LIST) {
             let channel = self.row_of(*key)?;
-            let scroll = if at == At::Drawn { self.list_scroll.pos } else { self.list_target(Some(channel)) };
+            let scroll = if at == At::Drawn { self.list_scroll.pos } else if cx.focus.page_held { self.rests(&cx.focus).2 } else { self.list_target(Some(channel)) };
             let rect = self.list_rect(channel, scroll);
             Some(Placed { rect, rest_rect: rect, clip: LIST_CLIP, index: Some(channel as u32) })
         } else if self.group(*key) == Some(TOOLS) {
@@ -1401,6 +1422,8 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
     }
     fn ground_ready(&self) -> bool { self.ground_ready }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
+    fn glides(&self) -> bool { true }
+    fn ok_is_spoken_for(&self) -> bool { self.typing.open() }
 }
 
 impl LogicalState for LiveTvScreen {
@@ -1657,6 +1680,7 @@ mod tests {
         let digit = |d: char| d as u32;
         assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
         assert_eq!(screen.jump, None, "1 may still be 12");
+        assert!(Screen::<TestHost>::ok_is_spoken_for(&screen), "OK would take the 1, wherever the focus is");
         assert!(screen.number_key(Key::Other, digit('2'), Edge::Down, &row));
         assert!(screen.number_key(Key::Other, digit('2'), Edge::Up, &row));
         assert_eq!(screen.jump, Some(1));
@@ -1667,7 +1691,7 @@ mod tests {
         assert_eq!(screen.jump, Some(2));
         assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
         assert!(screen.number_key(Key::Back, 0, Edge::Down, &row), "BACK answers the digits");
-        assert!(!screen.typing.open());
+        assert!(!screen.typing.open() && !Screen::<TestHost>::ok_is_spoken_for(&screen));
         assert!(!screen.number_key(Key::Other, digit('1'), Edge::Down, &on(SHOW_GUIDE)));
     }
 
@@ -1691,6 +1715,32 @@ mod tests {
             Fx::App(AppFx::Favourite { id, on, .. }) => Some((id, on)),
             _ => None,
         }).collect()
+    }
+
+    /// The wheel moves the channel list and the guide, each within its rows, and a page the pointer does
+    /// not hold follows its selection.
+    #[test]
+    fn the_wheel_moves_the_list_and_the_guide_within_their_rows() {
+        let mut screen = guide(1_765_092_600, vec![channel(); 40]);
+        let first = |held| FocusRead { page_held: held, ..Default::default() };
+        for view in [Show::Channels, Show::Guide] {
+            screen.view = view;
+            let (shown, pitch) = if view == Show::Channels { (LIST_ROWS, LIST_PITCH) } else { (ROWS, ROW_PITCH) };
+            let at = |screen: &LiveTvScreen, held| {
+                let (scroll, _, list) = screen.rests(&first(held));
+                if view == Show::Channels { list } else { scroll }
+            };
+            let wheel = nj_machine::machine::InputEvent { at: Default::default(), source: nj_machine::machine::Source::Script,
+                kind: InputKind::Wheel { dy: -1.0 } };
+            let cx: Cx<'_, TestHost> = Cx { views: (), tick: Default::default(), measure: &crate::ui::fixture::FixtureMeasure,
+                press: Default::default(), focus: first(true), owner: nj_machine::machine::InputOwner::Entry(EntryId(7)) };
+            let turn = |screen: &mut LiveTvScreen| { marks_sent(|fx| { screen.step(&ScreenEvent::Input(wheel.clone()), &cx, fx); }); };
+            turn(&mut screen);
+            assert!((at(&screen, true) - card_row::ROW_PITCH_FIXED).abs() < 0.01, "one row of a page: {}", at(&screen, true));
+            for _ in 0..200 { turn(&mut screen); }
+            assert_eq!(at(&screen, true), (40 - shown) as f32 * pitch, "the last row is the end");
+            assert_eq!(at(&screen, false), 0.0, "let go, it follows the selection");
+        }
     }
 
     fn named(id: &str, number: &str, favourite: bool) -> Channel {

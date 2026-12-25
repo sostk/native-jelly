@@ -381,6 +381,14 @@ impl Machine<FixtureHost> for FixtureScreen {
         }
         match ev {
             ScreenEvent::Input(InputEvent {
+                kind: InputKind::Key { key: Key::Ok, edge: nj_machine::machine::Edge::Down, .. },
+                ..
+            }) if self.arg == FixtureArg::Page(502) => {
+                // Page 502 takes OK before the engine sees it.
+                self.state.keys += 1;
+                Handled::Yes
+            }
+            ScreenEvent::Input(InputEvent {
                 kind: InputKind::Key { key: Key::Ok, .. },
                 ..
             }) if self.row.kind == ElemKind::Card && self.arg != FixtureArg::Page(700) => {
@@ -472,6 +480,8 @@ impl Screen<FixtureHost> for FixtureScreen {
     fn strip_reachable(&self) -> bool {
         self.arg != FixtureArg::Snapped
     }
+    fn glides(&self) -> bool { matches!(self.arg, FixtureArg::Page(501 | 502)) }
+    fn focus_acts(&self, elem: &u32) -> bool { self.arg == FixtureArg::Page(502) && *elem == 2 }
     fn focus_source(&self) -> super::screen::FocusSource {
         if self.arg == FixtureArg::Legacy {
             super::screen::FocusSource::Legacy

@@ -73,7 +73,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         trailer_ctl: super::trailer::Transport::IDLE,
         drawn_flow: std::cell::Cell::new(None),
         open_at: None, away: true, scroll: Spring::at(0.0),
-        scroll_target: 0.0, free: false, episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None), tab_scroll: Spring::at(0.0),
+        scroll_target: 0.0, episodes: CardRow::new(), episode_lifts: RowLifts::new(), strip_h: std::cell::Cell::new(None), tab_scroll: Spring::at(0.0),
         about_card_lift: crate::ui::text_lift::TextLift::new(),
         about_lang_lift: crate::ui::text_lift::TextLift::new(),
         related: CardRow::new(), collection: CardRow::new(),

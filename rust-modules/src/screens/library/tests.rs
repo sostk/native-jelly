@@ -381,6 +381,8 @@ fn rail_eligibility_and_last_producer_hold_over_a_long_shelf() {
     let cx = fixture.cx(Some(grid));
     page.pair.master.advance(&cx, Some(0), true, 0.05);
     let rail = page.key(page.pair.master.elems[0]);
+    assert!(Screen::<HostFixture>::focus_acts(&page, &rail.elem), "the focus alone moves the wall there");
+    assert!(![grid.elem, shelf.elem, SORT].iter().any(|elem| Screen::<HostFixture>::focus_acts(&page, elem)));
     let placed = page.place(&rail.elem, &cx, At::Drawn).unwrap();
     assert!(placed.clip.h > 0.0);
     let mut draw = DrawFrame::new(&cx, crate::ui::Painter::root());

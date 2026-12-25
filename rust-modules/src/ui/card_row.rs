@@ -546,6 +546,22 @@ pub(crate) fn reveal(cur: f32, lo: f32, hi: f32, max: f32) -> f32 {
     cur.clamp(lo.min(hi), hi).clamp(0.0, max)
 }
 
+/// **Where a wheel takes a page's scroll target** (`InputKind::Wheel`): `dy` rows of
+/// [`ROW_PITCH_FIXED`], + up, inside `[0, max]`. The unit is the same on every page, whatever the pitch
+/// of its own rows. A page that already rests past `max` stays there on the way down.
+pub(crate) fn wheel(target: f32, dy: f32, max: f32) -> f32 {
+    if !dy.is_finite() { return target; }
+    let to = target - dy * ROW_PITCH_FIXED;
+    if dy > 0.0 { to.max(0.0) } else { to.min(max.max(target)) }
+}
+
+/// The scroll target of a page the pointer holds (`FocusRead::page_held`), where it was put, on a
+/// page that computes its target every frame: held to `[0, max]`, and never pulled back from `at`,
+/// where the page is.
+pub(crate) fn held_target(target: f32, at: f32, max: f32) -> f32 {
+    target.min(max.max(at)).max(0.0)
+}
+
 /// The minimal scroll-into-view rule for uniform-slot strips (home shelves, detail
 /// Related/Cast/episodes, the profiles roster): scroll only when the focused item — padded by one
 /// `gap` of breathing room (which also covers the focus pop) — would clip the viewport `vw`,

@@ -45,7 +45,7 @@ pub(crate) struct Pointer {
     /// left here is the pointer-machine FACT the loop still has to know: the button's state, which
     /// decides whether a motion event is dispatched as `InputKind::Pointer` or `InputKind::Drag`.
     pub(crate) button_down: bool,
-    pub(crate) last_wheel: u32,  // last wheel tick, for the wheel's own debounce
+    pub(crate) last_wheel: u32,  // last wheel tick that became a key, for its debounce
     /// The pointer resting in an edge band scrolls the page or the row under it ([`EdgeScroll`]).
     pub(crate) edge: EdgeScroll,
 }
@@ -64,6 +64,18 @@ impl Pointer {
     };
 }
 
+/// How far one notch of the wheel moves a page, px. LG's own web toolkit moves 1.5 px for each unit of
+/// a notch and at most a fifth of the view (Enact `ui/useScroll`,
+/// `scrollWheelMultiplierForDeltaPixel`, `scrollWheelPageMultiplierForMaxPixel`): 180 px for the
+/// usual 120 units, under the 216 px of this screen.
+const WHEEL_NOTCH_PX: f32 = 180.0;
+
+/// A wheel event in the unit of `InputKind::Wheel`: a page's rows. One event is one notch: what `dy`
+/// counts in differs from driver to driver, and only its sign means the same on all of them.
+pub(crate) fn wheel_rows(dy: i32) -> f32 {
+    dy.signum() as f32 * WHEEL_NOTCH_PX / crate::ui::card_row::ROW_PITCH_FIXED
+}
+
 /// How far from the top or bottom of the screen the pointer scrolls the page ([`EdgeScroll`]).
 /// 80 px: at 120 the glide started too readily while the pointer was only on its way to the top
 /// or bottom row (tried upstream on an LG C2 and C3).
@@ -75,7 +87,7 @@ pub(crate) const EDGE_DWELL_MS: u32 = 150;
 /// How long the glide takes to come up to its speed once it starts.
 pub(crate) const EDGE_RAMP_MS: u32 = 350;
 /// The glide's speed with the pointer at the very edge, in the page's own rows a second (the unit
-/// of `InputKind::Wheel`'s `dy`: the Library scales it by its grid pitch).
+/// of `InputKind::Wheel`'s `dy`, `card_row::wheel`).
 pub(crate) const EDGE_ROWS_PER_S: f32 = 2.6;
 /// The sideways glide's speed with the pointer at the very left or right edge, px a second (about
 /// three and a half posters).
@@ -87,7 +99,7 @@ const EDGE_MIN_SHARE: f32 = 0.35;
 /// LG's own lists (and Glasshouse's home rows): continuously, not a row at a time.
 ///
 /// The pointer scrolls a page by its edges and nothing else: a hover moves focus but never the
-/// page (`Screen::glides` pages: Home, Detail, the Library and Search), a click brings the page to what
+/// page (`Screen::glides` pages), a click brings the page to what
 /// it clicked, and keys move by whole rows. So a pointer that comes to rest in an edge band glides
 /// the page, over cards or not: after [`EDGE_DWELL_MS`] every frame hands the page a fractional
 /// `InputKind::Wheel` (+ up, - down, the wheel's sign), easing in over [`EDGE_RAMP_MS`] to a speed
@@ -1975,6 +1987,20 @@ mod edge_scroll_tests {
         e.moved(SCR_W - 10.0, 540.0, false);
         assert!(!e.moved(SCR_W - 12.0, 540.0, false), "a sideways glide never holds the pointer's hover");
         assert!((0..100).filter_map(|i| e.pan(true, i * 16)).next().is_none(), "nor runs over a bar button");
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{wheel_rows, WHEEL_NOTCH_PX};
+
+    /// An event moves a page by one notch, + up, whatever unit its driver counts in.
+    #[test]
+    fn an_event_is_one_notch_whatever_it_counts_in() {
+        for (dy, px) in [(1, WHEEL_NOTCH_PX), (-1, -WHEEL_NOTCH_PX), (-120, -WHEEL_NOTCH_PX), (0, 0.0)] {
+            let moved = crate::ui::card_row::wheel(1000.0, wheel_rows(dy), 10_000.0);
+            assert!((1000.0 - moved - px).abs() < 0.01, "{dy}: {moved}");
+        }
     }
 }
 

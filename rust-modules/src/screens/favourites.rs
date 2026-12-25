@@ -244,6 +244,7 @@ impl FavouritesScreen {
 
     fn reveal(&mut self, key: FocusKey<u32>) {
         if let Some((row, _)) = self.locate(key.elem) {
+            self.rows[row].motion.unfree();
             self.scroll_target = reveal(self.scroll_target, &self.kinds(), row);
         } else if key.elem >= crate::ui::dispatch::STRIP_BASE {
             self.scroll_target = 0.0;
@@ -394,12 +395,33 @@ impl<H: AppLike> Machine<H> for FavouritesScreen {
             }
             ScreenEvent::PressHold(_) => return hold_card(self, self.held(cx.focus.current), cx, fx),
             ScreenEvent::FocusMoved { to, .. } => {
-                self.reveal(*to);
+                // A hover moves focus, never the page.
+                if !cx.focus.page_held { self.reveal(*to); }
                 fx.invalidate(Provenance::Input);
             }
             ScreenEvent::Input(input) => match &input.kind {
                 InputKind::Key { key: Key::Back, edge: Edge::Down, .. } => {
                     fx.push(Fx::App(AppFx::Content(ContentReq::Back)));
+                }
+                InputKind::Wheel { dy } => {
+                    self.scroll_target = card_row::wheel(self.scroll_target, *dy, self.max_scroll());
+                    fx.invalidate(Provenance::Input);
+                }
+                // The pointer's sideways glide moves the shelf under it, left where it put it until a
+                // key moves along it or a click lands on one of its cards.
+                InputKind::Pan { dx, y, .. } => {
+                    let kinds = self.kinds();
+                    let at = |i| top(&kinds, i, |i| self.rows[i].motion.band_expand()) - self.scroll.pos;
+                    if let Some(i) = (0..kinds.len()).find(|&i| dx.is_finite() && *y >= at(i) && *y < at(i + 1)) {
+                        let row = &mut self.rows[i];
+                        row.motion.glide(*dx, row.elems.len(), &row.kind.style());
+                        fx.invalidate(Provenance::Input);
+                    }
+                }
+                // A click brings the page to what it clicked, the way a key's move does.
+                InputKind::Click { hit: Some(hit), .. } => {
+                    self.reveal(self.key(*hit));
+                    return Handled::No;
                 }
                 _ => return Handled::No,
             },
@@ -515,6 +537,7 @@ impl<H: AppLike> Screen<H> for FavouritesScreen {
         let p = f.painter.alpha(f.page_alpha);
         self.tile(row, col, true, f, p);
     }
+    fn glides(&self) -> bool { true }
     fn links(&self, out: &mut Vec<Link>) {
         use crate::ui::containers::tabs::STRIP;
         if self.failed {
@@ -561,6 +584,7 @@ impl LogicalState for FavouritesScreen {
 mod tests {
     use super::*;
     use crate::jf::models::BaseItemDto;
+    use crate::ui::screen::By;
 
     struct TestHost;
     impl nj_machine::machine::Host for TestHost {
@@ -833,11 +857,36 @@ mod tests {
         assert!(tick(&mut s, 20_016).0, "a failure is said at once");
     }
 
-    /// Wheel and pointer-edge glides are not this page's to take: it leaves `glides` at the
-    /// default, so the loop turns a wheel into arrow keys and hover reaches the edge band.
+    /// The wheel moves the page and a hover does not; a key's move brings it to the focused shelf.
     #[test]
-    fn the_page_leaves_wheel_and_edge_glides_to_the_loop() {
-        assert!(!<FavouritesScreen as Screen<TestHost>>::glides(&screen()));
+    fn the_wheel_moves_the_page_and_a_hover_does_not() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        s.land(Favourites { movies: Some(vec![item("Movie", 1, "Alien")]), shows: Some(vec![item("Series", 2, "Lost")]),
+            people: Some(vec![person(4, "Ada")]), ..nothing() });
+        assert!(<FavouritesScreen as Screen<TestHost>>::glides(&s));
+        let (first, last) = (s.key(elem(&s, Kind::Movie, 0)), s.key(elem(&s, Kind::Person, 0)));
+        let run = |s: &mut FavouritesScreen, on: FocusKey<u32>, ev: ScreenEvent<TestHost>| {
+            let cx = Cx { views: (), tick: Default::default(), measure: &crate::ui::fixture::FixtureMeasure,
+                press: Default::default(), focus: nj_machine::machine::FocusRead { current: Some(on),
+                    // the dispatcher hands the page to the pointer before it delivers a hover
+                    page_held: matches!(ev, ScreenEvent::FocusMoved { by: By::Pointer, .. }), ..Default::default() },
+                owner: nj_machine::machine::InputOwner::Entry(EntryId(3)) };
+            effects(|fx| { s.step(&ev, &cx, fx); });
+        };
+        let wheel = |dy| ScreenEvent::Input(nj_machine::machine::InputEvent { at: Default::default(),
+            source: nj_machine::machine::Source::Script, kind: InputKind::Wheel { dy } });
+        run(&mut s, first, wheel(-0.5));
+        let rolled = s.scroll_target;
+        assert!((rolled - 0.5 * card_row::ROW_PITCH_FIXED).abs() < 0.01, "half a row: {rolled}");
+        run(&mut s, last, ScreenEvent::FocusMoved { from: Some(first), to: last, by: By::Pointer });
+        assert_eq!(s.scroll_target, rolled, "a hover moves focus, not the page");
+        run(&mut s, last, ScreenEvent::FocusMoved { from: Some(first), to: last, by: By::Dir });
+        assert!(s.scroll_target > rolled, "a key brings the page to its shelf");
+        for _ in 0..50 { run(&mut s, last, wheel(-1.0)); }
+        assert!(s.scroll_target <= s.max_scroll().max(reveal(0.0, &s.kinds(), 2)), "never past the end");
+        for _ in 0..50 { run(&mut s, last, wheel(1.0)); }
+        assert_eq!(s.scroll_target, 0.0, "nor past the top");
     }
 
     #[test]

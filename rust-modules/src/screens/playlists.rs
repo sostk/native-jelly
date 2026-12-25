@@ -80,6 +80,8 @@ pub(crate) struct PlaylistsScreen {
     ground: RouteGround,
     ground_ready: bool,
     scroll: crate::ui::Spring,
+    /// Where the wall comes to rest: the focused card's row, or where a wheel put it.
+    scroll_target: f32,
     /// The cards' focus pop, as every wall's. Presentation, not logical state.
     pops: crate::ui::poster_grid::CardPops,
     wait: crate::ui::widgets::PageWait,
@@ -114,7 +116,7 @@ impl PlaylistsScreen {
             entries: Vec::new(), selected: None, draft: TextBuffer::new(String::new(), 0),
             editing: false, notice: Notice::None, pending: None,
             form: FormTable::new(BAND), built: None, edit_scroll: 0.0, ground: RouteGround::new(), ground_ready: false,
-            scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
+            scroll: crate::ui::Spring::at(0.0), scroll_target: 0.0, pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
     }
 
     /// An item's element key; [`Self::form_rows`] interned every item before building the rows.
@@ -592,7 +594,7 @@ impl PlaylistsScreen {
                 let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
                 self.poll(focus.is_some_and(|e| e >= crate::ui::dispatch::STRIP_BASE), fx);
                 self.wait.tick(self.browsing() && self.len() == 0 && self.pending.is_some(), *t, &mut fx.present());
-                if self.browsing() { self.tick_grid(focus, t.dt(), fx); }
+                if self.browsing() { self.tick_grid(focus, cx.focus.page_held, t.dt(), fx); }
                 else { self.form.table.update(t.dt(), self.layout().sectioned_table().h); }
             }
             ScreenEvent::Activate(key) => self.activate(*key, fx),
@@ -616,10 +618,9 @@ impl PlaylistsScreen {
             }
             ScreenEvent::Input(input) => match &input.kind {
                 InputKind::Wheel { dy } if self.browsing() => {
-                    let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-                    if let Some(target) = self.wheel_destination(focus, *dy) {
-                        fx.seat(FocusTarget::Elem(target));
-                    }
+                    // The next tick holds the target to the page (`card_row::held_target`).
+                    self.scroll_target = crate::ui::card_row::wheel(self.scroll_target, *dy, f32::INFINITY);
+                    fx.invalidate(Provenance::Input);
                 }
                 InputKind::SystemKeyboard(false) if self.editing => {
                     self.editing = false;
@@ -700,6 +701,7 @@ impl<H: AppLike> Screen<H> for PlaylistsScreen {
     }
     fn ground_ready(&self) -> bool { self.ground_ready }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
+    fn glides(&self) -> bool { self.browsing() }
 }
 
 impl LogicalState for PlaylistsScreen {
@@ -875,7 +877,7 @@ mod tests {
             s.page = Page::Entries;
             s.keys.sync(&s.lists, &s.entries);
             s.scroll = crate::ui::Spring::at(900.0);
-            for _ in 0..30 { effects(&mut s, |s, fx| s.tick_grid(Some(elem), 1.0 / 60.0, fx)); }
+            for _ in 0..30 { effects(&mut s, |s, fx| s.tick_grid(Some(elem), false, 1.0 / 60.0, fx)); }
             assert_eq!(s.scroll.pos == 900.0, stays, "{elem}: {}", s.scroll.pos);
         }
     }

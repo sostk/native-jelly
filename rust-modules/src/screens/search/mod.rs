@@ -17,7 +17,7 @@ use crate::search::{Item, Kind};
 use crate::screens::registry::{AppFx, HomeTab, PageMemory, SearchLike, SearchReq};
 use crate::stores::{StoreCmd, StoreId};
 use crate::stores::search::SearchCmd;
-use crate::ui::card_row::CardRow;
+use crate::ui::card_row::{self, CardRow};
 use crate::ui::consts::{SCR_H, SCR_W};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -223,7 +223,10 @@ impl SearchScreen {
             }
         }
         if shelves_changed {
-            if let Some(key) = cx.focus.current { self.reveal(key, cx); }
+            // Results that land move the page only for its focus, not under the pointer that holds it.
+            if cx.focus.page_held && !self.editing {
+                self.scroll_target = card_row::held_target(self.scroll_target, 0.0, self.max_scroll());
+            } else if let Some(key) = cx.focus.current { self.reveal(key, cx); }
         }
     }
 
@@ -339,16 +342,27 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
                 InputKind::Text(edit) if self.editing || matches!(cx.owner, InputOwner::System(_)) => self.edit(edit, fx),
                 InputKind::Wheel { dy } => {
                     if !self.editing && dy.is_finite() {
-                        let (kinds, n) = self.kinds();
-                        let end = layout::top(&kinds[..n], n, |i| self.rows[i].motion.band_expand());
-                        let max = (end + crate::ui::consts::MARGIN_Y - SCR_H).max(0.0);
-                        // A notch of the remote's wheel (a whole step) moves a table row, as it
-                        // always has; the pointer's edge glide (a fraction every frame, in rows a
-                        // second) moves the poster rows every other page glides by.
-                        let unit = if dy.fract() == 0.0 { crate::ui::table::ROW_H } else { crate::ui::card_row::ROW_PITCH_FIXED };
-                        self.scroll_target = (self.scroll_target - dy * unit).clamp(0.0, max);
+                        self.scroll_target = card_row::wheel(self.scroll_target, *dy, self.max_scroll());
                         fx.invalidate(Provenance::Input);
                     }
+                }
+                // The pointer's sideways glide moves the shelf under it, left where it put it until a
+                // key moves along it or a click lands on one of its cards.
+                InputKind::Pan { dx, y, .. } => {
+                    if !self.editing && dx.is_finite() {
+                        let (kinds, n) = self.kinds();
+                        let at = |i| layout::top(&kinds[..n], i, |i| self.rows[i].motion.band_expand()) - self.scroll.pos;
+                        if let Some(i) = (0..n).find(|&i| *y >= at(i) && *y < at(i + 1)) {
+                            let row = &mut self.rows[i];
+                            row.motion.glide(*dx, row.elems.len(), &layout::style(row.kind));
+                            fx.invalidate(Provenance::Input);
+                        }
+                    }
+                }
+                // A click brings the page to what it clicked, the way a key's move does.
+                InputKind::Click { hit: Some(hit), .. } => {
+                    self.reveal(self.key(*hit), cx);
+                    return Handled::No;
                 }
                 InputKind::Key { key, sym, edge, .. } if *edge != Edge::Up => {
                     if self.editing {
@@ -384,7 +398,8 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
             ScreenEvent::Tick(tick) => self.tick(*tick, cx, fx),
             ScreenEvent::FocusMoved { to, .. } => {
                 if to.elem != FIELD { self.keyboard(false, true, fx); }
-                self.reveal(*to, cx);
+                // A hover moves focus, never the page.
+                if !cx.focus.page_held { self.reveal(*to, cx); }
                 fx.invalidate(Provenance::Input);
             }
             _ => return Handled::No,
@@ -398,6 +413,13 @@ impl SearchScreen {
         let mut kinds = [Kind::Movie; 5];
         for (i, row) in self.rows.iter().enumerate() { kinds[i] = row.kind; }
         (kinds, self.rows.len())
+    }
+
+    /// How far the page goes down.
+    fn max_scroll(&self) -> f32 {
+        let (kinds, n) = self.kinds();
+        let end = layout::top(&kinds[..n], n, |i| self.rows[i].motion.band_expand());
+        (end + crate::ui::consts::MARGIN_Y - SCR_H).max(0.0)
     }
 
     pub(crate) fn selected_item<'a, H: SearchLike>(&self, focus: Option<FocusKey<u32>>, cx: &Cx<'a, H>) -> Option<&'a Item> {
@@ -518,6 +540,7 @@ impl SearchScreen {
     fn reveal<H: SearchLike>(&mut self, key: FocusKey<u32>, _cx: &Cx<'_, H>) {
         let focused = self.rows.iter().position(|row| row.elems.contains(&key.elem));
         let (kinds, n) = self.kinds();
+        if let Some(i) = focused { self.rows[i].motion.unfree(); }
         self.scroll_target = if self.editing { 0.0 } else {
             focused.map_or(0.0, |i| layout::reveal(self.scroll_target, &kinds[..n], i))
         };

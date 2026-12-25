@@ -106,7 +106,9 @@ impl Fixture {
 
 fn deliver(screen: &mut SearchScreen, fixture: &Fixture, focus: Option<FocusKey<u32>>,
     event: ScreenEvent<HostFixture>) -> (Handled, Vec<Stamped<HostFixture>>, bool) {
-    let cx = fixture.cx(focus);
+    let mut cx = fixture.cx(focus);
+    // the dispatcher hands the page to the pointer before it delivers a hover
+    cx.focus.page_held = matches!(event, ScreenEvent::FocusMoved { by: By::Pointer, .. });
     let mut out = Vec::new();
     let mut present = Present::new();
     present.take(0); // a fresh gate's own always-dirty first frame is not this event's damage
@@ -875,21 +877,61 @@ fn a_collection_shelf_counts_results_and_its_tiles_count_items() {
     assert_eq!((item_count(0), item_count(-1)), ("0 items".to_owned(), "-1 item".to_owned()));
 }
 
-/// **The pointer's edge glide moves Search's results by poster rows, the unit every page glides
-/// by**; by the 60 px table row a wheel notch uses they would crawl at a seventh of the speed. A
-/// notch (a whole step) still moves one table row.
+/// Results that land leave a page the pointer holds where it is, and inside its new content.
 #[test]
-fn the_edge_glide_moves_the_results_by_poster_rows_and_a_wheel_notch_by_a_table_row() {
+fn landed_results_do_not_move_a_page_the_pointer_holds() {
     let _serial = nj_base::testlock::serial();
     let mut fixture = Fixture::new();
-    fixture.query("glide").shelves(vec![shelf(Kind::Movie, "g0", 6), shelf(Kind::Show, "g1", 6), shelf(Kind::Movie, "g2", 6)]);
+    let shelves = || vec![shelf(Kind::Movie, "g0", 12), shelf(Kind::Show, "g1", 12), shelf(Kind::Movie, "g2", 12)];
+    fixture.query("glide").shelves(shelves());
+    let mut screen = fixture.screen();
+    let on = seated(&screen, &fixture).current(OWNER);
+    deliver(&mut screen, &fixture, on, ScreenEvent::Input(InputEvent { at: tick(0), source: Source::Script,
+        kind: InputKind::Wheel { dy: -0.3 } }));
+    let glided = screen.scroll_target;
+    assert!(glided > 0.0);
+    let hover = || ScreenEvent::FocusMoved { from: on, to: on.unwrap(), by: By::Pointer };
+    fixture.shelves(shelves());
+    deliver(&mut screen, &fixture, on, hover());
+    assert_eq!(screen.scroll_target, glided, "the page stays where the wheel put it");
+    fixture.shelves(vec![shelf(Kind::Movie, "g0", 12)]);
+    deliver(&mut screen, &fixture, on, hover());
+    assert_eq!(screen.scroll_target, screen.max_scroll(), "a shorter page ends with its content");
+    assert!(screen.scroll_target < glided);
+}
+
+/// **The pointer moves the results by the wheel and the screen's edges, never by a hover.** The wheel
+/// and the edge glide move them by poster rows, as on every page; a hover on a card moves focus only;
+/// a click brings the page to the card; and a sideways glide moves the shelf under the pointer until a
+/// key moves along it.
+#[test]
+fn the_pointer_moves_the_results_by_the_wheel_and_never_by_a_hover() {
+    let _serial = nj_base::testlock::serial();
+    let mut fixture = Fixture::new();
+    fixture.query("glide").shelves(vec![shelf(Kind::Movie, "g0", 12), shelf(Kind::Show, "g1", 12), shelf(Kind::Movie, "g2", 12)]);
     let mut screen = fixture.screen();
     let engine = seated(&screen, &fixture);
-    let wheel = |dy: f32| ScreenEvent::Input(InputEvent { at: tick(0), source: Source::Script, kind: InputKind::Wheel { dy } });
-    for _ in 0..10 { deliver(&mut screen, &fixture, engine.current(OWNER), wheel(-0.03)); }
+    let on = engine.current(OWNER);
+    let input = |kind| ScreenEvent::Input(InputEvent { at: tick(0), source: Source::Script, kind });
+    for _ in 0..10 { deliver(&mut screen, &fixture, on, input(InputKind::Wheel { dy: -0.03 })); }
     let glided = screen.scroll_target;
-    assert!((glided - 0.3 * crate::ui::card_row::ROW_PITCH_FIXED).abs() < 0.01, "the glide moves by poster rows: {glided}");
-    deliver(&mut screen, &fixture, engine.current(OWNER), wheel(-1.0));
-    assert!((screen.scroll_target - glided - crate::ui::table::ROW_H).abs() < 0.01,
-        "a wheel notch moves one table row: {} -> {}", glided, screen.scroll_target);
+    assert!((glided - 0.3 * crate::ui::card_row::ROW_PITCH_FIXED).abs() < 0.01, "by poster rows: {glided}");
+
+    let last = FocusKey { entry: ENTRY, elem: screen.rows[2].elems[0] };
+    let moved = |by| ScreenEvent::FocusMoved { from: on, to: last, by };
+    deliver(&mut screen, &fixture, Some(last), moved(By::Pointer));
+    assert_eq!(screen.scroll_target, glided, "a hover moves focus, not the page");
+    deliver(&mut screen, &fixture, Some(last), input(InputKind::Click { x: 0.0, y: 0.0, hit: Some(last.elem) }));
+    let clicked = screen.scroll_target;
+    assert!(clicked > glided, "a click brings the page to its card: {clicked}");
+
+    let (kinds, n) = screen.kinds();
+    let y = layout::top(&kinds[..n], 2, |i| screen.rows[i].motion.band_expand()) - screen.scroll.pos + 10.0;
+    for _ in 0..10 { deliver(&mut screen, &fixture, Some(last), input(InputKind::Pan { dx: 20.0, x: 1900.0, y })); }
+    for i in 0..60 { deliver(&mut screen, &fixture, Some(last), ScreenEvent::Tick(tick(i))); }
+    let along: Vec<f32> = screen.rows.iter().map(|row| row.motion.scroll_x()).collect();
+    assert_eq!(along, [0.0, 0.0, 200.0], "only the shelf under the pointer moves, and it stays");
+    deliver(&mut screen, &fixture, Some(last), moved(By::Dir));
+    for i in 0..200 { deliver(&mut screen, &fixture, Some(last), ScreenEvent::Tick(tick(i))); }
+    assert!(screen.rows[2].motion.scroll_x() < 1.0, "a key brings the shelf back to its card");
 }

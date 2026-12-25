@@ -3075,7 +3075,7 @@ pub(crate) fn page_owned(d: &Dispatcher<AppHost>) -> bool {
     d.top_screen().map_or(false, |s| s.focus_source() == FocusSource::Engine)
 }
 
-pub(crate) fn search_owns_input(d: &Dispatcher<AppHost>) -> bool {
+fn search_owns_input(d: &Dispatcher<AppHost>) -> bool {
     !d.surface_up()
         && d.top_screen().and_then(|screen| screen.as_any())
             .is_some_and(|screen| screen.is::<crate::screens::search::SearchScreen>())

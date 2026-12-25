@@ -387,11 +387,6 @@ pub(crate) struct HomeScreen {
     covered: bool,
 
     snap_target: f32,
-    /// **The page is where the pointer put it, not where focus would rest it.** Set by a wheel (the
-    /// pointer's edge glide, `app::input::EdgeScroll`) and by a hover, which moves focus but never
-    /// the page; cleared by a key's move and by a click, which bring the page back to the focused
-    /// shelf. While set, the tick does not pull `grid.scroll_target` to the focused row.
-    free: bool,
     /// **A click that only brings a card into view.** A click on a shelf card the screen shows only
     /// part of scrolls the page to it and does not open it: its press is dropped when it commits.
     /// Cleared by any key.
@@ -434,7 +429,6 @@ impl HomeScreen {
             hero_pinned: false,
             covered: false,
             snap_target: 0.0,
-            free: false,
             reveal_press: None,
             visible_activation: None,
             cta_available: false,
@@ -927,7 +921,7 @@ impl HomeScreen {
             }
             shelf.update(count, col, &RowStyle::HOME, dt);
         }
-        if let Some((row, _)) = focused.filter(|(r, _)| *r < self.rows.len() && !self.free) {
+        if let Some((row, _)) = focused.filter(|(r, _)| *r < self.rows.len() && !cx.focus.page_held) {
             let (lo, hi) = row_reveal_band(shelf_top_settled(row, row));
             self.grid.scroll_target = card_row::reveal(
                 self.grid.scroll_y.pos,
@@ -1029,6 +1023,7 @@ impl HomeScreen {
             press: cx.press,
             focus: nj_machine::machine::FocusRead {
                 current: visible_focus,
+                page_held: cx.focus.page_held,
             ..Default::default() },
             owner: cx.owner,
         };
@@ -1724,10 +1719,7 @@ impl LogicalState for HomeScreen {
             rows: _, elem_at: _, item_index: _, group_index: _, projected_generation: _, projection_stale: _, volatile_keys: _, restored_scroll: _, restore_reveal: _, carousel: _,
             outgoing: _, hero_flip_cd: _, hero_slide: _, hero_dir: _, hero_auto: _, hero_pinned: _, covered: _,
             snap_target: _,
-            // Whether the tick pulls the scroll to the focused shelf. What it decides is
-            // `grid.scroll_target`, encoded below, and it is a hand-off from the pointer's events.
-            free: _,
-            // A press hand-off from a click to its commit, like `free`.
+            // A press hand-off from a click to its commit.
             reveal_press: _,
             visible_activation: _, cta_available: _, strip_chosen: _, snap: _, wait: _,
             hero_pop: _, backdrop: _, grid: _ } = self;
@@ -1901,7 +1893,8 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                 Some(Placed {
                     rect: base.scaled(scale),
                     rest_rect: base.scaled(crate::ui::widgets::CTRL_FOCUS_SCALE),
-                    clip: Rect::FULL,
+                    // under the shelves the hero is not drawn (`record_stops`)
+                    clip: if matches!(at, At::Drawn) && self.snap.pos >= 0.5 { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::FULL },
                     index: Some(index as u32),
                 })
             }
@@ -2085,7 +2078,6 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                     .flatten()
                     .filter(|placed| placed.rect.y < 0.0 || placed.rect.y + placed.rect.h > SCR_H)
                     .map(|_| *elem);
-                self.free = false;
                 self.snap_target = if loc.on_grid() { 1.0 } else { 0.0 };
                 if let Located::Item(row, _) = loc {
                     if let Some(shelf) = self.grid.shelves.get_mut(row) { shelf.unfree(); }
@@ -2112,26 +2104,25 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 }
                 Handled::Yes
             }
-            // A wheel (the pointer's edge glide, a fractional one every frame) moves the page
+            // A wheel (and the pointer's edge glide, a small one every frame) moves the page
             // itself, focus staying where it is: down from the hero into the shelves, then through
             // them by a row's pitch; up through the shelves, then back to the hero.
             ScreenEvent::Input(InputEvent { kind: InputKind::Wheel { dy }, .. }) => {
                 if !dy.is_finite() || self.rows.is_empty() {
                     return Handled::Yes;
                 }
-                self.free = true;
                 let max = grid_max_scroll(self.rows.len());
-                let to = self.grid.scroll_target - dy * card_row::ROW_PITCH_FIXED;
+                let to = card_row::wheel(self.grid.scroll_target, *dy, max);
                 if *dy > 0.0 {
                     if self.snap_target >= 0.5 && self.grid.scroll_target > 0.0 {
-                        self.grid.scroll_target = to.max(0.0);
+                        self.grid.scroll_target = to;
                     } else {
                         self.snap_target = 0.0;
                     }
                 } else if self.snap_target < 0.5 {
                     self.snap_target = 1.0;
                 } else {
-                    self.grid.scroll_target = to.min(max.max(self.grid.scroll_target));
+                    self.grid.scroll_target = to;
                 }
                 fx.invalidate(Provenance::Input);
                 Handled::Yes
@@ -2185,10 +2176,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 }
                 // A hover moves focus, never the page: the pointer scrolls by the screen's edges
                 // (and a click by what it clicked). Every other move brings the page to the focus.
-                if *by == By::Pointer {
-                    self.free = true;
-                } else {
-                    self.free = false;
+                if *by != By::Pointer {
                     match to_loc {
                         Some(Located::Hero(_)) => self.snap_target = 0.0,
                         Some(Located::Item(_, _)) => self.snap_target = 1.0,

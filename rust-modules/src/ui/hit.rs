@@ -114,6 +114,24 @@ impl<K: Copy + Eq> HitMap<K> {
         self.front.iter().rev().find(|s| covers(s, x, y))
     }
 
+    /// `owner`'s focusable stops that show on screen, the nearest to where the pointer last was first;
+    /// a stop that shows whole comes before every one that is cut off.
+    pub fn nearest_to_pointer(&self, owner: EntryId) -> Vec<FocusKey<K>> {
+        let (x, y) = self.last;
+        let mut near: Vec<_> = self.front.iter()
+            .filter(|s| s.key.entry == owner && s.hover != Hover::Ignore)
+            .filter_map(|s| {
+                let seen = s.rect.intersect(s.clip).intersect(crate::ui::Rect::FULL);
+                if seen.w <= 0.0 || seen.h <= 0.0 { return None; }
+                let cut = seen.w < s.rect.w - 1.0 || seen.h < s.rect.h - 1.0;
+                let (dx, dy) = (x - x.clamp(seen.x, seen.x + seen.w), y - y.clamp(seen.y, seen.y + seen.h));
+                Some((cut, dx * dx + dy * dy, s.key))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        near.into_iter().map(|(_, _, key)| key).collect()
+    }
+
     /// A D-pad press: hover is suppressed until the pointer travels.
     pub fn note_dpad(&mut self) {
         self.dpad_mode = true;
@@ -234,6 +252,22 @@ mod tests {
             hover: Hover::Focus,
             activate: Activate::Press,
         }
+    }
+
+    /// The stops a direction may enter a page by: whole ones before cut ones, the nearest to the pointer
+    /// first, and none that is off screen, clipped away or another entry's.
+    #[test]
+    fn the_nearest_whole_stop_to_the_pointer_comes_first() {
+        let mut m = HitMap::new();
+        let page = Rect::new(0.0, 100.0, 1920.0, 980.0);
+        let mut other = stop(5, Rect::new(500.0, 500.0, 100.0, 100.0), page);
+        other.key.entry = EntryId(2);
+        m.fill(vec![stop(1, Rect::new(100.0, 40.0, 100.0, 100.0), page), stop(2, Rect::new(100.0, 300.0, 100.0, 100.0), page),
+            stop(3, Rect::new(600.0, 300.0, 100.0, 100.0), page), stop(4, Rect::new(100.0, 1200.0, 100.0, 100.0), page), other]);
+        m.swap();
+        m.resolve(Some(EntryId(1)), PointerKind::Move, 590.0, 350.0, None);
+        let near: Vec<u32> = m.nearest_to_pointer(EntryId(1)).into_iter().map(|key| key.elem).collect();
+        assert_eq!(near, [3, 2, 1]);
     }
 
     /// §7.6: a stop under a clip is hit only in its visible part.

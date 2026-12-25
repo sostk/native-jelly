@@ -1951,6 +1951,9 @@ where
                         ..
                     })
                 );
+                if let Some(entry) = self.nav.entry_of_instance(id) {
+                    if let Some(held) = pointer_holds_page(&ev) { self.input.engine.hold_page(entry, held); }
+                }
                 let mut addressed = parts.clone();
                 if let Some(entry) = self.nav.entry_of_instance(id) {
                     // Focus still belongs to the underlying entry while the keyboard owns
@@ -1967,6 +1970,15 @@ where
                 };
                 if let Some(elem) = pressed {
                     self.pressed_pill = elem.filter(|elem| elem.index().is_some_and(|i| i >= STRIP_BASE));
+                }
+                // OK on what the pointer has scrolled out of sight brings the focus to what shows and
+                // opens nothing. Before the page's own answer: some pages take OK themselves.
+                if let (InputOwner::Entry(entry), ScreenEvent::Input(InputEvent {
+                    kind: InputKind::Key { key: Key::Ok, edge: Edge::Down, .. }, ..
+                })) = (addressed.owner, &ev) {
+                    let spoken_for = self.nav.entry(entry).and_then(|e| e.inst.as_ref()).is_some_and(|inst| inst.screen.ok_is_spoken_for());
+                    if self.owner_entry() == Some(entry) && self.engine_page() && !self.input.keyboard && !spoken_for
+                        && self.focus_what_shows(rig, &addressed, entry, super::screen::By::Dir, out, tap) { return; }
                 }
                 let Dispatcher { nav, present, .. } = self;
                 // a surface's springs report under their own scope (§4.4 MotionScope)
@@ -2068,6 +2080,44 @@ where
         }
     }
 
+    /// Where the focus may go by itself on a page the pointer holds, the nearest to it first.
+    fn near_the_pointer(&self, entry: EntryId) -> Vec<FocusKey<H::Elem>> {
+        let mut near = self.input.hit.nearest_to_pointer(entry);
+        if let Some(inst) = self.nav.entry(entry).and_then(|e| e.inst.as_ref()) { near.retain(|key| !inst.screen.focus_acts(&key.elem)); }
+        near
+    }
+
+    /// The pointer rolled `entry`'s page away from the focus and is gone, or OK is pressed: the focus
+    /// goes to what shows, next to where the pointer was, by the same rule as a first direction's.
+    /// `false` when the focus shows, or this is not a page the pointer has scrolled; `true` also when there
+    /// is nothing to go to.
+    fn focus_what_shows(&mut self, rig: &mut dyn Rig<H>, parts: &CxParts<H::Elem>, entry: EntryId,
+        by: super::screen::By, out: &mut Vec<Stamped<H>>, tap: &mut dyn Tap<H>) -> bool {
+        let glides = self.nav.entry(entry).and_then(|e| e.inst.as_ref()).is_some_and(|inst| inst.screen.glides());
+        if !glides || !self.input.engine.page_held(entry) { return false; }
+        let owner = InputOwner::Entry(entry);
+        let hidden = {
+            let Some(view) = Self::owner_view(&self.nav, entry) else { return false; };
+            let Split { views, measure, .. } = rig.split();
+            self.input.engine.out_of_sight(owner, &view, &parts.cx::<H>(views, measure))
+        };
+        if !hidden { return false; }
+        let near = self.near_the_pointer(entry);
+        let outcome = self.focus_resolution(rig, parts, entry, 1, tap, |engine, view, cx| {
+            match engine.enter_shown(owner, view, &near, cx) {
+                Some((key, group)) => engine.set(owner, key, Some(group), by),
+                None => Outcome::Nothing,
+            }
+        });
+        if let (Outcome::Moved { from, to, by }, Some(id)) = (outcome, self.nav.instance_of(entry)) {
+            out.push(Stamped {
+                from: MachineId::Input,
+                fx: Fx::Deliver(MachineId::Instance(id), Delivery::Screen(ScreenEvent::FocusMoved { from, to, by })),
+            });
+        }
+        true
+    }
+
     /// The engine's half of a delivery (§7.3): a direction the owner declined goes to the
     /// engine; an OK it declined arms a press by the element's kind (or activates a bare
     /// element on the down edge); an `Enter` seats focus; a handled `PressHold` cancels the press.
@@ -2108,9 +2158,17 @@ where
                 self.seat(rig, parts, id, entry, target, pressed, restored, out, tap);
             }
             ScreenEvent::Input(InputEvent {
-                kind: InputKind::Key { key, edge, at_edge, .. },
+                kind: InputKind::Key { key, edge, at_edge, wcode, .. },
                 ..
             }) if handled == Handled::No && engine && *edge != Edge::Up => {
+                // A page rolled by the wheel or the edge glide leaves the focus behind. When the
+                // television hides the pointer the focus shows itself, as webOS' own focus library does
+                // it, and the page stays where it is. An OK that comes first does the same
+                // (`execute_deliver`).
+                if *edge == Edge::Down && *wcode == super::consts::WCODE_POINTER_HIDDEN {
+                    self.focus_what_shows(rig, parts, entry, super::screen::By::Pointer, out, tap);
+                    return;
+                }
                 let dir = match key {
                     Key::Up => Some(Dir::Up),
                     Key::Down => Some(Dir::Down),
@@ -2123,7 +2181,15 @@ where
                         return; // re-delivered under EdgeRule::Screen and still unhandled: dropped
                     }
                     let mut links = Vec::new();
+                    // The pointer may have rolled the page away from the focus. The first direction
+                    // then enters the page where it stands, next to the pointer, instead of taking it
+                    // back to a card that is off screen (Enact's Spotlight, `spotNextFromPoint`).
+                    let near = if self.input.engine.page_held(entry) { self.near_the_pointer(entry) }
+                        else { Vec::new() };
                     let outcome = self.focus_resolution(rig, parts, entry, 1, tap, |engine, view, cx| {
+                        if let Some((key, group)) = engine.enter_shown(owner, view, &near, cx) {
+                            return engine.set(owner, key, Some(group), super::screen::By::Dir);
+                        }
                         view.page.links(&mut links);
                         engine.move_dir(owner, view, &links, dir, cx)
                     });
@@ -2703,6 +2769,192 @@ mod product_resolution_contract_tests {
             tap.target=None;
             d.frame_with(&mut rig,Tick::default(),vec![],vec![],&mut tap,false);
             assert_eq!(d.focus(),None,"recorded None clears the previous target");
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_hold_tests {
+    use super::*;
+    use super::super::screen::By;
+    use crate::ui::fixture::FixtureHost;
+
+    /// Who moves a page: the pointer by a wheel, the edge glide (a wheel too) and a hover; the user's
+    /// keys, a restore and a click take it back; what a page does by itself changes nothing.
+    #[test]
+    fn a_page_goes_to_the_pointer_and_back_by_what_the_user_does() {
+        let key = FocusKey { entry: EntryId(1), elem: 0 };
+        let moved = |by| pointer_holds_page::<FixtureHost>(&ScreenEvent::FocusMoved { from: None, to: key, by });
+        let input = |kind| pointer_holds_page::<FixtureHost>(&ScreenEvent::Input(InputEvent {
+            at: Tick::default(), source: nj_machine::machine::Source::Script, kind }));
+        assert_eq!([By::Pointer, By::Dir, By::Restore, By::Reconcile].map(moved), [Some(true), Some(false), Some(false), None]);
+        assert_eq!(input(InputKind::Wheel { dy: -0.4 }), Some(true));
+        assert_eq!(input(InputKind::Click { x: 0.0, y: 0.0, hit: Some(0) }), Some(false));
+        assert_eq!(input(InputKind::Click { x: 0.0, y: 0.0, hit: None }), None);
+        assert_eq!(input(InputKind::Pan { dx: 9.0, x: 0.0, y: 0.0 }), None);
+    }
+}
+
+/// A page rolled by the pointer until its focus is out of sight, and what then happens first: the
+/// television hides the pointer, or a key is pressed.
+#[cfg(test)]
+mod focus_out_of_sight_tests {
+    use super::*;
+    use crate::ui::containers::tabs::StripMember;
+    use crate::ui::fixture::{tick, FixtureArg, FixtureHost, FixtureRig};
+    use nj_machine::machine::Source;
+
+    type Rolled = (Dispatcher<FixtureHost>, FixtureRig, u32);
+
+    fn input(r: &mut Rolled, kind: InputKind<u32>) {
+        r.2 += 16;
+        let ev = InputEvent { at: tick(r.2), source: Source::Script, kind };
+        r.0.frame(&mut r.1, tick(r.2), vec![ev], vec![], &mut NoTap);
+    }
+    fn press(r: &mut Rolled, key: Key) {
+        input(r, InputKind::Key { key, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false, held_ms: 0 });
+        input(r, InputKind::Key { key, sym: 0, wcode: 0, edge: Edge::Up, at_edge: false, held_ms: 0 });
+    }
+    fn pointer_hides(r: &mut Rolled) {
+        input(r, InputKind::Key { key: Key::Other, sym: 0, wcode: crate::ui::consts::WCODE_POINTER_HIDDEN, edge: Edge::Down, at_edge: false, held_ms: 0 });
+    }
+    fn focus(r: &Rolled) -> u32 { r.0.focus().unwrap().elem }
+    fn heard(r: &Rolled) -> String {
+        let mut said = String::new();
+        r.0.nav.top_page().unwrap().inst.as_ref().unwrap().screen.state().probe(&mut said);
+        said
+    }
+    /// A row of twenty, 200 px apart, whose elements act on OK's down edge. The pointer rests over
+    /// element 2, the focus is on `on`, and the wheel has given the page to the pointer.
+    fn rolled(on: u32) -> Rolled { rolled_on(501, on) }
+    fn rolled_on(page: u32, on: u32) -> Rolled {
+        let mut r: Rolled = (Dispatcher::new(), FixtureRig::new(), 0);
+        for i in 0..20 { r.1.store.add(i); }
+        r.0.request(MachineId::Nav, NavOp::Root(FixtureArg::Page(page)));
+        r.0.frame(&mut r.1, tick(0), vec![], vec![], &mut NoTap);
+        input(&mut r, InputKind::Pointer { x: 510.0, y: 190.0, hit: None });
+        assert_eq!(focus(&r), 2, "the hover");
+        let entry = r.0.owner_entry().unwrap();
+        r.0.set_focus(Some(FocusKey { entry, elem: on }));
+        input(&mut r, InputKind::Wheel { dy: -1.0 });
+        assert_eq!(focus(&r), on, "the wheel leaves the focus where it was");
+        r
+    }
+
+    #[test]
+    fn a_pointer_that_hides_shows_the_focus_and_the_next_key_goes_on_from_there() {
+        let mut r = rolled(15);
+        pointer_hides(&mut r);
+        assert_eq!(focus(&r), 2, "next to where the pointer was");
+        assert!(heard(&r).contains("by_pointer") && !heard(&r).contains("by_dir"), "a move that never scrolls the page: {}", heard(&r));
+        press(&mut r, Key::Right);
+        assert_eq!(focus(&r), 3);
+    }
+
+    #[test]
+    fn a_direction_that_comes_first_only_lands_and_the_notice_after_it_moves_nothing() {
+        let mut r = rolled(15);
+        press(&mut r, Key::Right);
+        assert_eq!(focus(&r), 2);
+        press(&mut r, Key::Right);
+        pointer_hides(&mut r);
+        assert_eq!(focus(&r), 3);
+    }
+
+    #[test]
+    fn ok_on_what_is_out_of_sight_opens_nothing_and_the_next_one_opens_what_shows() {
+        let mut r = rolled(15);
+        press(&mut r, Key::Ok);
+        assert_eq!(focus(&r), 2);
+        assert!(!heard(&r).contains("activate"), "{}", heard(&r));
+        press(&mut r, Key::Ok);
+        assert!(heard(&r).contains("activate"));
+
+        let mut r = rolled(15);
+        pointer_hides(&mut r);
+        press(&mut r, Key::Ok);
+        assert!(heard(&r).contains("activate"), "the focus showed itself before the key");
+    }
+
+    /// Page 502 takes OK for itself, and its element 2 acts as soon as it has the focus.
+    #[test]
+    fn a_page_that_takes_ok_itself_is_asked_after_the_rule_and_no_selector_is_landed_on() {
+        let mut r = rolled_on(502, 15);
+        press(&mut r, Key::Ok);
+        assert_eq!(focus(&r), 3, "the nearest that does nothing by itself");
+        assert!(heard(&r).contains("keys=0"), "{}", heard(&r));
+        press(&mut r, Key::Ok);
+        assert!(heard(&r).contains("keys=1"));
+        let mut r = rolled_on(502, 15);
+        press(&mut r, Key::Right);
+        assert_eq!(focus(&r), 3);
+    }
+
+    /// With nothing to go to on the screen, OK still opens nothing that cannot be seen, also on a page that
+    /// takes OK itself.
+    #[test]
+    fn ok_with_nothing_to_go_to_opens_nothing() {
+        for page in [501, 502] {
+            let mut r = rolled_on(page, 15);
+            r.0.input.hit.fill(vec![]);
+            r.0.input.hit.swap();
+            input(&mut r, InputKind::Key { key: Key::Ok, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false, held_ms: 0 });
+            assert_eq!(focus(&r), 15);
+            assert!(!heard(&r).contains("activate") && heard(&r).contains("keys=0"), "{page}: {}", heard(&r));
+        }
+    }
+
+    /// Element 9 is cut by the edge of the screen: it shows.
+    #[test]
+    fn a_focus_that_shows_even_in_part_stays_and_ok_opens_it() {
+        let mut r = rolled(9);
+        let before = heard(&r).matches("focus_moved").count();
+        pointer_hides(&mut r);
+        assert_eq!((focus(&r), heard(&r).matches("focus_moved").count()), (9, before));
+        press(&mut r, Key::Ok);
+        assert_eq!(focus(&r), 9);
+        assert!(heard(&r).contains("activate"));
+    }
+
+    /// A page may let the top bar leave the screen, and the tab under the focus with it.
+    #[test]
+    fn a_tab_that_left_the_screen_is_out_of_sight_like_a_card() {
+        for first in [Key::Other, Key::Ok, Key::Down] {
+            let mut r = rolled(2);
+            let entry = r.0.owner_entry().unwrap();
+            r.0.nav.tabs.strip = vec![StripMember::new(STRIP_BASE + 1, Rect::new(400.0, -80.0, 180.0, 60.0))];
+            r.0.set_focus(Some(FocusKey { entry, elem: STRIP_BASE + 1 }));
+            if first == Key::Other { pointer_hides(&mut r); } else { press(&mut r, first); }
+            assert_eq!(focus(&r), 2, "{first:?}");
+            assert!(!heard(&r).contains("activate"), "{first:?}");
+        }
+    }
+
+    /// Keys alone never leave the focus behind, so without the pointer nothing is decided here; and a
+    /// dialog, or a page without a focus such as the picture, keeps what it has.
+    #[test]
+    fn only_a_page_the_pointer_rolled_is_touched() {
+        let mut r = rolled(2);
+        let entry = r.0.owner_entry().unwrap();
+        r.0.input.engine.hold_page(entry, false);
+        r.0.set_focus(Some(FocusKey { entry, elem: 15 }));
+        pointer_hides(&mut r);
+        assert_eq!(focus(&r), 15);
+
+        // Even with the pointer on it and a focus that does not show, a dialog and the player are not pages
+        // that scroll. The page itself, asked the same way, answers.
+        for over in [Some(NavOp::Present(FixtureArg::Modal)), Some(NavOp::Push(FixtureArg::VideoPlane)), None] {
+            let mut r = rolled(15);
+            let scrolls = over.is_none();
+            if let Some(over) = over {
+                r.0.request(MachineId::Nav, over);
+                r.0.frame(&mut r.1, tick(500), vec![], vec![], &mut NoTap);
+            }
+            let top = r.0.owner_entry().unwrap();
+            r.0.input.engine.hold_page(top, true);
+            r.0.set_focus(Some(FocusKey { entry: top, elem: 77 }));
+            let parts = r.0.parts(tick(516));
+            assert_eq!(r.0.focus_what_shows(&mut r.1, &parts, top, crate::ui::screen::By::Dir, &mut Vec::new(), &mut NoTap), scrolls);
         }
     }
 }
@@ -3318,6 +3570,21 @@ mod edge_back_tests {
         assert!(r.back_at_root, "the root refused it");
         assert_eq!(rig.roots, 1, "…and the application heard it once");
         assert_eq!(d.nav.tabs.stack.depth(), 1, "the stack never moved");
+    }
+}
+
+/// Does `ev` give its page to the pointer (`Some(true)`) or take it back (`Some(false)`)? See
+/// [`nj_machine::machine::FocusRead::page_held`], the one place pages read it from.
+fn pointer_holds_page<H: Host>(ev: &ScreenEvent<H>) -> Option<bool> {
+    use super::screen::By;
+    match ev {
+        // The focused element left and another took its place: the page's own doing, not the user's.
+        ScreenEvent::FocusMoved { by: By::Reconcile, .. } => None,
+        ScreenEvent::FocusMoved { by, .. } => Some(*by == By::Pointer),
+        ScreenEvent::Input(InputEvent { kind: InputKind::Wheel { .. }, .. }) => Some(true),
+        // a click brings the page to what it clicked
+        ScreenEvent::Input(InputEvent { kind: InputKind::Click { hit: Some(_), .. }, .. }) => Some(false),
+        _ => None,
     }
 }
 

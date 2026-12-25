@@ -175,12 +175,6 @@ pub(crate) struct DetailScreen {
     // Render state.
     scroll: Spring,
     scroll_target: f32,
-    /// **The page is where the pointer put it.** Set by a wheel (the pointer's edge glide) and by a
-    /// hover, which moves focus but never the page; cleared by a key's move and by a click. While
-    /// set, a landing does not bring the page back to the focused section: on a series page the
-    /// shelves land AS the glide reaches them, and each landing would snap the page back. Not in
-    /// the canon: what it decides is `scroll_target`, which is.
-    free: bool,
     episodes: CardRow,
     /// The episodes' label blocks, earned by the TEXT stop alone (the plate also shows for the
     /// still's pop — see `episodes::draw_cell`).
@@ -412,7 +406,6 @@ impl DetailScreen {
             away: true,
             scroll: Spring::at(0.0),
             scroll_target: 0.0,
-            free: false,
             episodes: CardRow::new(),
             episode_lifts: RowLifts::new(),
             strip_h: Cell::new(None),
@@ -1693,8 +1686,10 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                     }
                 }
                 self.settle_row(cx.measure, meta);
-                self.hold_ground(cx.focus.current, cx.measure, meta);
-                if self.free {
+                self.hold_ground(cx.focus.current.filter(|_| !cx.focus.page_held), cx.measure, meta);
+                // On a series page the shelves land AS a glide reaches them: a landing does not bring a
+                // page the pointer holds back to the focused section.
+                if cx.focus.page_held {
                     // the page stays where the pointer put it, inside what the landing left
                     self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll(meta, cx.measure));
                 } else {
@@ -1709,12 +1704,8 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                 }
                 // A hover moves focus, never the page: the pointer scrolls by the screen's edges
                 // (and a click by what it clicked, the `Input` arm).
-                if *by == By::Pointer {
-                    self.free = true;
-                } else {
-                    self.release_glides();
-                    self.reveal_focus(Some(*to), cx.measure, meta);
-                }
+                if *by != By::Pointer { self.release_glides(); }
+                if !cx.focus.page_held { self.reveal_focus(Some(*to), cx.measure, meta); }
                 if let Some(located) = self.locate(to.elem, meta) {
                     if let Located::Season(i) = located {
                         if matches!(by, By::Dir | By::Pointer) {
@@ -1793,10 +1784,8 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Machine<H> for Det
                         return Handled::Yes;
                     }
                     self.open_at = None;
-                    self.free = true;
-                    let max = self.max_scroll(meta, cx.measure);
-                    let to = self.scroll_target - dy * card_row::ROW_PITCH_FIXED;
-                    self.scroll_target = if dy > 0.0 { to.max(0.0) } else { to.min(max.max(self.scroll_target)) };
+                    self.scroll_target = card_row::wheel(self.scroll_target, dy,
+                        self.max_scroll(meta, cx.measure));
                     fx.invalidate(Provenance::Input);
                     return Handled::Yes;
                 }
@@ -1953,6 +1942,7 @@ impl<H: ContentLike + crate::screens::registry::MetadataLike> Screen<H> for Deta
         DetailScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn focus_acts(&self, elem: &u32) -> bool { self.local_by_key.get(elem).is_some_and(|local| season::locate(*local).is_some()) }
     fn name(&self) -> &'static str {
         "detail"
     }
@@ -2979,9 +2969,8 @@ impl LogicalState for DetailScreen {
 }
 
 impl DetailScreen {
-    /// A key's move or a click takes the page and its rows back from the pointer.
+    /// A key's move or a click takes the page's rows back from the pointer.
     fn release_glides(&mut self) {
-        self.free = false;
         for row in [&mut self.episodes, &mut self.related, &mut self.collection, &mut self.extras, &mut self.cast] {
             row.unfree();
         }
@@ -3033,13 +3022,13 @@ impl DetailScreen {
 
     /// A row that lands above what the viewer is looking at takes its room from the page, not from
     /// them: the scroll moves by as much as their section did, so it stays where it is drawn. Their
-    /// section is the focused one. Where the pointer has moved the page away from the focus, or a
-    /// surface over the page has it, it is the one under the top of the screen.
+    /// section is the one of `focus`. With none, where the pointer holds the page or a surface over the
+    /// page has the focus, it is the one under the top of the screen.
     fn hold_ground(&mut self, focus: Option<FocusKey<u32>>, measure: &dyn nj_machine::machine::Measure, meta: crate::metadata::MetadataView<'_>) {
         let (Some(was), Some(d)) = (self.drawn_flow.get(), self.detail(meta)) else { return };
         let now = self.ensure_layout(d, measure);
         let at = |flow: &LayoutCache, section: usize| (flow.seen & (1 << section) != 0).then(|| flow.top[section]);
-        let focused = focus.filter(|key| key.entry == self.entry && !self.free)
+        let focused = focus.filter(|key| key.entry == self.entry)
             .and_then(|key| self.locate(key.elem, meta))
             .map(|located| located.section() as usize);
         let edge = self.scroll_target + crate::ui::detail_layout::TOP_MARGIN;

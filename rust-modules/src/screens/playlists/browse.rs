@@ -316,22 +316,12 @@ impl PlaylistsScreen {
         }
     }
 
-    /// The Magic Remote wheel advances rows, keeping the same column until a short last row.
-    pub(super) fn wheel_destination(&self, elem: Option<u32>, delta: f32) -> Option<FocusKey<u32>> {
-        if self.len() == 0 || !delta.is_finite() || delta.abs() < 0.5 { return None; }
-        let Some(i) = elem.and_then(|e| self.index(e)) else {
-            return (delta < 0.0).then(|| self.elem(0).map(|e| self.key(e))).flatten();
-        };
-        let row = (i / COLS) as f32 - delta.round();
-        let target = if row < 0.0 { self.primary() } else {
-            let row = row.min(((self.len() - 1) / COLS) as f32) as usize;
-            self.elem((row * COLS + i % COLS).min(self.len() - 1))?
-        };
-        (Some(target) != elem).then(|| self.key(target))
-    }
-
-    pub(super) fn tick_grid<H: AppLike>(&mut self, focus: Option<u32>, dt: f32, fx: &mut Effects<'_, H>) {
-        let target = self.scroll_for(focus);
+    pub(super) fn tick_grid<H: AppLike>(&mut self, focus: Option<u32>, held: bool, dt: f32, fx: &mut Effects<'_, H>) {
+        let target = if held {
+            let max = poster_grid::rows(self.len()).saturating_sub(1) as f32 * poster_grid::ROW_PITCH;
+            card_row::held_target(self.scroll_target, self.scroll.pos, max)
+        } else { self.scroll_for(focus) };
+        self.scroll_target = target;
         self.scroll.step(target, STYLE.k_scroll, dt);
         if (self.scroll.pos - target).abs() > 0.25 || self.scroll.vel.abs() > 0.5 {
             fx.note(PresentEvent::Motion);
@@ -360,6 +350,7 @@ impl PlaylistsScreen {
     pub(super) fn grid_place<H: AppLike>(&self, elem: u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         if let Some(index) = self.index(elem) {
             let scroll = if at == At::Drawn { self.scroll.pos }
+                else if cx.focus.page_held { self.scroll_target }
                 else { self.scroll_for(cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem)) };
             let cell = poster_grid::cell(index, GRID_TOP, scroll, &[]);
             Some(Placed { rect: cell.scaled(STYLE.focus_scale), rest_rect: cell, clip: GRID_CLIP, index: Some(index as u32) })
@@ -507,9 +498,14 @@ mod tests {
         assert!(matches!(s.grid_neighbour(last - 1, Dir::Down), Step::Move(k) if k == s.key(last)));
         assert!(matches!(s.grid_neighbour(last, Dir::Right), Step::Edge));
         assert!(matches!(s.grid_neighbour(last, Dir::Up), Step::Move(k) if k == s.key(FIRST)));
-        assert_eq!(s.wheel_destination(Some(last - 1), -1.0), Some(s.key(last)));
-        assert_eq!(s.wheel_destination(Some(last), -1.0), None);
-        assert_eq!(s.wheel_destination(Some(FIRST), 1.0), Some(s.key(CREATE)));
+        s.scroll_target = 10.0 * poster_grid::ROW_PITCH;
+        let mut out: Vec<nj_machine::machine::Stamped<super::super::super::family::InnerHost>> = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(4)), &mut present);
+        s.tick_grid(Some(FIRST), true, 1.0 / 60.0, &mut fx);
+        assert_eq!(s.scroll_target, poster_grid::ROW_PITCH, "a wheel stops with the last row under the header");
+        s.tick_grid(Some(FIRST), false, 1.0 / 60.0, &mut fx);
+        assert_eq!(s.scroll_target, 0.0, "a wall that is let go follows its focus");
         let cell = poster_grid::cell(COLS, GRID_TOP, s.scroll_for(Some(last)), &[]);
         assert_eq!(cell.y, GRID_TOP);
         assert!(cell.scaled(STYLE.focus_scale).y >= GRID_CLIP.y);

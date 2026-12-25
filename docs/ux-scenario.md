@@ -76,10 +76,20 @@ LEFT do the same thing there (`ui/consts.rs`, the `Key::Left` doc). This asymmet
 
 ### 1.3 Pointer
 
-The Magic Remote's pointer is supported everywhere as a peer of the D-pad: motion, hover, click and
-the scroll wheel all reach the same handlers the keys do, and the remote reports pointer auto-hide
-(keycode `0x1e4`) so the UI can drop back to D-pad focus cleanly. **Nothing in the app requires the
-pointer** — an IR remote with only a four-way pad reaches every control.
+The Magic Remote's pointer is supported everywhere as a peer of the D-pad: motion, hover and click
+reach the same handlers the keys do, and the remote reports pointer auto-hide (keycode `0x1e4`) so
+the UI can drop back to D-pad focus cleanly.
+
+**The wheel and the screen's edges scroll a page; a hover never does.** On every page that scrolls,
+a notch of the wheel moves the page by a fixed distance and leaves the focus where it is, and so
+does a pointer resting at the top or bottom edge. A page that fits the screen stays as it is. A
+hover moves the focus and not the page. A click brings the page to what it clicked. A direction key
+moves the focus and the page follows it; if the focus has been scrolled off the screen, the first
+press puts it on the element nearest to the pointer instead. On a list or a panel a notch moves the
+focus by one row, as an arrow key does.
+
+**Nothing in the app requires the pointer** — an IR remote with only a four-way pad reaches every
+control.
 
 ---
 
