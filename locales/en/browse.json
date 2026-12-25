@@ -1717,7 +1717,7 @@
   },
   "browse.diagnostics.field.av_sync": {
     "value": "A/V sync",
-    "description": "Row label in the playback diagnostics read-out (how far audio trails video). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
+    "description": "Row label in the playback diagnostics read-out (how much further one of the two lanes has been fed than the other). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.video_plane": {
     "value": "Video plane",
@@ -1892,6 +1892,20 @@
       "video": "str"
     },
     "description": "Diagnostics: video frames and audio packets fed per second."
+  },
+  "browse.diagnostics.video_ahead": {
+    "value": "video fed {time} ahead",
+    "args": {
+      "time": "str"
+    },
+    "description": "Value of the A/V sync row: the app has handed the television this much more video than audio, for example 0.7 s. It says nothing about the sound being out of step with the picture, so the word for feeding must stay. The time brings its own unit."
+  },
+  "browse.diagnostics.audio_ahead": {
+    "value": "audio fed {time} ahead",
+    "args": {
+      "time": "str"
+    },
+    "description": "Value of the A/V sync row: the app has handed the television this much more audio than video, for example 0.7 s. It says nothing about the sound being out of step with the picture, so the word for feeding must stay. The time brings its own unit."
   },
   "browse.diagnostics.uncertainty": {
     "value": " · ±{percent}%",

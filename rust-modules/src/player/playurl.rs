@@ -55,10 +55,20 @@ pub(crate) struct PlayUrl {
     /// engine does the LG-side renaming, which is the trap this tier exists to keep testing.
     #[serde(default)]
     pub(crate) acodec: String,
-    /// Explicit source width for Opus pipeline tests. Zero means unknown for the
-    /// legacy codecs; Opus requires mono/stereo rather than guessing a header.
+    /// Explicit source width: Opus pipeline tests need it (mono/stereo rather than guessing a
+    /// header), and PCM's fitting reads it as it reads a server's track. Zero means
+    /// unknown.
     #[serde(default)]
     pub(crate) achannels: i64,
+    /// Explicit source sample rate in Hz, read by PCM's fitting as it reads a server's track (it
+    /// carries only with `achannels`). Zero means unknown.
+    #[serde(default)]
+    pub(crate) arate: i64,
+    /// The track's profile as a server names it (`"DTS-HD MA"`, `"DTS-HD MA + DTS:X"`), read as a server's
+    /// track is (`metadata::Stream::is_dts_hd`): it puts a DTS track on the DTS-HD row. Empty
+    /// means none.
+    #[serde(default)]
+    pub(crate) aprofile: String,
     /// Explicit permission for a bounded 3–8 channel pipeline experiment. This
     /// does not affect Auto/Force capabilities and is unavailable without dev triggers.
     #[serde(default)]

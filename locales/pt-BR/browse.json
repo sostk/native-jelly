@@ -436,6 +436,8 @@
   "browse.diagnostics.feed_empty": "fila vazia (sem dados)",
   "browse.diagnostics.feed_none": "— nada enviado ainda",
   "browse.diagnostics.fed_rate": "{video} fps · {audio}/s",
+  "browse.diagnostics.video_ahead": "vídeo enviado {time} à frente",
+  "browse.diagnostics.audio_ahead": "áudio enviado {time} à frente",
   "browse.diagnostics.uncertainty": " · ±{percent}%",
   "browse.library.no_collections": "Não há coleções em {library}",
   "browse.collection.loading": "Carregando coleção…",
