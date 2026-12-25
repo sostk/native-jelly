@@ -42,8 +42,15 @@ libdovi and dovi_tool, with optional features disabled. For HEVC P7 with an enha
 layer and compatibility id 6, `packet_to_annexb` removes UNSPEC63 and nonzero-layer NALs
 and converts UNSPEC62 RPUs with `ConversionMode::To81`, as `dovi_tool -m 2` does.
 Failed RPU conversions are dropped. Profile 5 and existing single-layer Profile 8 pass
-through unchanged. FEL residual enhancement detail is discarded; the base picture and
-converted dynamic metadata remain. This is not full FEL reconstruction.
+through unchanged but for the active area below. FEL residual enhancement detail is discarded; the
+base picture and converted dynamic metadata remain. This is not full FEL reconstruction.
+
+**The active area (level 5) of a cropped encode is corrected on the feed path.** An encode that crops
+the black bars and keeps its master's RPUs still states them, and the television dims those rows of
+the film. `ff_dv_active_area.rs` clears the offsets of an axis when the picture is smaller than its
+canvas there and picture plus offsets make the canvas; it has the rule, the tolerance and where the
+picture's size is read. It holds for HEVC with Profile 5, 8 and a converted 7, not for AV1, whose RPU
+is in a metadata OBU. An RPU that needs no correction, or does not parse, keeps its bytes.
 
 Jellyfin's precise item facts gate the route before negotiation. HEVC range offers include
 `DOVIWithEL` and `DOVIWithELHDR10Plus` only on confirmed HDR10-capable panels. A confirmed

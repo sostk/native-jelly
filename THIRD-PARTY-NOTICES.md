@@ -420,7 +420,8 @@ No optional `dolby_vision` C API, XML or serde feature is enabled.
 | wyz | 0.5.1 | MIT | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 
 The three `tests/fixtures/dovi-p7-*-rpu.bin` files are unmodified dovi_tool test assets,
-Copyright quietvoid, MIT, from commit `614c816b6446dcd1dbaf433403d499a6026fbb5a`.
+Copyright quietvoid, MIT, from commit `614c816b6446dcd1dbaf433403d499a6026fbb5a`, and
+`tests/fixtures/dovi-p81-cmv40-rpu.bin` is another, from commit `d1abe0e27ff2c7ab3339614d06db9f8a058af6b2`.
 Their source paths and conversion oracle are recorded in `tests/fixtures/README.md`.
 
 ### 2.5 Compiler runtime fragments statically linked into `nativejelly`

@@ -2032,6 +2032,8 @@ fn arm_active_stall_guard(
 // `Active { stall: None, .. }` by hand even with the role-typed enum in place).
 #[path = "ff_acquisition.rs"]
 mod acquisition;
+#[path = "ff_dv_active_area.rs"]
+mod dv_active_area;
 #[path = "ff_audio_convert.rs"]
 mod audio_convert;
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
@@ -3587,6 +3589,8 @@ struct DvP7Conversion {
     el_dropped: u64,
     rpu_rewritten: u64,
     rpu_failed: u64,
+    /// For every Dolby Vision stream, converted or not ([`dv_active_area`]).
+    active_area: dv_active_area::ActiveArea,
 }
 
 impl DvP7Conversion {
@@ -3633,12 +3637,13 @@ fn dovi_converts_to_p81(d: &AVDOVIDecoderConfigurationRecord) -> bool {
 /// are refused. `None` also means the RPU could not be
 /// parsed or converted; the caller DROPS it, because a frame without an RPU keeps the previous
 /// frame's dynamic metadata, which is far better than a Profile 8 declaration followed by a
-/// Profile 7 RPU.
-fn rewrite_dv_rpu_p7_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
+/// Profile 7 RPU. The same parse corrects the active area ([`dv_active_area`]).
+fn rewrite_dv_rpu_p7_to_p81(nal: &[u8], active_area: &mut dv_active_area::ActiveArea) -> Option<Vec<u8>> {
     let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
     if rpu.dovi_profile != 7 {
-        return (rpu.dovi_profile == 8).then(|| nal.to_vec());
+        return (rpu.dovi_profile == 8).then(|| active_area.rewrite(nal).unwrap_or_else(|| nal.to_vec()));
     }
+    active_area.correct(&mut rpu);
     rpu.convert_with_mode(dolby_vision::rpu::ConversionMode::To81).ok()?;
     rpu.write_hevc_unspec62_nalu().ok()
 }
@@ -3848,7 +3853,8 @@ impl Keyframe {
 /// Convert one length-prefixed video packet to Annex-B (4-byte start codes) into `out`,
 /// prepending `param` (VPS/SPS/PPS) when the AU is a keyframe (H264 IDR type 5, or a non-IDR
 /// I-slice at a random access point, see `container_key`; HEVC IRAP types 16-23). Returns true if
-/// it is a keyframe. Mirrors mkv_handle_block.
+/// it is a keyframe. Mirrors mkv_handle_block. In every Dolby Vision stream, an RPU whose active area
+/// names bars that were cropped away is corrected on the way ([`dv_active_area`]).
 ///
 /// `container_key`: the demuxer flagged the packet a keyframe (`AV_PKT_FLAG_KEY`). For H.264 that,
 /// or an SPS ahead of the slice in the same AU, also makes a non-IDR I-slice one: a Blu-ray remux's
@@ -3907,6 +3913,10 @@ unsafe fn packet_to_annexb(
     }
     if is_key.is_key() {
         out.extend_from_slice(param);
+        if is_hevc {
+            let in_band = nal_units(d, framing).take_while(|nal| (nal[0] >> 1) & 0x3f >= 32);
+            dv_p7.active_area.read_size(nal_units(param, NalFraming::AnnexB).chain(in_band));
+        }
     }
     // pass 2: emit each NAL as 00 00 00 01 + bytes, dropping per-frame HDR10+ SEI (HEVC) and, on a
     // converted Dolby Vision Profile 7, the enhancement layer (its RPUs are rewritten instead)
@@ -3925,7 +3935,7 @@ unsafe fn packet_to_annexb(
                 continue;
             }
             if ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
-                match rewrite_dv_rpu_p7_to_p81(nal) {
+                match rewrite_dv_rpu_p7_to_p81(nal, &mut dv_p7.active_area) {
                     Some(rpu) => {
                         dv_p7.rpu_rewritten += 1;
                         let n = dv_p7.rpu_rewritten;
@@ -3948,6 +3958,13 @@ unsafe fn packet_to_annexb(
                         }
                     }
                 }
+                continue;
+            }
+        }
+        if is_hevc && ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
+            if let Some(rpu) = dv_p7.active_area.rewrite(nal) {
+                out.extend_from_slice(&sc);
+                out.extend_from_slice(&rpu);
                 continue;
             }
         }

@@ -307,7 +307,7 @@ fn an_armed_profile_7_feed_drops_the_enhancement_layer() {
 fn an_armed_feed_rewrites_profile_7_rpus_as_dovi_tool_does() {
     let orig = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-rpu.bin"));
     let want = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-to-81-rpu.bin"));
-    assert_eq!(rewrite_dv_rpu_p7_to_p81(&orig).as_deref(), Some(&want[..]));
+    assert_eq!(rewrite_dv_rpu_p7_to_p81(&orig, &mut Default::default()).as_deref(), Some(&want[..]));
     let bl = [0x02u8, 0x01, 0xAA];
     let (_, out) = to_annexb_p7(&avcc(&[&bl, &orig]), &[]);
     let mut expect = vec![0, 0, 0, 1, 0x02, 0x01, 0xAA, 0, 0, 0, 1];
@@ -323,7 +323,7 @@ fn a_full_enhancement_layer_rpu_converts_to_profile_8() {
     let orig = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-fel-rpu.bin"));
     let parse = |nal: &[u8]| dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).unwrap();
     assert_eq!(parse(&orig).dovi_profile, 7);
-    let out = rewrite_dv_rpu_p7_to_p81(&orig).expect("a FEL RPU converts");
+    let out = rewrite_dv_rpu_p7_to_p81(&orig, &mut Default::default()).expect("a FEL RPU converts");
     assert_eq!(&out[..2], &[0x7C, 0x01], "still an UNSPEC62 NAL");
     assert_eq!(parse(&out).dovi_profile, 8);
 }
@@ -332,7 +332,7 @@ fn a_full_enhancement_layer_rpu_converts_to_profile_8() {
 #[test]
 fn a_profile_8_rpu_is_left_as_it_was() {
     let p8 = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-to-81-rpu.bin"));
-    assert_eq!(rewrite_dv_rpu_p7_to_p81(&p8).as_deref(), Some(&p8[..]));
+    assert_eq!(rewrite_dv_rpu_p7_to_p81(&p8, &mut Default::default()).as_deref(), Some(&p8[..]));
 }
 
 /// An RPU the converter cannot parse is DROPPED, never forwarded as-is: a Profile 8
