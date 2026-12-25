@@ -828,10 +828,6 @@
     "value": "NO WINDOW",
     "description": "Diagnostics panel: no window"
   },
-  "browse.diagnostics.window_ready": {
-    "value": "window ready",
-    "description": "Diagnostics panel: window ready"
-  },
   "browse.diagnostics.not_placed": {
     "value": "not placed",
     "description": "Diagnostics panel: not placed"
@@ -876,10 +872,6 @@
     "value": "Auto · controller idle",
     "description": "Diagnostics panel: auto idle"
   },
-  "browse.diagnostics.manual_inactive": {
-    "value": "inactive · manual quality",
-    "description": "Diagnostics panel: manual inactive"
-  },
   "browse.diagnostics.not_sampled": {
     "value": "not sampled",
     "description": "Diagnostics panel: not sampled"
@@ -888,17 +880,9 @@
     "value": "waiting for first measurement",
     "description": "Diagnostics panel: first measurement"
   },
-  "browse.diagnostics.not_computed": {
-    "value": "not computed",
-    "description": "Diagnostics panel: not computed"
-  },
   "browse.diagnostics.budget_pending": {
     "value": "waiting for conservative budget",
     "description": "Diagnostics panel: budget pending"
-  },
-  "browse.diagnostics.timestamps_idle": {
-    "value": "waiting for media timestamps · controller idle",
-    "description": "Diagnostics panel: timestamps idle"
   },
   "browse.diagnostics.timestamps": {
     "value": "waiting for media timestamps",
@@ -920,18 +904,6 @@
     "value": "no conservative deficit",
     "description": "Diagnostics panel: no deficit"
   },
-  "browse.diagnostics.direct_unsampled": {
-    "value": "not sampled · direct play",
-    "description": "Diagnostics panel: direct unsampled"
-  },
-  "browse.diagnostics.copy_unsampled": {
-    "value": "not sampled · stream copy",
-    "description": "Diagnostics panel: copy unsampled"
-  },
-  "browse.diagnostics.timing_unsampled": {
-    "value": "active · timing not sampled",
-    "description": "Diagnostics panel: timing unsampled"
-  },
   "browse.diagnostics.unknown_raster": {
     "value": "unknown raster",
     "description": "Diagnostics panel: unknown raster"
@@ -939,14 +911,6 @@
   "browse.diagnostics.awaiting_frames": {
     "value": "awaiting frames",
     "description": "Diagnostics panel: awaiting frames"
-  },
-  "browse.diagnostics.none_idle": {
-    "value": "none · controller idle",
-    "description": "Diagnostics panel: none idle"
-  },
-  "browse.diagnostics.fixed_user": {
-    "value": "fixed by user",
-    "description": "Diagnostics panel: fixed user"
   },
   "browse.diagnostics.watching_original": {
     "value": "watching Original",
@@ -971,14 +935,6 @@
   "browse.diagnostics.starting": {
     "value": "starting",
     "description": "Diagnostics panel: starting"
-  },
-  "browse.diagnostics.no_adaptive": {
-    "value": "no adaptive session",
-    "description": "Diagnostics panel: no adaptive"
-  },
-  "browse.diagnostics.controller_inactive": {
-    "value": "adaptive controller inactive",
-    "description": "Diagnostics panel: controller inactive"
   },
   "browse.diagnostics.sample_sustains": {
     "value": "sample sustains source demand",
@@ -1082,6 +1038,29 @@
     },
     "description": "Diagnostics panel: fps"
   },
+  "browse.diagnostics.fps_agreed": {
+    "value": "{width}×{height} · {rate} fps",
+    "args": {
+      "height": "str",
+      "rate": "str",
+      "width": "str"
+    },
+    "description": "Video row: the decoded raster, and the frame rate where the file and the television state the same one."
+  },
+  "browse.diagnostics.declared_rate": {
+    "value": "declared {rate}",
+    "args": {
+      "rate": "str"
+    },
+    "description": "Video row, in brackets after the frame rate the television reports when the app declared the file's own, different one: 30 fps (declared 23.976). The word has room for about 9 letters; \"file\" says the same."
+  },
+  "browse.diagnostics.mastering_peak": {
+    "value": "mastering {nits}",
+    "args": {
+      "nits": "str"
+    },
+    "description": "Brightness row, first of three numbers: the peak luminance of the mastering display, the one on which the HDR film was graded, for example mastering 1000, or mastering — where the file does not say. Use the word that MediaInfo and similar tools use for the mastering display. The unit, nits, stands once after the last number of the row."
+  },
   "browse.diagnostics.fps_unknown": {
     "value": "{width}×{height} · fps unknown",
     "args": {
@@ -1091,12 +1070,12 @@
     "description": "Diagnostics panel: fps unknown"
   },
   "browse.diagnostics.received": {
-    "value": "HTTP {status} · {amount} received",
+    "value": "HTTP {status} · {amount}",
     "args": {
       "status": "str",
       "amount": "str"
     },
-    "description": "Diagnostics panel: received"
+    "description": "Diagnostics panel: the status of the media request and how much of the file has arrived"
   },
   "browse.diagnostics.callbacks": {
     "value": {
@@ -1156,13 +1135,6 @@
     },
     "description": "Diagnostics panel: manual quality"
   },
-  "browse.diagnostics.model_idle": {
-    "value": "{status} · controller idle",
-    "args": {
-      "status": "str"
-    },
-    "description": "Diagnostics panel: model idle"
-  },
   "browse.diagnostics.stream_limited": {
     "value": "{rate} · stream-limited",
     "args": {
@@ -1195,20 +1167,6 @@
     },
     "description": "Diagnostics panel: budget deficit"
   },
-  "browse.diagnostics.reserve_idle": {
-    "value": "{seconds} s · observed reserve · controller idle",
-    "args": {
-      "seconds": "str"
-    },
-    "description": "Diagnostics panel: reserve idle"
-  },
-  "browse.diagnostics.reserve": {
-    "value": "{seconds} s · observed reserve",
-    "args": {
-      "seconds": "str"
-    },
-    "description": "Diagnostics panel: reserve"
-  },
   "browse.diagnostics.buffer_trend": {
     "value": "{seconds} s · {slope} s/s · {trend}",
     "args": {
@@ -1224,13 +1182,6 @@
       "seconds": "str"
     },
     "description": "Diagnostics panel: horizon"
-  },
-  "browse.diagnostics.risk_percent": {
-    "value": " · risk {percent}%",
-    "args": {
-      "percent": "str"
-    },
-    "description": "Diagnostics panel: risk percent"
   },
   "browse.diagnostics.measured_ratio": {
     "value": "{ratio}x measured",
@@ -1254,21 +1205,13 @@
     },
     "description": "Diagnostics panel: chart budget mbps"
   },
-  "browse.diagnostics.chart_budget_kbps": {
-    "value": "{budget} budget · {demand} demand kbps",
-    "args": {
-      "budget": "str",
-      "demand": "str"
-    },
-    "description": "Diagnostics panel: chart budget kbps"
-  },
   "browse.diagnostics.network_mean": {
     "value": "{rate} · mean {mean}",
     "args": {
       "rate": "str",
       "mean": "str"
     },
-    "description": "Diagnostics panel: network mean"
+    "description": "Diagnostics panel: what arrived in the last half second, and the mean of the plotted 16 seconds. The mean brings the unit, which holds for both numbers."
   },
   "browse.diagnostics.quality_original": {
     "value": "Original · source {rate} · decoded {raster}",
@@ -1292,14 +1235,6 @@
       "raster": "str"
     },
     "description": "Diagnostics panel: decoded"
-  },
-  "browse.diagnostics.quality_decoded": {
-    "value": "{quality} · decoded {raster}",
-    "args": {
-      "quality": "str",
-      "raster": "str"
-    },
-    "description": "Diagnostics panel: quality decoded"
   },
   "browse.diagnostics.fallback_evidence": {
     "value": "collecting fallback evidence · {time}",
@@ -1700,16 +1635,20 @@
     "description": "Row label in the playback diagnostics read-out (how the app reaches the server). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.route": {
-    "value": "AppArg",
+    "value": "Route",
     "description": "Row label in the playback diagnostics read-out (the delivery route: streaming transport and whether the server converts the file). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.video": {
     "value": "Video",
-    "description": "Row label in the playback diagnostics read-out (the video codec chain). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
+    "description": "Row label in the playback diagnostics read-out (the codec from the file to the decoder, the picture size and the frame rate). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.picture": {
     "value": "Picture",
-    "description": "Row label in the playback diagnostics read-out (the decoded picture size and frame rate). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
+    "description": "Row label in the playback diagnostics read-out (the dynamic range of the picture: SDR, HDR10, Dolby Vision). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
+  },
+  "browse.diagnostics.field.brightness": {
+    "value": "Brightness",
+    "description": "Row label in the playback diagnostics read-out (how bright the display was on which an HDR film was graded, and the brightest point and frame of the film). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.timeline": {
     "value": "Timeline",
@@ -1717,7 +1656,7 @@
   },
   "browse.diagnostics.field.av_sync": {
     "value": "A/V sync",
-    "description": "Row label in the playback diagnostics read-out (how far audio trails video). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
+    "description": "Row label in the playback diagnostics read-out (how much further one of the two lanes has been fed than the other). It is right-aligned into a narrow gutter at the dense diagnostic size, so it must stay short (about 12 characters)."
   },
   "browse.diagnostics.field.video_plane": {
     "value": "Video plane",
@@ -1832,18 +1771,6 @@
     "value": "forced",
     "description": "Diagnostics: the Dolby Vision answer was forced by a test override rather than asked of the TV."
   },
-  "browse.diagnostics.dv_base_layer": {
-    "value": "base-layer",
-    "description": "Diagnostics: a Dolby Vision file is played through its ordinary HDR base layer."
-  },
-  "browse.diagnostics.dv_declare": {
-    "value": "declare",
-    "description": "Diagnostics: Dolby Vision is declared to the TV for direct play."
-  },
-  "browse.diagnostics.dv_refuse": {
-    "value": "refuse",
-    "description": "Diagnostics: direct play of this Dolby Vision file is refused."
-  },
   "browse.diagnostics.placed": {
     "value": "src {width}x{height} rv={rv}",
     "args": {
@@ -1866,19 +1793,19 @@
     "description": "Diagnostics: the decoder is accepting data."
   },
   "browse.diagnostics.feed_full": {
-    "value": "BufferFull (sink is full)",
-    "description": "Diagnostics: the decoder's buffer is full; BufferFull is the TV's literal status code."
+    "value": "sink full",
+    "description": "Diagnostics: the decoder's buffer is full (the TV answers BufferFull)."
   },
   "browse.diagnostics.feed_refused": {
     "value": "REFUSED",
     "description": "Diagnostics fault: the decoder refused data."
   },
   "browse.diagnostics.feed_holding": {
-    "value": "holding ~1.6 s ahead",
+    "value": "~1.6 s ahead",
     "description": "Diagnostics: feeding is paused on purpose to stay about 1.6 seconds ahead of the picture."
   },
   "browse.diagnostics.feed_empty": {
-    "value": "queue empty (no data)",
+    "value": "queue empty",
     "description": "Diagnostics: there is no data waiting to be fed."
   },
   "browse.diagnostics.feed_none": {
@@ -1892,6 +1819,20 @@
       "video": "str"
     },
     "description": "Diagnostics: video frames and audio packets fed per second."
+  },
+  "browse.diagnostics.video_ahead": {
+    "value": "video fed {time} ahead",
+    "args": {
+      "time": "str"
+    },
+    "description": "Value of the A/V sync row: the app has handed the television this much more video than audio, for example 0.7 s. It says nothing about the sound being out of step with the picture, so the word for feeding must stay. The time brings its own unit."
+  },
+  "browse.diagnostics.audio_ahead": {
+    "value": "audio fed {time} ahead",
+    "args": {
+      "time": "str"
+    },
+    "description": "Value of the A/V sync row: the app has handed the television this much more audio than video, for example 0.7 s. It says nothing about the sound being out of step with the picture, so the word for feeding must stay. The time brings its own unit."
   },
   "browse.diagnostics.uncertainty": {
     "value": " · ±{percent}%",

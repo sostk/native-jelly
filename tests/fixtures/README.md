@@ -536,3 +536,15 @@ RPU after its `7C 01` NAL header, the form `dovi_tool` writes. The host regressi
 `ff_packet_framing_tests.rs` holds the in-app MEL conversion to dovi_tool's output byte for byte
 and the FEL one to a Profile 8 result (dovi_tool keeps no mode-2 output for its FEL asset);
 whether the panel engages Dolby Vision on the converted stream is a TV check.
+
+### HEVC light levels in the first access unit only
+
+`hevc_levels_in_first_unit.mkv` is 6 s of grey HEVC Main 10 at 5 fps with a keyframe every 2 s. Its
+mastering display (4000 nits) and light levels (MaxCLL 1000, MaxFALL 400) stand in SEI messages of
+the first access unit alone, ahead of the parameter sets, and the container carries neither: the
+shape of an encode that does not repeat its headers. x265 repeats them by itself once a level is
+given, so the fixture is a raw stream encoded with
+`master-display=…:max-cll=1000,400:keyint=10:bframes=0:info=0` from which the NAL units of types 32
+to 39 after the first slice were removed, and those before it put in this order; then
+`ffmpeg -fflags +genpts -framerate 5 -i once.hevc -c copy -bitexact`. `ff_late_audio_tests.rs`
+resumes it at its last keyframe.

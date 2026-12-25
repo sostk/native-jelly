@@ -396,6 +396,18 @@ fn prepare(tag: &str, audio_delay_s: f64, video_s: u32) -> Option<Prepared> {
     prepare_with(tag, |dir| generate(dir, audio_delay_s, video_s))
 }
 
+/// The bundled FFmpeg bound, and nothing left of the last session that `demux` reads.
+fn reset() {
+    bind_host_ffmpeg();
+    super::ABI_OK.store(true, Ordering::Relaxed);
+    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+    SHARED.desired_audio_idx.store(-1, Ordering::Relaxed);
+    SHARED.dg_load_v.store(0, Ordering::Relaxed);
+    SHARED.demux_failed.store(false, Ordering::Relaxed);
+    SHARED.demux_io_failed.store(false, Ordering::Relaxed);
+    FEED_AUDIO.store(true, Ordering::Relaxed);
+}
+
 /// [`prepare`] over a fixture `make` writes into the scratch directory.
 fn prepare_with(tag: &str, make: impl FnOnce(&Path) -> PathBuf) -> Option<Prepared> {
     if !tool_present("ffmpeg") || !tool_present("ffprobe") {
@@ -405,14 +417,7 @@ fn prepare_with(tag: &str, make: impl FnOnce(&Path) -> PathBuf) -> Option<Prepar
         eprintln!("SKIP {tag}: the ffmpeg / ffprobe command line tools are not installed");
         return None;
     }
-    bind_host_ffmpeg();
-    super::ABI_OK.store(true, Ordering::Relaxed);
-    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
-    SHARED.desired_audio_idx.store(-1, Ordering::Relaxed);
-    SHARED.dg_load_v.store(0, Ordering::Relaxed);
-    SHARED.demux_failed.store(false, Ordering::Relaxed);
-    SHARED.demux_io_failed.store(false, Ordering::Relaxed);
-    FEED_AUDIO.store(true, Ordering::Relaxed);
+    reset();
 
     let scratch = Scratch::new(tag);
     let file = make(&scratch.0);
@@ -1184,4 +1189,86 @@ fn opus_raw_packets_and_mismatched_layout_refusal() {
         }
         eprintln!("Opus demux: source={codec}/{channels} declared={declared} accepted={accepted} bytes={}", received.len());
     }
+}
+
+/// A film may state its light levels in its first access unit alone
+/// (`tests/fixtures/hevc_levels_in_first_unit.mkv`: keyframes at 0, 2 and 4 s, and a container that
+/// is silent). Resumed at a later keyframe it states the same levels, and started at 0 it still
+/// feeds that first access unit.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg - see the module doc"]
+fn a_resumed_film_keeps_the_light_levels_of_its_first_access_unit() {
+    let _g = nj_base::testlock::serial();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/hevc_levels_in_first_unit.mkv");
+    for (resume_ns, landed_ns) in [(-1, 0), (4_000_000_000, 4_000_000_000)] {
+        reset();
+        *SHARED.picture.lock().unwrap() = None;
+        SHARED.seek_to_ns.store(resume_ns, Ordering::Release);
+        let server = FileServer::start(&file);
+        let mut run = DemuxRun::start(server.port);
+        let first = first_video_au(&mut run, FIRST_AUDIO_DEADLINE).expect("a video access unit");
+        assert_eq!(first, (landed_ns, crate::aq::AU_KEY), "resumed at {resume_ns}");
+        let light = SHARED.picture.lock().unwrap().expect("the demuxer names the picture").light;
+        let stated = crate::player::picture::LightLevels { peak: Some(4000), max_cll: Some(1000), max_fall: Some(400) };
+        assert_eq!(light, stated, "resumed at {resume_ns}");
+    }
+}
+
+/// A quality that is only being tried does not say what the picture is: its first segments are held
+/// back and may still be rejected. What a segment is gets published when it is fed, with its raster.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
+fn an_hls_segment_names_the_picture_when_it_is_fed_and_not_before() {
+    let _g = nj_base::testlock::serial();
+    if !tool_present("ffmpeg") {
+        assert!(std::env::var_os("CI").is_none(), "ffmpeg is missing under CI");
+        eprintln!("SKIP HLS picture: the ffmpeg command line tool is not installed");
+        return;
+    }
+    reset();
+    let scratch = Scratch::new("hls-picture");
+    let file = scratch.0.join("0.ts");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=s=320x240:r=25:d=2"])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&file)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not write the segment");
+    let server = FileServer::start(&file);
+    let resource = |path: &str| crate::hls::Resource {
+        origin: crate::catalog::Origin::http("127.0.0.1", i32::from(server.port)),
+        path: path.to_string(),
+    };
+    let auth = crate::hls::InheritedAuth::capture(&resource("/hls/main.m3u8?ApiKey=fixture")).expect("fixture credential");
+    let segment = crate::hls::Segment { sequence: 0, duration: Duration::from_secs(2), resource: resource("/hls/0.ts") };
+    let mut clock = crate::hls::SegmentTimeline::default().begin(segment.duration).expect("fixture clock");
+    let (mut aq, mut aqa) = (crate::aq::aq_new(1 << 20), crate::aq::aq_new(1 << 20));
+    let mut hs = nj_net::stream::http_stream_boxed();
+    let mut net = HlsNet { hs: &mut *hs, curl: None };
+
+    let playing = crate::player::picture::Picture::of_container(
+        crate::player::engine::LoadVideo::H264,
+        100,
+        &[],
+        crate::player::vp9_hdr::ContainerHdr { trc: 1, pri: 1, mc: 1, mastering: None, cll: None },
+    );
+    *SHARED.picture.lock().unwrap() = Some(playing);
+    let staged = unsafe {
+        hls_demux_segment(&segment, &auth, &mut clock, &mut *aq, &mut net, "aac", SegmentAcquisition::for_cursor(None))
+    }
+    .expect("the segment");
+    let while_staged = *SHARED.picture.lock().unwrap();
+    let fed = hls_feed_segment(&staged, &mut *aq, &mut *aqa);
+    let after = *SHARED.picture.lock().unwrap();
+    nj_net::stream::http_close(&mut *hs);
+    crate::aq::aq_destroy(&mut *aq);
+    crate::aq::aq_destroy(&mut *aqa);
+    SHARED.reset_session();
+
+    assert_eq!(while_staged, Some(playing), "the segment may still be rejected");
+    assert!(fed.is_ok(), "the lanes take the segment");
+    assert_eq!(after.map(|p| p.profile), Some("Main"));
 }

@@ -30,6 +30,7 @@ on:
       - 'ci/build-libass.py'
       - 'ci/libass-dependencies.json'
       - 'ci/ffabi-assert.c'
+      - 'tests/fixtures/hevc_levels_in_first_unit.mkv'
       - 'tests/fixtures/mkv_zlib_subs.mkv'
       - 'tests/mkv_audio_lead.py'
       - 'tests/fixtures/replay/**'
