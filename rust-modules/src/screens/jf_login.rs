@@ -46,6 +46,7 @@ use crate::ui::screen::{
     Seat, Step, Stop,
 };
 use crate::ui::text_buffer::TextBuffer;
+use crate::ui::text_field::{self, TextField};
 use crate::ui::text_view::TextView;
 use crate::ui::widgets::{Button, CtlPop, Spinner, CONTROL_GAP};
 use crate::ui::{theme, Env, Painter, Rect, View};
@@ -94,9 +95,6 @@ const POLL_MS: u32 = 2_500;
 /// The *Recent* row: the server this television signed in to last, one press from reconnecting.
 const RECENT: u32 = 9;
 const LABEL_H: f32 = 32.0;
-const FIELD_H: f32 = 84.0;
-const FIELD_R: f32 = 20.0;
-const FIELD_PAD: f32 = 28.0;
 /// The panel the form stands in: its corner and its inner padding.
 const PANEL_R: f32 = 28.0;
 const PANEL_PAD: f32 = 48.0;
@@ -123,9 +121,7 @@ const PAIR_H: f32 = 68.0;
 const STEP_DISC: f32 = 44.0;
 const STEP_ROW_H: f32 = 76.0;
 const EYEBROW_H: f32 = 30.0;
-const FIELD_SZ: i32 = theme::size::HEADLINE;
 const BUTTON_SZ: i32 = theme::size::BODY;
-const CARET_W: f32 = 3.0;
 const POP_MS: u32 = 450;
 /// A focused person in the server's list grows by the shared control pop.
 const CTRL_POP: f32 = crate::ui::widgets::CTRL_FOCUS_SCALE;
@@ -873,8 +869,8 @@ impl JfLoginScreen {
         let field = |form: &mut Form, y: &mut f32, field: u32| {
             form.labels.push((field, Rect::new(x, *y, w, LABEL_H)));
             *y += LABEL_H + theme::space::XS;
-            form.fields.push((field, Rect::new(x, *y, w, FIELD_H)));
-            *y += FIELD_H;
+            form.fields.push((field, Rect::new(x, *y, w, text_field::H)));
+            *y += text_field::H;
         };
         match self.stage {
             Stage::Server => {
@@ -1030,44 +1026,21 @@ impl JfLoginScreen {
 
     fn draw_field(&self, p: Painter, field: u32, rect: Rect, focused: bool, measure: &dyn Measure) {
         let editing = self.editing == Some(field);
-        let fill = if focused { theme::with_a(theme::TEXT_PRIMARY, 0.14) } else { theme::CONTROL_IDLE_FILL };
-        p.rrect(rect, FIELD_R, FIELD_R, fill);
-        if focused {
-            p.rring(rect, FIELD_R, 3.0, theme::ACCENT);
-        } else if self.faulted(field) {
-            p.rring(rect, FIELD_R, 2.0, theme::DANGER);
-        } else {
-            p.rring(rect, FIELD_R, 1.5, theme::HAIRLINE);
-        }
-        let inner = Rect::new(rect.x + FIELD_PAD, rect.y, rect.w - 2.0 * FIELD_PAD, rect.h);
         let buf = self.buffer(field);
-        let (shown, head) = if field == PASS {
-            let mask = |s: &str| "\u{2022}".repeat(s.chars().count());
-            (mask(buf.text()), mask(&buf.text()[..buf.caret()]))
-        } else {
-            (buf.text().to_owned(), buf.text()[..buf.caret()].to_owned())
-        };
-        let ink = if editing { theme::FIELD_EDITING_INK } else { theme::TEXT_PRIMARY };
-        let mut caret_x = inner.x;
-        if shown.is_empty() {
-            if field == SERVER && !editing {
-                Label::new(msg::jellyfin_login_server_hint_c().as_ptr(), FIELD_SZ, theme::TEXT_TERTIARY)
-                    .draw(p, inner);
-            }
-        } else {
-            let full_w = width(&shown, measure);
-            let room = inner.w - if editing { CARET_W + 4.0 } else { 0.0 };
-            let visible = tail_fit(&shown, room, measure);
-            let dropped = full_w - width(visible, measure);
-            let text = cstring(visible);
-            Label::new(text.as_ptr(), FIELD_SZ, ink).draw(p, inner);
-            caret_x = (inner.x + width(&head, measure) - dropped).clamp(inner.x, inner.x + inner.w - CARET_W);
+        let mask = |s: &str| "\u{2022}".repeat(s.chars().count());
+        let masked = (field == PASS).then(|| (mask(buf.text()), mask(&buf.text()[..buf.caret()]).len()));
+        let (text, caret) = masked.as_ref().map_or((buf.text(), buf.caret()), |(text, caret)| (text.as_str(), *caret));
+        TextField {
+            text,
+            caret,
+            placeholder: (field == SERVER && !editing).then(msg::jellyfin_login_server_hint_c),
+            focus: f32::from(focused),
+            fault: self.faulted(field),
+            editing,
+            caret_lit: true,
+            ..Default::default()
         }
-        if editing {
-            let cap = measure.cap_h(FIELD_SZ);
-            let h = cap * 1.7;
-            p.rrect(Rect::new(caret_x + 2.0, rect.y + (rect.h - h) * 0.5, CARET_W, h), 1.5, 1.5, theme::ACCENT);
-        }
+        .draw(p, rect, measure);
     }
 
     /// One inset cell per character of the Quick Connect code, centred in `rect`.
@@ -1306,7 +1279,7 @@ impl JfLoginScreen {
         } else {
             (theme::CONTROL_IDLE_FILL, theme::TEXT_PRIMARY, theme::TEXT_TERTIARY)
         };
-        p.rrect(r, FIELD_R, FIELD_R, fill);
+        p.rrect(r, text_field::RADIUS, text_field::RADIUS, fill);
         let disc_fill = if focused { theme::with_a(theme::INK_ON_ACCENT, 0.10) } else { theme::CONTROL_IDLE_FILL_UNKEYED };
         let disc = Self::disc(p, r.x + theme::space::MD + RECENT_DISC * 0.5, r.cy(), RECENT_DISC, disc_fill);
         let mark = RECENT_DISC * 0.5;
@@ -1559,22 +1532,6 @@ fn message(error: &AuthError) -> String {
 
 fn cstring(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
-}
-
-fn width(s: &str, measure: &dyn Measure) -> f32 {
-    measure.width(&cstring(s), FIELD_SZ, false)
-}
-
-/// The longest tail of `s` that fits `room`: a field too narrow for its text shows the end being
-/// typed, not the beginning.
-fn tail_fit<'a>(s: &'a str, room: f32, measure: &dyn Measure) -> &'a str {
-    if width(s, measure) <= room {
-        return s;
-    }
-    s.char_indices()
-        .map(|(i, _)| &s[i..])
-        .find(|tail| width(tail, measure) <= room)
-        .unwrap_or("")
 }
 
 impl<H: AppLike> Focusable<H> for JfLoginScreen {

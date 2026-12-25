@@ -3,24 +3,35 @@ use crate::search::Kind;
 use crate::ui::card_row::{self, RowStyle};
 use crate::ui::consts::{CARD_H, CARD_W, MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
 use nj_machine::machine::GroupId;
+use crate::ui::theme::space;
 use crate::ui::Rect;
 
 /// `pub(crate)`, alongside this module itself (`screens/search/mod.rs`'s `pub(crate) mod layout`)
 /// so `ui::consts`'s overscan-rects audit can reach it as `crate::screens::search::layout::FIELD`
 /// — the deleted legacy Search renderer's own `FIELD`/`CONTENT_TOP` this replaces.
+///
+/// It is as wide as the list of recent terms under it: what is typed here is a word or two. The
+/// raised keyboard holds [`CONTENT_TOP`] up, so it stands closer to the bar than other pages' content.
 pub(crate) const FIELD: Rect = Rect {
     x: MARGIN_X,
-    y: 138.0,
-    w: SCR_W - 2.0 * MARGIN_X,
-    h: 80.0,
+    y: crate::ui::widgets::TOP_BAR_BOTTOM + space::MD,
+    w: COLUMN_W,
+    h: crate::ui::text_field::H,
 };
-pub(super) const SCOPE_Y: f32 = FIELD.y + FIELD.h + 12.0;
+/// The field and the recent terms stand in one column.
+pub(super) const COLUMN_W: f32 = 820.0;
+/// What the results are read from, one line across the page.
+pub(super) const SCOPE: Rect = Rect {
+    x: MARGIN_X,
+    y: FIELD.y + FIELD.h + space::XS,
+    w: SCR_W - 2.0 * MARGIN_X,
+    h: crate::ui::theme::size::CAPTION as f32 * 1.35,
+};
 /// See [`FIELD`]'s doc: also reachable as `crate::screens::search::CONTENT_TOP`. Value pinned at
 /// 300.0 — the overscan audit and `top()`'s own layering both depend on it.
 pub(crate) const CONTENT_TOP: f32 = 300.0;
 pub(super) const HEAD_TO_ROW: f32 = 60.0;
 pub(super) const KEYBOARD_H: f32 = 324.0;
-pub(super) const SCOPE_H: f32 = crate::ui::theme::size::CAPTION as f32 * 1.35;
 pub(super) const CLEAR_H: f32 = 60.0;
 pub(super) const RECENT_CAP: usize = crate::search::recents::CAP;
 
@@ -83,7 +94,7 @@ pub(super) fn recent(slot: usize, scroll: f32) -> Rect {
     Rect::new(
         MARGIN_X,
         CONTENT_TOP + crate::ui::table::HDR_H + slot as f32 * crate::ui::table::ROW_H - scroll,
-        820.0,
+        COLUMN_W,
         crate::ui::table::ROW_H,
     )
 }
@@ -251,7 +262,7 @@ mod tests {
     /// shelf 0's heading would be drawn over the scope line at rest.
     #[test]
     fn the_content_line_clears_the_documents_head() {
-        let head_bottom = SCOPE_Y + SCOPE_H;
+        let head_bottom = SCOPE.y + SCOPE.h;
         assert!(
             CONTENT_TOP > head_bottom,
             "content starts at {CONTENT_TOP} inside a head that ends at {head_bottom}"

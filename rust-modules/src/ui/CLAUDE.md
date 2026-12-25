@@ -295,10 +295,10 @@ presentation in a design pass.
    - *Content is there and only its refresh failed*: say nothing and keep the content.
 
 5. **Read the DS contract before inventing a control state.** Focus, hover and selected treatments
-   come from the component's `.d.ts` in the design system, not from a lane's judgement. The Search
-   field is the standing example: its focus is carried by INK ALONE — no capsule, rim, rule, plate
-   or focus pop — and an accent underline was rejected on sight. A punch-list line like "make focus
-   more visible" is satisfied WITHIN the contract (widen the ink step), never with a new primitive.
+   come from the component's `.d.ts` in the design system, not from a lane's judgement. The text field
+   is the standing example: what its focus looks like, what was tried on it and turned down, and why it
+   has an outline is in `docs/search.md`, "The field is the app's text field". A punch-list line like
+   "make focus more visible" is satisfied by a component the app has, never with a new primitive.
 
 ## The route family says where BACK goes ONCE, as a crumb
 

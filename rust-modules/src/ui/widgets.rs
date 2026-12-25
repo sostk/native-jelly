@@ -7275,8 +7275,8 @@ pub struct Button {
 /// [`Button`]'s icon box, as a multiple of its type size, and the icon→label gap. Named because
 /// [`Button::pill_w`] measures the same run `Button::draw` lays out — a literal in each would let
 /// the two drift.
-const BTN_ICON_RATIO: f32 = 1.15;
-const BTN_ICON_GAP: f32 = 12.0;
+pub(crate) const BTN_ICON_RATIO: f32 = 1.15;
+pub(crate) const BTN_ICON_GAP: f32 = 12.0;
 /// Total horizontal air a pill carries around its icon+label run.
 pub(crate) const BTN_PILL_AIR: f32 = 68.0;
 /// [`ControlStyle::Keyline`]'s stroke width (the design's 1.5 — same weight as [`keyline_chip`]'s).

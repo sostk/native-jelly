@@ -5,24 +5,19 @@ use crate::search::scope::{ScopeSource, SourceScopeSnapshot};
 use crate::ui::card_row::{self, TileLabel};
 use crate::ui::consts::{MARGIN_X, SCR_H, SCR_W};
 use crate::ui::label::{HAlign, Label, VAlign};
+use crate::ui::icons::Icon;
+use crate::ui::text_field::{self, TextField};
 use crate::ui::widgets::{Art, Button, StatusKind, StatusOverlay};
 use crate::ui::{theme, Env, Painter, View};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 
-const CARET_W: f32 = 5.0;
-const CARET_GAP: f32 = 8.0;
+/// The air before the hint that stands behind the caret.
 const GHOST_GAP: f32 = theme::size::BODY as f32;
 const COUNT_GAP: f32 = theme::space::SM;
 
 #[derive(Default)]
 pub(super) struct Resources {
-    query: String,
-    caret: usize,
-    run: CString,
-    head: CString,
-    run_w: f32,
-    head_w: f32,
     scope: Option<SourceScopeSnapshot>,
     scope_line: Option<CString>,
     recents: Option<crate::search::recents::RecentsSnapshot>,
@@ -35,32 +30,8 @@ pub(super) struct Resources {
 impl Resources {
     pub(super) fn prepare<H: SearchLike>(
         &mut self,
-        query: &str,
-        caret: usize,
         cx: &Cx<'_, H>,
     ) {
-        let q = query.split('\0').next().unwrap_or("");
-        let mut caret = caret.min(q.len());
-        while !q.is_char_boundary(caret) {
-            caret -= 1;
-        }
-        if self.query != q || self.caret != caret || self.run.is_empty() {
-            self.query = q.into();
-            self.caret = caret;
-            self.run = if q.trim().is_empty() {
-                nj_platform::i18n::msg::browse_search_placeholder_c().into()
-            } else {
-                cstring(q)
-            };
-            let (_, head) = run_and_head(q, caret);
-            self.head = cstring(head);
-            self.run_w = cx.measure.width(&self.run, theme::size::HERO, true);
-            self.head_w = if q.trim().is_empty() {
-                0.0
-            } else {
-                cx.measure.width(&self.head, theme::size::HERO, true)
-            };
-        }
         let scope = H::search(cx).scope();
         if self
             .scope
@@ -70,7 +41,7 @@ impl Resources {
             self.scope_line = scope_text(scope.sources()).map(|line| {
                 cstring(&elide(
                     &line,
-                    layout::FIELD.w,
+                    layout::SCOPE.w,
                     theme::size::CAPTION,
                     false,
                     cx.measure,
@@ -90,7 +61,7 @@ impl Resources {
                 .map(|term| {
                     cstring(&elide(
                         term,
-                        820.0 - 2.0 * crate::ui::table::CONTENT_X,
+                        layout::COLUMN_W - 2.0 * crate::ui::table::CONTENT_X,
                         theme::size::HEADLINE,
                         true,
                         cx.measure,
@@ -185,76 +156,35 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
 }
 
 fn field<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
-    let data = &screen.render;
-    let rect = Rect::new(
-        layout::FIELD.x,
-        layout::FIELD.y - screen.scroll.pos,
-        layout::FIELD.w,
-        layout::FIELD.h,
-    );
-    let blank = data.query.trim().is_empty();
-    let hot = screen.hot.pos;
-    let ink = if blank {
-        theme::cross(theme::TEXT_TERTIARY, theme::TEXT_SECONDARY, hot)
-    } else {
-        theme::cross(theme::TEXT_SECONDARY, ink_target(screen.editing), hot)
-    };
-    let (run_dx, caret_dx) = run_layout(
-        data.run_w,
-        run_caret_w(blank, data.head_w),
-        rect.w,
-        screen.editing,
-    );
-    let (cap_top, cap_base) = nj_gfx::text::text_cap_band(theme::size::HERO, 1);
-    let pad = descent_pad(
-        rect.h,
-        nj_gfx::text::text_height(theme::size::HERO, 1),
-        cap_top,
-        cap_base,
-    );
-    {
-        let _clip = f.clip(p, Rect::new(rect.x, rect.y, rect.w, rect.h + pad));
-        Label::new(data.run.as_ptr(), theme::size::HERO, ink)
-            .bold()
-            .draw(p, Rect::new(rect.x + run_dx, rect.y, rect.w, rect.h));
-        let text_y = nj_gfx::text::text_vcenter_y(theme::size::HERO, 1, rect.cy());
-        if caret_shown(screen.editing, screen.blink_us < super::BLINK_US) {
-            p.rect(
-                Rect::new(
-                    rect.x + caret_dx,
-                    text_y + cap_top,
-                    CARET_W,
-                    cap_base - cap_top,
-                ),
-                0.0,
-                theme::TEXT_PRIMARY,
-                theme::TEXT_PRIMARY,
-                0.0,
-            );
-        }
-        if ghost_shown(&data.query) {
-            let y = nj_gfx::text::baseline_y(theme::size::BODY, 0, theme::size::HERO, 1, text_y);
-            p.text(
-                nj_platform::i18n::msg::browse_search_one_more_c().as_ptr(),
-                rect.x + caret_dx + CARET_W + GHOST_GAP,
-                y,
-                theme::size::BODY,
-                theme::cross(theme::TEXT_TERTIARY, theme::TEXT_SECONDARY, hot),
-                0,
-                0,
-            );
-        }
+    let rect = Rect { y: layout::FIELD.y - screen.scroll.pos, ..layout::FIELD };
+    let query = screen.draft.query();
+    let blank = query.trim().is_empty();
+    let after = TextField {
+        text: if blank { "" } else { query },
+        caret: screen.draft.caret(),
+        placeholder: Some(nj_platform::i18n::msg::browse_search_placeholder_c()),
+        icon: Some(Icon::Search),
+        focus: screen.hot.pos,
+        editing: screen.editing,
+        caret_lit: screen.blink_us < super::BLINK_US,
+        ..Default::default()
     }
-    if let Some(line) = &data.scope_line {
-        Label::new(line.as_ptr(), theme::size::CAPTION, theme::TEXT_TERTIARY).draw(
-            p,
-            Rect::new(
-                rect.x,
-                layout::SCOPE_Y - screen.scroll.pos,
-                rect.w,
-                layout::SCOPE_H,
-            ),
+    .draw(p, rect, f.cx.measure);
+    if ghost_shown(query) {
+        let y = nj_gfx::text::text_vcenter_y(text_field::SZ, 0, rect.cy());
+        p.text(
+            nj_platform::i18n::msg::browse_search_one_more_c().as_ptr(),
+            after + GHOST_GAP,
+            nj_gfx::text::baseline_y(theme::size::BODY, 0, text_field::SZ, 0, y),
+            theme::size::BODY,
+            theme::TEXT_SECONDARY,
+            0,
+            0,
         );
+    }
+    if let Some(line) = &screen.render.scope_line {
+        Label::new(line.as_ptr(), theme::size::CAPTION, theme::TEXT_TERTIARY)
+            .draw(p, Rect { y: layout::SCOPE.y - screen.scroll.pos, ..layout::SCOPE });
     }
     stop(screen, FIELD, ElemKind::Bare, f, p);
 }
@@ -530,51 +460,9 @@ fn elide(
         measure.width(&cstring(s), size, bold)
     })
 }
-fn run_layout(run: f32, caret: f32, width: f32, editing: bool) -> (f32, f32) {
-    let available = (width - if editing { CARET_W + CARET_GAP } else { 0.0 }).max(0.0);
-    let overflow = (caret - available).max(0.0).min((run - available).max(0.0));
-    (
-        -overflow,
-        (caret - overflow + CARET_GAP).min((width - CARET_W).max(0.0)),
-    )
-}
-
-fn run_and_head(q: &str, caret: usize) -> (&str, &str) {
-    let run = &q[..q.find('\0').unwrap_or(q.len())];
-    let mut caret = caret.min(run.len());
-    while caret > 0 && !run.is_char_boundary(caret) {
-        caret -= 1;
-    }
-    (run, &run[..caret])
-}
-
-fn run_caret_w(blank: bool, head_w: f32) -> f32 {
-    if blank {
-        0.0
-    } else {
-        head_w
-    }
-}
-
 fn ghost_shown(q: &str) -> bool {
     let n = q.trim().chars().count();
     n > 0 && n + 1 == crate::search::MIN_QUERY
-}
-
-fn caret_shown(editing: bool, phase_on: bool) -> bool {
-    editing && phase_on
-}
-
-fn descent_pad(box_h: f32, full_h: f32, cap_top: f32, cap_base: f32) -> f32 {
-    (full_h - box_h * 0.5 - (cap_top + cap_base) * 0.5).max(0.0)
-}
-
-fn ink_target(editing: bool) -> [f32; 4] {
-    if editing {
-        theme::FIELD_EDITING_INK
-    } else {
-        theme::FIELD_WAITING_INK
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -834,153 +722,10 @@ mod tests {
 
     #[test]
     fn the_scope_block_is_one_line_because_the_minimum_hint_lives_in_the_field() {
-        assert_eq!(layout::SCOPE_H, theme::size::CAPTION as f32 * 1.35);
+        assert_eq!(layout::SCOPE.h, theme::size::CAPTION as f32 * 1.35);
         assert!(ghost_shown("a"));
         assert!(!ghost_shown(""));
         assert!(!ghost_shown("ab"));
-    }
-
-    #[test]
-    fn ink_target_picks_pure_white_off_editing_and_the_editing_stop_on() {
-        assert_eq!(ink_target(false), theme::FIELD_WAITING_INK);
-        assert_eq!(ink_target(true), theme::FIELD_EDITING_INK);
-        assert_ne!(theme::FIELD_WAITING_INK, theme::FIELD_EDITING_INK);
-    }
-
-    #[test]
-    fn focus_is_carried_by_a_wide_ink_step_and_nothing_else() {
-        let idle = theme::cross(theme::TEXT_SECONDARY, ink_target(false), 0.0);
-        assert_eq!(idle, theme::TEXT_SECONDARY);
-        let waiting = theme::cross(theme::TEXT_SECONDARY, ink_target(false), 1.0);
-        let editing = theme::cross(theme::TEXT_SECONDARY, ink_target(true), 1.0);
-        assert_eq!(waiting, theme::FIELD_WAITING_INK);
-        assert_eq!(editing, theme::FIELD_EDITING_INK);
-        let luma = |c: [f32; 4]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * c[3];
-        assert!(luma(waiting) - luma(idle) > 0.15);
-        assert!(luma(editing) - luma(idle) > 0.15);
-        assert!(luma(waiting) > luma(editing));
-    }
-
-    #[test]
-    fn the_caret_is_visible_only_during_the_on_phase_of_an_editing_field() {
-        assert!(caret_shown(true, true));
-        assert!(!caret_shown(true, false));
-        assert!(!caret_shown(false, true));
-        assert!(!caret_shown(false, false));
-    }
-
-    #[test]
-    fn a_run_that_fits_starts_at_the_edge_and_the_caret_trails_it() {
-        let (run, caret) = run_layout(100.0, 100.0, 756.0, true);
-        assert_eq!(run, 0.0);
-        assert_eq!(caret, 100.0 + CARET_GAP);
-    }
-
-    #[test]
-    fn an_overlong_run_slides_left_so_the_caret_lands_on_the_boxs_right_edge() {
-        let box_w = 756.0;
-        let (run, caret) = run_layout(900.0, 900.0, box_w, true);
-        assert!(run < 0.0);
-        assert_eq!(run + 900.0, box_w - CARET_GAP - CARET_W);
-        assert_eq!(caret + CARET_W, box_w);
-    }
-
-    #[test]
-    fn with_no_caret_the_run_uses_the_whole_box() {
-        let box_w = 756.0;
-        let (run, _) = run_layout(900.0, 900.0, box_w, false);
-        assert_eq!(run + 900.0, box_w);
-    }
-
-    #[test]
-    fn an_empty_run_keeps_the_designs_caret_gap() {
-        let (run, caret) = run_layout(0.0, 0.0, 756.0, true);
-        assert_eq!(run, 0.0);
-        assert_eq!(caret, CARET_GAP);
-    }
-
-    #[test]
-    fn the_caret_follows_the_insertion_point_whether_or_not_the_run_has_slid() {
-        for run_w in [0.0, 1.0, 400.0, 753.0, 900.0, 5000.0] {
-            let (run, caret) = run_layout(run_w, run_w, 756.0, true);
-            assert_eq!(caret, run + run_w + CARET_GAP, "run_w={run_w}");
-        }
-    }
-
-    #[test]
-    fn the_run_scrolls_to_the_caret_rather_than_to_the_tail() {
-        let box_w = 756.0;
-        let avail = box_w - CARET_GAP - CARET_W;
-        assert_eq!(run_layout(2000.0, 0.0, box_w, true), (0.0, CARET_GAP));
-        assert_eq!(
-            run_layout(2000.0, avail - 10.0, box_w, true),
-            (0.0, avail - 10.0 + CARET_GAP)
-        );
-        let (run, caret) = run_layout(2000.0, 1000.0, box_w, true);
-        assert_eq!(run, -(1000.0 - avail));
-        assert_eq!(caret + CARET_W, box_w);
-        for c in [0.0, 1.0, 500.0, 1999.0, 2000.0] {
-            let (_, caret) = run_layout(2000.0, c, box_w, true);
-            assert!(
-                (0.0..=box_w - CARET_W).contains(&caret),
-                "caret at {c} drew at {caret}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_head_is_the_text_before_the_insertion_point() {
-        assert_eq!(run_and_head("wallace", 0), ("wallace", ""));
-        assert_eq!(run_and_head("wallace", 3), ("wallace", "wal"));
-        assert_eq!(run_and_head("wallace", 7), ("wallace", "wallace"));
-        assert_eq!(run_and_head("wallace ", 8), ("wallace ", "wallace "));
-        assert_eq!(run_and_head("", 0), ("", ""));
-    }
-
-    #[test]
-    fn a_caret_inside_a_multi_byte_character_never_splits_it() {
-        for q in ["суббота", "千と千尋", "Amélie", "🎬🎬", "aé千🎬z"] {
-            for c in 0..=q.len() + 4 {
-                let (run, head) = run_and_head(q, c);
-                assert_eq!(run, q);
-                assert!(q.starts_with(head), "the head must be a prefix: {head:?}");
-                assert!(head.len() <= c.min(q.len()));
-                assert!(c.min(q.len()) - head.len() < 4);
-            }
-        }
-    }
-
-    #[test]
-    fn a_nul_cuts_the_run_and_the_caret_lands_inside_what_is_left() {
-        assert_eq!(run_and_head("wal\0lace", 3), ("wal", "wal"));
-        assert_eq!(run_and_head("wal\0lace", 8), ("wal", "wal"));
-        assert_eq!(run_and_head("\0wallace", 4), ("", ""));
-        assert_eq!(run_and_head("су\0ббота", 99), ("су", "су"));
-    }
-
-    #[test]
-    fn a_box_too_narrow_for_the_caret_does_not_go_negative() {
-        assert_eq!(run_layout(0.0, 0.0, 2.0, true), (0.0, 0.0));
-    }
-
-    #[test]
-    fn a_blank_field_puts_the_caret_at_the_field_start_not_after_the_placeholder() {
-        assert_eq!(run_caret_w(true, 999.0), 0.0);
-        assert_eq!(run_caret_w(false, 42.0), 42.0);
-        let (run, caret) = run_layout(480.0, run_caret_w(true, 0.0), 756.0, true);
-        assert_eq!(run, 0.0);
-        assert_eq!(caret, CARET_GAP);
-        let (buggy_run, buggy_caret) = run_layout(480.0, 480.0, 756.0, true);
-        assert_eq!(buggy_run, 0.0);
-        assert_eq!(buggy_caret, 480.0 + CARET_GAP);
-        assert!(caret < buggy_caret);
-    }
-
-    #[test]
-    fn the_clip_reserves_only_the_descent_centering_does_not_already_clear() {
-        assert_eq!(descent_pad(80.0, 87.0, 17.0, 70.0), 3.5);
-        assert_eq!(descent_pad(80.0, 40.0, 17.0, 20.0), 0.0);
-        assert_eq!(descent_pad(80.0, 10.0, 17.0, 70.0), 0.0);
     }
 
     #[test]

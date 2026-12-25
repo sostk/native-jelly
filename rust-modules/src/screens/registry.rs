@@ -1896,6 +1896,10 @@ pub(crate) struct AppMounter {
     /// it is now the absence of a write.
     pub(crate) player_origin: Option<crate::screens::player::Origin>,
     pub(crate) library_kind: Option<crate::stores::browse::SecKind>,
+    /// The NEXT Search page was asked for by a press on the magnifier, so it opens to type.
+    pub(crate) search_typing: bool,
+    /// The television has a keyboard panel to raise.
+    pub(crate) keyboard_panel: bool,
     /// How long the NEXT player instance pins its transport for, in ms — `HUD_LINGER_MS` for an
     /// ordinary start and `HUD_HEADLESS_MS` for a capture run. It is a seed rather than a constant
     /// because `start_playback` is what knows which, and because the deadline must be stamped from
@@ -2026,8 +2030,10 @@ where
                 Box::new(page)
             }
             AppArg::Search => {
-                let mut page = crate::screens::search::SearchScreen::new(entry, id);
+                let mut page = crate::screens::search::SearchScreen::new(entry, id).with_panel(self.keyboard_panel);
+                let typing = std::mem::take(&mut self.search_typing);
                 if let PageMemory::Search(memory) = &ret.memory { page.restore(memory); }
+                else if typing { page.type_on_arrival(); }
                 Box::new(page)
             }
             // Phase 9: the player is an OWNED screen — the instance that holds the HUD, the scrub

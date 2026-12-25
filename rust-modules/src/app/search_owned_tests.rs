@@ -575,6 +575,209 @@ fn owned_search_opens_system_ownership_and_empty_down_keeps_editing() {
         "UP from the field chooses Search's own shared-strip pill");
 }
 
+/// The remote's OK on the magnifier in the top bar of the page on show, with what the application
+/// does for the request that press makes (`content::home_requests`), until Search has the screen.
+fn press_the_magnifier(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, ms: &mut u32) {
+    let mut step = |d: &mut _, rig: &mut _, input: fn(Tick) -> Vec<InputEvent<u32>>| {
+        *ms += 16;
+        super::frame(d, rig, tick(*ms), input(tick(*ms)));
+    };
+    let page = d.nav.top_page().unwrap();
+    let (entry, instance) = (page.id, page.inst.as_ref().unwrap().id);
+    let magnifier = FocusKey { entry, elem: HomeTab::Search.strip_elem() };
+    d.emit(MachineId::Instance(instance), Fx::Seat(crate::ui::screen::FocusTarget::Elem(magnifier)));
+    step(d, rig, |_| vec![]);
+    assert_eq!(d.focus(), Some(magnifier));
+    step(d, rig, |at| script_key(Key::Ok, at));
+    for _ in 0..40 {
+        step(d, rig, |_| vec![]);
+        for (_, request, ret) in rig.take_home_reqs() {
+            if let HomeReq::Tab(tab) = request { nav_tab(d, rig, tab, None, Some(ret)); }
+        }
+    }
+    assert!(matches!(d.top_arg(), Some(AppArg::Search)));
+}
+
+/// OK on the magnifier means typing: from another page and on the Search page itself.
+#[test]
+fn ok_on_the_magnifier_leads_to_typing() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("search-magnifier");
+    session.watching("synthetic-search-magnifier");
+    crate::catalog::reset_servers_for_test();
+    let (mut d, mut rig, mut ms) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0), 0);
+    rig.mounter.keyboard_panel = true;
+    super::nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut rig, tick(ms), vec![]);
+
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    assert_eq!(rig.keyboard_calls, [true], "the page opens with the television's keyboard up");
+    assert!(d.input.keyboard && owned_search_probe(&d).contains("editing=true"));
+    let field = d.focus();
+    assert!(field.unwrap().elem < crate::ui::dispatch::STRIP_BASE, "and the focus in the field: {field:?}");
+
+    // Closed, it leaves the focus on the field, and OK there raises it again.
+    ms += 16;
+    super::frame(&mut d, &mut rig, tick(ms), script_key(Key::Back, tick(ms)));
+    assert_eq!((d.focus(), rig.keyboard_calls.as_slice()), (field, [true, false].as_slice()));
+    ms += 16;
+    super::frame(&mut d, &mut rig, tick(ms), script_key(Key::Ok, tick(ms)));
+    assert_eq!(rig.keyboard_calls, [true, false, true]);
+    ms += 16;
+    super::frame(&mut d, &mut rig, tick(ms), script_key(Key::Back, tick(ms)));
+
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    assert_eq!(rig.keyboard_calls, [true, false, true, false, true], "on the page itself it does the same");
+    assert_eq!(d.focus(), field, "and the focus is in the field, not on the bar");
+}
+
+/// Only that press raises the keyboard: Back from a title to the results does not.
+#[test]
+fn coming_back_to_search_does_not_raise_the_keyboard() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("search-back-keyboard");
+    session.watching("synthetic-search-back-keyboard");
+    crate::catalog::reset_servers_for_test();
+    let (mut d, mut rig, mut ms) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0), 0);
+    rig.mounter.keyboard_panel = true;
+    super::nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut rig, tick(ms), vec![]);
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    super::nav_push(&mut d, detail_arg("search-title"));
+    ms += 16;
+    super::frame(&mut d, &mut rig, tick(ms), vec![]);
+    assert_eq!(rig.keyboard_calls, [true, false], "the title's page closes it");
+    super::nav_pop(&mut d);
+    for _ in 0..20 {
+        ms += 16;
+        super::frame(&mut d, &mut rig, tick(ms), vec![]);
+    }
+    assert!(matches!(d.top_arg(), Some(AppArg::Search)));
+    assert_eq!(rig.keyboard_calls, [true, false]);
+    assert!(owned_search_probe(&d).contains("editing=false"));
+}
+
+/// The remote is a pointer too. After a click on the magnifier it still stands there, and its way to the
+/// keyboard's keys leads over the page: passing over a control must not take the focus out of the field.
+#[test]
+fn the_pointer_on_its_way_to_the_keyboard_does_not_close_it() {
+    use crate::ui::screen::{Activate, Hover, Stop};
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("search-pointer-keyboard");
+    session.watching("synthetic-search-pointer-keyboard");
+    crate::catalog::reset_servers_for_test();
+    let (mut d, mut rig, mut ms) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0), 0);
+    rig.mounter.keyboard_panel = true;
+    super::nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut rig, tick(ms), vec![]);
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    let field = d.focus().unwrap();
+    let magnifier = FocusKey { entry: field.entry, elem: HomeTab::Search.strip_elem() };
+    let rect = crate::ui::Rect::new(1000.0, 60.0, 60.0, 60.0);
+    d.input.hit.fill(vec![Stop { key: magnifier, rect, rest_rect: rect, clip: crate::ui::Rect::FULL,
+        hover: Hover::Focus, activate: Activate::Press }]);
+    d.input.hit.swap();
+    let mut pass_over = |d: &mut _, rig: &mut _| for x in [400.0, 1030.0] {
+        ms += 16;
+        super::frame(d, rig, tick(ms), vec![pointer_input(x, 90.0, tick(ms))]);
+    };
+    pass_over(&mut d, &mut rig);
+    assert_eq!((d.focus(), rig.keyboard_calls.as_slice()), (Some(field), [true].as_slice()));
+    super::frame(&mut d, &mut rig, tick(100_000), script_key(Key::Back, tick(100_000)));
+    pass_over(&mut d, &mut rig);
+    assert_eq!(d.focus(), Some(magnifier), "with the keyboard down the pointer moves the focus as ever");
+    assert_eq!(rig.keyboard_calls, [true, false], "and passing over the magnifier does not raise it");
+}
+
+/// A click beside the keyboard is one act: it closes the keyboard and presses what it stands on. The
+/// first row of results is kept clear of the raised keyboard, so that is where the pointer goes.
+#[test]
+fn a_click_beside_the_keyboard_closes_it_and_presses_the_control() {
+    use crate::ui::screen::{Activate, Hover, Stop};
+    let _serial = nj_base::testlock::serial();
+    for (name, query, downs) in [("search-click-card", "ab", 1), ("search-click-clear", "", 2)] {
+        let session = crate::catalog::session::TempSession::new(name);
+        session.watching(name);
+        crate::catalog::reset_servers_for_test();
+        let (mut d, mut rig, mut ms) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0), 0);
+        let mut step = |d: &mut _, rig: &mut _, input: Vec<InputEvent<u32>>| {
+            ms += 16;
+            let input = input.into_iter().map(|event| InputEvent { at: tick(ms), ..event }).collect();
+            super::frame(d, rig, tick(ms), input);
+        };
+        let at = tick(0);
+        let profile = rig.stores.search_snapshot(rig.directory.view()).view().recents().generation();
+        rig.search_run(crate::stores::search::SearchCmd::RememberRecent { profile_generation: profile, term: "harbour".into() });
+        rig.search_run(crate::stores::search::SearchCmd::SetQuery(query.into()));
+        rig.stores.search.publish_shelves_for_test(vec![crate::search::Shelf { kind: crate::search::Kind::Movie,
+            items: vec![crate::search::Item::Media(crate::catalog_fetch::PmsMovie {
+                rk: "clicked".into(), title: "Synthetic result".into(), ..Default::default()
+            })] }]);
+        super::nav_root(&mut d, AppArg::Search);
+        for _ in 0..30 { step(&mut d, &mut rig, vec![]); }
+        let field = d.focus();
+        // The card of the result, or Clear under the one recent term; found with the arrows.
+        for _ in 0..downs { step(&mut d, &mut rig, script_key(Key::Down, at)); }
+        let target = d.focus().unwrap();
+        for _ in 0..downs { step(&mut d, &mut rig, script_key(Key::Up, at)); }
+        assert_eq!(d.focus(), field);
+        step(&mut d, &mut rig, script_key(Key::Ok, at));
+        assert!(d.input.keyboard);
+        assert_eq!(owned_search_probe(&d).contains("recents=1"), query.is_empty(), "{}", owned_search_probe(&d));
+
+        let rect = crate::ui::Rect::new(100.0, 400.0, 250.0, 300.0);
+        d.input.hit.fill(vec![Stop { key: target, rect, rest_rect: rect, clip: crate::ui::Rect::FULL,
+            hover: Hover::Focus, activate: Activate::Press }]);
+        d.input.hit.swap();
+        rig.take_search_reqs();
+        step(&mut d, &mut rig, vec![click_input(200.0, 500.0, at)]);
+        assert_eq!((d.focus(), d.input.keyboard), (Some(target), false));
+        step(&mut d, &mut rig, vec![release_input(at)]);
+        for _ in 0..40 { step(&mut d, &mut rig, vec![]); }
+        assert_eq!(rig.keyboard_calls, [true, false]);
+        let opened = rig.take_search_reqs().iter().any(|(_, request, _)| matches!(request,
+            crate::screens::registry::SearchReq::Detail { rk, .. } if rk == "clicked"));
+        let cleared = owned_search_probe(&d).contains("recents=0");
+        assert!(if query.is_empty() { cleared } else { opened }, "{query:?}: {}", owned_search_probe(&d));
+    }
+}
+
+/// The diagnostics scripts walk the tabs without a press, and leave the keyboard down.
+#[test]
+fn a_script_opens_search_without_the_keyboard() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("search-script");
+    session.watching("synthetic-search-script");
+    crate::catalog::reset_servers_for_test();
+    let (mut d, mut rig) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0));
+    rig.mounter.keyboard_panel = true;
+    super::nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut rig, tick(0), vec![]);
+    nav_tab(&mut d, &mut rig, HomeTab::Search, None, None);
+    for i in 1..40 { super::frame(&mut d, &mut rig, tick(16 * i), vec![]); }
+    assert!(matches!(d.top_arg(), Some(AppArg::Search)));
+    assert!(rig.keyboard_calls.is_empty());
+}
+
+/// A television without a panel gets the focus in the field and nothing to close.
+#[test]
+fn without_a_panel_the_magnifier_only_leads_to_the_field() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("search-no-panel");
+    session.watching("synthetic-search-no-panel");
+    crate::catalog::reset_servers_for_test();
+    let (mut d, mut rig, mut ms) = (Dispatcher::<AppHost>::new(), Bridge::for_test(|| 0), 0);
+    rig.mounter.keyboard_panel = false;
+    super::nav_root(&mut d, AppArg::Home);
+    super::frame(&mut d, &mut rig, tick(ms), vec![]);
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    let field = d.focus().unwrap();
+    assert!(field.elem < crate::ui::dispatch::STRIP_BASE, "{field:?}");
+    press_the_magnifier(&mut d, &mut rig, &mut ms);
+    assert_eq!(d.focus(), Some(field));
+    assert!(rig.keyboard_calls.is_empty() && owned_search_probe(&d).contains("editing=false"));
+}
+
 #[test]
 fn owned_search_result_keys_are_server_scoped_and_survive_same_query_reordering() {
     let _serial = nj_base::testlock::serial();

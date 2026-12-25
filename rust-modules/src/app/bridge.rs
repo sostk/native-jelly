@@ -556,7 +556,7 @@ impl Bridge {
             jf_ready: None,
             consent_adapter,
             stores,
-            mounter: AppMounter::default(),
+            mounter: AppMounter { keyboard_panel: crate::textinput::available(), ..Default::default() },
             playback: crate::route::PlaybackSession::IDLE,
             playback_live: false,
             video_plane: false,
@@ -2708,6 +2708,9 @@ fn pill_of_arg(arg: &AppArg, rig: &Bridge) -> Option<usize> {
 /// seed or a queued command that the destination's mount consumes, so it is set at the PRESS and
 /// spent when the page comes up — which is where the fade floor used to run it, at alpha 0.
 ///
+/// A viewer's press carries its `ret`; the diagnostics scripts, which walk the tabs by themselves,
+/// have none, and Search does not raise the keyboard for them.
+///
 /// Movies, Shows and Others share a Library entry. Switching sections changes the store and restores
 /// the viewport within that entry, preserving each section's scroll memory.
 pub(crate) fn nav_tab(
@@ -2715,6 +2718,7 @@ pub(crate) fn nav_tab(
     focus_pill: Option<HomeTab>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
+    rig.mounter.search_typing = tab == HomeTab::Search && ret.is_some();
     let arg = match tab {
         HomeTab::Home => {
             // Keep the pill the user was standing on under focus. An IDENTITY, not an index: a

@@ -59,6 +59,8 @@ pub(crate) struct SearchScreen {
     draft: Draft,
     mounted: bool,
     editing: bool,
+    /// The television has a keyboard panel; a fact of the set, not part of [`LogicalState::write`].
+    panel: bool,
     blink_us: u32,
     hot: Spring,
     scroll: Spring,
@@ -85,7 +87,7 @@ pub(crate) struct SearchScreen {
 
 impl SearchScreen {
     pub(crate) fn new(entry: EntryId, instance: InstanceId) -> Self {
-        Self { entry, instance, draft: Draft::new(0, ""), mounted: false, editing: false,
+        Self { entry, instance, draft: Draft::new(0, ""), mounted: false, editing: false, panel: false,
             blink_us: 0, hot: Spring::at(1.0), scroll: Spring::at(0.0), scroll_target: 0.0,
             keys: Vec::new(), next_elem: 10, rows: Vec::new(), recents: Vec::new(), query_gen: 0,
             recent_clear_pending: false, publication: None, content_dirty: true,
@@ -93,6 +95,7 @@ impl SearchScreen {
             restored: None, render: Default::default(),
             notices: 0 }
     }
+    pub(crate) fn with_panel(self, panel: bool) -> Self { Self { panel, ..self } }
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
     fn real_query(&self) -> bool { crate::search::terms(self.draft.query()).is_some() }
     fn field_hot<H: SearchLike>(&self, cx: &Cx<'_, H>) -> bool {
@@ -128,6 +131,16 @@ impl SearchScreen {
         if up { self.draft.to_end(); self.scroll_target = 0.0; }
         fx.push(Fx::Deliver(MachineId::Instance(self.instance), Delivery::Keyboard { up }));
         fx.invalidate(Provenance::Input);
+    }
+    /// The page was opened by a press on the magnifier: its mount raises the keyboard.
+    pub(crate) fn type_on_arrival(&mut self) { self.editing = true; }
+
+    /// What a press on the magnifier means here: the focus in the field and the television's keyboard
+    /// up. A set without a panel gets the focus alone; `editing` would hold the arrow keys for a
+    /// keyboard that never comes.
+    fn type_in_field<H: SearchLike>(&mut self, fx: &mut Effects<'_, H>) {
+        self.reseat(FocusTarget::Elem(self.key(FIELD)), fx);
+        if self.panel { self.keyboard(true, false, fx); }
     }
     fn edit<H: SearchLike>(&mut self, edit: &TextEdit, fx: &mut Effects<'_, H>) {
         if let Some(query) = self.draft.edit(edit) {
@@ -231,7 +244,7 @@ impl SearchScreen {
         if elem >= crate::ui::dispatch::STRIP_BASE {
             let request = if elem == crate::ui::dispatch::STRIP_BASE + 4 { SearchReq::Account }
                 else { match HomeTab::from_strip_elem(elem) {
-                    Some(HomeTab::Search) => return Handled::Yes,
+                    Some(HomeTab::Search) => { self.type_in_field(fx); return Handled::Yes; }
                     Some(tab) => SearchReq::Tab(tab),
                     None => return Handled::No,
                 } };
@@ -315,7 +328,8 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
             ScreenEvent::RestoreMemory(PageMemory::Search(memory)) => { self.restore(memory); self.sync(cx, true, fx); }
             ScreenEvent::Mount => {
                 self.fade.mount();
-                self.reseat(FocusTarget::Elem(self.key(FIELD)), fx);
+                if std::mem::take(&mut self.editing) { self.type_in_field(fx); }
+                else { self.reseat(FocusTarget::Elem(self.key(FIELD)), fx); }
             }
             ScreenEvent::WillLeave(_) | ScreenEvent::Unmount | ScreenEvent::Cover | ScreenEvent::Suspend => self.keyboard(false, false, fx),
             ScreenEvent::Activate(elem) => return self.activate(*elem, false, cx, fx),
@@ -382,8 +396,10 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
                 _ => return Handled::No,
             },
             ScreenEvent::Tick(tick) => self.tick(*tick, cx, fx),
-            ScreenEvent::FocusMoved { to, .. } => {
-                if to.elem != FIELD { self.keyboard(false, true, fx); }
+            ScreenEvent::FocusMoved { from, to, .. } => {
+                // Leaving the field ends the typing. An arrival comes from nowhere, and rests on the
+                // pressed tab until this page's own request puts it into the field.
+                if from.is_some() && to.elem != FIELD { self.keyboard(false, true, fx); }
                 self.reveal(*to, cx);
                 fx.invalidate(Provenance::Input);
             }
@@ -653,7 +669,7 @@ impl<H: SearchLike> Screen<H> for SearchScreen {
     fn state(&self) -> &dyn LogicalState { self }
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }
     fn prepare(&mut self, _: &mut Budget, cx: &Cx<'_, H>) {
-        self.render.prepare(self.draft.query(), self.draft.caret(), cx);
+        self.render.prepare(cx);
     }
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) { render::draw(self, f); }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }

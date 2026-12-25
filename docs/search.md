@@ -58,6 +58,30 @@ It is also the one pill that is a **mark instead of a word**, so it is square (6
 label padding, inked through the same `TabPill::mixed_ink` the labels use so it travels under the
 focus capsule with them instead of being a separate colour story.
 
+### OK on the magnifier means typing
+
+The viewer who picks Search wants to type, so that press opens the page with the focus in the field and
+the television's keyboard up. On the Search page itself the magnifier does the same
+(`SearchScreen::type_in_field`). It used to open the page and leave the rest to a second press on the
+field, and to do nothing on the page itself: OK was pressed three times on it without the viewer seeing
+where to type.
+
+Only that press raises the keyboard. BACK from a title to the results, the app coming back to the front
+and the diagnostics scripts leave it down. Closing it leaves the focus in the field, where OK raises it
+again. A television without a panel (`textinput::available`, handed to the page by the mounter) gets the
+focus alone. A set with the reopen wedge (§3, trap 3) spends its one raise on the arrival, where it used
+to spend it on the first OK on the field.
+
+The remote is a pointer too. While the keyboard is up the pointer moves no focus, because its way to the
+keys leads over the page (and it starts on the magnifier after a click there). A click still does: it
+closes the keyboard and presses what it stands on. The dispatcher holds this for every page with a text
+field. The television also takes its panel away after an idle spell and tells the app nothing (the note
+at `textinput::adopt`); until the next click or key the page then shows no hover.
+
+A page opened from the bar rests its focus on the pressed tab until the page seats it, so the page sees
+the focus arrive outside the field with the keyboard already up. `FocusMoved` therefore ends the typing
+only when the focus came from somewhere on the page.
+
 ### The layout is dictated by the keyboard
 
 The TV's own panel covers the bottom **324px**, MEASURED off four device captures
@@ -68,8 +92,7 @@ the first shelf's heading and that shelf's full row of posters are sized to land
 
 Both of those numbers have moved since this section was first written, and in opposite directions:
 the keyboard turned out to be 56px shorter than the guess, and `CONTENT_TOP` moved down twice — once
-with the top bar, and once when the field stopped being an 820×60 capsule and became a full-width
-`size::HERO` line with its scope block underneath. What did not move is the rule, and
+with the top bar, and once for the scope line under the field. What did not move is the rule, and
 `layout.rs`'s `the_first_shelfs_whole_row_clears_the_raised_keyboard` is where the arithmetic is
 graded rather than described.
 
@@ -80,52 +103,34 @@ the user's eyes while they are still typing.
 rows and the Clear control all have to finish above its edge. The fifth is *dropped*, not scrolled:
 a list you cannot see the end of asks to be paged, and there is no paging in this product.
 
-### The caret and the one-character hint stay in the field
+### The field is the app's text field
 
-`screens/search/render.rs` states it: the caret is 5px wide, one HERO cap band tall and **blinks** in
-530ms phases while the television's keyboard is up. That is intentional device feedback: the
-solid bar specified by the design component read on the couch as a field that was not accepting
-input. The implementation still obeys `ui::idle` — the whole-frame present gate cannot see a clock
-structurally, so `step_blink` calls `invalidate()` only when the phase flips. The open keyboard
-therefore costs about two presents a second instead of holding the GL loop awake, and with the
-keyboard down the phase parks ON and costs nothing.
+`ui/text_field.rs` draws it, as it draws the address, the user and the password on the sign-in page: a
+dark box at rest, a lighter one with a white ring while it has the focus, white text in both, and the
+magnifier at its start. It is as wide as the list of recent terms under it (`layout::COLUMN_W`).
+
+**It has an outline, and never a button's white face.** Until 2026-12 the query was a line of large type
+on the bare page and the focus was a brighter ink alone, because a white plate behind it had been tried
+and turned down ("you made the search bar background white, while I wanted text to be white"). The text
+is white still and the plate dark. The box and the ring came because the line did not look like a place
+to type: a viewer pressed OK on the magnifier three times, with the words "Search your library"
+standing on the page like a heading.
+
+The caret **blinks** in 530ms phases while the television's keyboard is up. A steady bar read on the
+couch as a field that was not accepting input. The implementation still obeys `ui::idle` — the
+whole-frame present gate cannot see a clock structurally, so `step_blink` calls `invalidate()` only when
+the phase flips. The open keyboard therefore costs about two presents a second instead of holding the GL
+loop awake, and with the keyboard down the phase parks ON and costs nothing.
 
 **A blank field's caret sits at the field's own START**, before the placeholder, not after it — the
 placeholder is chrome nobody is editing, so it supplies no insertion point of its own to trail
-(owner-reported 2026-09-03; `field.rs`'s blank branch feeds `run_layout` a `caret_w` of zero rather
-than the placeholder's own measured width).
+(owner-reported 2026-09-03). A query longer than the field slides under the caret, so the insertion
+point is always in sight.
 
-### Focus is ink only — two bright endpoints, never a fill
-
-For one day (2026-09-03, issue 22) the field had THREE visual states, not two: idle and editing
-drew no plate, but **focused-but-not-yet-editing** lit up with a flat `theme::ACCENT`/
-`theme::ACCENT_INK` fill — the same pair every other focused control in this app fills with —
-because ink alone read too close to idle from the couch (owner feedback). It shipped, and the
-owner rejected it on sight the next day: "you made the search bar background white, while I wanted
-text to be white". **The plate is gone (2026-09-04)** — `field.rs`'s test suite carries a narrow
-regression tripwire, reading the file's own source for the exact `p.rect(field_box`/`theme::ACCENT,`
-shape issue 22 shipped (the same technique `eventlog::scrub` uses for its own absence property), so
-that specific reintroduction fails loudly. It is a tripwire for the bug that already happened, not a
-proof that no fill can ever reappear under a different name or shape — the actual contract is the
-plain-English one above, upheld by review and device/simulator verification each time this control
-changes.
-
-Focus is carried by **ink alone**, permanently — the design system's `SearchField` contract, which
-forbids a rim, rule or capsule OUTLINE and was never actually license for a fill either. What
-answers the couch-legibility problem the plate was trying to solve is two DIFFERENT bright ink
-endpoints instead of one, picked by `editing` alone (`field::draw`'s `ink_target`, never a second
-spring, riding the field's existing `hot` spring either way): **focused, not yet editing** — no
-caret, no keyboard, nothing else on screen to say "the remote is on this" — crosses to
-`theme::FIELD_WAITING_INK`, a genuinely pure white; **editing** drops back one stop to
-`theme::FIELD_EDITING_INK` (`TEXT_PRIMARY`, and the caret's own colour), because the blinking bar and
-the open keyboard already carry that state's own signal. Both ride the same wide
-`TEXT_SECONDARY`→target step that replaced the original one-stop `TEXT_HEADING` fade (owner
-feedback, 2026-09-02).
-
-One character short of `MIN_QUERY`, `one more character` appears at BODY after that caret. It is
+One character short of `MIN_QUERY`, `one more character` appears at BODY after the caret. It is
 part of the field, not a second caption above the scope line: it explains the control at the place
 the eye is already following and is consumed by the next keystroke. The scope remains one CAPTION
-line at `SCOPE_Y` in every query state.
+line (`layout::SCOPE`) in every query state.
 
 The practical consequence for anyone adding motion here: **a clock-driven animation must report
 only when its pixels change.** See `fps:search-idle` in §5, which is the assertion that catches an

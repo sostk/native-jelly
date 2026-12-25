@@ -87,6 +87,7 @@ pub(crate) mod testapp; // RESTRUCTURE (spec §15.1): a screen under test with n
 pub mod testpat; // dev-only SYNTHETIC GROUNDS — the page's picture replaced by a chosen pattern
 pub mod text_view;
 pub(crate) mod text_buffer;
+pub(crate) mod text_field; // the one text field: sign-in and Search
 pub(crate) mod text_lift; // the animated focus treatment (lift + plate + shadow) for a block of prose that is a focus stop but not a card
 pub mod theme;
 pub(crate) mod underlay; // the shared UNDERLAY FIELD: a coarse, spatially faithful colour field of what is drawn beneath an overlay
