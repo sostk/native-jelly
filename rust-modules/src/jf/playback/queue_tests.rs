@@ -156,3 +156,95 @@ fn a_shuffled_series_queues_its_neighbours_in_the_shuffled_order() {
         "an episode outside the order falls back to series order");
     super::super::seat::forget(client.origin());
 }
+
+/// A collection holding a movie, a series of two episodes (one only announced), a song and the
+/// movie again; and the items its queue reads by id.
+fn list_server() -> crate::catalog::rendezvous_test_support::Rendezvous {
+    crate::catalog::rendezvous_test_support::Rendezvous::start(&[], |path| {
+        let row = |i: usize, kind: &str| serde_json::json!({"Id": guid(i), "Type": kind, "Name": "Synthetic title",
+            "MediaSources": [{"Id": guid(i), "Container": "mkv"}]});
+        if path.starts_with(&format!("/Shows/{}/Episodes", guid(101))) {
+            serde_json::json!({"Items": []})
+        } else if path.starts_with(&format!("/Shows/{}/Episodes", guid(100))) {
+            let mut announced = row(3, "Episode");
+            announced["LocationType"] = "Virtual".into();
+            serde_json::json!({"Items": [row(2, "Episode"), announced, row(4, "Episode")]})
+        } else if let Some(ids) = path.split("Ids=").nth(1) {
+            // Title 5 has been deleted since the list was drawn.
+            let asked = ids.split('&').next().unwrap().split("%2C");
+            serde_json::json!({"Items": asked.filter(|id| *id != guid(5))
+                .map(|id| row((1..=6).find(|&i| guid(i) == id).unwrap(), "Movie")).collect::<Vec<_>>()})
+        } else if path.starts_with("/Items/") {
+            row((1..=6).find(|&i| path.contains(&guid(i))).unwrap(), "Movie")
+        } else if path.contains(&format!("ParentId={}", guid(51))) {
+            // A series' episodes listed by themselves ahead of the series.
+            serde_json::json!({"Items": [row(1, "Movie"), row(2, "Episode"), row(4, "Episode"), row(100, "Series")]})
+        } else if path.contains("IncludeItemTypes=") {
+            // The recursive listing asks for leaves by type, as the server filters them.
+            serde_json::json!({"Items": [row(1, "Movie"), row(2, "Episode"), row(4, "Episode")]})
+        } else {
+            serde_json::json!({"Items": [row(1, "Movie"), row(101, "Series"), row(100, "Series"), row(6, "Audio"), row(1, "Movie")]})
+        }.to_string()
+    })
+}
+
+#[test]
+fn a_list_is_drawn_as_its_playable_titles_in_page_order_or_the_servers_random_one() {
+    use crate::catalog::{ListRequest, ListSource};
+    let _g = nj_base::testlock::serial();
+    assert!(nj_net::net::global_init());
+    let server = list_server();
+    let client = crate::catalog::client_for(server.sid).unwrap();
+    super::super::seat::register_with(client.origin(), super::super::seat::Seat { user_id: guid(99), ..Default::default() });
+    let rk = |i: usize| ids::rating_key(&guid(i));
+    ids::intern(&guid(101));
+    let collection = ListSource::Collection(rk(50));
+    let repeating = ListSource::Collection(rk(51));
+    ids::intern(&guid(51));
+    ids::intern(&guid(50));
+    let ask = |list: &ListSource, shuffle, from: Option<String>| client.list_order(&ListRequest { list: list.clone(), shuffle, from });
+
+    let (order, start) = ask(&collection, false, None).unwrap();
+    assert_eq!(order, [1, 2, 4].map(rk), "a series stands as its episodes, in its own place");
+    assert_eq!(start, 0);
+    assert_eq!(ask(&collection, false, Some(rk(100))).unwrap().1, 1, "a series starts at its first episode");
+    assert_eq!(ask(&collection, false, Some(rk(1))).unwrap().1, 0, "a repeated title keeps its first place");
+    assert!(ask(&collection, false, Some(rk(101))).is_none(), "a series with nothing to play starts nothing");
+    assert_eq!(ask(&repeating, false, Some(rk(100))).unwrap().1, 1,
+        "a series whose episodes are already listed starts at its first one there");
+    assert!(ask(&collection, false, Some(rk(6))).is_none(),
+        "nothing to play from a song");
+
+    ask(&collection, true, None).unwrap();
+    let shuffled = server.seen().pop().unwrap();
+    assert!(shuffled.contains("SortBy=Random") && shuffled.contains("Recursive=true")
+        && shuffled.contains("IncludeItemTypes=Movie%2CEpisode%2CVideo%2CMusicVideo"), "{shuffled}");
+    let playlist = ListSource::Playlist(guid(60));
+    ask(&playlist, false, None).unwrap();
+    let listed = server.seen().into_iter().rfind(|p| p.contains(&format!("ParentId={}", guid(60)))).unwrap();
+    assert!(!listed.contains("SortBy"), "the playlist's own order: {listed}");
+    ask(&playlist, true, None).unwrap();
+    let shuffled = server.seen().into_iter().rfind(|p| p.contains(&format!("ParentId={}", guid(60)))).unwrap();
+    assert!(shuffled.contains("SortBy=Random") && !shuffled.contains("Recursive"), "{shuffled}");
+    super::super::seat::forget(client.origin());
+}
+
+#[test]
+fn a_listed_movie_is_followed_by_the_lists_next_title_until_one_is_gone() {
+    let _g = nj_base::testlock::serial();
+    assert!(nj_net::net::global_init());
+    let server = list_server();
+    let client = crate::catalog::client_for(server.sid).unwrap();
+    super::super::seat::register_with(client.origin(), super::super::seat::Seat { user_id: guid(99), ..Default::default() });
+    let rk = |i: usize| ids::intern(&guid(i)).to_string();
+    let order = [1, 2, 4, 5].map(rk);
+    let q = client.create_play_queue(&rk(2), true, &order).unwrap();
+    assert_eq!(q.items.iter().map(|r| r.rk.clone()).collect::<Vec<_>>(), [1, 2, 4].map(rk));
+    assert_eq!(q.next.unwrap().rk, rk(4));
+    let before_the_gap = client.create_play_queue(&rk(4), true, &order).unwrap();
+    assert!(before_the_gap.next.is_none(), "the deleted title ends the queue");
+    assert_eq!(before_the_gap.items.len(), 2);
+    let alone = client.create_play_queue(&rk(1), true, &[]).unwrap();
+    assert_eq!(alone.items.len(), 1, "a movie played on its own stays alone");
+    super::super::seat::forget(client.origin());
+}

@@ -188,6 +188,10 @@
     "value": "Next Episode",
     "description": "Up-next episode card over the player; keep the supplied episode title intact."
   },
+  "widgets.next.title": {
+    "value": "Play Next",
+    "description": "Up-next card button over the player when the next title is not an episode."
+  },
   "widgets.next.credits": {
     "value": "Watch Credits",
     "description": "Up-next episode card over the player; keep the supplied episode title intact."

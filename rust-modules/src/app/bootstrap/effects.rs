@@ -207,6 +207,14 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
         ContentReq::PreviewTransport(play) => json!({"preview_transport":play}),
         ContentReq::PreviewSeek(position) => json!({"preview_seek":position}),
         ContentReq::Shuffle { sid, rk } => json!({"shuffle":{"sid":sid.raw(),"rk":rk}}),
+        ContentReq::PlayList { sid, request } => {
+            let (kind, id) = match &request.list {
+                crate::catalog::ListSource::Collection(id) => ("collection", id),
+                crate::catalog::ListSource::Playlist(id) => ("playlist", id),
+            };
+            json!({"play_list":{"sid":sid.raw(),"kind":kind,"id":id,
+                "shuffle":request.shuffle,"from":request.from}})
+        }
         ContentReq::ItemMenu(_) => json!("itemmenu"),
         ContentReq::Panel(panel) => json!({"panel":match panel {
             ContentPanel::AltSources { anchor } => json!({"alt_sources":anchor}),

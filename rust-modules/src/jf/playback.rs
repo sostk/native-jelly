@@ -34,7 +34,7 @@
 use super::models::*;
 use super::{api::Jf, convert, ids, ticks};
 use crate::catalog::{
-    Ceiling, MediaContainer, StreamUrl, TimelineReport, TimelineState, TranscodeDelivery, TranscodeOffset, TranscodeSpec,
+    Ceiling, MediaContainer, StreamUrl, TimelineReport, TimelineState, TranscodeDelivery, TranscodeOffset, TranscodeSpec, ListRequest, ListSource,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1325,25 +1325,95 @@ impl Jf<'_> {
         Some(r.items.iter().filter(|e| e.kind == "Episode").map(|e| ids::intern(&e.id).to_string()).collect())
     }
 
-    /// `rk` and the episodes either side of it in `order`, with their media sources, in that order.
-    /// `None` when `rk` is not in `order` or the server does not return all of them.
+    /// The playable keys of a collection or playlist: in the order its page lists them, a series
+    /// or season standing as its episodes, or in a random order the server draws. The second value
+    /// is the position of the member `from` names. A title listed twice plays once, because a queue
+    /// finds its place by key. `None` on a failed read and when there is nothing to play.
+    pub(crate) fn list_order(&self, request: &ListRequest) -> Option<(Vec<String>, usize)> {
+        let uid = self.user_id()?;
+        let (parent, collection) = match &request.list {
+            ListSource::Collection(rk) => (self.guid(rk)?, true),
+            ListSource::Playlist(id) => (ids::normalize(id), false),
+        };
+        let mut members = super::api::Q::new("/Items").s("userId", &uid).s("ParentId", &parent);
+        if request.shuffle {
+            // A collection links titles from anywhere, series included, so its leaves are asked
+            // for recursively; a playlist already holds leaves.
+            if collection {
+                members = members.b("Recursive", true).s("IncludeItemTypes", "Movie,Episode,Video,MusicVideo");
+            }
+            members = members.s("SortBy", "Random");
+        } else if collection {
+            members = members.s("SortBy", super::api::COLLECTION_ORDER);
+        }
+        // The plain `/Items` listing of a playlist is in the playlist's own order.
+        let members = self.list_rows(members)?;
+        let mut order = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |order: &mut Vec<String>, row: &ListRow| {
+            if row.playable() {
+                let key = ids::intern(&row.id).to_string();
+                if seen.insert(key.clone()) { order.push(key); }
+            }
+        };
+        let mut start = None;
+        for member in &members {
+            let from = request.from.as_deref()
+                .is_some_and(|rk| ids::intern(&member.id).to_string() == rk);
+            let series = match member.kind.as_str() {
+                "Series" => Some(member.id.as_str()),
+                "Season" => member.series_id.as_deref(),
+                _ => None,
+            };
+            if let Some(series) = series {
+                let mut q = super::api::Q::new(format!("/Shows/{}/Episodes", ids::normalize(series)))
+                    .s("userId", &uid).b("IsMissing", false);
+                if member.kind == "Season" { q = q.s("SeasonId", &ids::normalize(&member.id)); }
+                let episodes = self.list_rows(q)?;
+                for episode in &episodes { push(&mut order, episode); }
+                // Its first episode, wherever the list first had it; none, nowhere to start.
+                if from {
+                    start = episodes.iter().find(|e| e.playable()).and_then(|first| {
+                        let key = ids::intern(&first.id).to_string();
+                        order.iter().position(|k| *k == key)
+                    });
+                }
+            } else {
+                push(&mut order, member);
+                if from { start = order.iter().position(|k| Some(k.as_str()) == request.from.as_deref()); }
+            }
+        }
+        let start = match request.from { Some(_) => start?, None => 0 };
+        (start < order.len()).then_some((order, start))
+    }
+
+    fn list_rows(&self, q: super::api::Q) -> Option<Vec<ListRow>> {
+        let r: QueryResult<ListRow> = self.get(&q.b("EnableImages", false).b("EnableUserData", false).build())?;
+        Some(r.items)
+    }
+
+    /// `rk` and the titles either side of it in `order`, with their media sources, in that order. A
+    /// neighbour the server no longer returns ends the queue on its side; `None` when `rk` itself
+    /// cannot be read.
     fn order_neighbourhood(&self, uid: &str, rk: &str, order: &[String]) -> Option<Vec<crate::catalog::Metadata>> {
         let at = order.iter().position(|o| o == rk)?;
         let keys = &order[at.saturating_sub(1)..(at + 2).min(order.len())];
         let guids: Vec<String> = keys.iter().map(|k| self.guid(k)).collect::<Option<_>>()?;
         let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new("/Items").s("userId", uid)
             .s("Ids", &guids.join(",")).s("Fields", "MediaSources").build())?;
-        guids.iter().map(|g| r.items.iter().find(|e| ids::normalize(&e.id) == *g && e.kind == "Episode")
-            .map(|e| convert::item(e, 0))).collect()
+        let rows: Vec<_> = guids.iter().filter_map(|g| r.items.iter()
+            .find(|e| ids::normalize(&e.id) == *g && playable(&e.kind)))
+            .map(|e| convert::item(e, 0)).collect();
+        rows.iter().any(|m| m.rating_key == rk).then_some(rows)
     }
 
-    /// A bounded episode neighbourhood in the server's series order, or in `order` when the
-    /// episode is one of a shuffle's. Every episode start refreshes it, so Previous survives
-    /// Next/Up Next without retaining a stale Plex queue.
+    /// A bounded neighbourhood in `order` when the title is one of a drawn list's (Shuffle, Play
+    /// all), else an episode's in the server's series order. Every start refreshes it, so Previous
+    /// survives Next/Up Next without retaining a stale Plex queue.
     /// A Live TV channel's queue is the server's whole channel lineup, in its order
     /// ([`channel_queue`]): CH▲ / CH▼ tune its neighbours and the player's number entry types any
     /// channel in it, whatever `continuous` says.
-    /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
+    /// A movie outside a drawn list, extras and unavailable neighbourhoods remain a one-item queue.
     pub fn create_play_queue(&self, rk: &str, continuous: bool, order: &[String]) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
@@ -1364,10 +1434,13 @@ impl Jf<'_> {
                     m
                 }).collect();
             }
+        } else if continuous && playable(&it.kind) && order.iter().any(|o| o == rk) {
+            // Never the series' order: a list's episode is followed by the list's next title.
+            if let Some(listed) = self.order_neighbourhood(&uid, rk, order) {
+                rows = listed;
+            }
         } else if continuous && it.kind == "Episode" {
-            if let Some(shuffled) = self.order_neighbourhood(&uid, rk, order) {
-                rows = shuffled;
-            } else if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
+            if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
                 let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
                     .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build());
                 if let Some(r) = r.filter(|r| r.items.len() <= 3
@@ -1393,6 +1466,29 @@ impl Jf<'_> {
             metadata: rows,
             ..Default::default()
         })
+    }
+}
+
+/// The item types a drawn list queues.
+fn playable(kind: &str) -> bool {
+    matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo")
+}
+
+/// What drawing a list keeps of each row, so a list of thousands costs ids only.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct ListRow {
+    id: String,
+    #[serde(rename = "Type")]
+    kind: String,
+    series_id: Option<String>,
+    location_type: Option<String>,
+}
+
+impl ListRow {
+    /// A file the server has: not an announced episode it only knows the name of.
+    fn playable(&self) -> bool {
+        playable(&self.kind) && self.location_type.as_deref() != Some("Virtual")
     }
 }
 

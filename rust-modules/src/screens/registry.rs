@@ -304,6 +304,8 @@ pub(crate) struct ItemMenuReq {
     pub(crate) item: Option<crate::catalog_fetch::PmsMovie>,
     pub(crate) loaded_episode: bool,
     pub(crate) from_home: bool,
+    /// The page the menu hangs off, which the list rows report back to.
+    pub(crate) host: nj_machine::machine::EntryId,
 }
 
 /// **What a player overlay asks for**, once its own `step` has decided.
@@ -540,9 +542,11 @@ pub(crate) struct ItemMenuArg {
     pub(crate) anchor: [u32; 4],
     pub(crate) loaded_episode: bool,
     pub(crate) from_home: bool,
+    /// The card is a collection's member, so its menu offers *Play from here*.
+    pub(crate) list_member: bool,
 }
 
-/// Which of the three menus this is, and the data its row set is built from.
+/// Which of the menus this is, and the data its row set is built from.
 ///
 /// No `Debug`, deliberately: `PmsMovie` is a wire DTO with none, and deriving one for it would put
 /// a household's viewing on the far end of any `{:?}` — which `eventlog::scrub` cannot make safe,
@@ -565,6 +569,8 @@ pub(crate) enum ItemMenuKind {
     Episode { mark: crate::ui::widgets::PosterMark },
     /// The detail page's season tabs.
     Season { mark: crate::ui::widgets::PosterMark },
+    /// A poster on a playlist's page. `playable` is false for an entry nothing can play (audio).
+    PlaylistEntry { playable: bool },
 }
 
 /// **Identity, not contents.** `PmsMovie` is a wire DTO with no `PartialEq` of its own, and one
@@ -579,6 +585,7 @@ impl PartialEq for ItemMenuKind {
                 da == db && a.sid == b.sid && a.rk == b.rk && a.kind == b.kind,
             (Self::Episode { mark: a }, Self::Episode { mark: b }) => a == b,
             (Self::Season { mark: a }, Self::Season { mark: b }) => a == b,
+            (Self::PlaylistEntry { playable: a }, Self::PlaylistEntry { playable: b }) => a == b,
             _ => false,
         }
     }
@@ -590,7 +597,7 @@ impl PartialEq for ItemMenuArg {
         self.sid == other.sid && self.rk == other.rk && self.kind == other.kind
             && self.host == other.host && self.focus == other.focus
             && self.anchor == other.anchor && self.loaded_episode == other.loaded_episode
-            && self.from_home == other.from_home
+            && self.from_home == other.from_home && self.list_member == other.list_member
     }
 }
 impl Eq for ItemMenuArg {}
@@ -614,6 +621,7 @@ impl ItemMenuArg {
             focus,
             anchor: [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()],
             from_home: false,
+            list_member: false,
         }
     }
 
@@ -633,9 +641,17 @@ pub(crate) fn hold_menu<H: AppLike>(page: &impl crate::ui::screen::Focusable<H>,
     rk: &str, kind: ItemMenuKind, cx: &nj_machine::machine::Cx<'_, H>, fx: &mut nj_machine::machine::Effects<'_, H>)
     -> nj_machine::machine::Handled
 {
+    send_menu(page, cx, fx, |key, rect| ItemMenuArg::new(sid, rk, kind, key.entry, Some(key), rect))
+}
+
+/// Send the menu `arg` makes for the focused element and where it is drawn.
+fn send_menu<H: AppLike>(page: &impl crate::ui::screen::Focusable<H>, cx: &nj_machine::machine::Cx<'_, H>,
+    fx: &mut nj_machine::machine::Effects<'_, H>,
+    arg: impl FnOnce(nj_machine::machine::FocusKey<u32>, Option<crate::ui::Rect>) -> ItemMenuArg)
+    -> nj_machine::machine::Handled
+{
     let Some(key) = cx.focus.current else { return nj_machine::machine::Handled::No };
-    let rect = page.place(&key.elem, cx, crate::ui::screen::At::Drawn).map(|placed| placed.rect);
-    let arg = ItemMenuArg::new(sid, rk, kind, key.entry, Some(key), rect);
+    let arg = arg(key, page.place(&key.elem, cx, crate::ui::screen::At::Drawn).map(|placed| placed.rect));
     fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::ItemMenu(Box::new(arg)))));
     fx.invalidate(nj_machine::present::Provenance::Input);
     nj_machine::machine::Handled::Yes
@@ -650,7 +666,21 @@ pub(crate) fn hold_card<H: AppLike>(page: &impl crate::ui::screen::Focusable<H>,
     let Some(item) = item.filter(|item| crate::screens::item_menu::has_actions(item)) else {
         return nj_machine::machine::Handled::No;
     };
-    hold_menu(page, item.sid, &item.rk, ItemMenuKind::Card { row: Box::new(item.clone()), from_deck: false }, cx, fx)
+    send_menu(page, cx, fx, |key, rect| ItemMenuArg::card(item, false, key.entry, Some(key), rect))
+}
+
+/// [`hold_card`] for a card that stands in a list, whose menu also offers *Play from here*.
+pub(crate) fn hold_member<H: AppLike>(page: &impl crate::ui::screen::Focusable<H>,
+    item: Option<&crate::catalog_fetch::PmsMovie>, cx: &nj_machine::machine::Cx<'_, H>,
+    fx: &mut nj_machine::machine::Effects<'_, H>) -> nj_machine::machine::Handled
+{
+    let Some(item) = item.filter(|item| crate::screens::item_menu::has_actions(item)) else {
+        return nj_machine::machine::Handled::No;
+    };
+    send_menu(page, cx, fx, |key, rect| ItemMenuArg {
+        list_member: true,
+        ..ItemMenuArg::card(item, false, key.entry, Some(key), rect)
+    })
 }
 
 impl nj_machine::machine::LogicalState for ItemMenuArg {
@@ -660,11 +690,14 @@ impl nj_machine::machine::LogicalState for ItemMenuArg {
             ItemMenuKind::Card { row, from_deck } => { c.u32(0).bool(*from_deck).u32(row.kind as u32); }
             ItemMenuKind::Episode { mark } => { c.u32(1).u32(*mark as u32); }
             ItemMenuKind::Season { mark } => { c.u32(2).u32(*mark as u32); }
+            ItemMenuKind::PlaylistEntry { playable } => { c.u32(3).bool(*playable); }
         }
         c.u32(self.host.0);
         c.option(self.focus, |c, key| { c.u32(key.entry.0).u32(key.elem); });
         for value in self.anchor { c.u32(value); }
         c.bool(self.loaded_episode).bool(self.from_home);
+        // Written only when set, so a menu off a list page keeps its recorded encoding.
+        if self.list_member { c.bool(true); }
     }
     fn probe(&self, out: &mut String) { out.push_str("item_menu_arg"); }
 }
@@ -1141,6 +1174,9 @@ pub(crate) enum ContentReq {
     /// Play a series in a random order. The loop draws the order (`route::draw_shuffle`) and
     /// plays it for the page that asked, if that page still holds the input when it lands.
     Shuffle { sid: crate::catalog::ServerId, rk: String },
+    /// Play a collection or playlist: drawn and played like [`ContentReq::Shuffle`]. The page
+    /// hears how the draw ended as [`AppMsg::ListDrawn`].
+    PlayList { sid: crate::catalog::ServerId, request: crate::catalog::ListRequest },
     /// Present the item menu a hold asked for ([`hold_menu`]).
     ItemMenu(Box<ItemMenuArg>),
     /// **Present one of the Detail page's own panels** on the container tree (spec §6.2's
@@ -1358,6 +1394,13 @@ pub(crate) enum AppMsg {
     /// the destination and the PAGE navigates, which is `LibraryMenu`'s shape (`LibrarySelect`) and
     /// what keeps "what a press means on the Detail page" in one place instead of two.
     AltSourceOpen(ContentArg),
+    /// The draw a page asked for with [`ContentReq::PlayList`] is over. `failed` when the server
+    /// gave nothing to play; not when the viewer walked away.
+    ListDrawn { failed: bool },
+    /// The item menu's *Play from here* on a list's member: the page asks for the list from there.
+    ListPlayFrom { rk: String },
+    /// The item menu's *Remove from playlist*: the page asks to confirm.
+    ListRemove,
     /// The *Version* surface committed a row: make the version whose part is `part` the one the
     /// page on `(sid, rk)` describes and plays.
     VersionChosen { sid: crate::catalog::ServerId, rk: String, part: String },
@@ -2103,6 +2146,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             anchor: [0; 4],
             loaded_episode: false,
             from_home: false,
+            list_member: false,
         }),
         // The Detail page's own two panels. Presented over Home here like every other
         // non-player surface: `Screen::name` is a constant of the screen, so the word it

@@ -44,6 +44,7 @@
   "widgets.still_watching.stop": "Zastavit",
   "widgets.still_watching.continue": "Pokračovat",
   "widgets.next.episode": "Další epizoda",
+  "widgets.next.title": "Přehrát další",
   "widgets.next.credits": "Sledovat závěr",
   "widgets.next.caption": "Následuje · {episode}",
   "widgets.status.preparing": "Příprava…",

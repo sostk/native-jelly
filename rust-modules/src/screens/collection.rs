@@ -19,18 +19,22 @@ use crate::ui::screen::{Activate, At, AxisMask, By, Dir, DrawFrame, EdgeRule, El
     RenderStrategy, Screen, ScreenEvent, Seat, Step, Stop};
 use crate::ui::text_view::TextView;
 use crate::ui::theme;
-use crate::ui::widgets::{self, Art, PageGround, StatusKind, StatusOverlay, StatusTiles};
-use crate::ui::{Env, Painter, Rect, Spring};
+use crate::ui::icons::Icon;
+use crate::ui::widgets::{self, Art, Button, PageGround, StatusKind, StatusOverlay, StatusTiles};
+use crate::ui::{Env, Painter, Rect, Spring, View};
 
-use super::registry::{hold_card, tile_facts, AppFx, CardKeys, CardPageMemory, CollectionLike, ContentArg,
+use super::registry::{hold_member, tile_facts, AppFx, AppMsg, CardKeys, CardPageMemory, CollectionLike, ContentArg,
     ContentLike, ContentPanel, ContentReq, PageMemory};
 
 const HEADER_ELEM: u32 = 0;
 const RETRY_ELEM: u32 = 1;
+const PLAY_ELEM: u32 = 2;
+const SHUFFLE_ELEM: u32 = 3;
 const FIRST_CARD_ELEM: u32 = 0x1000;
 const GRID_GROUP: GroupId = GroupId(0);
 const HEADER_GROUP: GroupId = GroupId(1);
 const STATUS_GROUP: GroupId = GroupId(2);
+const BUTTONS_GROUP: GroupId = GroupId(3);
 
 // ── The page's geometry: `Collections.dc.html` C1, measured from its DOM (a 1920×1080 stage).
 
@@ -60,13 +64,16 @@ const MORE_GAP: f32 = theme::space::LG;
 const ITEMS_HEADING_Y: f32 = 447.0;
 /// The first row's poster top (`.tl { top:520px }`).
 const GRID_TOP: f32 = 520.0;
+/// *Play all* and *Shuffle*, right-aligned on the grid heading's line.
+const BUTTON_TOP: f32 = ITEMS_HEADING_Y - 17.0;
+const BUTTON_H: f32 = 64.0;
 /// C4a: the quiet read-outs' region, where the grid would be (`left:96; right:96; top:460;
 /// height:475`), its copy centred in it.
 const STATUS_FRAME: Rect = Rect { x: MARGIN_X, y: 460.0, w: SCR_W - 2.0 * MARGIN_X, h: 475.0 };
 const LOAD_AHEAD: usize = crate::ui::poster_grid::COLS * 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Located { Header, Retry, Card(usize) }
+enum Located { Header, Retry, Button(u32), Card(usize) }
 
 fn summary_view<'a>(summary: &'a str, measure: &'a dyn nj_machine::machine::Measure) -> TextView<'a> {
     TextView::new(summary, theme::size::BODY, theme::TEXT_READING)
@@ -168,6 +175,10 @@ pub(crate) struct CollectionScreen {
     pops: crate::ui::poster_grid::CardPops,
     /// The header summary's focus lift ([`Self::summary_marked`]). Presentation, not logical state.
     summary_lift: crate::ui::text_lift::TextLift,
+    /// The loop is drawing a play order, and how the last draw ended: what the button row shows.
+    /// The loop owns the draw itself, so neither is logical state.
+    drawing: bool,
+    draw_failed: bool,
 }
 
 impl LogicalState for CollectionScreen {
@@ -193,7 +204,7 @@ impl CollectionScreen {
             wait: Default::default(), scroll: Spring::default(), scroll_target: 0.0, ground: PageGround::new(),
             ground_seeded: false, summary_more: false, links_c: Vec::new(), synced: None,
             bands: crate::ui::poster_grid::GridBands::new(), pops: crate::ui::poster_grid::CardPops::new(),
-            summary_lift: crate::ui::text_lift::TextLift::new() }
+            summary_lift: crate::ui::text_lift::TextLift::new(), drawing: false, draw_failed: false }
     }
 
     /// The header summary earns its marked/lifted treatment when the header holds focus, is
@@ -226,9 +237,13 @@ impl CollectionScreen {
         self.meta = (meta_key(collection), meta_line(collection));
         self.summary_more = !collection.summary.is_empty() && summary_view(&collection.summary, measure).truncates(TEXT_W);
         self.links_c.clear();
-        let below = if !collection.items.is_empty() { Some(GRID_GROUP) }
+        let below = if !collection.items.is_empty() { Some(BUTTONS_GROUP) }
             else if collection.status == CollectionStatus::Failed { Some(STATUS_GROUP) }
             else { None };
+        if !collection.items.is_empty() {
+            self.links_c.push(Link { from: BUTTONS_GROUP, dir: Dir::Down, to: GRID_GROUP });
+            self.links_c.push(Link { from: GRID_GROUP, dir: Dir::Up, to: BUTTONS_GROUP });
+        }
         if let Some(below) = below.filter(|_| self.summary_more) {
             self.links_c.push(Link { from: HEADER_GROUP, dir: Dir::Down, to: below });
             self.links_c.push(Link { from: below, dir: Dir::Up, to: HEADER_GROUP });
@@ -266,6 +281,7 @@ impl CollectionScreen {
     fn locate(&self, collection: &Collection, elem: u32) -> Option<Located> {
         if elem == HEADER_ELEM && self.summary_more { return Some(Located::Header); }
         if elem == RETRY_ELEM && collection.status == CollectionStatus::Failed { return Some(Located::Retry); }
+        if matches!(elem, PLAY_ELEM | SHUFFLE_ELEM) && Self::has_buttons(collection) { return Some(Located::Button(elem)); }
         self.item_index(collection, elem).map(Located::Card)
     }
 
@@ -296,6 +312,77 @@ impl CollectionScreen {
     }
 
     fn status_frame() -> Rect { STATUS_FRAME }
+
+    fn has_buttons(collection: &Collection) -> bool {
+        collection.status == CollectionStatus::Ready && !collection.items.is_empty()
+    }
+
+    fn button_label(elem: u32) -> &'static std::ffi::CStr {
+        if elem == PLAY_ELEM { nj_platform::i18n::msg::browse_list_play_all_c() }
+        else { nj_platform::i18n::msg::browse_detail_shuffle_c() }
+    }
+
+    /// A button's rect, scrolled with the document as the heading it shares a line with is.
+    fn button_rect(&self, elem: u32, measure: &dyn nj_machine::machine::Measure) -> Rect {
+        let width = |elem| Button::pill_w_measured(Self::button_label(elem), theme::size::BODY, true, false, measure);
+        let right = if elem == SHUFFLE_ELEM { SCR_W - MARGIN_X }
+            else { SCR_W - MARGIN_X - width(SHUFFLE_ELEM) - widgets::CONTROL_GAP };
+        Rect::new(right - width(elem), BUTTON_TOP - self.scroll.pos, width(elem), BUTTON_H)
+    }
+
+    fn play_list<H: ContentLike + CollectionLike>(&mut self, shuffle: bool, from: Option<String>,
+        fx: &mut Effects<'_, H>) {
+        self.drawing = true;
+        self.draw_failed = false;
+        fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::PlayList { sid: self.id.sid,
+            request: crate::catalog::ListRequest {
+                list: crate::catalog::ListSource::Collection(self.id.rk.clone()), shuffle, from } })));
+        fx.invalidate(Provenance::Input);
+    }
+
+    fn draw_buttons<H: ContentLike + CollectionLike>(&self, f: &mut DrawFrame<'_, '_, H>, collection: &Collection) {
+        let alpha = head_alpha(self.scroll.pos);
+        if !Self::has_buttons(collection) { return; }
+        // *Play from here* works from any row, so with the buttons scrolled away their status
+        // shows in the top margin instead.
+        if alpha <= 0.0 {
+            // Inside the title-safe area, spinner included.
+            let cy = MARGIN_Y + widgets::Spinner::R_INLINE + widgets::Spinner::dot_r(widgets::Spinner::R_INLINE);
+            self.draw_play_status(f, f.painter.alpha(f.page_alpha), SCR_W - MARGIN_X, cy);
+            return;
+        }
+        let p = f.painter.alpha(f.page_alpha * alpha);
+        for elem in [PLAY_ELEM, SHUFFLE_ELEM] {
+            let rect = self.button_rect(elem, f.measure);
+            let on = f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == elem);
+            let scale = if on { widgets::CTRL_FOCUS_SCALE * if f.press.scale > 0.0 { f.press.scale } else { 1.0 } } else { 1.0 };
+            Button::new(Self::button_label(elem).as_ptr(), theme::size::BODY, rect)
+                .icon(if elem == PLAY_ELEM { Icon::Play } else { Icon::Shuffle })
+                .focused(on).scale(scale)
+                .draw(&Env::inert(), p);
+            f.stop(f.painter, Stop { key: nj_machine::machine::FocusKey { entry: self.entry, elem },
+                rect: rect.scaled(scale), rest_rect: rect, clip: Rect::FULL, hover: Hover::Focus,
+                activate: Activate::Direct });
+        }
+        let left = self.button_rect(PLAY_ELEM, f.measure);
+        self.draw_play_status(f, p, left.x - widgets::CONTROL_GAP, left.y + left.h * 0.5);
+    }
+
+    /// The wait for a play order, or why there is none, ending at `right` on the line `cy`.
+    fn draw_play_status<H: ContentLike + CollectionLike>(&self, f: &DrawFrame<'_, '_, H>, p: Painter,
+        right: f32, cy: f32) {
+        if self.drawing {
+            widgets::Spinner::new(right - widgets::Spinner::R_PAGE, cy, widgets::Spinner::R_INLINE)
+                .phase(f.cx.tick.ms).draw(&Env::inert(), p);
+        } else if self.draw_failed {
+            let text = nj_platform::i18n::msg::jellyfin_playlist_failed();
+            let w = 700.0;
+            let line = f.measure.fit_line(text, w, theme::size::LABEL, false);
+            Label::new(line.as_ptr(), theme::size::LABEL, theme::TEXT_SECONDARY)
+                .h(crate::ui::label::HAlign::Right)
+                .draw(p, Rect::new(right - w, cy - BUTTON_H * 0.5, w, BUTTON_H));
+        }
+    }
 
     /// The header text column's two anchors — the meta line's and the summary's cap tops — shared
     /// by [`Self::draw_header`] and [`Self::header_text_bottom`] so the read-out's glyph ceiling
@@ -576,6 +663,13 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
                 extent: Rect::new(MARGIN_X, GRID_TOP - self.scroll.pos,
                     SCR_W - 2.0 * MARGIN_X, CARD_H), len: collection.items.len(), elem: ElemKind::Card });
         }
+        if Self::has_buttons(collection) {
+            let (play, shuffle) = (self.button_rect(PLAY_ELEM, cx.measure), self.button_rect(SHUFFLE_ELEM, cx.measure));
+            out.push(GroupSpec { id: BUTTONS_GROUP, kind: GroupKind::Row { wrap: false }, seat: Seat::First,
+                reachable: AxisMask::BOTH, edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
+                extent: Rect::new(play.x, play.y, shuffle.x + shuffle.w - play.x, BUTTON_H), len: 2,
+                elem: ElemKind::Control });
+        }
         if self.summary_more {
             out.push(GroupSpec { id: HEADER_GROUP, kind: GroupKind::Free, seat: Seat::First,
                 reachable: AxisMask::VERTICAL, edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
@@ -593,12 +687,19 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
         match self.locate(self.collection(cx)?, *key)? {
             Located::Header => Some(HEADER_GROUP), Located::Retry => Some(STATUS_GROUP),
+            Located::Button(_) => Some(BUTTONS_GROUP),
             Located::Card(_) => Some(GRID_GROUP),
         }
     }
 
     fn neighbour(&self, key: nj_machine::machine::FocusKey<u32>, dir: Dir, cx: &Cx<'_, H>) -> Step<u32> {
         let Some(collection) = self.collection(cx) else { return Step::Edge };
+        let beside = match (key.elem, dir) {
+            (PLAY_ELEM, Dir::Right) => Some(SHUFFLE_ELEM),
+            (SHUFFLE_ELEM, Dir::Left) => Some(PLAY_ELEM),
+            _ => None,
+        };
+        if let Some(elem) = beside { return Step::Move(nj_machine::machine::FocusKey { entry: self.entry, elem }); }
         let Some(index) = self.item_index(collection, key.elem) else { return Step::Edge };
         let next = crate::ui::poster_grid::neighbour(index, collection.items.len(),
             crate::ui::poster_grid::COLS, dir);
@@ -615,6 +716,10 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
             Located::Retry => {
                 let rect = Self::status_overlay(Some(collection), self.wait.ms(), cx.measure).action_frame_measured(cx.measure)?;
                 Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(0) })
+            }
+            Located::Button(elem) => {
+                let rect = self.button_rect(elem, cx.measure);
+                Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(elem - PLAY_ELEM) })
             }
             Located::Card(index) => {
                 let rect = self.cell(index);
@@ -639,6 +744,7 @@ impl<H: ContentLike + CollectionLike> Focusable<H> for CollectionScreen {
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> nj_machine::machine::FocusKey<u32> {
         let Some(collection) = self.collection(cx) else { return nj_machine::machine::FocusKey { entry: self.entry, elem: HEADER_ELEM } };
         if group == HEADER_GROUP { return nj_machine::machine::FocusKey { entry: self.entry, elem: HEADER_ELEM }; }
+        if group == BUTTONS_GROUP { return nj_machine::machine::FocusKey { entry: self.entry, elem: PLAY_ELEM }; }
         if group == STATUS_GROUP { return nj_machine::machine::FocusKey { entry: self.entry, elem: RETRY_ELEM }; }
         let col = (0..crate::ui::poster_grid::COLS).min_by(|&a, &b| {
             let d = |c: usize| (self.cell(c).cx() - from.rect.cx()).abs();
@@ -657,6 +763,8 @@ impl<H: ContentLike + CollectionLike> Machine<H> for CollectionScreen {
             }
             ScreenEvent::Tick(t) => { self.tick(*t, cx, fx); Handled::Yes }
             ScreenEvent::Enter(_) | ScreenEvent::Uncover => {
+                // A draw the viewer walked away from is dropped without a word.
+                self.drawing = false;
                 self.request_store(PAGE_SIZE, fx); fx.invalidate(Provenance::Nav); Handled::Yes
             }
             ScreenEvent::FocusMoved { to, by, .. } => {
@@ -675,17 +783,31 @@ impl<H: ContentLike + CollectionLike> Machine<H> for CollectionScreen {
             ScreenEvent::Activate(elem) if *elem == RETRY_ELEM => {
                 self.request_store(PAGE_SIZE, fx); Handled::Yes
             }
+            ScreenEvent::Activate(elem) if matches!(*elem, PLAY_ELEM | SHUFFLE_ELEM) => {
+                self.play_list(*elem == SHUFFLE_ELEM, None, fx); Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::ListPlayFrom { rk }) => {
+                self.play_list(false, Some(rk.clone()), fx); Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::ListDrawn { failed }) => {
+                self.drawing = false;
+                self.draw_failed = *failed;
+                fx.invalidate(Provenance::Input); Handled::Yes
+            }
             ScreenEvent::Activate(elem) if *elem == HEADER_ELEM => {
                 self.activate_header(cx, fx); Handled::Yes
             }
             ScreenEvent::PressCommit(_) => {
-                if let Some(item) = self.focused_item(cx.focus.current, cx) {
+                if let Some(elem) = cx.focus.current.filter(|key| key.entry == self.entry)
+                    .map(|key| key.elem).filter(|elem| matches!(*elem, PLAY_ELEM | SHUFFLE_ELEM)) {
+                    self.play_list(elem == SHUFFLE_ELEM, None, fx);
+                } else if let Some(item) = self.focused_item(cx.focus.current, cx) {
                     fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::Push(
                         ContentArg::Detail { sid: item.sid, rk: item.rk.clone() }))));
                 }
                 Handled::Yes
             }
-            ScreenEvent::PressHold(_) => hold_card(self, self.focused_item(cx.focus.current, cx), cx, fx),
+            ScreenEvent::PressHold(_) => hold_member(self, self.focused_item(cx.focus.current, cx), cx, fx),
             ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. }) => {
                 fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::Back))); Handled::Yes
             }
@@ -720,7 +842,10 @@ impl<H: ContentLike + CollectionLike> Screen<H> for CollectionScreen {
                     rect, rest_rect: rect, clip: Rect::FULL, hover: Hover::Focus,
                     activate: Activate::Direct });
             }
-            if collection.status == CollectionStatus::Ready { self.draw_grid(f, collection); }
+            if collection.status == CollectionStatus::Ready {
+                self.draw_buttons(f, collection);
+                self.draw_grid(f, collection);
+            }
             else {
                 let overlay = Self::status_overlay(Some(collection), self.wait.ms(), f.measure)
                     .focused(f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == RETRY_ELEM));
@@ -870,6 +995,27 @@ mod tests {
         let out = step(&mut screen, ScreenEvent::Activate(HEADER_ELEM), &cx(store.view(), None));
         assert!(opens_summary(&out), "OK on the header opens the summary sheet");
         assert!(screen.header_marked);
+    }
+
+    #[test]
+    fn the_buttons_and_play_from_here_ask_for_the_list_and_a_failed_draw_is_said() {
+        let (store, mut screen) = seeded();
+        let asked = |out: &[nj_machine::machine::Stamped<CollectionHost>]| out.iter().find_map(|e| match &e.fx {
+            nj_machine::machine::Fx::App(AppFx::Content(ContentReq::PlayList { request, .. })) => Some(request.clone()),
+            _ => None,
+        });
+        for (ev, shuffle, from) in [
+            (ScreenEvent::Activate(PLAY_ELEM), false, None),
+            (ScreenEvent::Activate(SHUFFLE_ELEM), true, None),
+            (ScreenEvent::App(AppMsg::ListPlayFrom { rk: "b".into() }), false, Some("b".to_owned())),
+        ] {
+            let request = asked(&step(&mut screen, ev, &cx(store.view(), None))).expect("a list request");
+            assert_eq!((request.shuffle, request.from), (shuffle, from));
+            assert_eq!(request.list, crate::catalog::ListSource::Collection("50001".into()));
+            assert!(screen.drawing);
+        }
+        step(&mut screen, ScreenEvent::App(AppMsg::ListDrawn { failed: true }), &cx(store.view(), None));
+        assert!(!screen.drawing && screen.draw_failed);
     }
 
     #[test]
@@ -1140,5 +1286,15 @@ mod tests {
             }).map(|run| format!("{status:?}: {run:?}")));
         }
         assert!(stray.is_empty(), "text drawn without the catalog: {stray:?}");
+    }
+
+    /// A held member's menu knows that the card stands in a list, which is what *Play from here* needs.
+    #[test]
+    fn a_held_member_sends_the_menu_of_a_list() {
+        let (store, mut screen) = seeded();
+        let key = screen.key_at(store.view().current().unwrap(), 1);
+        let out = step(&mut screen, ScreenEvent::PressHold(nj_machine::machine::PressId(1)), &cx(store.view(), Some(key)));
+        assert!(out.iter().any(|e| matches!(&e.fx, nj_machine::machine::Fx::App(AppFx::Content(
+            ContentReq::ItemMenu(arg))) if arg.rk == "b" && arg.list_member && arg.focus == Some(key))));
     }
 }

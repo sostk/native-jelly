@@ -145,16 +145,20 @@ struct PendingShuffle {
     profile: u32,
     ret: ReturnState<u32, PageMemory>,
     result: std::sync::mpsc::Receiver<Option<crate::route::Shuffle>>,
+    /// The page waits for [`AppMsg::ListDrawn`].
+    reports: bool,
+    /// The playlist whose entries the page must still be showing.
+    playlist: Option<String>,
 }
 
 impl PendingShuffle {
     fn begin(instance: nj_machine::machine::InstanceId, ret: ReturnState<u32, PageMemory>,
-        sid: crate::catalog::ServerId, rk: String) -> Option<Self> {
+        reports: bool, playlist: Option<String>, draw: impl FnOnce() -> Option<crate::route::Shuffle> + Send + 'static) -> Option<Self> {
         let (send, result) = std::sync::mpsc::channel();
         let profile = crate::catalog::session::current_gen();
         nj_base::task::spawn_small("shuffle", move || {
-            let _ = send.send(crate::route::draw_shuffle(sid, &rk));
-        }).then_some(Self { instance, profile, ret, result })
+            let _ = send.send(draw());
+        }).then_some(Self { instance, profile, ret, result, reports, playlist })
     }
 }
 
@@ -198,7 +202,8 @@ fn drain_shuffle(app: &mut App) {
     let on_its_page = !app.pages.has_pending_navigation()
         && crate::catalog::session::current_gen() == pending.profile
         && app.pages.nav.entry_of_instance(pending.instance)
-            .is_some_and(|entry| app.pages.nav.input_owner() == Some(InputOwner::Entry(entry)));
+            .is_some_and(|entry| app.pages.nav.input_owner() == Some(InputOwner::Entry(entry))
+                && still_shows(app, entry, pending.playlist.as_deref()));
     let mounted = bridge::player(&app.pages).is_some();
     let step = shuffle_step(on_its_page,
         || clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted), &pending.result);
@@ -208,10 +213,12 @@ fn drain_shuffle(app: &mut App) {
             PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = Some(pending));
             return;
         }
-        ShuffleStep::Drop => return,
+        // On its page, the only thing to drop is a draw that gave nothing to play.
+        ShuffleStep::Drop => return report_list_drawn(app, &pending, on_its_page),
     };
+    report_list_drawn(app, &pending, false);
     let first = &shuffle.first;
-    let ctx = crate::ui::fmt::episode_kicker(first.season, first.index, &first.ep_title);
+    let ctx = super::playback::queue_ctx(first);
     let resume_ns = crate::metadata::resume_ns(first.resume_ms, first.dur_ms);
     if !crate::route::request_play_shuffled(&mut app.player.session, app.bridge.metadata_mut(), &shuffle, &ctx, resume_ns) {
         return;
@@ -219,6 +226,21 @@ fn drain_shuffle(app: &mut App) {
     super::playback::follow_new_playing(app.bridge.metadata_mut(), shuffle.sid, first.rk.clone());
     start_playback(&mut app.player.session, &mut app.adapters.player, resume_ns,
         super::playback::Origin::Here, page_play_hud_ms(), Some(pending.ret), &mut app.pages, &mut app.bridge);
+}
+
+/// A playlist's page also leaves its entries without navigating.
+fn still_shows(app: &App, entry: nj_machine::machine::EntryId, playlist: Option<&str>) -> bool {
+    let Some(playlist) = playlist else { return true };
+    app.pages.nav.entry(entry).and_then(|e| e.inst.as_ref())
+        .and_then(|i| i.screen.as_any())
+        .and_then(|any| any.downcast_ref::<crate::screens::playlists::PlaylistsScreen>())
+        .is_some_and(|page| page.shows_entries_of(playlist))
+}
+
+fn report_list_drawn(app: &mut App, pending: &PendingShuffle, failed: bool) {
+    if !pending.reports { return; }
+    app.pages.emit(MachineId::Nav, Fx::Deliver(MachineId::Instance(pending.instance),
+        Delivery::Screen(ScreenEvent::App(crate::screens::registry::AppMsg::ListDrawn { failed }))));
 }
 
 /// Does `request` start or open something else, so a Shuffle still being drawn must not play
@@ -784,7 +806,21 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             // answers it itself, over the entry a `Pop` would reveal (`NavStack::continuous_for`).
             ContentReq::Back => bridge::nav_pop_with_return(&mut app.pages, ret),
             ContentReq::Shuffle { sid, rk } => {
-                let pending = PendingShuffle::begin(instance, ret, sid, rk);
+                let pending = PendingShuffle::begin(instance, ret, false, None,
+                    move || crate::route::draw_shuffle(sid, &rk));
+                PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = pending);
+            }
+            // One draw per page at a time: a second press waits for the first.
+            ContentReq::PlayList { .. } if PENDING_SHUFFLE.with(|slot|
+                slot.borrow().as_ref().is_some_and(|p| p.instance == instance)) => {}
+            ContentReq::PlayList { sid, request } => {
+                halt_preview(app);
+                let playlist = match &request.list {
+                    crate::catalog::ListSource::Playlist(id) => Some(id.clone()),
+                    crate::catalog::ListSource::Collection(_) => None,
+                };
+                let pending = PendingShuffle::begin(instance, ret, true, playlist,
+                    move || crate::route::draw_list(sid, &request));
                 PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = pending);
             }
             ContentReq::Play { play, resume_ns, tracks } => {

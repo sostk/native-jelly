@@ -44,6 +44,8 @@
   "browse.detail.play": "Reproduzir",
   "browse.detail.created_by": "Criada por",
   "browse.detail.shuffle": "Aleatório",
+  "browse.list.play_all": "Reproduzir tudo",
+  "browse.list.play_from_here": "Reproduzir a partir daqui",
   "browse.detail.directed_by": "Direção",
   "browse.detail.starring": "Elenco",
   "browse.detail.converts": "Convertido no servidor",

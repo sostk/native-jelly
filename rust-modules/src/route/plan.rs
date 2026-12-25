@@ -757,15 +757,17 @@ pub(crate) struct UpNext {
     pub(crate) thumb: String,
     pub(crate) dur_ms: i64,
     pub(crate) resume_ms: i64,
+    /// A movie's release year and certificate; `None` for an episode.
+    pub(crate) film: Option<(i64, String)>,
 }
 
 
-/// Build the Up Next descriptor from a queue row. Episodes only: `continuous=1` on a movie
-/// returns just the movie itself (verified live — total count 1), and "up next" is a show idea.
+/// Build the Up Next descriptor from a queue row: an episode or a movie. A movie played on its own
+/// is a one-item queue, so it only has a successor in a drawn list (Play all, Shuffle).
 /// The gate belongs HERE, on the one-item control — the retained row list is deliberately not
 /// episode-gated, because a queue list has to be able to show whatever the queue holds.
 pub(super) fn up_next_of(r: &crate::catalog::QueueRow) -> Option<UpNext> {
-    if r.kind != "episode" || r.rk.is_empty() {
+    if !queued_title(&r.kind) || r.rk.is_empty() {
         return None;
     }
     Some(UpNext {
@@ -780,7 +782,13 @@ pub(super) fn up_next_of(r: &crate::catalog::QueueRow) -> Option<UpNext> {
         thumb: r.thumb.clone(),
         dur_ms: r.dur_ms,
         resume_ms: r.resume_ms,
+        film: (r.kind == "movie").then(|| (r.year, r.content_rating.clone())),
     })
+}
+
+/// The queue rows Previous, Next and Up Next move between: titles, never a Live TV channel.
+pub(super) fn queued_title(kind: &str) -> bool {
+    matches!(kind, "episode" | "movie")
 }
 
 

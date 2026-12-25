@@ -249,9 +249,11 @@ pub(crate) fn layout_of(next_w: f32, credits_w: f32) -> Layout {
 /// deliberately NOT a second `ctrl_slot`, because that floor exists to hold the row's right edge
 /// steady, which is the primary's job, and two equal capsules would say the two choices are
 /// equivalent.
-pub(crate) fn layout(row: &mut crate::appkit::player_hud::TransportRow, measure: &dyn nj_machine::machine::Measure) -> Layout {
+pub(crate) fn layout(ps: &crate::route::PlaybackSession, row: &mut crate::appkit::player_hud::TransportRow,
+    measure: &dyn nj_machine::machine::Measure) -> Layout {
+    row.next_is_film = crate::route::up_next(ps).is_some_and(|u| u.film.is_some());
     layout_of(
-        crate::appkit::player_hud::ctrl_slot(row, nj_platform::i18n::msg::widgets_next_episode(), measure).w,
+        crate::appkit::player_hud::ctrl_slot(row, next_label(row.next_is_film), measure).w,
         crate::ui::widgets::Button::pill_w_measured(nj_platform::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
     )
 }
@@ -262,9 +264,15 @@ pub(crate) fn layout(row: &mut crate::appkit::player_hud::TransportRow, measure:
 /// one is how a stray click starts an episode the user did not ask for.
 pub(crate) fn layout_peek(row: &crate::appkit::player_hud::TransportRow, measure: &dyn nj_machine::machine::Measure) -> Layout {
     layout_of(
-        crate::appkit::player_hud::ctrl_slot_w(row, nj_platform::i18n::msg::widgets_next_episode(), measure),
+        crate::appkit::player_hud::ctrl_slot_w(row, next_label(row.next_is_film), measure),
         crate::ui::widgets::Button::pill_w_measured(nj_platform::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
     )
+}
+
+/// The primary button's words: a movie is not an episode.
+fn next_label(film: bool) -> &'static str {
+    if film { nj_platform::i18n::msg::widgets_next_title() }
+    else { nj_platform::i18n::msg::widgets_next_episode() }
 }
 
 /// The caption — `"Up Next · S2, E4 · Laura"`. PRIMARY and bold, not secondary: it sits at y≈760
@@ -272,7 +280,7 @@ pub(crate) fn layout_peek(row: &crate::appkit::player_hud::TransportRow, measure
 /// invisible. It is also the only thing distinguishing this episode's ID from the now-playing one
 /// on the same band, hence the explicit "Up Next ·" kicker rather than a bare "S2, E4".
 fn caption(u: &UpNext) -> String {
-    let episode = if u.season > 0 || u.index > 0 {
+    let episode = if u.film.is_none() && (u.season > 0 || u.index > 0) {
         crate::ui::fmt::episode_kicker(u.season, u.index, &u.ep_title)
     } else {
         u.ep_title.clone()
@@ -293,7 +301,7 @@ pub(crate) fn draw(
     let Some(u) = crate::route::up_next(ps) else {
         return;
     };
-    let l = layout(row, measure);
+    let l = layout(ps, row, measure);
     let (pop_credits, pop_next) = (row.scale(BTN_CREDITS), row.scale(BTN_NEXT));
     // NOT scaled: `CARD_FOCUS_SCALE` is the terminal value of a focus spring the shelves drive, and
     // passing it as a constant drew the still permanently 7% oversized — overhanging the column on
@@ -337,7 +345,7 @@ pub(crate) fn draw(
     // starts. Driven straight off the remaining MILLISECONDS and redrawn every frame, so the sweep
     // is continuous; the label carries no seconds, because the pill's width is derived from its
     // label and a ticking numeral would resize the button and slide its centred text every second.
-    let Ok(label) = CString::new(nj_platform::i18n::msg::widgets_next_episode()) else {
+    let Ok(label) = CString::new(next_label(u.film.is_some())) else {
         return;
     };
     let mut b = Button::new(label.as_ptr(), theme::size::BODY, l.next)

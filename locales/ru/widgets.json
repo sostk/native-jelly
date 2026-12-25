@@ -44,6 +44,7 @@
   "widgets.still_watching.stop": "Остановить",
   "widgets.still_watching.continue": "Продолжить",
   "widgets.next.episode": "Следующая серия",
+  "widgets.next.title": "Далее",
   "widgets.next.credits": "Смотреть титры",
   "widgets.next.caption": "Далее · {episode}",
   "widgets.status.preparing": "Подготовка…",

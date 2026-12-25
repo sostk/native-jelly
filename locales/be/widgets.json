@@ -44,6 +44,7 @@
   "widgets.still_watching.stop": "Спыніць",
   "widgets.still_watching.continue": "Працягнуць",
   "widgets.next.episode": "Наступная серыя",
+  "widgets.next.title": "Наступнае",
   "widgets.next.credits": "Глядзець цітры",
   "widgets.next.caption": "Далей · {episode}",
   "widgets.status.preparing": "Падрыхтоўка…",

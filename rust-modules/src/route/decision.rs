@@ -7100,12 +7100,13 @@ pub(crate) fn request_play_up_next(ps: &mut PlaybackSession, meta: &mut crate::s
     } else {
         surface_sid()
     };
-    // A neighbour of a shuffled episode is the shuffle's next one, so the order travels on.
+    // A neighbour in a drawn list is followed by the list's next one, so the order travels on.
     let order = ps.request.as_ref().and_then(|r| r.order.clone());
     request_play_ordered(ps, meta, sid, u, ctx, resume_ns, order)
 }
 
-/// A series' Shuffle, drawn by the server: its first episode's queue row and the whole order.
+/// A drawn list — a series' Shuffle, or a collection's or playlist's Play all or Shuffle: the queue
+/// row it starts at and the whole order.
 pub(crate) struct Shuffle {
     pub(crate) sid: ServerId,
     pub(crate) first: UpNext,
@@ -7113,19 +7114,30 @@ pub(crate) struct Shuffle {
 }
 
 /// Draw `series_rk`'s episodes on `sid` in a random order. Blocks on the server, so callers run
-/// it off the main thread. The first episode comes from the same one-item queue read a play start
-/// makes, so its row carries the part and codecs [`request_play_shuffled`] needs.
+/// it off the main thread.
 pub(crate) fn draw_shuffle(sid: ServerId, series_rk: &str) -> Option<Shuffle> {
-    let client = crate::catalog::client_for(sid)?;
-    let order: std::sync::Arc<[String]> = client.shuffled_episodes(series_rk)?.into();
-    let queue = client.create_play_queue(order.first()?, false, &[])?;
-    let first = queue.items.iter().find_map(up_next_of)?;
-    crate::player::log(&format!("shuffle: series={series_rk} drawn={}", order.len()));
-    Some(Shuffle { sid, first, order })
+    let order = crate::catalog::client_for(sid)?.shuffled_episodes(series_rk)?;
+    drawn(sid, order, 0, &format!("series={series_rk}"))
 }
 
-/// Start a drawn shuffle's first episode. Every Previous, Next and Up Next from it walks the
-/// shuffle's order ([`ResolveEnv::queue_order`]) instead of the series'.
+/// Draw a collection's or playlist's play order on `sid`. Blocks like [`draw_shuffle`].
+pub(crate) fn draw_list(sid: ServerId, request: &crate::catalog::ListRequest) -> Option<Shuffle> {
+    let (order, start) = crate::catalog::client_for(sid)?.list_order(request)?;
+    drawn(sid, order, start, &format!("list shuffle={}", u8::from(request.shuffle)))
+}
+
+/// The starting row comes from the same one-item queue read a play start makes, so it carries the
+/// part and codecs [`request_play_shuffled`] needs.
+fn drawn(sid: ServerId, order: Vec<String>, start: usize, what: &str) -> Option<Shuffle> {
+    let client = crate::catalog::client_for(sid)?;
+    let queue = client.create_play_queue(order.get(start)?, false, &[])?;
+    let first = queue.items.iter().find_map(up_next_of)?;
+    crate::player::log(&format!("shuffle: {what} drawn={}", order.len()));
+    Some(Shuffle { sid, first, order: order.into() })
+}
+
+/// Start a drawn list's first title. Every Previous, Next and Up Next from it walks the
+/// drawn order ([`ResolveEnv::queue_order`]) instead of the series'.
 pub(crate) fn request_play_shuffled(
     ps: &mut PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
@@ -9517,10 +9529,10 @@ pub(crate) fn set_episode_navigation(value: EpisodeNavigation) -> bool {
 pub(crate) fn episode_neighbours(ps: &PlaybackSession) -> (bool, bool) {
     let Some(at) = crate::catalog::queue_index_of(&ps.queue, ps.pq_item_id.parse().unwrap_or(0),
         cur_sid(ps), &cur_rk(ps)) else { return (false, false); };
-    if ps.queue[at].kind != "episode" || ps.preview { return (false, false); }
-    let episode = |row: Option<&crate::catalog::QueueRow>| row.is_some_and(|r| r.kind == "episode"
+    if !super::plan::queued_title(&ps.queue[at].kind) || ps.preview { return (false, false); }
+    let title = |row: Option<&crate::catalog::QueueRow>| row.is_some_and(|r| super::plan::queued_title(&r.kind)
         && r.sid == cur_sid(ps) && !r.rk.is_empty());
-    (episode(at.checked_sub(1).and_then(|i| ps.queue.get(i))), episode(ps.queue.get(at + 1)))
+    (title(at.checked_sub(1).and_then(|i| ps.queue.get(i))), title(ps.queue.get(at + 1)))
 }
 
 /// The channel CH▲ (`up`) or CH▼ tunes from a playing Live TV channel: its neighbour in the

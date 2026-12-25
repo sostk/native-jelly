@@ -37,9 +37,12 @@ interface and architecture are his work; see [credits](docs/credits.md).
 - Open **Playlists** in the main navigation to browse custom video playlists by cover. Select a
   playlist to see its titles in order, then highlight a poster for the year, runtime, rating,
   genres and synopsis supplied by Jellyfin. Press OK to open the individual title.
+- **Play all** or **Shuffle** a playlist or a collection, and Previous, Next and Up Next follow
+  that order. To start part-way, hold OK on a title and choose **Play from here**. A series in a
+  collection plays as its episodes, a title listed twice plays once, and audio is skipped.
 - Create and edit playlists on the TV. Hold OK on a movie or episode and choose **Add to
-  playlist**. Inside a playlist, hold OK on a poster to remove that entry. Open **Edit
-  playlist** to rename the playlist or reorder its entries.
+  playlist**. Inside a playlist, hold OK on a poster and choose **Remove from playlist**. Open
+  **Edit playlist** to rename the playlist or reorder its entries.
 - Open **Favourites** in the main navigation for the movies, shows, episodes and people marked
   as favourites in Jellyfin; select one to open it. Mark or unmark a movie, show or episode with
   the star after its details page's buttons, and a person with **Add to Favourites**. Live TV

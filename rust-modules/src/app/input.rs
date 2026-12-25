@@ -670,7 +670,7 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
 ) {
     let mut playback = LiveItemPlayback(resources);
     use crate::screens::item_menu::Action;
-    let crate::screens::registry::ItemMenuReq { act, sid, item, loaded_episode, from_home } = req;
+    let crate::screens::registry::ItemMenuReq { act, sid, item, loaded_episode, from_home, host } = req;
     // `sid` is WHICH SERVER this menu's rows are about, captured when the panel was presented.
     // Every arm below turns an rk into a fetch, a scrobble or a play, and resolving one against
     // `plex::current_server()` is the reported bug itself: on a merged Continue Watching shelf,
@@ -681,6 +681,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
     // (`ItemMenuScreen::activate`): a row with no target never becomes a request at all.
     match act {
         Action::AddToPlaylist(rk) => super::bridge::open_add_to_playlist(pages, sid, rk),
+        Action::PlayFromHere(rk) => super::bridge::deliver_to_page(pages, host,
+            crate::screens::registry::AppMsg::ListPlayFrom { rk }),
+        Action::RemoveFromList(_) => super::bridge::deliver_to_page(pages, host,
+            crate::screens::registry::AppMsg::ListRemove),
         Action::GoToItem(rk) => {
             let _ = from_home; // see the note below `apply_item_action`
             super::bridge::open_detail(pages, bridge, sid, &rk, None, None);

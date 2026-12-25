@@ -306,13 +306,22 @@ pub(crate) fn movie_ctx(m: &crate::catalog_fetch::PmsMovie) -> String {
         let live = nj_platform::i18n::msg::widgets_player_live_tv();
         return if m.summary.is_empty() { live.to_string() } else { format!("{live} \u{b7} {}", m.summary) };
     }
-    let rating = if m.rating.is_empty() { "NR" } else { &m.rating };
-    format!(
-        "{} \u{b7} {} \u{b7} {}",
-        m.year,
-        rating,
-        crate::ui::fmt::dur_short(m.dur_ns / 1_000_000)
-    )
+    film_ctx(m.year.into(), &m.rating, m.dur_ns / 1_000_000)
+}
+
+fn film_ctx(year: i64, rating: &str, dur_ms: i64) -> String {
+    let rating = if rating.is_empty() { "NR" } else { rating };
+    let rest = format!("{rating} \u{b7} {}", crate::ui::fmt::dur_short(dur_ms));
+    // An unknown year is left out rather than shown as 0.
+    if year == 0 { rest } else { format!("{year} \u{b7} {rest}") }
+}
+
+/// The context line of a title started from the queue.
+pub(super) fn queue_ctx(u: &crate::route::UpNext) -> String {
+    match &u.film {
+        Some((year, rating)) => film_ctx(*year, rating, u.dur_ms),
+        None => crate::ui::fmt::episode_kicker(u.season, u.index, &u.ep_title),
+    }
 }
 
 /// Start the fetch of the Up Next tile's still, which `route::pump_play` asks for the moment the
@@ -952,6 +961,13 @@ fn cinema_item(cinema: &crate::route::Cinema) -> (&crate::catalog_fetch::PmsMovi
 }
 
 #[test]
+fn a_film_without_a_year_shows_none() {
+    let dur = crate::ui::fmt::dur_short(60_000);
+    assert_eq!(film_ctx(0, "PG", 60_000), format!("PG \u{b7} {dur}"));
+    assert_eq!(film_ctx(2001, "", 60_000), format!("2001 \u{b7} NR \u{b7} {dur}"));
+}
+
+#[test]
 fn cinema_restores_the_selected_version_and_tracks_only_for_the_feature() {
     let tracks = crate::metadata::TrackChoice { audio: Some(2), subtitle: Some(0) };
     let mut cinema = crate::route::Cinema {
@@ -1020,7 +1036,7 @@ fn play_queue_episode(
     );
     close_player_overlays(pages);
     crate::player::stop_bufferfeed(ps, pa);
-    let ctx = crate::ui::fmt::episode_kicker(u.season, u.index, &u.ep_title);
+    let ctx = queue_ctx(&u);
     if !crate::route::request_play_up_next(ps, bridge.metadata_mut(), u, &ctx, resume) {
         return false;
     }

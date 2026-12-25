@@ -44,6 +44,7 @@
   "widgets.still_watching.stop": "停止",
   "widgets.still_watching.continue": "繼續",
   "widgets.next.episode": "下一集",
+  "widgets.next.title": "播放下一個",
   "widgets.next.credits": "觀看片尾",
   "widgets.next.caption": "接下來 · {episode}",
   "widgets.status.preparing": "正在準備…",

@@ -44,6 +44,7 @@
   "widgets.still_watching.stop": "Parar",
   "widgets.still_watching.continue": "Continuar",
   "widgets.next.episode": "Próximo episódio",
+  "widgets.next.title": "Próximo",
   "widgets.next.credits": "Ver créditos",
   "widgets.next.caption": "A seguir · {episode}",
   "widgets.status.preparing": "Preparando…",

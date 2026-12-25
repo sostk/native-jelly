@@ -25,11 +25,11 @@
 //! would be absent and the hold would open an empty panel: the detail page's cast headshots, and the
 //! Cast & Crew rows of Search and Favourites (`search::Item::Tag` has no rating key). A collection has a rating
 //! key but no watch state and no row here either ([`has_actions`] refuses it), so a hold on a
-//! Collections tile opens the collection page as OK does. Two pages use the hold for something of their
-//! own: an entry of a playlist offers its removal, and a Live TV channel is marked as a favourite.
+//! Collections tile opens the collection page as OK does. An entry of a playlist has a menu of its
+//! own ([`ItemMenuKind::PlaylistEntry`]), and a hold on a Live TV channel marks it as a favourite.
 //!
 //! **The page answers the hold itself**: it names its focused element and sends the whole argument
-//! (`registry::hold_card`, `registry::hold_menu`), so no list of pages with a menu exists.
+//! (`registry::hold_card`, `registry::hold_member`, `registry::hold_menu`), so no list of pages with a menu exists.
 //!
 //! **Navigation owns its lifetime, phase and input scope** (restructure phase 10). It was
 //! `ui/item_menu.rs` — a `Popover` plus six `static mut`s (`POP`, `TABLE`, `ACTS`, `OPENER`,
@@ -98,6 +98,10 @@ pub(crate) enum Action {
     /// `plex::Client::remove_from_continue_watching`).
     RemoveFromDeck(String),
     AddToPlaylist(String),
+    /// play the list this page shows, starting at this member
+    PlayFromHere(String),
+    /// ask to take this entry (its occurrence id) off the playlist this page shows
+    RemoveFromList(String),
 }
 
 impl Action {
@@ -127,7 +131,9 @@ impl Action {
             | Action::MarkUnwatched(rk)
             | Action::PlayFromStart(rk)
             | Action::RemoveFromDeck(rk)
-            | Action::AddToPlaylist(rk) => rk,
+            | Action::AddToPlaylist(rk)
+            | Action::PlayFromHere(rk)
+            | Action::RemoveFromList(rk) => rk,
             Action::PlayTrailer { rk, .. } => rk,
         }
     }
@@ -143,6 +149,8 @@ impl Action {
             Action::RemoveFromDeck(_) => 6,
             Action::PlayTrailer { .. } => 7,
             Action::AddToPlaylist(_) => 8,
+            Action::PlayFromHere(_) => 9,
+            Action::RemoveFromList(_) => 10,
         };
         c.u32(tag).str(self.rk());
         if let Action::GoToShow(_, season) = self {
@@ -198,6 +206,8 @@ pub(crate) enum ItemRow {
     PlayTrailer,
     RemoveFromDeck,
     AddToPlaylist,
+    PlayFromHere,
+    RemoveFromList,
 }
 
 impl ItemRow {
@@ -219,6 +229,8 @@ impl FormId for ItemRow {
             ItemRow::PlayTrailer => 6,
             ItemRow::RemoveFromDeck => 7,
             ItemRow::AddToPlaylist => 8,
+            ItemRow::PlayFromHere => 9,
+            ItemRow::RemoveFromList => 10,
         })
     }
 }
@@ -234,12 +246,15 @@ type ItemForm = Form<ItemRow, Action, Infallible>;
 /// state group is one row or two off [`state_rows`], so this list has no fixed length.
 #[cfg(test)]
 fn build(m: &PmsMovie, from_deck: bool) -> ItemForm {
-    build_with(m, from_deck, None, false)
+    build_with(m, from_deck, None, false, false)
 }
 
-fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>, jellyfin: bool) -> ItemForm {
+fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>, jellyfin: bool,
+    list_member: bool) -> ItemForm {
     let leaf = m.kind == 0 || m.kind == 3;
     let mut sec = FormSection::new(""); // no header: the card behind the panel IS the title
+    // First, as the row a hold on a list's member is most likely after.
+    if list_member { sec = play_from_here_row(sec, &m.rk); }
 
     // ---- navigation: this tile's own page, then the show it belongs to ----
     // A row whose TARGET is missing is simply absent: a hub row can arrive without a
@@ -408,6 +423,19 @@ fn build_episode(rk: &str, mark: PosterMark, jellyfin: bool) -> ItemForm {
     Form::new().section(if jellyfin { playlist_row(sec, rk) } else { sec })
 }
 
+fn play_from_here_row(sec: FormSection<ItemRow, Action, Infallible>, rk: &str) -> FormSection<ItemRow, Action, Infallible> {
+    sec.item(ItemRow::PlayFromHere, RowKind::Button, Action::PlayFromHere(rk.to_owned()),
+        Row::new(nj_platform::i18n::msg::browse_list_play_from_here()).licon(Icon::Play))
+}
+
+/// A playlist entry's menu: play the list from it, or take it off the list.
+fn build_playlist_entry(entry: &str, playable: bool) -> ItemForm {
+    let mut sec = FormSection::new("");
+    if playable { sec = play_from_here_row(sec, entry); }
+    Form::new().section(sec.item(ItemRow::RemoveFromList, RowKind::Button, Action::RemoveFromList(entry.to_owned()),
+        Row::new(nj_platform::i18n::msg::jellyfin_playlist_remove()).licon(Icon::Close).destructive(true)))
+}
+
 fn playlist_row(sec: FormSection<ItemRow, Action, Infallible>, rk: &str) -> FormSection<ItemRow, Action, Infallible> {
     sec.item(ItemRow::AddToPlaylist, RowKind::Button, Action::AddToPlaylist(rk.to_owned()),
         Row::new(nj_platform::i18n::msg::jellyfin_playlist_add()).licon(Icon::Plus))
@@ -505,10 +533,11 @@ impl ItemMenuScreen {
         let form = match &self.arg.kind {
             ItemMenuKind::Card { row, from_deck } => {
                 let trailer = cached_trailer(self.arg.sid, row, meta);
-                build_with(row, *from_deck, trailer.as_ref(), jellyfin)
+                build_with(row, *from_deck, trailer.as_ref(), jellyfin, self.arg.list_member)
             }
             ItemMenuKind::Episode { mark } => build_episode(&self.arg.rk, *mark, jellyfin),
             ItemMenuKind::Season { mark } => build_season(&self.arg.rk, *mark),
+            ItemMenuKind::PlaylistEntry { playable } => build_playlist_entry(&self.arg.rk, *playable),
         };
         // a short list of one-line actions — BODY labels, not menu-size HEADLINE
         self.form.table.compact = true;
@@ -563,6 +592,7 @@ impl ItemMenuScreen {
                 },
                 loaded_episode: self.arg.loaded_episode,
                 from_home: self.arg.from_home,
+                host: self.arg.host,
             })));
         }
         fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
@@ -825,7 +855,7 @@ mod tests {
         built(super::build(m, from_deck))
     }
     fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>) -> Built {
-        built(super::build_with(m, from_deck, trailer, false))
+        built(super::build_with(m, from_deck, trailer, false, false))
     }
     fn build_episode(rk: &str, mark: PosterMark) -> Built {
         built(super::build_episode(rk, mark, false))
@@ -838,7 +868,7 @@ mod tests {
     fn only_jellyfin_movies_and_episodes_offer_the_playlist_picker() {
         for kind in 0..=3 {
             for jellyfin in [false, true] {
-                let menu = built(super::build_with(&item(kind, PosterMark::None), false, None, jellyfin));
+                let menu = built(super::build_with(&item(kind, PosterMark::None), false, None, jellyfin, false));
                 assert_eq!(menu.offers(ItemRow::AddToPlaylist), jellyfin && matches!(kind, 0 | 3));
             }
         }
@@ -1370,6 +1400,7 @@ mod tests {
                 anchor: [0; 4],
                 loaded_episode: true,
                 from_home: false,
+                list_member: false,
             },
         );
         strip.build_rows(test_store().view());
@@ -1581,6 +1612,7 @@ mod tests {
             anchor: [0; 4],
             loaded_episode: false,
             from_home: true,
+            list_member: false,
         }
     }
 

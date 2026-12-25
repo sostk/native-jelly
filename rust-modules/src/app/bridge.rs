@@ -2375,6 +2375,13 @@ pub(crate) fn card_menu_arg(
     }
 }
 
+/// Hand the page on `host` a message from a surface or the loop, if the page is still there.
+pub(crate) fn deliver_to_page(d: &mut Dispatcher<AppHost>, host: EntryId, msg: crate::screens::registry::AppMsg) {
+    let Some(instance) = d.nav.instance_of(host) else { return };
+    d.emit(MachineId::Nav, Fx::Deliver(MachineId::Instance(instance),
+        Delivery::Screen(ScreenEvent::App(msg))));
+}
+
 /// **Present the item context menu** over the page the hold happened on (idempotent while one is
 /// up, for `open_settings`'s reason: a second hold must not stack a second panel).
 ///

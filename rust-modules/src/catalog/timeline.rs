@@ -48,6 +48,30 @@ impl Client {
     pub fn shuffled_episodes(&self, series_rk: &str) -> Option<Vec<String>> {
         self.jf()?.shuffled_episodes(series_rk)
     }
+
+    /// A collection's or playlist's playable keys and the position to start at
+    /// (`jf::Jf::list_order`). None on failure and for a list with nothing to play.
+    pub(crate) fn list_order(&self, request: &ListRequest) -> Option<(Vec<String>, usize)> {
+        self.jf()?.list_order(request)
+    }
+}
+
+/// A page whose titles play as one queue (Play all, Shuffle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListSource {
+    /// A collection, by its rating key.
+    Collection(String),
+    /// A playlist, by the server's own id.
+    Playlist(String),
+}
+
+/// What one press asks to play from a [`ListSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListRequest {
+    pub(crate) list: ListSource,
+    pub(crate) shuffle: bool,
+    /// The member to start at, by rating key; the first one when `None`.
+    pub(crate) from: Option<String>,
 }
 
 /// One retained row of the play queue: everything a queue list draws, plus everything
@@ -82,6 +106,9 @@ pub struct QueueRow {
     pub show_title: String,
     /// `parentIndex` — season number (0 for a movie)
     pub season: i64,
+    /// Release year and certificate, which a queued movie's context line names.
+    pub year: i64,
+    pub content_rating: String,
     pub index: i64,
     pub thumb: String,
     /// `grandparentThumb` — the SHOW's portrait poster (empty for a movie). Retained beside
@@ -129,6 +156,8 @@ impl QueueRow {
             ),
             None => (String::new(), String::new(), String::new()),
         };
+        // Up Next draws a landscape still; a movie's own thumb is its portrait poster.
+        let still = if m.kind == "movie" && !m.art.is_empty() { m.art } else { m.thumb };
         QueueRow {
             item_id: m.play_queue_item_id,
             sid,
@@ -137,8 +166,10 @@ impl QueueRow {
             title: m.title,
             show_title: m.grandparent_title,
             season: m.parent_index,
+            year: m.year,
+            content_rating: m.content_rating,
             index: m.index,
-            thumb: m.thumb,
+            thumb: still,
             poster: m.grandparent_thumb,
             dur_ms: m.duration,
             resume_ms: m.view_offset,
@@ -195,6 +226,14 @@ mod tests {
     /// The server the fixture queues belong to. A PlayQueue is per-server by construction, so one
     /// slot for a whole queue is exactly the real shape.
     const Q: ServerId = ServerId::from_raw(0);
+
+    #[test]
+    fn a_movie_row_takes_its_backdrop_for_the_up_next_still() {
+        let movie = |art: &str| QueueRow::of(crate::catalog::models::Metadata { kind: "movie".into(),
+            thumb: "/poster".into(), art: art.into(), ..Default::default() }, Q);
+        assert_eq!(movie("/backdrop").thumb, "/backdrop");
+        assert_eq!(movie("").thumb, "/poster");
+    }
 
     /// one queue row: (playQueueItemID, ratingKey) on server [`Q`]
     fn row(item_id: i64, rk: &str) -> QueueRow {

@@ -563,6 +563,9 @@ pub(crate) struct TransportRow {
     /// because `ctrl_slot` is reached from the same three places the springs are — `draw_hud`,
     /// `up_next` and `skip_pill` — and one borrow through those paths is one borrow.
     widths: Vec<(String, f32)>,
+    /// The Up Next button on screen names a movie, so its pointer rect measures those words.
+    /// Set by each draw, like [`Self::widths`].
+    pub(crate) next_is_film: bool,
     /// The paused→playing EDGE, as an `SDL_GetTicks` stamp — the clock behind
     /// [`TransportMark::Play`]. `None` until this session has been resumed at least once.
     play_at: Option<u32>,
@@ -590,7 +593,7 @@ impl TransportRow {
         Self {
             pop: RowPop::new(),
             title_clock: crate::ui::marquee::Clock::default(),
-            widths: Vec::new(),
+            next_is_film: false, widths: Vec::new(),
             play_at: None,
             pause_seen: None,
             skip_drop: crate::ui::Spring::at(0.0),

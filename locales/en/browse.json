@@ -163,6 +163,14 @@
     "value": "Shuffle",
     "description": "browse detail shuffle"
   },
+  "browse.list.play_all": {
+    "value": "Play all",
+    "description": "Button on a collection or playlist page: play every title, in the order shown."
+  },
+  "browse.list.play_from_here": {
+    "value": "Play from here",
+    "description": "Hold-menu row on a title in a collection or playlist: play the list starting with this title."
+  },
   "browse.detail.trailer": {
     "value": "Trailer",
     "description": "browse detail trailer"

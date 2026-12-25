@@ -23,6 +23,8 @@ pub(super) const GRID: GroupId = GroupId(2);
 /// The group of the *Try again* of a page that could not be read.
 const READ_OUT: GroupId = GroupId(3);
 pub(super) const EDIT: u32 = 13;
+pub(super) const PLAY_ALL: u32 = 14;
+pub(super) const SHUFFLE: u32 = 15;
 /// The first grid element key; the toolbar's controls sit below it.
 const FIRST: u32 = 32;
 const CREATE: u32 = 1;
@@ -199,13 +201,35 @@ impl PlaylistsScreen {
 
     fn primary(&self) -> u32 { if self.page == Page::Lists { CREATE } else { EDIT } }
 
+    /// The control the toolbar is entered at, from the tabs or the posters: *Play all* when the
+    /// page offers it.
+    fn entry_control(&self) -> u32 {
+        self.controls().find(|&c| c == PLAY_ALL).unwrap_or(self.primary())
+    }
+
     fn control_label(&self, elem: u32) -> &'static CStr {
-        if elem == CREATE { msg::jellyfin_playlist_new_c() } else { msg::jellyfin_playlist_edit_c() }
+        match elem { CREATE => msg::jellyfin_playlist_new_c(),
+            PLAY_ALL => msg::browse_list_play_all_c(), SHUFFLE => msg::browse_detail_shuffle_c(),
+            _ => msg::jellyfin_playlist_edit_c() }
+    }
+
+    fn control_icon(elem: u32) -> Option<Icon> {
+        match elem { CREATE => Some(Icon::Plus), PLAY_ALL => Some(Icon::Play), SHUFFLE => Some(Icon::Shuffle), _ => None }
+    }
+
+    /// The toolbar's controls in their order on screen; the page's primary one ends the row.
+    fn controls(&self) -> impl Iterator<Item = u32> {
+        let play = self.page == Page::Entries && self.can_play();
+        [play.then_some(PLAY_ALL), play.then_some(SHUFFLE),
+            Some(self.primary())].into_iter().flatten()
     }
 
     fn control_rect(&self, elem: u32, measure: &dyn Measure) -> Rect {
-        let width = Button::pill_w_measured(self.control_label(elem), size::BODY, elem == CREATE, false, measure);
-        Rect::new(SCR_W - MARGIN_X - width, HEADER, width, 64.0)
+        let width = |key| Button::pill_w_measured(self.control_label(key), size::BODY,
+            Self::control_icon(key).is_some(), false, measure);
+        let after: f32 = self.controls().skip_while(|&c| c != elem).skip(1)
+            .map(|c| width(c) + widgets::CONTROL_GAP).sum();
+        Rect::new(SCR_W - MARGIN_X - after - width(elem), HEADER, width(elem), 64.0)
     }
 
     /// The page has nothing to show because its read failed or was refused.
@@ -253,15 +277,15 @@ impl PlaylistsScreen {
     }
 
     pub(super) fn grid_group(&self, elem: u32) -> Option<GroupId> {
-        if elem == self.primary() { return Some(TOOLS); }
         if elem == RETRY { return self.unread().then_some(READ_OUT); }
+        if self.controls().any(|c| c == elem) { return Some(TOOLS); }
         self.index(elem).map(|_| GRID)
     }
 
     pub(super) fn grid_groups(&self, measure: &dyn Measure, out: &mut Vec<GroupSpec>) {
         out.push(GroupSpec { id: TOOLS, kind: GroupKind::Row { wrap: false }, seat: Seat::First,
             reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.control_rect(self.primary(), measure),
-            len: 1, elem: ElemKind::Control });
+            len: self.controls().count(), elem: ElemKind::Control });
         if let Some(extent) = self.retry_rect(measure) {
             out.push(GroupSpec { id: READ_OUT, kind: GroupKind::Free, seat: Seat::First,
                 reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent, len: 1, elem: ElemKind::Bare });
@@ -289,9 +313,16 @@ impl PlaylistsScreen {
     }
 
     pub(super) fn grid_neighbour(&self, elem: u32, dir: Dir) -> Step<u32> {
-        let next = self.index(elem)
-            .and_then(|i| poster_grid::neighbour(i, self.len(), COLS, dir))
-            .and_then(|n| self.elem(n));
+        let next = if let Some(i) = self.index(elem) {
+            poster_grid::neighbour(i, self.len(), COLS, dir).and_then(|n| self.elem(n))
+        } else {
+            let row: Vec<u32> = self.controls().collect();
+            row.iter().position(|&c| c == elem).and_then(|at| match dir {
+                Dir::Left => at.checked_sub(1),
+                Dir::Right => Some(at + 1),
+                _ => None,
+            }).and_then(|at| row.get(at).copied())
+        };
         next.map_or(Step::Edge, |e| Step::Move(self.key(e)))
     }
 
@@ -301,7 +332,7 @@ impl PlaylistsScreen {
             self.key(remembered.or_else(|| self.elem(0)).unwrap_or(self.primary()))
         } else if group == READ_OUT || (group == GRID && self.page == Page::Lists && self.unread()) {
             self.key(RETRY)
-        } else { self.key(self.primary()) }
+        } else { self.key(self.entry_control()) }
     }
 
     /// Where the wall stands for the focused element: a card's row, or the top for the controls and
@@ -323,7 +354,7 @@ impl PlaylistsScreen {
             return (delta < 0.0).then(|| self.elem(0).map(|e| self.key(e))).flatten();
         };
         let row = (i / COLS) as f32 - delta.round();
-        let target = if row < 0.0 { self.primary() } else {
+        let target = if row < 0.0 { self.entry_control() } else {
             let row = row.min(((self.len() - 1) / COLS) as f32) as usize;
             self.elem((row * COLS + i % COLS).min(self.len() - 1))?
         };
@@ -372,7 +403,7 @@ impl PlaylistsScreen {
         } else { None }
     }
 
-    fn draw_card<H: AppLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter, index: usize, focused: bool) {
+    pub(super) fn draw_card<H: AppLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter, index: usize, focused: bool) {
         let Some(card) = self.card(index) else { return };
         let facts = card.facts(self.sid);
         let cell = poster_grid::cell(index, GRID_TOP, self.scroll.pos, &[]);
@@ -406,20 +437,28 @@ impl PlaylistsScreen {
         let p = f.painter.alpha(f.page_alpha);
         let crumb = if self.page == Page::Lists { msg::jellyfin_playlist_title() }
             else { self.list.as_ref().map_or(msg::jellyfin_playlist_title(), |p| p.name.as_str()) };
-        let primary = self.primary();
-        let rect = self.control_rect(primary, f.measure);
-        let text_w = rect.x - MARGIN_X - space::LG;
+        let first = self.controls().next().unwrap_or(self.primary());
+        let text_w = self.control_rect(first, f.measure).x - MARGIN_X - space::LG
+            - if self.drawing { widgets::Spinner::inline_gutter() + widgets::CONTROL_GAP } else { 0.0 };
         let heading = f.measure.fit_line(crumb, text_w, size::LABEL, true);
         Label::new(heading.as_ptr(), size::LABEL, theme::TEXT_SECONDARY).bold()
             .draw(p, Rect::new(MARGIN_X, HEADER, text_w, 64.0));
-        let on = focused == Some(primary);
-        let scale = if on { widgets::CTRL_FOCUS_SCALE * press_scale(f.press.scale) } else { 1.0 };
-        let mut button = Button::new(self.control_label(primary).as_ptr(), size::BODY, rect)
-            .palette(self.ground.palette()).focused(on).scale(scale);
-        if primary == CREATE { button = button.icon(Icon::Plus); }
-        button.draw(&Env::inert(), p);
-        if f.records_stops() { f.stop(p, Stop { key: self.key(primary), rect: rect.scaled(scale), rest_rect: rect,
-            clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Press }); }
+        if self.drawing {
+            let left = self.control_rect(first, f.measure);
+            widgets::Spinner::new(left.x - widgets::CONTROL_GAP - widgets::Spinner::R_PAGE, left.y + left.h * 0.5,
+                widgets::Spinner::R_INLINE).phase(f.cx.tick.ms).draw(&Env::inert(), p);
+        }
+        for elem in self.controls() {
+            let rect = self.control_rect(elem, f.measure);
+            let on = focused == Some(elem);
+            let scale = if on { widgets::CTRL_FOCUS_SCALE * press_scale(f.press.scale) } else { 1.0 };
+            let mut button = Button::new(self.control_label(elem).as_ptr(), size::BODY, rect)
+                .palette(self.ground.palette()).focused(on).scale(scale);
+            if let Some(icon) = Self::control_icon(elem) { button = button.icon(icon); }
+            button.draw(&Env::inert(), p);
+            if f.records_stops() { f.stop(p, Stop { key: self.key(elem), rect: rect.scaled(scale), rest_rect: rect,
+                clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Press }); }
+        }
 
         let width = SCR_W - 2.0 * MARGIN_X;
         if let (Some(card), Some(info)) = (self.card(index), &self.preview) {
@@ -436,7 +475,8 @@ impl PlaylistsScreen {
             let line = f.measure.fit_line(&info.line, meta_w, size::LABEL, false);
             Label::new(line.as_ptr(), size::LABEL, theme::TEXT_SECONDARY)
                 .draw(p, Rect::new(x, META, meta_w, 0.0));
-            TextView::new(card.overview(), size::BODY, theme::TEXT_READING).with_measure(f.measure)
+            let summary = if self.notice == Notice::PlayFailed { self.status() } else { card.overview() };
+            TextView::new(summary, size::BODY, theme::TEXT_READING).with_measure(f.measure)
                 .leading(39.0).max_lines(2).draw(p, Rect::new(MARGIN_X, SUMMARY, width, 88.0));
         } else if let Some(read_out) = self.read_out(self.wait.ms()) {
             read_out.focused(focused == Some(RETRY)).draw_measured(&Env::inert(), p, f.measure);

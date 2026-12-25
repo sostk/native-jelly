@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::catalog::ServerId;
 use crate::jf::playlists::{Entry, Error, Playlist, Reply, Request};
-use crate::screens::registry::{AppFx, AppLike, ContentArg, ContentReq, HomeTab, BAND};
+use crate::screens::registry::{hold_menu, AppFx, AppLike, AppMsg, ContentArg, ContentReq, HomeTab, ItemMenuKind, BAND};
 use crate::ui::form::{Form, FormSection, FormTable, RowKey, RowKind};
 use crate::ui::frame::Budget;
 use crate::ui::route_screen::{RouteGround, RouteLayout};
@@ -32,7 +32,7 @@ enum Page { Lists, Entries, Actions, ConfirmRemove, Create, Rename, Added, Edit,
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
-    Create, Edit, Rename, Field, Save, Open, Up, Down, Remove, Confirm, Cancel, Retry, Done,
+    Create, Edit, Rename, Field, Save, Open, Up, Down, Remove, Confirm, Cancel, Retry, Done, PlayAll, Shuffle,
     List(String), Entry(String),
 }
 
@@ -50,7 +50,7 @@ fn command(rows: Rows, action: Action, key: u32, label: &str) -> Rows {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Notice { None, Failed, Forbidden, AlreadyPresent }
+enum Notice { None, Failed, Forbidden, AlreadyPresent, PlayFailed }
 
 struct Pending {
     request: Request,
@@ -79,6 +79,8 @@ pub(crate) struct PlaylistsScreen {
     edit_scroll: f32,
     ground: RouteGround,
     ground_ready: bool,
+    /// The loop is drawing a play order. It owns the draw, so this only shows the wait.
+    drawing: bool,
     scroll: crate::ui::Spring,
     /// The cards' focus pop, as every wall's. Presentation, not logical state.
     pops: crate::ui::poster_grid::CardPops,
@@ -113,7 +115,7 @@ impl PlaylistsScreen {
             member_covers: HashMap::new(), list: None,
             entries: Vec::new(), selected: None, draft: TextBuffer::new(String::new(), 0),
             editing: false, notice: Notice::None, pending: None,
-            form: FormTable::new(BAND), built: None, edit_scroll: 0.0, ground: RouteGround::new(), ground_ready: false,
+            form: FormTable::new(BAND), built: None, edit_scroll: 0.0, ground: RouteGround::new(), ground_ready: false, drawing: false,
             scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
     }
 
@@ -151,6 +153,10 @@ impl PlaylistsScreen {
                 rows = if self.page == Page::Edit {
                     command(rows, Action::Rename, 2, msg::jellyfin_playlist_rename())
                 } else { command(rows, Action::Edit, browse::EDIT, msg::jellyfin_playlist_edit()) };
+                if self.page == Page::Entries && self.can_play() {
+                    rows = command(rows, Action::PlayAll, browse::PLAY_ALL, msg::browse_list_play_all());
+                    rows = command(rows, Action::Shuffle, browse::SHUFFLE, msg::browse_detail_shuffle());
+                }
                 for e in &self.entries {
                     rows = button(rows, Action::Entry(e.id.clone()), self.item_key(Page::Entries, &e.id),
                         Row::new(&e.name).server_label().chevron(true));
@@ -197,6 +203,28 @@ impl PlaylistsScreen {
         Form::new().section(rows)
     }
 
+    /// Is there an entry to play? Audio entries have no key.
+    fn can_play(&self) -> bool {
+        self.entries.iter().any(|e| !e.rating_key.is_empty())
+    }
+
+    fn play_list<H: AppLike>(&mut self, shuffle: bool, from: Option<String>, fx: &mut Effects<'_, H>) {
+        let Some(list) = &self.list else { return };
+        self.drawing = true;
+        self.notice = Notice::None;
+        fx.push(Fx::App(AppFx::Content(ContentReq::PlayList { sid: self.sid,
+            request: crate::catalog::ListRequest {
+                list: crate::catalog::ListSource::Playlist(list.id.clone()), shuffle, from } })));
+        fx.invalidate(Provenance::Input);
+    }
+
+    /// Is this page still showing `playlist`'s entries? Its lists, entries and editor are one
+    /// screen, so the loop cannot tell from navigation that the viewer left the one a play
+    /// order is being drawn for.
+    pub(crate) fn shows_entries_of(&self, playlist: &str) -> bool {
+        self.page == Page::Entries && self.list.as_ref().is_some_and(|p| p.id == playlist)
+    }
+
     fn status(&self) -> &'static str {
         match self.pending.as_ref().map(|p| &p.request) {
             Some(Request::List) => msg::jellyfin_playlist_loading(),
@@ -204,7 +232,7 @@ impl PlaylistsScreen {
             Some(_) => msg::settings_playback_saving(),
             None => match self.notice {
                 Notice::Forbidden => msg::jellyfin_playlist_denied(),
-                Notice::Failed => msg::jellyfin_playlist_failed(),
+                Notice::Failed | Notice::PlayFailed => msg::jellyfin_playlist_failed(),
                 Notice::AlreadyPresent => msg::jellyfin_playlist_already_present(),
                 Notice::None => match self.page {
                     Page::Lists if self.lists.is_empty() => msg::jellyfin_playlist_none(),
@@ -239,6 +267,7 @@ impl PlaylistsScreen {
     }
 
     fn rebuild<H: AppLike>(&mut self, prefer: Option<Action>, fx: &mut Effects<'_, H>) {
+        self.drawing &= self.page == Page::Entries;
         let rows = self.form_rows();
         let from = self.built.replace(self.page);
         if from == Some(Page::Edit) && self.page != Page::Edit { self.edit_scroll = self.form.table.scroll_pos(); }
@@ -541,14 +570,23 @@ impl PlaylistsScreen {
             Action::Cancel => { self.back(fx); }
             Action::Retry => self.reload(fx),
             Action::Done => fx.push(Fx::Nav(NavOp::Dismiss(self.entry))),
+            Action::PlayAll | Action::Shuffle => self.play_list(action == Action::Shuffle, None, fx),
         }
     }
 
-    fn hold_entry<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
-        if self.page != Page::Entries || !self.browsing() || self.pending.is_some() { return; }
-        let Some(Action::Entry(id)) = self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.id_at(i)) else { return };
+    /// The entry a hold is on, selected for the menu's rows to act on: its occurrence id and whether it
+    /// can be played.
+    fn hold_entry(&mut self, elem: u32) -> Option<(String, bool)> {
+        if self.page != Page::Entries || !self.browsing() || self.pending.is_some() { return None; }
+        let Some(Action::Entry(id)) = self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.id_at(i)) else { return None };
         self.selected = Some(id.clone());
         self.notice = Notice::None;
+        self.member().map(|(_, e)| (e.id.clone(), !e.rating_key.is_empty()))
+    }
+
+    /// The hold menu's *Remove from playlist*: ask first, on the safe answer.
+    fn remove_held<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.page != Page::Entries || !self.browsing() || self.member().is_none() { return; }
         self.page = Page::QuickRemove;
         self.rebuild(Some(Action::Cancel), fx);
     }
@@ -597,8 +635,9 @@ impl PlaylistsScreen {
             }
             ScreenEvent::Activate(key) => self.activate(*key, fx),
             ScreenEvent::PressHold(_) if self.page == Page::Entries => {
-                if let Some(key) = cx.focus.current.filter(|k| k.entry == self.entry) {
-                    self.hold_entry(key.elem, fx);
+                let held = cx.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.hold_entry(k.elem));
+                if let Some((id, playable)) = held {
+                    return hold_menu(self, self.sid, &id, ItemMenuKind::PlaylistEntry { playable }, cx, fx);
                 }
             }
             ScreenEvent::PressCommit(_) if self.browsing() => {
@@ -606,6 +645,26 @@ impl PlaylistsScreen {
                     self.activate(key.elem, fx);
                 }
             }
+            ScreenEvent::App(AppMsg::ListPlayFrom { rk }) => {
+                // The menu names the occurrence; the list is asked for the title it holds.
+                if let Some(from) = self.entries.iter().find(|e| &e.id == rk).map(|e| e.rating_key.clone()) {
+                    self.play_list(false, Some(from), fx);
+                }
+            }
+            ScreenEvent::App(AppMsg::ListRemove) => self.remove_held(fx),
+            ScreenEvent::App(AppMsg::ListDrawn { failed }) => {
+                self.drawing = false;
+                if *failed { self.notice = Notice::PlayFailed; }
+                self.keys.sync(&self.lists, &self.entries);
+                if self.browsing() {
+                    let seat = self.form.selected_id().cloned();
+                    let rows = self.form_rows();
+                    self.form.set_or_open(rows, seat.as_ref());
+                }
+                fx.invalidate(Provenance::Input);
+            }
+            // A draw the viewer walked away from is dropped without a word.
+            ScreenEvent::Uncover => self.drawing = false,
             ScreenEvent::FocusMoved { to, by, .. } => {
                 super::family::form_focus(&mut self.form, to.elem);
                 if matches!(by, By::Dir | By::Pointer) && self.browsing() { self.lift_card(to.elem); }
@@ -686,6 +745,11 @@ impl<H: AppLike> Focusable<H> for PlaylistsScreen {
 }
 
 impl<H: AppLike> Screen<H> for PlaylistsScreen {
+    fn redraw_focused(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<FocusKey<u32>>) {
+        let Some(index) = focus.filter(|k| k.entry == self.entry).and_then(|k| self.index(k.elem)) else { return };
+        let p = f.painter.alpha(f.page_alpha);
+        self.draw_card(f, p, index, true);
+    }
     fn name(&self) -> &'static str { if self.item.is_some() { ADD_NAME } else { NAME } }
     fn strip_reachable(&self) -> bool { self.browsing() }
     fn links(&self, out: &mut Vec<Link>) { if self.browsing() { self.grid_links(out); } }
@@ -700,6 +764,9 @@ impl<H: AppLike> Screen<H> for PlaylistsScreen {
     }
     fn ground_ready(&self) -> bool { self.ground_ready }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
+    // The loop asks this page whether it still shows the list a play order is for.
+    fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
 }
 
 impl LogicalState for PlaylistsScreen {
@@ -962,14 +1029,14 @@ mod tests {
         let mut s = screen();
         install(&mut s, Page::Entries);
         let key = s.form.key_at(s.form.index_of(&Action::Entry("b".into())).unwrap()).unwrap().0;
-        effects(&mut s, |s, fx| s.hold_entry(key, fx));
+        hold_then_remove(&mut s, key);
         assert_eq!(s.page, Page::QuickRemove);
         assert_eq!(s.form.selected_id(), Some(&Action::Cancel));
         assert!(s.pending.is_none());
         press(&mut s, Action::Cancel);
         assert_eq!(s.page, Page::Entries);
         assert_eq!(s.form.selected_id(), Some(&Action::Entry("b".into())));
-        effects(&mut s, |s, fx| s.hold_entry(key, fx));
+        hold_then_remove(&mut s, key);
         let reply = press(&mut s, Action::Confirm).into_iter().find_map(|fx| match fx {
             Fx::App(AppFx::Playlist { request: Request::Remove { playlist, entry }, reply, .. })
                 if playlist == "p" && entry == "b" => Some(reply),
@@ -1053,9 +1120,94 @@ mod tests {
             }
         }
         let third = s.elem(2).unwrap();
-        effects(&mut s, |s, fx| s.hold_entry(third, fx));
+        hold_then_remove(&mut s, third);
         assert_eq!(s.page, Page::QuickRemove);
         assert_eq!(s.selected.as_deref(), Some(s.entries[2].id.as_str()), "the hold offers the cell the grid focused");
+    }
+
+    /// A hold opens the entry's menu; its remove row comes back to the page.
+    fn hold_then_remove(s: &mut PlaylistsScreen, key: u32) {
+        assert!(s.hold_entry(key).is_some());
+        assert_eq!(s.page, Page::Entries, "nothing is removed by the hold itself");
+        effects(s, |s, fx| s.remove_held(fx));
+    }
+
+    /// The page answers a hold on an entry itself: the menu of that occurrence, beside its poster.
+    #[test]
+    fn holding_an_entry_sends_its_menu() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        s.selected = None;
+        s.keys.sync(&s.lists, &s.entries);
+        install(&mut s, Page::Entries);
+        let row = s.form.index_of(&Action::Entry("b".into())).unwrap();
+        let key = FocusKey { entry: s.entry, elem: s.form.key_at(row).unwrap().0 };
+        let measure = crate::ui::fixture::FixtureMeasure;
+        let cx = Cx::<InnerHost> { views: crate::stores::browse::DirectoryView::empty_for_test(), tick: Default::default(), measure: &measure,
+            press: Default::default(), focus: nj_machine::machine::FocusRead { current: Some(key), ..Default::default() },
+            owner: nj_machine::machine::InputOwner::Entry(s.entry) };
+        let at = Focusable::<InnerHost>::place(&s, &key.elem, &cx, At::Drawn).map(|placed| placed.rect);
+        let hold = ScreenEvent::PressHold(nj_machine::machine::PressId(1));
+        let sent = effects(&mut s, |s, fx| assert_eq!(s.step(&hold, &cx, fx), Handled::Yes));
+        let Some(Fx::App(AppFx::Content(ContentReq::ItemMenu(arg)))) = sent.first() else { panic!("one menu") };
+        assert_eq!((arg.rk.as_str(), arg.sid, arg.host, arg.focus), ("b", ServerId::UNSET, s.entry, Some(key)));
+        assert!(matches!(arg.kind, ItemMenuKind::PlaylistEntry { playable: true }));
+        assert_eq!(arg.anchor, at.map(|r| [r.x, r.y, r.w, r.h].map(f32::to_bits)).expect("the poster has a place"));
+        assert_eq!(s.selected.as_deref(), Some("b"), "the menu's rows act on it");
+    }
+
+    #[test]
+    fn leaving_a_playlists_entries_ends_the_wait_for_its_play_order() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        install(&mut s, Page::Entries);
+        press(&mut s, Action::PlayAll);
+        assert!(s.drawing && s.shows_entries_of("p") && !s.shows_entries_of("q"));
+        effects(&mut s, |s, fx| { s.back(fx); });
+        assert!(!s.drawing && !s.shows_entries_of("p"));
+    }
+
+    #[test]
+    fn the_toolbar_is_entered_at_play_all_when_there_is_one() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        install(&mut s, Page::Entries);
+        s.keys.sync(&s.lists, &s.entries);
+        let first = s.elem(0).unwrap();
+        assert_eq!(s.wheel_destination(Some(first), 1.0).map(|k| k.elem), Some(browse::PLAY_ALL));
+        for e in &mut s.entries { e.rating_key.clear(); }
+        assert_eq!(s.wheel_destination(Some(first), 1.0).map(|k| k.elem), Some(browse::EDIT));
+    }
+
+    #[test]
+    fn a_play_order_that_cannot_be_read_is_said_without_a_retry() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        install(&mut s, Page::Entries);
+        s.notice = Notice::PlayFailed;
+        install(&mut s, Page::Entries);
+        assert_eq!(s.status(), msg::jellyfin_playlist_failed());
+        assert!(s.form.index_of_key(RowKey(12)).is_none() && s.grid_group(12).is_none());
+        press(&mut s, Action::PlayAll);
+        assert_eq!(s.notice, Notice::None);
+    }
+
+    #[test]
+    fn a_playlist_offers_play_all_and_shuffle_only_when_something_can_play() {
+        let _lock = nj_base::testlock::serial();
+        let mut s = screen();
+        install(&mut s, Page::Entries);
+        for (action, shuffled) in [(Action::PlayAll, false), (Action::Shuffle, true)] {
+            let out = press(&mut s, action);
+            assert!(out.iter().any(|fx| matches!(fx, Fx::App(AppFx::Content(ContentReq::PlayList { request, .. }))
+                if request.shuffle == shuffled && request.from.is_none()
+                    && request.list == crate::catalog::ListSource::Playlist("p".into()))));
+            assert!(s.drawing);
+        }
+        for e in &mut s.entries { e.rating_key.clear(); }
+        install(&mut s, Page::Entries);
+        assert!(s.form.index_of_key(RowKey(browse::PLAY_ALL)).is_none());
+        assert!(s.grid_group(browse::PLAY_ALL).is_none() && s.grid_group(browse::SHUFFLE).is_none());
     }
 
     #[test]

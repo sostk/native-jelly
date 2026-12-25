@@ -40,6 +40,8 @@
   "browse.detail.mark_show_unwatched": "Marcar serie como no vista",
   "browse.detail.play_start": "Reproducir desde el inicio",
   "browse.detail.shuffle": "Mezclar",
+  "browse.list.play_all": "Reproducir todo",
+  "browse.list.play_from_here": "Reproducir desde aquí",
   "browse.detail.trailer": "Tráiler",
   "browse.detail.resume": "Reanudar",
   "browse.detail.play": "Reproducir",

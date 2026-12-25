@@ -1052,7 +1052,7 @@ impl<'a> Jf<'a> {
     pub(crate) fn collection_members(&self, rk: &str, start: i64, size: i64) -> CollectionOutcome<QueryResult<BaseItemDto>> {
         let Some(guid) = self.guid(rk) else { return CollectionOutcome::Missing };
         let mut q = Q::new("/Items").s("ParentId", &guid).s("Fields", LIST_FIELDS)
-            .s("SortBy", "PremiereDate,SortName").b("EnableTotalRecordCount", true).i("StartIndex", start);
+            .s("SortBy", COLLECTION_ORDER).b("EnableTotalRecordCount", true).i("StartIndex", start);
         if size > 0 {
             q = q.i("Limit", size);
         }
@@ -1108,6 +1108,9 @@ impl<'a> Jf<'a> {
         (r.ok() && !r.body.is_empty() && r.body.len() <= crate::catalog::SIDECAR_MAX_BYTES).then_some(r.body)
     }
 }
+
+/// The order a collection's members are listed in, on its page and in Play all.
+pub(super) const COLLECTION_ORDER: &str = "PremiereDate,SortName";
 
 /// A person search hit as the search shelf's tag row.
 fn person_hit(p: &BaseItemDto) -> Tag {
