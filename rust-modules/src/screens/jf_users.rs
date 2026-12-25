@@ -3,7 +3,8 @@
 //!
 //! The approved design (2026-10-09, "Multi-user profiles", board 1) is the old Plex Home picker's
 //! layout without its PIN pad: a centred HERO title, a row of large circles whose focused one grows
-//! and wears the focus rim, the names under them, and the server they belong to along the bottom.
+//! and wears the focus rim, the names under them, and the focused person's server along the bottom.
+//! When the people kept are not all on one server, each name has its server's under it too.
 //! Each person is their own picture, else their initial on a disc in their own tone
 //! (`widgets::avatar_disc`).
 //!
@@ -62,6 +63,8 @@ const COMPACT: Grid = Grid { avatar: 160.0, gap: 56.0, per_row: 7, top: 288.0 };
 /// Under a circle: the gap to its name, the name, and the air before a second row.
 const NAME_GAP: f32 = 30.0;
 const NAME_H: f32 = 44.0;
+/// The server's name under a person's, when they are not all on one server.
+const SERVER_H: f32 = 34.0;
 const ROW_AIR: f32 = 40.0;
 const TITLE_Y: f32 = 132.0;
 const TITLE_H: f32 = 96.0;
@@ -76,8 +79,30 @@ const PLUS: f32 = 76.0;
 struct Person {
     id: String,
     name: String,
-    /// Their picture's artwork path (`jf::store::Stored::image`), `""` without one.
+    /// Their picture's artwork path (`jf::store::Stored::image_here`), `""` without one.
     picture: String,
+    /// Their server's own name, else its address.
+    server: String,
+    /// "Living Room · 192.168.1.20:8096" — the same server, for the line along the bottom.
+    server_line: String,
+}
+
+impl Person {
+    fn of(u: &crate::jf::store::Stored) -> Self {
+        let address = u.origin().map(|o| format!("{}:{}", o.host(), o.port())).unwrap_or_default();
+        let named = !u.server_name.trim().is_empty();
+        Self {
+            id: u.user_id.clone(),
+            name: if u.user_name.trim().is_empty() { u.user_id.clone() } else { u.user_name.clone() },
+            picture: u.image_here(),
+            server: if named { u.server_name.clone() } else { address.clone() },
+            server_line: match (named, address.is_empty()) {
+                (false, _) => address,
+                (true, true) => u.server_name.clone(),
+                (true, false) => format!("{} \u{b7} {address}", u.server_name),
+            },
+        }
+    }
 }
 
 pub(crate) struct JfUsersScreen {
@@ -85,8 +110,8 @@ pub(crate) struct JfUsersScreen {
     people: Vec<Person>,
     /// The user signed in underneath (`Roster::active`): focus starts on them and BACK resumes them.
     active: Option<usize>,
-    /// "Living Room · 192.168.1.20:8096" — the server these people belong to.
-    server: String,
+    /// They are not all on one server.
+    several_servers: bool,
     pop: CtlPop<TILES>,
     ground: RouteGround,
     /// The pick being checked with the server, and where its answer comes back.
@@ -98,32 +123,13 @@ pub(crate) struct JfUsersScreen {
 impl JfUsersScreen {
     pub(crate) fn new(entry: EntryId) -> Self {
         let roster = crate::jf::store::roster();
-        let people = roster
-            .users
-            .iter()
-            .map(|u| Person {
-                id: u.user_id.clone(),
-                name: if u.user_name.trim().is_empty() { u.user_id.clone() } else { u.user_name.clone() },
-                picture: u.image(),
-            })
-            .collect();
-        let server = roster
-            .current()
-            .or(roster.users.first())
-            .map(|u| {
-                let address = u.origin().map(|o| format!("{}:{}", o.host(), o.port())).unwrap_or_default();
-                match (u.server_name.trim().is_empty(), address.is_empty()) {
-                    (true, _) => address,
-                    (false, true) => u.server_name.clone(),
-                    (false, false) => format!("{} \u{b7} {address}", u.server_name),
-                }
-            })
-            .unwrap_or_default();
+        let people = roster.users.iter().map(Person::of).collect();
+        let several_servers = roster.users.iter().any(|u| !u.same_server(&roster.users[0]));
         Self {
             entry,
             people,
             active: roster.active,
-            server,
+            several_servers,
             pop: CtlPop::new(),
             ground: RouteGround::new(),
             checking: None,
@@ -158,6 +164,20 @@ impl JfUsersScreen {
         self.elem_of(self.active.filter(|&i| i < self.people.len()).unwrap_or(0))
     }
 
+    /// What stands under a circle: the name, and the server's when they differ.
+    fn label_h(&self) -> f32 {
+        NAME_H + if self.several_servers { SERVER_H } else { 0.0 }
+    }
+
+    /// The line along the bottom: the focused person's server, else the signed-in user's.
+    fn server_line(&self, focus: Option<usize>) -> &str {
+        focus
+            .and_then(|i| self.people.get(i))
+            .or_else(|| self.active.and_then(|i| self.people.get(i)))
+            .or(self.people.first())
+            .map_or("", |p| p.server_line.as_str())
+    }
+
     fn grid(&self) -> Grid {
         if self.tiles() <= FULL.per_row { FULL } else { COMPACT }
     }
@@ -170,7 +190,7 @@ impl JfUsersScreen {
         let in_row = (n - row * g.per_row).min(g.per_row);
         let row_w = in_row as f32 * g.avatar + (in_row - 1) as f32 * g.gap;
         let x = (SCR_W - row_w) * 0.5 + (i % g.per_row) as f32 * (g.avatar + g.gap);
-        let y = g.top + row as f32 * (g.avatar + NAME_GAP + NAME_H + ROW_AIR);
+        let y = g.top + row as f32 * (g.avatar + NAME_GAP + self.label_h() + ROW_AIR);
         Rect::new(x, y, g.avatar, g.avatar)
     }
 
@@ -281,23 +301,30 @@ impl JfUsersScreen {
         let g = self.grid();
         let name_w = g.avatar + g.gap - 12.0;
         view.draw(p, Rect::new(rest.cx() - name_w * 0.5, r.y + r.h + NAME_GAP, name_w, NAME_H));
+        if let Some(person) = self.people.get(i).filter(|_| self.several_servers) {
+            TextView::new(&person.server, theme::size::CAPTION, theme::TEXT_TERTIARY)
+                .h(HAlign::Center)
+                .max_lines(1)
+                .draw(p, Rect::new(rest.cx() - name_w * 0.5, r.y + r.h + NAME_GAP + NAME_H, name_w, SERVER_H));
+        }
         if self.checking.as_ref().is_some_and(|(index, _)| usize::from(*index) == i) {
             let gutter = crate::ui::widgets::Spinner::inline_gutter();
-            crate::ui::widgets::Spinner::leading(rest.cx() - gutter * 0.5, r.y + r.h + NAME_GAP + NAME_H + 24.0)
+            crate::ui::widgets::Spinner::leading(rest.cx() - gutter * 0.5, r.y + r.h + NAME_GAP + self.label_h() + 24.0)
                 .phase(self.spin_ms as u32)
                 .tint(theme::TEXT_SECONDARY)
                 .draw(&crate::ui::Env::inert(), p);
         }
     }
 
-    fn draw_footer(&self, p: Painter, measure: &dyn Measure) {
-        if self.server.is_empty() {
+    fn draw_footer(&self, p: Painter, focus: Option<usize>, measure: &dyn Measure) {
+        let server = self.server_line(focus);
+        if server.is_empty() {
             return;
         }
         let y = SCR_H - crate::ui::consts::SAFE.y - FOOTER_H;
         let gap = theme::space::SM;
         let room = crate::ui::consts::SAFE.w - FOOTER_MARK - gap;
-        let tw = measure.width_str(&self.server, theme::size::CAPTION, false).min(room);
+        let tw = measure.width_str(server, theme::size::CAPTION, false).min(room);
         let x = (SCR_W - FOOTER_MARK - gap - tw) * 0.5;
         crate::ui::icons::draw(
             p,
@@ -305,7 +332,7 @@ impl JfUsersScreen {
             Rect::new(x, y + (FOOTER_H - FOOTER_MARK) * 0.5, FOOTER_MARK, FOOTER_MARK),
             theme::TEXT_TERTIARY,
         );
-        TextView::new(&self.server, theme::size::CAPTION, theme::TEXT_TERTIARY)
+        TextView::new(server, theme::size::CAPTION, theme::TEXT_TERTIARY)
             .max_lines(1)
             .draw(p, Rect::new(x + FOOTER_MARK + gap, y + 4.0, tw + 1.0, FOOTER_H));
     }
@@ -398,7 +425,7 @@ impl<H: AppLike> Screen<H> for JfUsersScreen {
         for i in 0..self.tiles() {
             self.draw_tile(p, i, focus == Some(i), self.pop.scale_with(i, f.press.scale));
         }
-        self.draw_footer(p, f.measure);
+        self.draw_footer(p, focus, f.measure);
         if f.records_stops() {
             for i in 0..self.tiles() {
                 let rect = self.tile_rect(i);
@@ -463,9 +490,81 @@ mod tests {
 
     fn screen(names: &[&str], active: Option<usize>) -> JfUsersScreen {
         let mut s = JfUsersScreen::new(EntryId(3));
-        s.people = names.iter().map(|n| Person { id: format!("id-{n}"), name: n.to_string(), picture: String::new() }).collect();
+        s.people = names.iter().map(|n| at(n, "Living Room", "http://192.168.1.20:8096")).collect();
         s.active = active;
         s
+    }
+
+    fn at(name: &str, server_name: &str, server: &str) -> Person {
+        Person::of(&crate::jf::store::Stored {
+            server: server.into(), server_name: server_name.into(), user_id: format!("id-{name}"), user_name: name.into(),
+            ..Default::default()
+        })
+    }
+
+    fn kept(name: &str, server_name: &str, server: &str, server_id: &str) -> crate::jf::store::Stored {
+        crate::jf::store::Stored {
+            server: server.into(), server_name: server_name.into(), server_id: server_id.into(), token: "t".into(),
+            user_id: name.repeat(8), user_name: name.into(), image_tag: "p1".into(), ..Default::default()
+        }
+    }
+
+    /// The screen as it opens with `users` kept, the last of them active.
+    fn opened(users: &[crate::jf::store::Stored]) -> JfUsersScreen {
+        crate::jf::store::forget_everything();
+        for u in users {
+            crate::jf::store::set_live(Some(u.clone()));
+        }
+        let s = JfUsersScreen::new(EntryId(3));
+        crate::jf::store::forget_everything();
+        s
+    }
+
+    /// One server is named once, along the bottom. With people on several, each has their own
+    /// under their name, and the bottom line follows focus: the same person may be kept twice.
+    #[test]
+    fn people_on_several_servers_are_told_apart() {
+        let _g = nj_base::testlock::serial();
+        let home = |name: &str| kept(name, "Living Room", "http://192.168.1.20:8096", "AB-CD");
+        let one = opened(&[home("beef"), home("cafe")]);
+        assert!(!one.several_servers);
+        assert_eq!(one.label_h(), NAME_H);
+
+        let away = kept("cafe", "Holiday Home", "https://media.example.test:443", "12-34");
+        let mut s = opened(&[away, home("beef"), home("cafe")]);
+        assert!(s.several_servers);
+        let i = s.people.iter().position(|p| p.server == "Holiday Home").unwrap();
+        assert_eq!(s.server_line(Some(i)), "Holiday Home \u{b7} media.example.test:443");
+        assert_eq!(s.server_line(Some(3)), "Living Room \u{b7} 192.168.1.20:8096", "Add user: the signed-in user's");
+        for (at, p) in s.people.iter().enumerate() {
+            assert_eq!(p.picture.is_empty(), at == i, "only the signed-in user's server is asked for pictures");
+        }
+
+        // The fullest screen still fits with the extra line, and its second row makes room for it.
+        while s.people.len() < TILES - 1 {
+            s.people.push(at("Kids", "Living Room", "http://192.168.1.20:8096"));
+        }
+        let (above, last) = (s.tile_rect(0), s.tile_rect(TILES - 1));
+        assert!(above.y + above.h + NAME_GAP + NAME_H + SERVER_H + ROW_AIR <= last.y);
+        assert!(last.y + last.h + NAME_GAP + s.label_h() < SCR_H - crate::ui::consts::SAFE.y - FOOTER_H);
+    }
+
+    /// One server renamed since, or reached at two addresses, is still one.
+    #[test]
+    fn one_server_under_two_names_or_addresses_is_one() {
+        let _g = nj_base::testlock::serial();
+        let s = opened(&[
+            kept("beef", "Old Name", "http://192.168.1.20:8096", ""),
+            kept("cafe", "Living Room", "http://192.168.1.20:8096", "AB-CD"),
+        ]);
+        assert!(!s.several_servers);
+        let s = opened(&[
+            kept("beef", "Living Room", "https://home.example.test:443", "abcd"),
+            kept("cafe", "Living Room", "http://192.168.1.20:8096", "AB-CD"),
+        ]);
+        assert!(!s.several_servers);
+        assert!(s.people.iter().all(|p| !p.picture.is_empty()));
+        assert_eq!(at("Alex", " ", "http://192.168.1.20:8096").server, "192.168.1.20:8096");
     }
 
     fn requests(s: &mut JfUsersScreen, f: impl FnOnce(&mut JfUsersScreen, &mut Effects<'_, TestHost>)) -> Vec<LoopReq> {
