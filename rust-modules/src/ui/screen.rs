@@ -168,6 +168,10 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     fn strip_reachable(&self) -> bool {
         true
     }
+    /// How far up out of the way the page has moved the shared top bar, px.
+    fn bar_lift(&self) -> f32 {
+        0.0
+    }
     /// **Does the page scroll itself by a wheel?** A page that answers `true` moves its own
     /// scroll on `InputKind::Wheel` (fractional `dy` included, focus staying where it is), so the
     /// application's pointer EDGE GLIDE (`app::input::EdgeScroll`) is offered to it. A page that
@@ -704,11 +708,13 @@ pub struct NavPresentation {
     pub chrome_alpha: f32,
     pub view_tab: Option<u32>,
     pub blur_amount: f32,
+    /// [`Screen::bar_lift`] of the page the bar is drawn for.
+    pub bar_lift: f32,
 }
 
 impl Default for NavPresentation {
     fn default() -> Self {
-        Self { page_alpha: 1.0, chrome_alpha: 1.0, view_tab: None, blur_amount: 0.0 }
+        Self { page_alpha: 1.0, chrome_alpha: 1.0, view_tab: None, blur_amount: 0.0, bar_lift: 0.0 }
     }
 }
 
@@ -777,6 +783,7 @@ impl<'a, 'views, H: Host> DrawFrame<'a, 'views, H> {
             chrome_alpha: self.chrome_alpha,
             view_tab: self.view_tab,
             blur_amount: self.blur_amount,
+            bar_lift: 0.0, // nested frames have no bar
         }
     }
 
@@ -1098,7 +1105,7 @@ mod draw_frame_tests {
             page_alpha: 0.42,
             chrome_alpha: 1.0,
             view_tab: None,
-            blur_amount: 0.0,
+            blur_amount: 0.0, bar_lift: 0.0
         };
         let mut f = DrawFrame::with_navigation(&cx, Painter::root(), navigation);
         assert_eq!(f.nav_page_alpha, 0.42);

@@ -343,7 +343,9 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
         };
         // (2) inside the group
         if let Step::Move(k) = f.neighbour(cur, dir, cx) {
-            return self.set(owner, k, Some(cur_group), By::Dir);
+            // A page may name an element of another group here: that group remembers it, not this one.
+            let group = f.group_of(&k.elem, cx).unwrap_or(cur_group);
+            return self.set(owner, k, Some(group), By::Dir);
         }
         // (3) a declared Link wins…
         if let Some(l) = links.iter().find(|l| l.from == cur_group && l.dir == dir) {
@@ -1256,6 +1258,38 @@ mod tests {
             panic!("a move");
         };
         assert_eq!(split(to.elem).1, 3, "resolved against the target, not the drawn rect");
+    }
+
+    /// A page may answer a move with an element of another group. That group remembers it: the one it
+    /// left keeps its own cursor, so the way back does not lead to the element focus is on.
+    #[test]
+    fn a_move_a_page_answers_with_another_groups_element_is_remembered_there() {
+        struct Leads(Tree);
+        impl Focusable<FixtureHost> for Leads {
+            fn groups(&self, cx: &Cx<'_, FixtureHost>, out: &mut Vec<GroupSpec>) { self.0.groups(cx, out); }
+            fn group_of(&self, k: &u32, cx: &Cx<'_, FixtureHost>) -> Option<GroupId> { self.0.group_of(k, cx) }
+            fn neighbour(&self, k: FocusKey<u32>, dir: Dir, cx: &Cx<'_, FixtureHost>) -> Step<u32> {
+                if dir == Dir::Up && split(k.elem).0 == 2 { return Step::Move(key(E, 1, 2)); }
+                self.0.neighbour(k, dir, cx)
+            }
+            fn place(&self, k: &u32, cx: &Cx<'_, FixtureHost>, at: At) -> Option<Placed> { self.0.place(k, cx, at) }
+            fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, FixtureHost>) -> FocusKey<u32> { self.0.reconcile(want, cx) }
+            fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, FixtureHost>) -> FocusKey<u32> { self.0.seat(g, from, cx) }
+        }
+        rig!(m, v, cx);
+        let mut t = Tree::new(E);
+        t.row(1, 3, 0.0, 0.0, 100.0, 40.0, 120.0);
+        t.group(2, GroupKind::Row { wrap: false }, Seat::Remembered,
+            (0..3).map(|i| Rect::new(i as f32 * 120.0, 200.0, 100.0, 40.0)).collect());
+        let t = Leads(t);
+        let mut e = FocusEngine::new();
+        e.set(OWNER, key(E, 2, 1), Some(GroupId(2)), By::Dir);
+        let Outcome::Moved { to, .. } = e.move_dir(OWNER, &t, &[], Dir::Up, &cx) else { panic!("up") };
+        assert_eq!(to, key(E, 1, 2));
+        assert_eq!(e.remembered_in(E, GroupId(2)), Some(key(E, 2, 1).elem));
+        let links = [Link { from: GroupId(1), dir: Dir::Down, to: GroupId(2) }];
+        let Outcome::Moved { to, .. } = e.move_dir(OWNER, &t, &links, Dir::Down, &cx) else { panic!("and back down") };
+        assert_eq!(split(to.elem).0, 2);
     }
 
     /// The geometric search itself, as a table: axis distance outweighs orthogonal offset 3:1.

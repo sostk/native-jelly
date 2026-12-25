@@ -608,6 +608,10 @@ pub struct Session {
     /// [`COMPRESS_LIBRARY_DATA_DEFAULT`] decides ([`Session::compress_library_data`]).
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
     pub(crate) compress_library_data: Option<bool>,
+    /// Blur what scrolls under a library page's header, rather than only fade it. `None`
+    /// until the switch is used: the television's GPU decides (`screens::registry::header_blur_on`).
+    #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
+    pub(crate) header_blur: Option<bool>,
     /// **How bright the client-rendered subtitles are drawn** — white, or a rung of the grey
     /// ladder under it. Install-wide like [`Session::playback_quality`], because it answers a fact
     /// about the PANEL (an HDR picture maps graphics white to a searing level) rather than about
@@ -788,6 +792,8 @@ struct CanonicalSessionPreferences {
     show_clock: bool,
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
     compress_library_data: Option<bool>,
+    #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
+    header_blur: Option<bool>,
     #[serde(default, deserialize_with = "de_soft_subtitle_tone")]
     subtitle_tone: SubtitleTone,
     #[serde(default, deserialize_with = "de_soft_subtitle_size", skip_serializing_if = "is_default_subtitle_size")]
@@ -855,6 +861,7 @@ impl Default for CanonicalSessionPreferences {
             cinema_mode: false,
             show_clock: false,
             compress_library_data: None,
+            header_blur: None,
             subtitle_tone: SubtitleTone::White,
             subtitle_size: SubtitleSize::Medium,
             subtitle_position: SubtitlePosition::Low,
@@ -930,6 +937,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         cinema_mode: session.cinema_mode,
         show_clock: session.show_clock,
         compress_library_data: session.compress_library_data,
+        header_blur: session.header_blur,
         subtitle_tone: session.subtitle_tone,
         subtitle_size: session.subtitle_size,
         subtitle_position: session.subtitle_position,
@@ -1017,6 +1025,7 @@ pub(crate) fn join_canonical(
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
         compress_library_data: preferences.compress_library_data,
+        header_blur: preferences.header_blur,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
         subtitle_position: preferences.subtitle_position,
@@ -1063,6 +1072,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
         compress_library_data: preferences.compress_library_data,
+        header_blur: preferences.header_blur,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
         subtitle_position: preferences.subtitle_position,
@@ -6625,6 +6635,23 @@ mod playback_navigation_preferences_tests {
             for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
                 serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
                 assert_eq!(restored.player_title(), title);
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_blur_choice_is_absent_until_made_and_survives_the_split_and_join() {
+        for json in ["{}", r#"{"header_blur":"no"}"#, r#"{"header_blur":null}"#] {
+            let session: Session = serde_json::from_str(json).unwrap();
+            assert_eq!(session.header_blur, None);
+            assert!(!serde_json::to_string(&session).unwrap().contains("header_blur"));
+        }
+        for on in [false, true] {
+            let session = Session { header_blur: Some(on), ..Default::default() };
+            let (public, _) = split_canonical(&session).unwrap();
+            let restored: Session = serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+            for restored in [restored, public_session(&public)] {
+                assert_eq!(restored.header_blur, Some(on));
             }
         }
     }

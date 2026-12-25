@@ -87,8 +87,9 @@ impl<H: Host> TabContainer<H> {
             seat: Seat::Nearest,
             reachable: AxisMask::VERTICAL,
             // The strip's horizontal endpoints are terminal, independent of where a page's
-            // other groups happen to be placed. Only UP/DOWN may cross to page content.
-            edge: [EdgeRule::Geometric, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
+            // other groups happen to be placed. So is the top one: what a scrolled page has above the
+            // strip is out of sight. Only DOWN may cross to page content.
+            edge: [EdgeRule::Stop, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
             extent,
             len: self.strip.len(),
             elem: ElemKind::Control,

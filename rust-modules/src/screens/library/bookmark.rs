@@ -25,7 +25,7 @@ impl LibraryScreen {
                     query: id.query,
                     cursor: crate::browse::Cursor {
                         at: crate::browse::CursorAt::SlotIndex(0),
-                        scroll: self.target_layout.toolbar_rest(),
+                        scroll: self.target_layout.grid_rest(),
                     },
                 },
                 fx,

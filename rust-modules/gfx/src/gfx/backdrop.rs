@@ -402,6 +402,8 @@ pub struct Entry {
     inline_attempt: Option<u64>,
     fell_back: bool,
     source_alpha: Option<f32>,
+    /// Every surface at this depth can be drawn into another source's replay ([`replayable_surface`]).
+    replays: bool,
 }
 impl Sources {
     pub fn damage(&mut self, z: Z, rect: Rect) {
@@ -528,7 +530,7 @@ impl Sources {
                 let r = crate::gfx::blur_region(capture.x, capture.y, capture.w, capture.h);
                 let footprint = Rect::new(r[0], r[1], r[2], r[3]);
                 let composite = self.entries.range(..z).any(|(&lower_z, lower)| {
-                    lower.members.iter().any(|r| {
+                    !lower.replays && lower.members.iter().any(|r| {
                         // A retained lower source hidden by a frozen/opaque replacement is not a
                         // dependency of the visible prefix. Replaying to this z draws the
                         // replacement (and any current dim above it), so forcing an inline
@@ -552,7 +554,7 @@ impl Sources {
             })
             .collect()
     }
-    fn request(&mut self, z: Z, rect: Rect) -> Decision {
+    fn request(&mut self, z: Z, rect: Rect, replays: bool) -> Decision {
         let frame = self.frame;
         let e = self.entries.entry(z).or_insert(Entry {
             rect,
@@ -568,7 +570,9 @@ impl Sources {
             inline_attempt: None,
             fell_back: false,
             source_alpha: None,
+            replays,
         });
+        e.replays &= replays;
         if !covers(e.rect, rect) {
             e.rect = union(e.rect, rect);
             if e.image.as_ref().is_none_or(|image| !image.covers(rect)) {
@@ -750,6 +754,15 @@ pub struct Surface {
     pub refresh: bool,
 }
 pub fn surface(rect: Rect) -> Option<Surface> {
+    declare_surface(rect, false)
+}
+/// A surface whose whole composite comes from its own retained image, with no sharp rim or lens. A
+/// source above it can replay it at a quarter of the resolution, so it does not force that source to
+/// copy the visible framebuffer. Jobs run from the lowest up, so its image is this frame's.
+pub fn replayable_surface(rect: Rect) -> Option<Surface> {
+    declare_surface(rect, true)
+}
+fn declare_surface(rect: Rect, replays: bool) -> Option<Surface> {
     WALK.with(|slot| {
         let mut slot = slot.borrow_mut();
         let w = slot.as_mut()?;
@@ -816,7 +829,7 @@ pub fn surface(rect: Rect) -> Option<Surface> {
                 refresh: false,
             });
         }
-        let d = w.sources.borrow_mut().request(z, rect);
+        let d = w.sources.borrow_mut().request(z, rect, replays);
         Some(Surface {
             z,
             rect,
@@ -1176,11 +1189,11 @@ mod tests {
         let _guard = nj_base::testlock::serial();
         let mut sources = Sources::default();
         sources.begin(vec![]);
-        sources.request(Z::CHROME, rect(0.0));
-        sources.request(Z::CHROME, rect(1000.0));
+        sources.request(Z::CHROME, rect(0.0), false);
+        sources.request(Z::CHROME, rect(1000.0), false);
         sources.resolve();
         sources.entries.get_mut(&Z::CHROME).unwrap().valid = true; // fake successful GPU capture
-        sources.request(Z::OPENER, rect(500.0));
+        sources.request(Z::OPENER, rect(500.0), false);
         sources.resolve();
         assert!(
             sources.jobs().iter().any(|(z, _)| *z == Z::OPENER),
@@ -1192,6 +1205,21 @@ mod tests {
             sources.entries[&Z::CHROME].valid,
             "the union's empty gap is not a sampler"
         );
+    }
+
+    /// A header's strip has no rim, so the glass over it replays the strip from the strip's own
+    /// image; over any other glass it has to copy the visible framebuffer.
+    #[test]
+    fn a_replayable_strip_does_not_force_the_glass_above_it_to_copy_the_screen() {
+        let _guard = nj_base::testlock::serial();
+        for (replays, jobs) in [(true, vec![Z::PAGE, Z::CHROME]), (false, vec![Z::PAGE])] {
+            let mut sources = Sources::default();
+            sources.begin(vec![]);
+            sources.request(Z::PAGE, rect(0.0), replays);
+            sources.request(Z::CHROME, rect(5.0), false);
+            sources.resolve();
+            assert_eq!(sources.jobs().iter().map(|(z, _)| *z).collect::<Vec<_>>(), jobs, "lowest first");
+        }
     }
 
     #[test]

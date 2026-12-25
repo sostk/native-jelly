@@ -19,6 +19,8 @@
   "settings.compression.detail": "Меншыя спісы і звесткі. Відэа і выявы без змен.",
   "settings.trailers.title": "Аўтаматычна паказваць трэйлеры",
   "settings.trailers.detail": "Прайграваць трэйлер з гукам на старонцы твора.",
+  "settings.header_blur.title": "Размыццё загалоўка",
+  "settings.header_blur.detail": "Змест размываецца пад загалоўкам.",
   "settings.hold_acceleration.title": "Паскарэнне пры ўтрыманні",
   "settings.hold_acceleration.detail": "Чым даўжэй утрымліваеце кірунак, тым хутчэй рух.",
   "settings.about.title": "Пра Native Jelly",

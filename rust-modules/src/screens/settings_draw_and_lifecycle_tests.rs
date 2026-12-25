@@ -44,7 +44,7 @@ fn nested_draw_preserves_navigation_at_rest_and_through_push_and_pop() {
     use std::{cell::RefCell, rc::Rc};
 
     let navigation = NavPresentation {
-        page_alpha: 0.21, chrome_alpha: 0.37, view_tab: Some(2), blur_amount: 0.63,
+        page_alpha: 0.21, chrome_alpha: 0.37, view_tab: Some(2), blur_amount: 0.63, bar_lift: 0.0
     };
     let cases: &[(&str, f32, f32, bool, &[u32])] = &[
         ("rest after pop", 0.0, 0.0, false, &[2]),
@@ -178,8 +178,8 @@ fn every_root_detail_line_fits_a_known_good_width() {
         }
     }
     assert_eq!(
-        checked, 14,
-        "expected a detail line on exactly Back on Home, Hold acceleration, Show clock, Favorite libraries, \
+        checked, 15,
+        "expected a detail line on exactly Back on Home, Hold acceleration, Header blur, Show clock, Favorite libraries, \
          Video & playback, Audio & subtitles, Language, Automatically Sign In, Play trailers \
          automatically, Cinema Mode, Compress library data, \
          Privacy & data, Legal notices, and About Native Jelly — got \

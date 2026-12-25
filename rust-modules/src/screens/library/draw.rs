@@ -91,6 +91,11 @@ mod layer_tests {
 }
 
 impl LibraryScreen {
+    /// Where the page's content is cut under the header, the shelves as much as the wall.
+    fn header_cut(&self) -> f32 {
+        self.layout.header(self.scroll.pos).cut(crate::screens::registry::header_blur_on())
+    }
+
     pub(super) fn draw_page<H: LibraryLike>(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         // **The Library's own phase names**, in the `hm.*`/`st.*` family — `/tmp/nativejelly-cpuprof`
         // times each on the render thread (inclusive wall, no `glFinish`, every phase at once) and
@@ -110,11 +115,13 @@ impl LibraryScreen {
         crate::ui::profile::phase("lb.ground", || {
             self.ground.draw(f.painter.alpha(f.page_alpha), Rect::FULL);
         });
+        if crate::screens::registry::header_blur_on() { nj_gfx::gfx::prepare_header_blur(); }
         let layout = self.pair.layout();
         let alpha = self.page_fade.alpha() * self.grid_fade.alpha();
         layers(|layer| match layer {
             Layer::Grid => crate::ui::profile::phase("lb.grid", || {
-                draw_faded_part_at(&mut self.pair.detail, f, layout.detail, alpha)
+                self.pair.detail.wall_top = self.header_cut();
+                draw_faded_part_at(&mut self.pair.detail, f, layout.detail, alpha);
             }),
             Layer::Document => crate::ui::profile::phase("lb.document", || self.draw_document(f)),
             Layer::Rail => crate::ui::profile::phase("lb.rail", || {
@@ -131,13 +138,12 @@ impl LibraryScreen {
 
     fn draw_document<H: LibraryLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
         let env = Env::inert();
-        let shown = self.layout.head_alpha(self.scroll.pos);
-        if shown > 0.0 {
-            let parent = f.page_alpha;
-            f.page_alpha = parent * shown;
+        if !matches!(self.layout.header(self.scroll.pos), crate::ui::poster_grid::Header::Wall { .. }) {
+            let cut = self.header_cut();
+            let _under = f.clip(f.painter, Rect::new(0.0, cut, SCR_W, SCR_H - cut));
             self.draw_blocks_above_the_toolbar(f);
-            f.page_alpha = parent;
         }
+        self.draw_header_pass(f);
         self.draw_toolbar(f);
         self.draw_more(f);
         // A whole page on its way in is dark, and a changed order or filter keeps the wall's place at
@@ -184,11 +190,19 @@ impl LibraryScreen {
                 }
             }
         });
-        if let Some(y) = self.layout.grid_heading_y(self.scroll.pos)
-            .filter(|&y| document_band_visible(p, y, crate::ui::consts::TITLE_DY, 1.0)) {
-            card_row::draw_heading(p, nj_platform::i18n::msg::browse_library_all(), "", MARGIN_X,
-                y, layout::GRID_RIGHT - MARGIN_X, f.measure);
-        }
+        if self.toolbar_shown() { self.draw_grid_heading(p, self.layout.grid_heading_y(self.scroll.pos), f); }
+    }
+
+    fn draw_grid_heading<H: LibraryLike>(&self, p: crate::ui::Painter, y: Option<f32>, f: &DrawFrame<'_, '_, H>) {
+        let Some(y) = y.filter(|&y| document_band_visible(p, y, crate::ui::consts::TITLE_DY, 1.0)) else { return };
+        card_row::draw_heading(p, nj_platform::i18n::msg::browse_library_all(), "", MARGIN_X,
+            y, layout::GRID_RIGHT - MARGIN_X, f.measure);
+    }
+
+    /// Everything that scrolls, as it passes under the page's header.
+    fn draw_header_pass<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
+        self.layout.header(self.scroll.pos).draw(f.painter, f.page_alpha, crate::screens::registry::header_blur_on(),
+            |x, y| self.ground.sample(x, y));
     }
 
     fn draw_more<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
@@ -218,7 +232,9 @@ impl LibraryScreen {
     fn draw_toolbar<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha * self.page_fade.alpha());
         if !self.layout.grid_head { return; }
-        if !self.toolbar_shown() || !document_band_visible(p, self.layout.toolbar_y(self.scroll.pos), layout::CHIP_H, 1.0) { return; }
+        // Without a toolbar the heading stands in its place, over the header as the toolbar does.
+        if !self.toolbar_shown() { return self.draw_grid_heading(p, self.layout.lone_heading_y(self.scroll.pos), f); }
+        if !document_band_visible(p, self.layout.toolbar_y(self.scroll.pos), layout::CHIP_H, 1.0) { return; }
         let env = Env::inert();
         for &elem in self.toolbar_elems() {
             let chip = self.toolbar_chip(elem, f.cx);

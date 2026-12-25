@@ -60,6 +60,8 @@ const MORE_GAP: f32 = theme::space::LG;
 const ITEMS_HEADING_Y: f32 = 447.0;
 /// The first row's poster top (`.tl { top:520px }`).
 const GRID_TOP: f32 = 520.0;
+/// This page has no bar over it: its header is the room above a row at rest, clear of the row's focused poster.
+const HEADER: crate::ui::poster_grid::Header = crate::ui::poster_grid::Header::Wall { bottom: CONTENT_TOP - theme::space::MD, text: None };
 /// C4a: the quiet read-outs' region, where the grid would be (`left:96; right:96; top:460;
 /// height:475`), its copy centred in it.
 const STATUS_FRAME: Rect = Rect { x: MARGIN_X, y: 460.0, w: SCR_W - 2.0 * MARGIN_X, h: 475.0 };
@@ -532,18 +534,12 @@ impl CollectionScreen {
         }
     }
 
-    /// Whether member `index`'s row rests wholly above the content edge — the row over the one a
-    /// snapped scroll put on the edge (C2), which would otherwise show its last few pixels there.
-    fn above_edge(&self, index: usize) -> bool {
-        self.cell(index).y + CARD_H <= CONTENT_TOP - (crate::ui::poster_grid::ROW_PITCH - CARD_H) + 0.5
-    }
-
     fn draw_grid<H: ContentLike + CollectionLike>(&self, f: &mut DrawFrame<'_, '_, H>, collection: &Collection) {
         let focus = f.focus.current.filter(|key| key.entry == self.entry);
         let current = focus.and_then(|key| self.item_index(collection, key.elem));
         let p = f.painter.alpha(f.page_alpha);
         for index in crate::ui::poster_grid::visible(collection.items.len(), GRID_TOP, self.scroll.pos) {
-            if current == Some(index) || self.above_edge(index) { continue; }
+            if current == Some(index) { continue; }
             if let Some(item) = collection.items.get(index) {
                 self.draw_card(p, item, &self.label_at(collection, index, item), index, false, 1.0, f.measure);
             }
@@ -709,8 +705,12 @@ impl<H: ContentLike + CollectionLike> Screen<H> for CollectionScreen {
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha);
         self.ground.draw(p, Rect::FULL);
+        let blur = super::registry::header_blur_on();
+        if blur { nj_gfx::gfx::prepare_header_blur(); }
         let collection = self.collection(f.cx);
         if let Some(collection) = collection {
+            let cut = HEADER.cut(blur);
+            let scope = f.clip(p, Rect::new(0.0, cut, SCR_W, SCR_H - cut));
             if Self::shows_head(collection) {
                 self.draw_header(p, collection, f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == HEADER_ELEM), f.measure);
             }
@@ -730,6 +730,8 @@ impl<H: ContentLike + CollectionLike> Screen<H> for CollectionScreen {
                         rect, rest_rect: rect, clip: Rect::FULL, hover: Hover::Focus, activate: Activate::Direct });
                 }
             }
+            drop(scope);
+            HEADER.draw(f.painter, f.page_alpha, blur, |x, y| self.ground.sample(x, y));
         } else {
             Self::status_overlay(None, self.wait.ms(), f.measure).draw_measured(&Env::inert(), p, f.measure);
         }
@@ -1017,8 +1019,8 @@ mod tests {
         assert!(ITEMS_HEADING_Y + theme::size::HEADLINE as f32 <= GRID_TOP);
     }
 
-    /// C2: scrolling to a lower row rests the first visible row on the content edge, with the
-    /// header gone and nothing of the row above it left showing.
+    /// C2: scrolling to a lower row rests that row on the content edge, clear of the header's blur, with
+    /// the page's own header gone.
     #[test]
     fn a_scrolled_page_rests_a_row_on_the_content_edge() {
         let (mut store, mut screen) = seeded();
@@ -1028,9 +1030,10 @@ mod tests {
         let scroll = crate::ui::poster_grid::snap_row(0.0, 2, 30, GRID_TOP, CONTENT_TOP);
         assert!(scroll > 0.0);
         screen.scroll.pos = scroll;
-        let rows: Vec<f32> = (0..30).step_by(cols).filter(|&i| !screen.above_edge(i))
-            .map(|i| screen.cell(i).y).collect();
-        assert!((rows[0] - CONTENT_TOP).abs() < 0.5, "first drawn row at {}", rows[0]);
+        let first = (0..30).step_by(cols).find(|&i| screen.cell(i).y >= CONTENT_TOP - 0.5).unwrap();
+        assert!((screen.cell(first).y - CONTENT_TOP).abs() < 0.5, "the first whole row at {}", screen.cell(first).y);
+        let row = screen.card_rect(first, true, 1.0);
+        assert!(matches!(HEADER, crate::ui::poster_grid::Header::Wall { bottom, .. } if bottom <= row.y));
         assert_eq!(head_alpha(scroll), 0.0, "no remnant of the header");
         assert_eq!(head_alpha(0.0), 1.0);
     }

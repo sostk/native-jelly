@@ -100,7 +100,7 @@ impl Screen<InnerHost> for DrawProbe {
             page_alpha: f.page_alpha,
             chrome_alpha: f.chrome_alpha,
             view_tab: f.view_tab,
-            blur_amount: f.blur_amount,
+            blur_amount: f.blur_amount, bar_lift: 0.0
         }));
     }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }

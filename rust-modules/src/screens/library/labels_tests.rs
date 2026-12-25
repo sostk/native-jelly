@@ -93,7 +93,7 @@ fn episode_grid_art_and_focus_labels_use_the_landscape_card_contract() {
 #[test]
 fn owned_library_overscan_probe_covers_every_legacy_edge() {
     let measure = FixtureMeasure;
-    let rail = layout::rail_geom(27);
+    let rail = layout::rail_geom(27, layout::RAIL_TOP);
     let rail_rect = Rect::new(
         rail.x,
         rail.y - RAIL_CAP_PAD,

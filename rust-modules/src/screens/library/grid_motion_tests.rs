@@ -336,3 +336,57 @@ fn a_pick_from_a_page_not_scrolled_to_the_toolbar_leaves_it_there() {
         assert!((page.scroll.pos - at).abs() < 0.5, "{at} to {}", page.scroll.pos);
     }
 }
+
+fn go(page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, fixture: &Fixture, dir: Dir) -> Option<FocusKey<u32>> {
+    let mut links = Vec::new();
+    Screen::<HostFixture>::links(page, &mut links);
+    let outcome = engine.move_dir(OWNER, page, &links, dir, &fixture.cx(engine.current(OWNER)));
+    let crate::ui::focus::Outcome::Moved { from, to, by } = outcome else { return None };
+    deliver(page, engine, fixture, ScreenEvent::FocusMoved { from, to, by });
+    Some(to)
+}
+
+/// UP from the toolbar, however deep the wall is, goes to the shelf above it, and the main bar the
+/// wall had pushed out is back.
+#[test]
+fn up_from_the_toolbar_goes_to_the_last_shelf_and_brings_the_main_bar_back() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = Fixture::shelves(&["movie.inprogress.1", "movie.recentlyadded.1"], 60);
+    let mut page = fixture.screen();
+    page.initial = false;
+    let mut engine = FocusEngine::new();
+    let deep = page.key(page.pair.detail.elem_at(24).unwrap());
+    engine.set(OWNER, deep, Some(page.pair.groups_config().detail), By::Dir);
+    deliver(&mut page, &mut engine, &fixture, ScreenEvent::FocusMoved { from: None, to: deep, by: By::Dir });
+    settle(&mut page, &mut engine, &fixture, 0);
+    assert!(Screen::<HostFixture>::bar_lift(&page) > crate::ui::widgets::TOP_BAR_BOTTOM, "the wall has the page to itself");
+    let at = page.scroll_target;
+    assert!(page.toolbar_elems().contains(&go(&mut page, &mut engine, &fixture, Dir::Left).unwrap().elem));
+    assert_eq!(page.scroll_target, at, "the toolbar is there, so the page does not move");
+    let up = go(&mut page, &mut engine, &fixture, Dir::Up).unwrap();
+    assert!(page.shelves.last().unwrap().elems.contains(&up.elem));
+    settle(&mut page, &mut engine, &fixture, 4000);
+    assert_eq!(Screen::<HostFixture>::bar_lift(&page), 0.0);
+}
+
+/// With no shelf above the wall there is only the main bar: UP goes to the page's own tab, at the
+/// head of the page.
+#[test]
+fn up_from_the_toolbar_of_a_bare_library_goes_to_its_tab() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = Fixture::shelves(&[], 60);
+    let mut page = fixture.screen();
+    page.initial = false;
+    let mut engine = FocusEngine::new();
+    settle(&mut page, &mut engine, &fixture, 0);
+    assert_eq!(Screen::<HostFixture>::bar_lift(&page), 0.0, "it opens under the main bar");
+    let deep = page.key(page.pair.detail.elem_at(24).unwrap());
+    engine.set(OWNER, deep, Some(page.pair.groups_config().detail), By::Dir);
+    deliver(&mut page, &mut engine, &fixture, ScreenEvent::FocusMoved { from: None, to: deep, by: By::Dir });
+    settle(&mut page, &mut engine, &fixture, 4000);
+    go(&mut page, &mut engine, &fixture, Dir::Left).unwrap();
+    let up = go(&mut page, &mut engine, &fixture, Dir::Up).unwrap();
+    assert_eq!(up.elem, HomeTab::library(page.kind).strip_elem());
+    settle(&mut page, &mut engine, &fixture, 8000);
+    assert_eq!((page.scroll_target, Screen::<HostFixture>::bar_lift(&page)), (0.0, 0.0));
+}

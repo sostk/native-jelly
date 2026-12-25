@@ -79,6 +79,14 @@
     "value": "After a moment on a title, play its trailer with sound.",
     "description": "Settings, account, onboarding or privacy UI: settings.trailers.detail"
   },
+  "settings.header_blur.title": {
+    "value": "Header blur",
+    "description": "Settings root, System section: title of the on/off switch that makes content (shelves, headings, posters) blur more and more as it scrolls under the header at the top of a library page; off, it only fades out there"
+  },
+  "settings.header_blur.detail": {
+    "value": "Content blurs as it scrolls under the header.",
+    "description": "Settings root, System section: the line under the Header blur switch, explaining it"
+  },
   "settings.hold_acceleration.title": {
     "value": "Hold acceleration",
     "description": "Settings root, System section: title of the on/off switch that makes a held arrow key (in lists, poster grids, the seek bar) move faster the longer it is held"

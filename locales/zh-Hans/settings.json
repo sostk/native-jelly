@@ -300,5 +300,7 @@
   "settings.language.restart_now": "立即重启",
   "settings.language.restart_question": "重启以切换语言？",
   "settings.hold_acceleration.detail": "按住方向键越久，移动越快。",
+  "settings.header_blur.title": "页头模糊",
+  "settings.header_blur.detail": "内容滚到页头时逐渐模糊。",
   "settings.hold_acceleration.title": "长按加速"
 }

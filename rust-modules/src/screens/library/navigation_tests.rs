@@ -199,7 +199,7 @@ fn pinned_filters_keep_the_browsed_row_when_entered_and_left() {
     page.relayout(Some(card));
     let chip = page.place(&FILTER, &fixture.cx(&engine), At::Drawn).unwrap().rect;
     let poster = page.place(&card.elem, &fixture.cx(&engine), At::Drawn).unwrap();
-    assert!(chip.y >= crate::ui::widgets::TOP_BAR_BOTTOM);
+    assert_eq!(chip.y, crate::ui::consts::MARGIN_Y, "the main bar has gone up");
     assert!(chip.y + chip.h <= poster.clip.y && poster.rect.y >= chip.y + chip.h);
     fixture.direction(&mut page, &mut engine, Dir::Left);
     assert_eq!(engine.current(OWNER), Some(page.key(FILTER)));
@@ -412,6 +412,10 @@ fn try_again_hands_the_focus_to_the_wall_it_brought() {
         fixture.step(&mut page, &mut engine, ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(seat) }));
         let scroll = page.scroll_target;
         assert!(scroll > 0.0, "rig: the listing is below the shelves");
+        let heading = page.target_layout.lone_heading_y(scroll).unwrap();
+        assert!(page.target_layout.bar_lift(scroll) >= crate::ui::widgets::TOP_BAR_BOTTOM && heading >= crate::ui::consts::MARGIN_Y
+            && heading + crate::ui::consts::TITLE_DY < page.target_layout.row_y(0, scroll),
+            "the heading stays above it, where the main bar was");
         fixture.publish(0, items);
         fixture.step(&mut page, &mut engine, ScreenEvent::StoreChanged(StoreId::Browse.ord(), 1));
         if let Outcome::Moved { from, to, by } = engine.reconcile(OWNER, &page, &fixture.cx(&engine)) {

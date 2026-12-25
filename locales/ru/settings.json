@@ -19,6 +19,8 @@
   "settings.compression.detail": "Списки меньше. Видео и картинки без изменений.",
   "settings.trailers.title": "Показывать трейлеры автоматически",
   "settings.trailers.detail": "Трейлер со звуком через некоторое время.",
+  "settings.header_blur.title": "Размытие заголовка",
+  "settings.header_blur.detail": "Контент размывается под заголовком.",
   "settings.hold_acceleration.title": "Ускорение при удержании",
   "settings.hold_acceleration.detail": "Удержание направления ускоряет движение.",
   "settings.about.title": "О Native Jelly",

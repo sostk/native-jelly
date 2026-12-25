@@ -311,6 +311,8 @@
   "settings.clock.detail": "Čas v pravém horním rohu obrazovky.",
   "settings.compression.title": "Komprimovat data knihovny",
   "settings.compression.detail": "Menší seznamy a detaily. Video a obrázky beze změny.",
+  "settings.header_blur.title": "Rozostření záhlaví",
+  "settings.header_blur.detail": "Obsah se pod záhlavím rozostří.",
   "settings.hold_acceleration.title": "Zrychlený posun",
   "settings.hold_acceleration.detail": "Při držení šipky se posun postupně zrychluje."
 }

@@ -725,6 +725,7 @@ pub(crate) unsafe fn construct(
         if let (Some(renderer), false) = (&renderer, v.is_null()) {
             log(&format!("GL: {} / {}", renderer, std::ffi::CStr::from_ptr(v).to_string_lossy()));
         }
+        if let Some(renderer) = &renderer { nj_gfx::gfx::note_renderer(renderer); }
         // A CPU rasterizer's frame time is not a main-thread hang (`task::runtime_check`).
         #[cfg(feature = "threadcheck")]
         nj_base::task::runtime_check::note_renderer(renderer.as_deref());

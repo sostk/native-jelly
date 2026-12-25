@@ -6,12 +6,12 @@ const GRID_TOP: f32 = 232.0;
 
 /// The grid rail's band as (top, centre x, height, scrollable remainder).
 fn rail_geom(n: usize) -> (f32, f32, f32, f32) {
-    let band = layout::rail_geom(n);
+    let band = layout::rail_geom(n, layout::RAIL_TOP);
     (band.y, band.cx(), band.h, strip::max_scroll(band, n))
 }
 
 fn rail_scroll_target(scroll: f32, drive: usize, n: usize) -> f32 {
-    strip::scroll_target(layout::rail_geom(n), n, scroll, drive)
+    strip::scroll_target(layout::rail_geom(n, layout::RAIL_TOP), n, scroll, drive)
 }
 
     #[test]

@@ -962,6 +962,7 @@ enum RootId {
     CinemaMode,
     ShowClock,
     CompressLibrary,
+    HeaderBlur,
     RootBack,
     HoldAcceleration,
     /// One server's switch. Its key is [`PLAINTEXT_KEY_BASE`] plus its position in the section
@@ -987,6 +988,7 @@ impl FormId for RootId {
             RootId::CinemaMode => 11,
             RootId::ShowClock => 13,
             RootId::CompressLibrary => 14,
+            RootId::HeaderBlur => 16,
             RootId::Privacy => 7,
             RootId::Legal => 8,
             RootId::About => 9,
@@ -1010,6 +1012,7 @@ enum Action {
     ShowClock,
     HoldAcceleration,
     CompressLibrary,
+    HeaderBlur,
     /// A server's "connect without encryption" switch.
     Plaintext(ServerMachineId),
 }
@@ -1027,6 +1030,7 @@ pub(crate) struct RootPage {
     pending_clock: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_hold: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_compress: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
+    pending_blur: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     /// The Jellyfin plaintext answers, by row — the `(row id, allowed)` each switch shows
     /// ([`jellyfin_row`]).
     plaintext_rows: Vec<(String, bool)>,
@@ -1046,6 +1050,7 @@ struct RootState {
     show_clock: bool,
     hold_acceleration: bool,
     compress_library: bool,
+    header_blur: bool,
     language: nj_platform::i18n::Preference,
     /// Each unencrypted-connection switch, in row order. Written to the canon only when there is
     /// one, so every other root's digest is unchanged.
@@ -1060,6 +1065,7 @@ impl LogicalState for RootState {
         // Written only when off, its non-default, and named so it cannot hash like the unnamed
         // switch above.
         if !self.compress_library { w.str("compress_library_data=off"); }
+        if !self.header_blur { w.str("header_blur=off"); }
         if !self.plaintext.is_empty() {
             w.u32(self.plaintext.len() as u32);
             for &on in &self.plaintext {
@@ -1119,6 +1125,7 @@ struct RootInputs {
     show_clock: bool,
     hold_acceleration: bool,
     compress_library: bool,
+    header_blur: bool,
     language: nj_platform::i18n::Preference,
     /// Unencrypted-connection switches, in row order — empty when signed out or when nobody has
     /// answered the plaintext question.
@@ -1230,6 +1237,15 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         )
         .item_if(
             signed_in,
+            RootId::HeaderBlur,
+            RowKind::Toggle,
+            Action::HeaderBlur,
+            Row::new(nj_platform::i18n::msg::settings_header_blur_title())
+                .detail(nj_platform::i18n::msg::settings_header_blur_detail())
+                .toggle(inputs.header_blur),
+        )
+        .item_if(
+            signed_in,
             RootId::ShowClock,
             RowKind::Toggle,
             Action::ShowClock,
@@ -1294,7 +1310,7 @@ impl RootPage {
             form: FormTable::new(super::registry::BAND),
             session_watch: Default::default(),
             session_snapshot: Default::default(),
-            pending_auto: None, pending_trailer: None, pending_cinema: None, pending_clock: None, pending_hold: None, pending_compress: None,
+            pending_auto: None, pending_trailer: None, pending_cinema: None, pending_clock: None, pending_hold: None, pending_compress: None, pending_blur: None,
             plaintext_rows: Vec::new(),
             pending_plaintext: None,
             grant_seen: crate::catalog::grant::revision(),
@@ -1304,6 +1320,7 @@ impl RootPage {
                 trailer_autoplay: true, cinema_mode: false, show_clock: false,
                 hold_acceleration: true,
                 compress_library: crate::catalog::session::COMPRESS_LIBRARY_DATA_DEFAULT,
+                header_blur: true,
                 language: nj_platform::i18n::Preference::System,
                 plaintext: Vec::new(),
             },
@@ -1326,6 +1343,7 @@ impl RootPage {
         let show_clock = self.pending_clock.as_ref().map_or_else(|| sess.show_clock, |(value, _)| *value);
         let hold_acceleration = self.pending_hold.as_ref().map_or_else(|| sess.hold_acceleration(), |(value, _)| *value);
         let compress_library = self.pending_compress.as_ref().map_or_else(|| sess.compress_library_data(), |(value, _)| *value);
+        let header_blur = self.pending_blur.as_ref().map_or_else(|| super::registry::header_blur_chosen(sess), |(value, _)| *value);
         // Several Plex Home profiles, or several Jellyfin users kept on this television: either
         // way there is a who's-watching screen for Automatically Sign In to skip.
         let multi_user = sess.home_users.len() > 1 || crate::jf::store::roster().users.len() > 1;
@@ -1335,11 +1353,12 @@ impl RootPage {
         self.state.show_clock = show_clock;
         self.state.hold_acceleration = hold_acceleration;
         self.state.compress_library = compress_library;
+        self.state.header_blur = header_blur;
         self.state.language = nj_platform::i18n::saved_preference();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, language: self.state.language, plaintext,
+            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, header_blur, language: self.state.language, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.table.compact = false;
@@ -1456,6 +1475,16 @@ impl RootPage {
                 }
                 self.rebuild(directory);
             }
+            Action::HeaderBlur => {
+                let on = !self.state.header_blur;
+                if let Ok(ticket) = crate::catalog::session::queue_update_ticket(move |current|
+                    (current.header_blur != Some(on)).then(|| { let mut next = current.clone(); next.header_blur = Some(on); next })) {
+                    self.pending_blur = Some((on, ticket));
+                    #[cfg(feature = "devtriggers")]
+                    nj_base::eventlog::log(if on { "settings: header blur on" } else { "settings: header blur off" });
+                }
+                self.rebuild(directory);
+            }
             Action::CompressLibrary => {
                 let on = !self.state.compress_library;
                 if let Ok(ticket) = crate::catalog::session::queue_update_ticket(move |current|
@@ -1507,7 +1536,7 @@ impl Machine<InnerHost> for RootPage {
             }
             ScreenEvent::Tick(t) => {
                 let mut landed = self.session_watch.changed();
-                for pending in [&mut self.pending_auto, &mut self.pending_trailer, &mut self.pending_cinema, &mut self.pending_clock, &mut self.pending_hold, &mut self.pending_compress] {
+                for pending in [&mut self.pending_auto, &mut self.pending_trailer, &mut self.pending_cinema, &mut self.pending_clock, &mut self.pending_hold, &mut self.pending_compress, &mut self.pending_blur] {
                     if pending.as_ref().is_some_and(|(_, ticket)| !matches!(ticket.try_recv(),
                         Err(std::sync::mpsc::TryRecvError::Empty))) {
                         // Read AFTER the receipt: the worker may have installed Locked/Blocked

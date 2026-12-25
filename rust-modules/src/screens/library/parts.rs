@@ -122,6 +122,8 @@ pub(super) struct GridPart {
     scroll: f32,
     target_layout: Layout,
     scroll_target: f32,
+    /// Where this frame's draw cuts the wall; the page sets it (`draw_page`).
+    pub(super) wall_top: f32,
     /// The cards' focus pop, which every wall shares. It only grows a card from REST when a
     /// deliberate MOVE does ([`lift`](Self::lift), from the `FocusMoved` arm for `By::Dir` /
     /// `By::Pointer`); a page coming back from a Detail push lands exactly as it was left.
@@ -149,7 +151,7 @@ impl GridPart {
         // The retained snapshot is a read-publication cache, not another cursor. Its placement
         // projection and identity are traversed below; its Arc address never enters logical state.
         let Self { entry: _, group, elems, known, identity, layout, scroll, target_layout,
-            scroll_target, pops, bands, snapshot: _, indexes: _, rest: _, #[cfg(test)] test_ops: _ } = self;
+            scroll_target, pops, bands, snapshot: _, indexes: _, rest: _, wall_top: _, #[cfg(test)] test_ops: _ } = self;
         c.u32(group.0).seq(elems.len());
         for elem in elems { c.u32(*elem); }
         c.seq(known.len());
@@ -173,6 +175,7 @@ impl GridPart {
             scroll: 0.0,
             target_layout: Layout::new(false, &[], 0, false),
             scroll_target: 0.0,
+            wall_top: 0.0,
             pops: CardPops::new(),
             bands: GridBands::new(),
             snapshot: None,
@@ -534,7 +537,7 @@ impl<H: LibraryLike> Part<H> for GridPart {
     }
 
     fn draw(&mut self, f: &mut crate::ui::screen::DrawFrame<'_, '_, H>, _rect: Rect) {
-        let top = self.layout.grid_clip_top();
+        let top = self.wall_top;
         let _clip = f.clip(f.painter, Rect::new(0.0, top, crate::ui::consts::SCR_W, SCR_H - top));
         let view = H::listing(f.cx);
         let focus = f.focus.current.filter(|key| key.entry == self.entry);

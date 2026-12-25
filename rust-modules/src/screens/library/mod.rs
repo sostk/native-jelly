@@ -469,7 +469,7 @@ impl LibraryScreen {
         self.pair.detail.refresh(cx, &mut self.keys);
         self.relayout(cx.focus.current);
         let total = H::listing(cx).total().max(0) as usize;
-        self.pair.master.refresh(cx, &mut self.keys, self.layout.fits_screen(total));
+        self.pair.master.refresh(cx, &mut self.keys, self.layout.fits_screen(total), self.layout.rail_top(self.scroll.pos));
     }
 
     fn relayout(&mut self, focus: Option<FocusKey<u32>>) {
@@ -525,6 +525,7 @@ impl LibraryScreen {
             self.scroll_target = self.scroll_target.min(self.target_layout.max_scroll());
         }
         self.pair.detail.set_geometry(self.layout, self.scroll.pos, self.target_layout, self.scroll_target);
+        self.pair.master.stand(self.layout.rail_top(self.scroll.pos));
     }
 
     /// Seat the page's own focus in `group`; the library row seats the library on view.
@@ -583,10 +584,14 @@ impl LibraryScreen {
         } else if let Some(index) = self.shelves.iter().position(|row| row.elems.contains(&key.elem)) {
             Some(self.target_layout.shelf_reveal(index))
         } else if matches!(key.elem, TYPE | SORT | FILTER | CLEAR | CLEAR_EMPTY) {
-            Some(self.scroll_target.max(self.target_layout.toolbar_rest()).clamp(0.0, self.target_layout.max_scroll()))
+            let deep = self.scroll_target >= self.target_layout.toolbar_rest();
+            Some(if deep { self.scroll_target } else { self.target_layout.grid_rest() }.clamp(0.0, self.target_layout.max_scroll()))
         } else if key.elem == RETRY && self.listing_is_a_part() {
             Some(self.target_layout.row_reveal(0))
         } else if self.libraries.iter().any(|(elem, _)| *elem == key.elem) || key.elem == RETRY {
+            Some(0.0)
+        } else if key.elem >= crate::ui::dispatch::STRIP_BASE && self.target_layout.bar_lift(self.scroll_target) > 0.0 {
+            // The main bar is at the head of the page.
             Some(0.0)
         } else { None };
         if let Some(want) = want {
@@ -602,7 +607,7 @@ impl LibraryScreen {
         }
         self.relayout(Some(key));
         let total = H::listing(cx).total().max(0) as usize;
-        self.pair.master.refresh(cx, &mut self.keys, self.layout.fits_screen(total));
+        self.pair.master.refresh(cx, &mut self.keys, self.layout.fits_screen(total), self.layout.rail_top(self.scroll.pos));
     }
 
     /// Focus moved onto a letter: the grid follows once it has rested there.
@@ -1298,6 +1303,10 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
         if matches!(region_of_elem(key.elem), Some(KeyRegion::Grid | KeyRegion::Rail)) {
             return self.pair.neighbour(key, dir, cx);
         }
+        // With nothing above the toolbar but the main bar, UP goes to the tab the page is of.
+        if dir == Dir::Up && self.first_group() == self.toolbar && self.toolbar_elems().contains(&key.elem) {
+            return Step::Move(self.key(HomeTab::library(self.kind).strip_elem()));
+        }
         let elems = self.row_elems(self.group_of(&key.elem, cx));
         let Some(index) = elems.iter().position(|elem| *elem == key.elem) else { return Step::Edge };
         let next = match dir { Dir::Left => index.checked_sub(1), Dir::Right => Some(index + 1), _ => None };
@@ -1308,16 +1317,23 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
             return self.pair.place(elem, cx, at);
         }
         let mut rest_rect = None;
+        let lift = if at == At::Drawn { self.layout.bar_lift(self.scroll.pos) } else { self.target_layout.bar_lift(self.scroll_target) };
+        let mut top = (crate::ui::widgets::TOP_BAR_BOTTOM - lift).max(0.0);
+        // The blocks above the toolbar are pointed at while they are there to see.
+        let under = if at == At::Drawn { self.layout.blocks_shown_from(self.scroll.pos) }
+            else { self.target_layout.blocks_shown_from(self.scroll_target) };
         let rect = if let Some(index) = self.libraries.iter().position(|(key, _)| key == elem) {
+            top = top.max(under);
             self.library_rect(index, cx)
         } else if let Some((row, col)) = self.shelves.iter().enumerate().find_map(|(row, shelf)|
             shelf.elems.iter().position(|key| key == elem).map(|col| (row, col))) {
+            top = top.max(under);
             if at == At::Drawn { rest_rect = Some(self.shelf_rect(row, col)); }
             self.shelf_rect_at(row, col, cx, at)
         } else if self.toolbar_elems().contains(elem) && self.toolbar_shown() { self.toolbar_chip_rect(*elem, cx, at) }
         else if self.status_elem() == Some(*elem) { self.status_rect(cx)? }
         else { return None };
-        Some(Placed { rect, rest_rect: rest_rect.unwrap_or(rect), clip: Rect::new(0.0, crate::ui::widgets::TOP_BAR_BOTTOM, SCR_W, SCR_H - crate::ui::widgets::TOP_BAR_BOTTOM), index: None })
+        Some(Placed { rect, rest_rect: rest_rect.unwrap_or(rect), clip: Rect::new(0.0, top, SCR_W, SCR_H - top), index: None })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if matches!(self.keys.region(want.elem).or_else(|| region_of_elem(want.elem)), Some(KeyRegion::Grid | KeyRegion::Rail)) {
@@ -1423,6 +1439,7 @@ impl<H: LibraryLike> Screen<H> for LibraryScreen {
         LibraryScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn bar_lift(&self) -> f32 { self.layout.bar_lift(self.scroll.pos) }
     fn name(&self) -> &'static str { "library" }
     fn state(&self) -> &dyn LogicalState { self }
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }

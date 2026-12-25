@@ -2335,10 +2335,9 @@ pub(crate) fn profile_chip_at(mx: f32, my: f32) -> bool {
 // `nav_scrim` was the shared treatment for a scrolling column dissolving under FIXED top chrome —
 // the design system's `route-screen` card. It had two callers and has none: the Library became one
 // continuous document on 2026-09-05 and Search followed it the same day, and a screen whose head
-// scrolls with its content has nothing for a veil to stand on. Deleted rather than kept warm,
-// because a shared element with no consumer is a second, unexercised opinion about a problem the
-// document shape no longer has; `git log -S nav_scrim` is the recipe if a route ever grows a fixed
-// bar again.
+// scrolls with its content has nothing for a veil to stand on. `git log -S nav_scrim` is the recipe.
+// The Library's toolbar rests at the top again: what scrolls under it melts away in
+// `poster_grid::Header`.
 //
 // It took `/tmp/nativejelly-navglass` with it — the frosted-material prototype of the same band. The
 // idea (content should FROST under the top chrome rather than dissolve into flat grey) keeps coming
@@ -2464,6 +2463,8 @@ pub(crate) struct ChromeRead<'a> {
     pub(crate) profile: ProfileChipRead<'a>,
     pub(crate) labels: TabLabels<'a>,
     pub(crate) chip_expand: f32,
+    /// How far up the page has moved the bar ([`crate::ui::screen::Screen::bar_lift`]).
+    pub(crate) lift: f32,
 }
 
 /// Measure and own the chip's two glyph runs when the application's captured profile changes.
@@ -2602,7 +2603,7 @@ pub(crate) fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expa
 pub(crate) fn redraw_profile_chip(read: crate::ui::screen::ScrimLiftRead<'_>) {
     let Some(chrome) = read.chrome else { return };
     crate::ui::guard(|| profile_chip_with(
-        Painter::root().alpha(crate::ui::nav::chrome_alpha()),
+        Painter::root().alpha(crate::ui::nav::chrome_alpha()).translate(0.0, -chrome.lift),
         chrome.profile,
         chrome.chip_expand,
         read.bar_material,
@@ -3225,7 +3226,7 @@ impl AmbientWash {
     /// (`fs_ambient.frag`: `mix(mix(tl,tr,u), mix(bl,br,u), v)`), on the CPU, for a caller that has
     /// to paint something the exact colour of the ground it is standing on.
     ///
-    /// Its one caller is an EDGE FADE: a scissor-clipped strip is cut at a hard line, and the only
+    /// It is for an EDGE FADE: a scissor-clipped strip is cut at a hard line, and the only
     /// way to dissolve that cut rather than disguise it is to lay the ground's own colour over it
     /// at a falling alpha. A guessed constant cannot do that here — this ground is keyed to the
     /// host's artwork and is a different colour on every page.
@@ -3534,6 +3535,15 @@ impl PageGround {
             return;
         }
         self.wash.draw(p, r);
+    }
+
+    /// The ground's own colour at one point of the screen it is drawn over, for an edge fade
+    /// ([`AmbientWash::sample`]); the clear's where [`Self::draw`] leaves the clear showing.
+    pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
+        if self.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS) {
+            return [theme::SURFACE_APP[0], theme::SURFACE_APP[1], theme::SURFACE_APP[2]];
+        }
+        self.wash.sample(Rect::FULL, x, y)
     }
 
     /// Has the ground resolved to the app's own surface? The screens' own tests ask this; the draw

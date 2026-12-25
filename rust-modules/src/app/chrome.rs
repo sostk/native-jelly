@@ -139,7 +139,7 @@ impl ChromeSnapshot {
     }
 
     pub(crate) fn read(&self, chip_expand: f32) -> ChromeRead<'_> {
-        ChromeRead { profile: self.profile(), labels: self.labels(), chip_expand }
+        ChromeRead { profile: self.profile(), labels: self.labels(), chip_expand, lift: 0.0 }
     }
 
     pub(crate) fn focus(&self, focus: Option<FocusKey<u32>>) -> TopFocus {

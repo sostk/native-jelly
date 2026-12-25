@@ -1645,7 +1645,7 @@ pub(crate) fn wears_the_chip(route: &AppArg) -> bool {
 
 /// Did this click land on the profile chip of a screen that is WEARING the shared bar? The pointer
 /// twin of [`chip_activate`]'s key path, and the route test is the whole of what makes it safe:
-/// `widgets::CHIP_FRAME` is a constant (the chip never moves), so nothing else bounds it to the
+/// `widgets::CHIP_FRAME` is a constant, so nothing else bounds it to the
 /// screens that actually draw one.
 pub(crate) fn chip_clicked(route: &AppArg, ev: &[u8]) -> bool {
     if !wears_the_chip(route) {

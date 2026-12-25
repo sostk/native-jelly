@@ -19,6 +19,8 @@
   "settings.compression.detail": "Listas más ligeras. Vídeo e imágenes sin cambios.",
   "settings.trailers.title": "Tráileres automáticos",
   "settings.trailers.detail": "Reproduce el tráiler con sonido tras un momento.",
+  "settings.header_blur.title": "Desenfoque del encabezado",
+  "settings.header_blur.detail": "El contenido se desenfoca bajo el encabezado.",
   "settings.hold_acceleration.title": "Aceleración al mantener",
   "settings.hold_acceleration.detail": "Al mantener una dirección, acelera cada vez más.",
   "settings.about.title": "Acerca de Native Jelly",

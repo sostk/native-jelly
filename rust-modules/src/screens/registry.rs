@@ -776,6 +776,17 @@ impl nj_machine::machine::LogicalState for LibraryViewport {
 // route); this is the screens' spelling of it.
 pub(crate) use crate::stores::ContentArg;
 
+/// Settings' *Header blur*: whether what scrolls under a library page's header blurs there. Off, or
+/// where there is no blur to draw with, it only fades into the page's ground.
+pub(crate) fn header_blur_on() -> bool {
+    header_blur_chosen(&crate::catalog::session::peek()) && nj_gfx::gfx::header_blur_available()
+}
+
+/// The switch as Settings shows it: the viewer's choice, else what this television's GPU can afford.
+pub(crate) fn header_blur_chosen(session: &crate::catalog::session::Session) -> bool {
+    session.header_blur.unwrap_or_else(nj_gfx::gfx::affords_header_blur)
+}
+
 /// Application payload on the container's return state. Focus itself remains engine-owned.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DetailIdentity {

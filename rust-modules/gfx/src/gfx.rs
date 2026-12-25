@@ -173,6 +173,7 @@ const VS_ART_WASH: &CStr = glsl!(
 );
 const FS_BLUR: &CStr = glsl!("shaders/fs_blur.frag");
 const FS_GLASS: &CStr = glsl_dithered!("shaders/fs_glass.frag");
+const FS_HEADER: &CStr = glsl_dithered!("shaders/fs_header.frag");
 const FS_FLAT: &CStr = glsl!("shaders/fs_flat.frag");
 const FS_RAMP: &CStr = glsl!("shaders/fs_ramp.frag");
 /// The PLAIN TEXTURE program's fragment half ([`PLAIN_IMAGE`]): `fs_img.frag`'s `u_card.z < 0.5`
@@ -229,6 +230,7 @@ extern "C" {
     fn glUniform3f(loc: c_int, x: f32, y: f32, z: f32);
     fn glUniform1f(loc: c_int, x: f32);
     fn glUniform4fv(loc: c_int, count: c_int, value: *const f32);
+    fn glUniform3fv(loc: c_int, count: c_int, value: *const f32);
     fn glUniform1i(loc: c_int, x: c_int);
     fn glGenBuffers(n: c_int, buffers: *mut c_uint);
     fn glBindBuffer(target: c_uint, buffer: c_uint);
@@ -4813,7 +4815,7 @@ fn blur_snapshot_with_taps(reg: [f32; 4], taps: &[f32]) {
 /// allocated at a quarter of the canvas, so 1/2 would need a second half-size target and 2 MB
 /// more — and it measured WORSE, because the Kawase tap offsets scale with the source while the
 /// bilinear box does not.
-const BLUR_DIRECT_SCALE: u32 = 4;
+pub const BLUR_DIRECT_SCALE: u32 = 4;
 /// Latched off for the rest of the process after a GL error inside the source pass, which is the
 /// one condition that can make the direct path unusable at RUNTIME rather than at boot.
 ///
@@ -5885,6 +5887,7 @@ impl GlassFace {
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_blur_backdrop(
     x: f32,
     y: f32,
@@ -5897,16 +5900,142 @@ pub fn draw_blur_backdrop(
     face: GlassFace,
     deep: f32,
 ) -> bool {
-    let live = backdrop::surface(Rect::new(x,y,w,h));
+    draw_backdrop(x, y, w, h, rest, radius, tint, rim, face, deep, None)
+}
+
+struct HeaderProgram {
+    prog: c_uint,
+    rect: c_int,
+    uvrect: c_int,
+    cover: c_int,
+    soft: c_int,
+    reach: c_int,
+    across: c_int,
+    ground: c_int,
+    veil: c_int,
+    alpha: c_int,
+    source_alpha: c_int,
+    source_ground: c_int,
+    dither: c_int,
+}
+/// `None` until it is asked for; `Some(None)` when it failed to build.
+static mut HEADER_PROGRAM: Option<Option<HeaderProgram>> = None;
+
+/// The header strip's program, built by the first page that has one ([`prepare_header_blur`]).
+unsafe fn header_program() -> Option<&'static HeaderProgram> {
+    let slot = &mut *std::ptr::addr_of_mut!(HEADER_PROGRAM);
+    slot.get_or_insert_with(|| {
+        let Some(prog) = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_HEADER.as_ptr()) else {
+            log("header: program failed to build — headers fade without blur");
+            return None;
+        };
+        let at = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
+        let dither = dither_uniforms(prog);
+        use_prog(prog);
+        glUniform2f(at(c"u_tscreen"), SCR_W, SCR_H);
+        glUniform1i(at(c"u_tex"), 0);
+        Some(HeaderProgram {
+            prog, dither, rect: at(c"u_trect"), uvrect: at(c"u_uvrect"), cover: at(c"u_cover"), soft: at(c"u_soft"),
+            reach: at(c"u_reach"), across: at(c"u_across"), ground: at(c"u_ground"), veil: at(c"u_veil"),
+            alpha: at(c"u_alpha"), source_alpha: at(c"u_source_alpha"), source_ground: at(c"u_source_ground"),
+        })
+    }).as_ref()
+}
+
+/// Build the header strip's program and draw one transparent pixel with it. A driver finishes a
+/// program on its first draw, so without this the scroll that first shows the strip would stop for
+/// it. Does nothing once the program was asked for.
+pub fn prepare_header_blur() {
+    // SAFETY: the render thread's own GL state, as in every draw here.
+    unsafe {
+        if backdrop::discovering() || (*std::ptr::addr_of!(HEADER_PROGRAM)).is_some() { return; }
+        let Some(l) = header_program() else { return };
+        use_prog(l.prog);
+        glUniform4f(l.rect, 0.0, 0.0, 1.0, 1.0);
+        glUniform1f(l.alpha, 0.0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+}
+
+/// [`live_blur_available`], the header strip's own program did not fail to build, and its source can
+/// be drawn off screen: a copy of the screen would hold content that is already cut.
+pub fn header_blur_available() -> bool {
+    // SAFETY: written and read on the render thread only.
+    live_blur_available() && blur_direct_scale().is_some() && !matches!(unsafe { &*std::ptr::addr_of!(HEADER_PROGRAM) }, Some(None))
+}
+
+static HEADER_BLUR_AFFORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Told the GL renderer's name once, at boot.
+pub fn note_renderer(renderer: &str) {
+    HEADER_BLUR_AFFORDED.store(!renderer_is_pre_bifrost(renderer), Ordering::Relaxed);
+}
+
+/// Whether the header blur starts on with this GPU. Not on the Mali generations before Bifrost: a
+/// Mali-T820 dropped frames under a glass band in this place (`docs/glass-hardware-budget.md`
+/// section 11). They report OpenGL ES 3.2 like later ones, so the name decides and not the version.
+pub fn affords_header_blur() -> bool {
+    HEADER_BLUR_AFFORDED.load(Ordering::Relaxed)
+}
+
+/// Mali Midgard (`Mali-T…`) and Utgard (`Mali-4…`).
+fn renderer_is_pre_bifrost(renderer: &str) -> bool {
+    renderer.starts_with("Mali-T") || renderer.starts_with("Mali-4")
+}
+
+/// How content looks under a page's header (`fs_header.frag`).
+#[derive(Clone, Copy, Debug)]
+pub struct HeaderLook {
+    /// How much of the sharp content the blur has replaced, at the bottom edge and what each px up adds.
+    pub cover: [f32; 2],
+    /// How far the content has softened, 0 to 1, given the same way.
+    pub soft: [f32; 2],
+    /// The blur's extra reach where it is softest, px.
+    pub reach: f32,
+    /// The ground's share there.
+    pub veil: f32,
+    /// The page's ground at the corners: top left and right, bottom left and right.
+    pub ground: [[f32; 3]; 4],
+    /// The whole effect's opacity.
+    pub alpha: f32,
+}
+
+/// The part `r` of the page, blurred and faded towards its top. The source is a backdrop like a glass
+/// surface's: declared in the discovery walk, drawn at a quarter of the resolution, and drawn again
+/// only when something in it changed. It is made for
+/// the whole of `span`, at least `r`: one that is the tallest `r` gets keeps the picture's size while `r` moves. The composite is one
+/// quad of a small shader, not [`draw_blur_backdrop`]'s. `false`: there is no blur to draw with, and the caller fades instead.
+pub fn draw_header_backdrop(r: Rect, span: Rect, look: HeaderLook) -> bool {
+    draw_backdrop(r.x, r.y, r.w, r.h, [span.x, span.y, span.w, span.h], 0.0, CAP_TINT.as_ptr(), GlassRim::Standing, GlassFace::NONE, 0.0, Some(look))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_backdrop(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rest: [f32; 4],
+    radius: f32,
+    tint: *const f32,
+    rim: GlassRim,
+    face: GlassFace,
+    deep: f32,
+    header: Option<HeaderLook>,
+) -> bool {
+    let at = if header.is_some() { Rect::new(rest[0], rest[1], rest[2], rest[3]) } else { Rect::new(x, y, w, h) };
+    let live = if header.is_some() { backdrop::replayable_surface(at) } else { backdrop::surface(at) };
     if live.is_some_and(|r| !r.draw) { return true; }
     unsafe {
-        // Direct jobs never intersect a lower glass: those bands capture the visible prefix
+        // A header's strip under this source is drawn from its own finished image. Any other lower
+        // glass is never replayed: a band that intersects one capture the visible prefix
         // instead, retaining the lower surface's complete composite. Never capture recursively
         // from the FBO being produced. The explicit walk ceiling has already refused this glass
         // and everything above it.
         // Keep material-dependent child calls identical to declaration. The independent
         // source does not sample this lower glass, so it is handled without painting it.
-        if BLUR_IN_PASS { return true; }
+        if BLUR_IN_PASS && (header.is_none()
+            || live.and_then(|request| backdrop::image(request.z)).is_none_or(|image| !image.covers(at))) { return true; }
         // §9: a Glass surface samples the framebuffer behind it, and on a video-plane frame there
         // is nothing behind it in OUR framebuffer — the picture is a hardware plane. `ui/mod.rs`
         // has said "never call it on the player route" in prose since the blur landed; this is the
@@ -5981,11 +6110,31 @@ pub fn draw_blur_backdrop(
             (c.rh / 2) as f32 / c.mh as f32,
         ];
         let uv = blur_uv_rect(x, y, w, h, c.reg, span, c.bottom_up);
-        use_prog(GPROG);
         let source_alpha = if retained.as_ref().is_some_and(|image| image.alpha_invariant) {
             live.and_then(|request| backdrop::source_alpha(request.z)).unwrap_or(1.0)
         } else { 1.0 };
         let ground = tokens::CLEAR_RGB;
+        if let Some(look) = header {
+            let Some(l) = header_program() else { return false };
+            use_prog(l.prog);
+            glUniform4f(l.rect, x, y, w, h);
+            glUniform4f(l.uvrect, uv[0], uv[1], uv[2], uv[3]);
+            let from_centre = |[at_bottom, per_px]: [f32; 2]| (at_bottom + per_px * h * 0.5, -per_px);
+            { let (at, slope) = from_centre(look.cover); glUniform2f(l.cover, at, slope); }
+            { let (at, slope) = from_centre(look.soft); glUniform2f(l.soft, at, slope); }
+            glUniform2f(l.reach, look.reach * span[0] / c.reg[2], look.reach * span[1] / c.reg[3]);
+            glUniform2f(l.across, 1.0 / w, 1.0 / h);
+            glUniform3fv(l.ground, 4, look.ground.as_ptr().cast());
+            glUniform1f(l.veil, look.veil);
+            glUniform1f(l.alpha, look.alpha);
+            glUniform1f(l.source_alpha, source_alpha);
+            glUniform3f(l.source_ground, ground.0, ground.1, ground.2);
+            glUniform1f(l.dither, dither_for_field(w, h));
+            glBindTexture(GL_TEXTURE_2D, c.out);
+            profile::phase("header.composite", || glDrawArrays(GL_TRIANGLE_STRIP, 0, 4));
+            return true;
+        }
+        use_prog(GPROG);
         glUniform1f(GL_SOURCE_ALPHA, source_alpha);
         glUniform3f(GL_SOURCE_GROUND, ground.0, ground.1, ground.2);
         // A BLUR is the slowest field the app produces, so the policy is the area test, per draw
@@ -7131,6 +7280,7 @@ mod tests {
             ("fs_field.frag", FS_FIELD),
             ("fs_field_panel.frag", FS_FIELD_PANEL),
             ("fs_glass.frag", FS_GLASS),
+            ("fs_header.frag", FS_HEADER),
             ("fs_art_wash.frag", FS_ART_WASH),
         ] {
             let code = shader_code(src);
@@ -7960,6 +8110,15 @@ mod tests {
         unsafe {
             GROUND_RGB = None;
             CONTROL_GROUND_RGB = None;
+        }
+    }
+
+    /// The televisions whose GPU cannot keep up start with the header blur off, by its family.
+    #[test]
+    fn the_header_blur_starts_off_on_the_older_mali_families() {
+        for old in ["Mali-T820", "Mali-T860", "Mali-450 MP"] { assert!(renderer_is_pre_bifrost(old), "{old}"); }
+        for new in ["Mali-G57", "Mali-G31", "llvmpipe (LLVM 19.1.7, 256 bits)", "Apple M2"] {
+            assert!(!renderer_is_pre_bifrost(new), "{new}");
         }
     }
 
