@@ -219,6 +219,8 @@ pub(crate) struct JfLoginScreen {
     error: Option<String>,
     origin: Option<Origin>,
     server_name: String,
+    /// The id the server at `origin` gave, `""` until it is known.
+    server_id: String,
     qc: Option<QuickConnect>,
     next_poll_ms: Option<u32>,
     now_ms: u32,
@@ -230,8 +232,9 @@ pub(crate) struct JfLoginScreen {
     recent: Option<Recent>,
     /// *Add a user*, rather than a first sign-in.
     adding: bool,
-    /// *Add a user*: the server the flow opened on and its name, where BACK from another one leads.
-    start: Option<(Origin, String)>,
+    /// *Add a user*: the server the flow opened on, its name and its id, where BACK from another
+    /// one leads.
+    start: Option<(Origin, String, String)>,
     /// *Add a user*: the people the server lists, once they have landed.
     people: Option<Vec<Person>>,
     /// *Add a user*: who was picked, so the password step names them.
@@ -282,7 +285,8 @@ impl JfLoginScreen {
         if recent.is_some_and(|recent| recent.same_server(&here)) {
             self.recent = None;
         }
-        self.start = Some((origin.clone(), self.server_name.clone()));
+        self.server_id = here.server_id;
+        self.start = Some((origin.clone(), self.server_name.clone(), self.server_id.clone()));
         self.origin = Some(origin);
     }
 
@@ -316,6 +320,7 @@ impl JfLoginScreen {
             error: None,
             origin: None,
             server_name: String::new(),
+            server_id: String::new(),
             qc: None,
             next_poll_ms: None,
             now_ms: 0,
@@ -630,6 +635,7 @@ impl JfLoginScreen {
         self.rx = None;
         match reply {
             JfAuthReply::Probed(Ok((origin, info))) => {
+                self.server_id = info.id;
                 self.server_name = if info.server_name.trim().is_empty() {
                     origin.host().to_owned()
                 } else {
@@ -657,7 +663,11 @@ impl JfLoginScreen {
                     .map(|u| {
                         let probe = crate::jf::store::Stored { server: origin.clone(), user_id: u.id.clone(), ..Default::default() };
                         let on_tv = roster.users.iter().position(|kept| kept.same_user(&probe)).map(|i| i as u8);
-                        let picture = crate::jf::store::Stored { image_tag: u.image_tag, ..probe }.image_here();
+                        // By id as well, for one server at two addresses. `on_tv` goes by address
+                        // alone: signing in at a new one is how a kept user follows a moved server.
+                        let picture = crate::jf::store::Stored {
+                            server_id: self.server_id.clone(), image_tag: u.image_tag, ..probe
+                        }.image_here();
                         Person { id: u.id, name: u.name, has_password: u.has_password, on_tv, picture }
                     })
                     .collect();
@@ -680,6 +690,7 @@ impl JfLoginScreen {
             JfAuthReply::Consent { origin, info, internet } => {
                 self.server_name = if info.server_name.trim().is_empty() { origin.host().to_owned() } else { info.server_name };
                 let server_id = crate::jf::ids::normalize(&info.id);
+                self.server_id = server_id.clone();
                 self.go(Stage::Consent, fx);
                 self.origin = Some(origin);
                 self.consent = Some(Consent { server_id, internet });
@@ -865,7 +876,7 @@ impl JfLoginScreen {
     /// list of the server the flow began on.
     fn back_adding<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
         let listed = self.people.as_ref().is_some_and(|p| !p.is_empty());
-        let elsewhere = self.start.as_ref().is_some_and(|(origin, _)| self.origin.as_ref() != Some(origin));
+        let elsewhere = self.start.as_ref().is_some_and(|(origin, ..)| self.origin.as_ref() != Some(origin));
         match self.stage {
             Stage::Server if self.busy.is_some() => {
                 self.rx = None;
@@ -873,8 +884,9 @@ impl JfLoginScreen {
                 fx.invalidate(Provenance::Input);
             }
             Stage::Server if self.start.is_some() => {
-                if let Some((origin, name)) = self.start.clone() {
+                if let Some((origin, name, id)) = self.start.clone() {
                     self.server_name = name;
+                    self.server_id = id;
                     self.sign_in_at(origin, fx);
                 }
             }
@@ -2263,6 +2275,35 @@ mod tests {
         deliver(&mut s, JfAuthReply::Probed(Ok((other, info("Holiday Home")))));
         deliver(&mut s, JfAuthReply::People(Ok(Vec::new())));
         assert_eq!((s.stage, s.user.text(), s.pass.text()), (Stage::Credentials, "", ""));
+        crate::jf::store::forget_everything();
+    }
+
+    /// The active user's server, typed by another address: its people have their pictures, and
+    /// someone kept can still sign in there, which moves them to that address.
+    #[test]
+    fn one_server_at_another_address_keeps_pictures_and_still_signs_in() {
+        let _g = nj_base::testlock::serial();
+        crate::jf::store::forget_everything();
+        crate::jf::store::set_live(Some(crate::jf::store::Stored {
+            server: "http://192.168.1.20:8096".into(), server_id: "abcd".into(), token: "t".into(), user_id: "a".repeat(32),
+            user_name: "Alex".into(), server_name: "Living Room".into(), ..Default::default()
+        }));
+        let mut s = JfLoginScreen::adding_user(EntryId(1), InstanceId(0), Opening::AddUser);
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        let alex = || crate::jf::auth::PublicUser { id: "a".repeat(32), name: "Alex".into(), has_password: true, image_tag: "p1".into() };
+        deliver(&mut s, JfAuthReply::Probed(Ok((Origin::parse("https://home.example.test:443").unwrap(), info("Living Room")))));
+        deliver(&mut s, JfAuthReply::People(Ok(vec![alex()])));
+        assert_eq!((s.shown()[0].picture.is_empty(), s.shown()[0].on_tv), (false, None));
+
+        // Back on the first server its own id is in use again, not the last one asked.
+        let other = crate::jf::models::PublicSystemInfo { id: "12-34".into(), ..info("Holiday Home") };
+        effects(&mut s, |s, fx| s.activate(CHANGE, fx));
+        deliver(&mut s, JfAuthReply::Probed(Ok((Origin::parse("https://media.example.test:443").unwrap(), other))));
+        deliver(&mut s, JfAuthReply::People(Ok(vec![alex()])));
+        assert_eq!(s.shown()[0].picture, "");
+        effects(&mut s, |s, fx| s.back(fx));
+        effects(&mut s, |s, fx| s.back(fx));
+        assert_eq!((s.stage, s.server_id.as_str()), (Stage::Pick, "abcd"));
         crate::jf::store::forget_everything();
     }
 

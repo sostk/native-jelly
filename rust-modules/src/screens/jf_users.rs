@@ -89,7 +89,7 @@ struct Person {
 
 impl Person {
     fn of(u: &crate::jf::store::Stored) -> Self {
-        let address = u.origin().map(|o| format!("{}:{}", o.host(), o.port())).unwrap_or_default();
+        let address = u.origin().map(|o| format!("{}:{}{}", o.host(), o.port(), o.mount())).unwrap_or_default();
         let named = !u.server_name.trim().is_empty();
         Self {
             id: u.user_id.clone(),
@@ -565,6 +565,8 @@ mod tests {
         assert!(!s.several_servers);
         assert!(s.people.iter().all(|p| !p.picture.is_empty()));
         assert_eq!(at("Alex", " ", "http://192.168.1.20:8096").server, "192.168.1.20:8096");
+        assert_eq!(at("Alex", "Home", "https://media.example.test:443/jellyfin").server_line,
+            "Home \u{b7} media.example.test:443/jellyfin", "two servers can share a host");
     }
 
     fn requests(s: &mut JfUsersScreen, f: impl FnOnce(&mut JfUsersScreen, &mut Effects<'_, TestHost>)) -> Vec<LoopReq> {
