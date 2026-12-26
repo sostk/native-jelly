@@ -2,7 +2,7 @@
 //! nj_run: the pending-seek handler, the ACB-bind state machine (Stage), and the
 //! feed dispatch. All ACB/Starfish control calls happen here on the main thread.
 use super::engine::{
-    arm_live_clock_prime, drain_aq, feed_both_lanes, feed_sample, Engine, Source,
+    arm_live_clock_prime, feed_both_lanes, feed_sample, repeat_demuxer_seek, seek_demuxer, Engine, Source,
 };
 use super::shared::{HlsPauseCompletion, HlsPrimeKind, HlsSeekPause, Stage};
 use super::{seek_mode, SeekMode, ACB_OK, SHARED, TX};
@@ -1445,15 +1445,14 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     }
 
     // ---------- an in-place seek is still resolving (flushed, not yet re-anchored): COALESCE.
-    // Firing another now would race the demux reopen (rapid tap-seeks) and the rebase guard would
-    // then eat everything → stuck. Hold the latest requested target (it stays in TX.seek_to_ns) and
-    // process it once this seek anchors. If it hasn't anchored within SEEK_STUCK_MS the reopen was
-    // lost — first RETRY the reopen cheaply (re-interrupt the demuxer + re-arm), and only fall back
-    // to a full (slow) reload if the retries also fail.
-    // SEEK_STUCK_MS must comfortably exceed a real reopen+av_seek+first-keyframe on 4K HEVC over
-    // PMS (~700ms): the retry closes the demux socket, so a premature watchdog KILLS an open that
-    // was about to succeed and restarts it — at 500ms a rapid tap-burst self-DoS'd into the
-    // reload fallback every time (caught by the seek_rapid harness cases).
+    // Firing another for every tap (rapid tap-seeks) would leave each landing behind before it was
+    // met. Hold the latest requested target (it stays in TX.seek_to_ns) and
+    // process it once this seek anchors. If it hasn't anchored within SEEK_STUCK_MS, first RETRY
+    // cheaply (ask the demuxer again), and only fall back to a full (slow) reload if the retries
+    // also fail.
+    // SEEK_STUCK_MS must comfortably exceed a real seek on 4K HEVC over PMS (measured at ~700ms to
+    // the first keyframe, when a retry still reopened the connection): a retry makes the demuxer
+    // seek once more, and after two of them the seek becomes a reload.
     // A claim's worker owns `ControlPhase::Applying` and has no vocabulary for a seek reload
     // reaching in and replacing the encoder/engine out from under it (see `claim_in_flight`'s own
     // doc). Skip both this branch and the plain pending-seek branch below while one is in flight —
@@ -1529,12 +1528,15 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             crate::route::commit_user_seek();
         }
         // A refused native `Seek` leaves the engine flushed with the target re-posted for the
-        // reload: never retry the reopen (it would re-open the feed and re-publish an av_seek
-        // into a session whose mode no longer anchors in place), go straight to `reload_at`.
+        // reload: never retry (that would publish an av_seek into a session whose mode no longer
+        // anchors in place), go straight to `reload_at`.
         if eng.seek_retries < 2 && !seek_reloads(seek_mode()) {
             eng.seek_retries += 1;
-            SHARED.seek_to_ns.store(tgt, Release); // re-publish; the demux thread seeks on it
-            SHARED.seek_target_ns.store(tgt, Relaxed); // rebase guard keys on the retried target
+            if pending >= 0 {
+                seek_demuxer(eng, tgt); // a seek of its own: the older one's landing is not its
+            } else {
+                repeat_demuxer_seek(eng);
+            }
             eng.seek_armed_at = now;
             super::log(&format!(
                 "seek: in-place stuck → retry reopen at {}s (#{}) coalesced={}",
@@ -1671,7 +1673,6 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
                 super::sink().flush(mt); // drop decoded/queued frames only after the clock is really held
             }
         }
-        drain_aq(eng);
         // in-place direct-play seek: publish the target and let the DEMUX THREAD av_seek_frame
         // between two reads (ff.rs's inner loop). Nothing here interrupts the socket: the pump
         // used to shutdown(2) it to break the read so the outer loop would reopen+seek, but our
@@ -1679,10 +1680,9 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         // on — no reopen, no seek, and every direct-play seek escalated to a reload. See ff.rs.
         // eng.flushed → feed_stream fires setTimeToDecode+sendSegmentEvent on the first post-seek
         // keyframe. disp_base=0 (rebase to the landed keyframe).
+        seek_demuxer(eng, t);
         eng.flushed = true;
         eng.presentation_rearm_pending = false;
-        SHARED.seek_to_ns.store(t, Release); // the demux thread's av_seek target
-        SHARED.seek_target_ns.store(t, Relaxed); // rebase guard: reject stale drifted keyframes
         SHARED.disp_base.store(0, Relaxed);
         super::log(&format!(
             "seek(in-place): av_seek t={t} coalesced={coalesced}"
@@ -1690,20 +1690,11 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         // zero-base the fed timeline on the first post-seek keyframe (feed_stream), so it
         // presents against the flush-reset clock immediately — no catch-up freeze
         eng.rebase_pending = true;
-        eng.rebase_drops = 0;
         eng.seek_armed_at = now; // stuck-watchdog start (see the coalesce/escape above)
         eng.seek_retries = 0;
         eng.max_fed_video_pts = 0;
         eng.max_fed_audio_pts = 0;
         eng.audio_start_fp = None;
-        eng.audio_stale_dropped = 0;
-        // Drop any AU held from BEFORE the seek (the per-lane BufferFull retry). drain_aq cleared the
-        // QUEUES but not these pending AUs; feeding a stale pre-seek AU after the seek re-bases it to
-        // the NEW pts_shift → a big A/V desync — the stale audio pts advances max_fed_audio_pts, then
-        // the STALE_BACKJUMP guard drops the fresh post-seek audio as "too far back" → no sound. The
-        // reopened stream supplies fresh post-seek AUs.
-        eng.pending_video = None;
-        eng.pending_audio = None;
         eng.dv_start.rearm(Some(t)); // a fresh landing for the Dolby Vision guard (`player::dv_start`)
         // A Segment seek stays unresolved past its Play until the picture follows it
         // (`player::segment_landing`); every other mode has its own proof.
@@ -2366,8 +2357,40 @@ mod native_seek_pump_tests {
         /// [`Self::land_keyframe`] with `n` AUs whose first carries `first_key` (the AU's `key`:
         /// `1` an IDR or any plain keyframe, `21` an HEVC CRA, see `aq::AuNode`).
         pub(super) fn land_keyframe_with_key(&mut self, ns: i64, n: i64, first_key: c_int) {
-            // The demux thread took the av_seek mailbox before it produced the keyframe.
-            SHARED.seek_to_ns.store(-1, Release);
+            self.demuxer_seeks();
+            self.demuxer_reads_video(ns, n, first_key);
+        }
+
+        /// The demux thread takes the seek, if there is one, and carries it out.
+        pub(super) fn demuxer_seeks(&mut self) {
+            let Some(seek) = SHARED.demux_seek.lock().unwrap().take() else { return };
+            let eng = self.eng();
+            for q in [eng.aq_video.as_mut(), eng.aq_audio.as_mut()] {
+                crate::aq::aq_reads_under(&mut **q.expect("the Engine's queues"), seek.generation);
+            }
+        }
+
+        /// The demux thread takes the seek, and `av_seek_frame` fails.
+        pub(super) fn demuxer_fails_to_seek(&mut self) {
+            SHARED.demux_seek.lock().unwrap().take().expect("the pump asked for a seek");
+        }
+
+        /// The demux thread reads a keyframe at `ns` and the AUs after it, wherever it stands.
+        pub(super) fn demuxer_reads(&mut self, ns: i64) {
+            self.demuxer_reads_video(ns, 60, crate::aq::AU_KEY);
+        }
+
+        /// The demux thread reads audio from `ns` on, and marks the first as `ff::demux` does.
+        pub(super) fn demuxer_reads_audio(&mut self, ns: i64) {
+            SHARED.first_audio_pts.store(ns, Release);
+            let au = [0u8; 64];
+            let qa = &mut **self.eng().aq_audio.as_mut().unwrap() as *mut crate::aq::AuQueue;
+            for i in 0..20 {
+                crate::aq::aq_push(qa, au.as_ptr(), au.len() as c_int, ns + i * 32_000_000, 1, 2);
+            }
+        }
+
+        fn demuxer_reads_video(&mut self, ns: i64, n: i64, first_key: c_int) {
             let au = [0u8; 64];
             let qv = &mut **self.eng().aq_video.as_mut().unwrap() as *mut crate::aq::AuQueue;
             for i in 0..n {
@@ -2528,7 +2551,8 @@ mod native_seek_pump_tests {
         let _serial = nj_base::testlock::serial();
         let mut rig = Rig::new(None);
         rig.arm(TARGET_NS);
-        assert_eq!(SHARED.seek_to_ns.load(Relaxed), TARGET_NS, "the demux thread is told to av_seek");
+        let asked = *SHARED.demux_seek.lock().unwrap();
+        assert_eq!(asked.map(|seek| seek.target_ns), Some(TARGET_NS), "the demux thread is told to av_seek");
         rig.land_keyframe(TARGET_NS);
         for _ in 0..5 {
             rig.frame();
@@ -2624,8 +2648,8 @@ mod native_seek_pump_tests {
         assert_eq!(ffi_host::seek_log_for_test().len(), 1, "one refused Seek");
         assert_eq!(reloads(), vec![TARGET_NS], "exactly one reload_at, at the user's target");
         assert_eq!(
-            SHARED.seek_to_ns.load(Relaxed),
-            -1,
+            *SHARED.demux_seek.lock().unwrap(),
+            None,
             "the demux feed is not re-opened with a second av_seek in Reload mode"
         );
         assert_eq!(crate::player::seek_mode(), SeekMode::Reload);
@@ -2680,3 +2704,7 @@ mod native_seek_pump_tests {
 #[cfg(all(test, feature = "hostsim"))]
 #[path = "dv_start_pump_tests.rs"]
 mod dv_start_pump_tests;
+
+#[cfg(all(test, feature = "hostsim"))]
+#[path = "seek_landing_tests.rs"]
+mod seek_landing_tests;

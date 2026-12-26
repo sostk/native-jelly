@@ -248,7 +248,7 @@ fn a_refused_p7_stream_frees_its_image_subtitle_decoders() {
     }
     bind_host_ffmpeg();
     super::ABI_OK.store(true, Ordering::Relaxed);
-    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+    *SHARED.demux_seek.lock().unwrap() = None;
     SHARED.dg_load_v.store(0, Ordering::Relaxed);
 
     let scratch = Scratch::new("p7-subs");

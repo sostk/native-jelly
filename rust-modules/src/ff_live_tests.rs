@@ -210,7 +210,7 @@ fn prepare(tag: &str) -> Option<(LiveServer, LiveRun)> {
     }
     bind_host_ffmpeg();
     super::ABI_OK.store(true, Ordering::Relaxed);
-    SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+    *SHARED.demux_seek.lock().unwrap() = None;
     SHARED.desired_audio_idx.store(-1, Ordering::Relaxed);
     SHARED.demux_failed.store(false, Ordering::Relaxed);
     SHARED.demux_io_failed.store(false, Ordering::Relaxed);

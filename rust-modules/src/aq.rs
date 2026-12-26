@@ -51,6 +51,10 @@ pub struct AuQueue {
     base_bytes: c_long, // the cap the caller chose at aq_new; headroom is granted on top of it
     releasing: c_int, // headroom released but not yet drained: `aq_pop` walks `max_bytes` down
     pops: u64, // AUs the consumer has popped, ever: a producer's evidence that the lane is draining
+    /// The seek the producer's AUs are read under, and the only one the consumer takes AUs of. Both
+    /// are 0 for a fresh Load; a push while they differ queues nothing. See [`aq_take_only`].
+    read_generation: u32,
+    taken_generation: u32,
     eof: c_int,
     abort: c_int,
     m: libc::pthread_mutex_t,
@@ -155,7 +159,9 @@ pub(crate) fn aq_destroy(q: *mut AuQueue) {
 }
 
 /// Producer: append one AU (copies `len` bytes). Blocks over the queue's `max_bytes` cap
-/// unless aborting. Returns 0 on success, -1 if aborting or OOM.
+/// unless aborting. Returns 0 on success, -1 if aborting or OOM. An AU read under a seek the
+/// consumer has left behind is dropped ([`aq_take_only`]), and that is a success too: the producer
+/// has nothing to do about it but read on until it comes to the newer seek.
 pub(crate) fn aq_push(
     q: *mut AuQueue,
     data: *const c_uchar,
@@ -374,6 +380,12 @@ fn aq_push_park(
             libc::free(n as *mut c_void);
             return -1;
         }
+        // After the wait, because the AU a producer is parked on is the one a seek leaves behind.
+        if (*q).read_generation != (*q).taken_generation {
+            libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
+            libc::free(n as *mut c_void);
+            return 0;
+        }
         if !(*q).tail.is_null() {
             (*(*q).tail).next = n;
         } else {
@@ -417,6 +429,37 @@ pub(crate) fn aq_pop(q: *mut AuQueue, eof_out: *mut c_int) -> *mut AuNode {
         }
         libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
         n
+    }
+}
+
+/// Consumer: from here on take only AUs read under the seek `generation`.
+///
+/// The producer reads on at its old position until it comes round to a seek, so an AU's timestamp
+/// does not say which side of the seek it is from; what it was read under does. Refusing it here,
+/// under the queue's own lock, covers the AU the producer is parked on as well as every one it
+/// reads before it has carried the seek out ([`aq_reads_under`]). Call this before the seek is
+/// published, or its first AUs could be refused, and drain the queue after it: what the queue holds
+/// already is the consumer's.
+pub(crate) fn aq_take_only(q: *mut AuQueue, generation: u32) {
+    if q.is_null() {
+        return;
+    }
+    unsafe {
+        libc::pthread_mutex_lock(ptr::addr_of_mut!((*q).m));
+        (*q).taken_generation = generation;
+        libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
+    }
+}
+
+/// Producer: what is pushed from here on was read under the seek `generation`.
+pub(crate) fn aq_reads_under(q: *mut AuQueue, generation: u32) {
+    if q.is_null() {
+        return;
+    }
+    unsafe {
+        libc::pthread_mutex_lock(ptr::addr_of_mut!((*q).m));
+        (*q).read_generation = generation;
+        libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
     }
 }
 
@@ -835,6 +878,35 @@ mod tests {
         assert!(aq_would_park(qp));
         aq_abort(qp);
         assert_eq!(parked.join().unwrap(), -1);
+        aq_destroy(qp);
+    }
+
+    /// **The seek that finds its producer parked.** The consumer moves on to a new seek and drains
+    /// the full queue; the push that was parked on it then goes through, and its AU, read at the old
+    /// position, must not be the first thing the consumer finds.
+    #[test]
+    fn a_push_parked_across_a_seek_queues_nothing_until_the_producer_reads_under_it() {
+        let mut q = aq_new(100);
+        let qp = &mut *q as *mut AuQueue;
+        push_n(qp, 1, 120);
+        let addr = qp as usize;
+        let parked = std::thread::spawn(move || {
+            let au = [0u8; 10];
+            aq_push(addr as *mut AuQueue, au.as_ptr(), 10, 1, 1, 1)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!parked.is_finished(), "PRECONDITION: the producer is parked on an AU");
+
+        aq_take_only(qp, 1);
+        pop_one(qp);
+        assert_eq!(parked.join().unwrap(), 0, "the producer goes on reading");
+        assert_eq!(aq_bytes(qp), 0, "the AU it was parked on is dropped");
+        push_n(qp, 3, 10);
+        assert_eq!(aq_bytes(qp), 0, "and so is what it reads before it has carried the seek out");
+
+        aq_reads_under(qp, 1);
+        push_n(qp, 3, 10);
+        assert_eq!(aq_bytes(qp), 30, "what it reads after the seek is queued");
         aq_destroy(qp);
     }
 

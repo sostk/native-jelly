@@ -12,7 +12,7 @@
 //! run on the main thread too and deliberately do not take one: they only publish to `SHARED`.
 use super::shared::{HlsPlayCompletion, HlsPrimeKind, Stage};
 use super::SeekMode;
-use super::{log, sink, threads, ACB_OK, PTYPE, SHARED, TX};
+use super::{log, sink, threads, DemuxSeek, ACB_OK, PTYPE, SHARED, TX};
 use crate::aq::{AuNode, AuQueue};
 use nj_net::stream::HttpStream;
 use nj_base::task::MainThread;
@@ -180,12 +180,9 @@ pub(crate) struct Engine {
     /// this Load is a conversion started at an offset, whose first keyframe may carry the film's
     /// time or 0.
     pub anchor_at_rebase: bool,
-    // In-place seek only: keyframes this far AHEAD of the seek target are stale frames the demuxer
-    // produced from its pre-flush read position before the reopen+av_seek won the race (playback
-    // drifts forward during a long scrub) — reject them so the rebase anchors on the REAL post-seek
-    // keyframe, not the drifted one. `rebase_drops` caps the rejections so a sparse-keyframe file or
-    // a genuinely-failed av_seek can't hang the rebase.
-    pub rebase_drops: i32,
+    /// The seek whose access units the lanes take ([`seek_demuxer`]); 0 is the fresh Load's own, an
+    /// armed resume included.
+    pub seek_generation: u32,
     pub seek_armed_at: u32, // SDL-ticks when the current in-place seek was armed (stuck watchdog)
     pub seek_retries: i32,  // cheap reopen-retries attempted before escalating to a full reload
     pub flushed: bool,      // Kodi m_flushed: set on an in-place seek flush; the first
@@ -200,10 +197,6 @@ pub(crate) struct Engine {
     /// first since the open or seek (`SHARED.first_audio_pts`) — once Starfish accepted it.
     /// `None` until then; reset with `max_fed_audio_pts`. See [`audio_lead_in`].
     pub audio_start_fp: Option<i64>,
-    /// Audio AUs the stale-ahead guard dropped since this open or seek ([`audio_stale_ahead`]);
-    /// reset with `max_fed_audio_pts`. Counts what the `a#` feed counter cannot (it counts
-    /// accepted AUs), and paces the event-log line that reports the drops.
-    pub audio_stale_dropped: u32,
     /// The feed-ahead throttle's reference position, run on between the pipeline's 5 Hz
     /// position reports (see [`FeedPace`]).
     pub feed_pace: FeedPace,
@@ -1962,7 +1955,7 @@ fn start_bufferfeed_inner(
         eos_pushed: false,
         rebase_pending,
         anchor_at_rebase,
-        rebase_drops: 0,
+        seek_generation: 0,
         seek_armed_at: 0,
         seek_retries: 0,
         flushed: false,
@@ -1971,7 +1964,6 @@ fn start_bufferfeed_inner(
         max_fed_video_pts: 0,
         max_fed_audio_pts: 0,
         audio_start_fp: None,
-        audio_stale_dropped: 0,
         feed_pace: FeedPace::default(),
         seek_base_pts: 0,
         prime_play: false,
@@ -1991,8 +1983,8 @@ fn start_bufferfeed_inner(
         report_stop: Some(report_stop),
         preview_abandon: false,
         dv_start: dv_start_for(ps, {
-            let armed = SHARED.seek_to_ns.load(Ordering::Relaxed);
-            (armed >= 0).then_some(armed)
+            let armed = *SHARED.demux_seek.lock().unwrap();
+            armed.map(|seek| seek.target_ns)
         }),
     };
     // Select this session's direct-play seek mode (`SeekMode`, mod.rs, whose SCOPE note argues why
@@ -2051,7 +2043,7 @@ fn install_synthetic_playurl(
 /// time. Call BEFORE start_bufferfeed (resume) or via reload_at (mid-play seek).
 pub(crate) fn arm_seek(target_ns: i64) {
     let t = target_ns.max(0);
-    SHARED.seek_to_ns.store(t, Ordering::Release);
+    *SHARED.demux_seek.lock().unwrap() = Some(DemuxSeek { target_ns: t, generation: 0 });
     SHARED.disp_base.store(0, Ordering::Relaxed);
     SHARED.playpos_ns.store(t, Ordering::Relaxed); // instant HUD feedback until frames land
 }
@@ -2075,7 +2067,7 @@ pub(crate) fn arm_offset_rebase(offset_ns: i64) {
 /// timeline identical to fresh play. Plain fresh play does not (its first keyframe is already ~0).
 fn first_keyframe_rebase() -> (bool, bool) {
     let anchor = SHARED.offset_rebase.swap(false, Ordering::Relaxed);
-    (SHARED.seek_to_ns.load(Ordering::Relaxed) >= 0 || anchor, anchor)
+    (SHARED.demux_seek.lock().unwrap().is_some() || anchor, anchor)
 }
 
 /// Resume/seek AT the first Load. A direct-play item seeks the demuxer (av_seek via arm_seek).
@@ -2591,8 +2583,29 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     }
 }
 
+/// Send the demuxer to `target_ns` for an in-place seek, and leave everything read before it behind:
+/// both lanes are emptied, and from here on they take only what the demuxer reads once it has carried
+/// this seek out. The unit it is parked on and whatever it reads on its way there are refused, so
+/// the first keyframe the video lane gives is this seek's landing ([`crate::aq::aq_take_only`]).
+pub(crate) fn seek_demuxer(eng: &mut Engine, target_ns: i64) {
+    eng.seek_generation = eng.seek_generation.wrapping_add(1);
+    for q in [eng.aq_video.as_mut(), eng.aq_audio.as_mut()].into_iter().flatten() {
+        crate::aq::aq_take_only(&mut **q, eng.seek_generation);
+    }
+    drain_aq(eng);
+    SHARED.seek_target_ns.store(target_ns, Ordering::Relaxed);
+    repeat_demuxer_seek(eng);
+}
+
+/// Ask the demuxer again for the in-place seek under way, whose av_seek may have failed. It is the
+/// same seek, so a landing that is only slow still counts.
+pub(crate) fn repeat_demuxer_seek(eng: &Engine) {
+    let target_ns = SHARED.seek_target_ns.load(Ordering::Relaxed).max(0);
+    *SHARED.demux_seek.lock().unwrap() = Some(DemuxSeek { target_ns, generation: eng.seek_generation });
+}
+
 /// free every queued AU + the held pending one, BOTH lanes (seek + teardown).
-pub(crate) fn drain_aq(eng: &mut Engine) {
+fn drain_aq(eng: &mut Engine) {
     drain_one(eng.aq_video.as_mut());
     drain_one(eng.aq_audio.as_mut());
     eng.pending_video = None;
@@ -2637,58 +2650,19 @@ pub(crate) const MAX_FEED_AHEAD_NS: i64 = 1_600_000_000;
 /// restarted at 0 lands an offset away, and below this offset the two readings differ by less.
 const FILM_TIME_KEYFRAME_SLACK_NS: i64 = 5_000_000_000;
 pub(crate) const AUDIO_SLACK_NS: i64 = 2_000_000_000;
-// A fed pts this far below a lane's high-water is a stale pre-seek AU (past the B-frame reorder
-// distance) → drop it rather than feed a backward jump.
+// A fed pts this far below a lane's high-water (past the B-frame reorder distance) was fed already:
+// drop it rather than feed a backward jump. Within one timeline the demuxer goes back when a slow
+// seek was asked again (`repeat_demuxer_seek`): it reads on after the landing, then seeks once more.
 const STALE_BACKJUMP_NS: i64 = 2_000_000_000;
-// In-place-seek rebase guard: a first-keyframe this far from the seek target is a stale pre-reopen
-// frame from the drifted read position, not the real post-seek keyframe. av_seek(BACKWARD) lands
-// AT/BEFORE the target, so a valid anchor is never ahead and is at most ~one GOP behind — hence a
-// tight AHEAD bound and a looser BEHIND bound (to tolerate sparse keyframes). Capped by MAX_REBASE_DROPS.
-const SEEK_STALE_AHEAD_NS: i64 = 6_000_000_000;
-const SEEK_STALE_BEHIND_NS: i64 = 30_000_000_000;
-const MAX_REBASE_DROPS: i32 = 240;
-// Audio counterpart of the rebase guard: an audio AU this far AHEAD of the video high-water is a
-// stale drifted frame (the demuxer's pre-reopen audio after a seek). Feeding it poisons
-// max_fed_audio_pts (and then the backjump guard drops all LEGIT audio until the demux catches
-// up to the poisoned mark → seconds of silence). Legit audio lead is bounded by the throttle to
-// ~MAX_FEED_AHEAD+AUDIO_SLACK (3.6s), so 5s has margin. It was 15s, and a stuck-retry seek fed
-// stale audio 14.9s ahead — 13s of user-audible silence after a rapid 10s-back tap burst.
-//
-// It applies only until the timeline's first audio AU has been accepted (see `audio_stale_ahead`):
-// stale audio is what the demuxer pushed before it took the seek, so it sits AT THE HEAD of the
-// audio queue, ahead of the first legitimate AU. Once audio has flowed, a later AU far past the
-// fed video is legitimate audio the demuxer read while the video sink answered BufferFull (a full
-// video queue is 4-6.6 s of a 4K remux, and the audio interleaved with it is as far ahead). The
-// throttle paces it; while a prime hold or an unknown presentation (PRES_NONE) lifts the
-// throttle, only the sink's BufferFull does. (The stale check runs BEFORE the throttle in the
-// lane, so the old unconditional bound dropped such an AU before the throttle could hold it.)
-const AUDIO_STALE_AHEAD_NS: i64 = 5_000_000_000;
-/// The stale-ahead drop is logged for the first AU dropped since an open or seek and then once per
-/// this many, so a long run of drops is visible in a device log without flooding it.
-const AUDIO_STALE_LOG_EVERY: u32 = 100;
-
-/// Whether an audio AU at fed pts `fp` is stale audio from before a seek's reopen, to be dropped.
-///
-/// Stale audio sits at the head of the audio queue, in front of the AU the demuxer marked as the
-/// first of the new timeline, so the guard applies only **until audio has been accepted since the
-/// open or seek** (`audio_opened`). After that, an AU far ahead of the fed video (`fed_video`,
-/// what the sink ACCEPTED) is audio the demuxer read while the video sink answered BufferFull, and
-/// the feed-ahead throttle or the sink's own BufferFull paces it. An AU in the timeline's lead-in
-/// ([`audio_lead_in`]) is never stale, and with no video accepted yet there is nothing to measure
-/// against.
-fn audio_stale_ahead(fp: i64, lead_in: bool, fed_video: i64, audio_opened: bool) -> bool {
-    !audio_opened && !lead_in && fed_video > 0 && fp > fed_video + AUDIO_STALE_AHEAD_NS
-}
 /// How far past the start of its timeline the audio lane may feed whatever the clock says.
 ///
 /// **A track whose audio starts late must still reach Starfish before the clock can move.** An
 /// MKV audio `Delay` (an 11.008 s E-AC-3 track on a WEB-DL, 2026-10) puts the first audio AU
 /// seconds past the first video one. Starfish's clock waits for audio, so `pres_fed` sits at 0
-/// and the video lane stops [`MAX_FEED_AHEAD_NS`] in — and the audio AU, far past both, was
-/// dropped as stale by [`AUDIO_STALE_AHEAD_NS`] and would have been held by the throttle anyway.
-/// Nothing moved again: the picture buffered forever, while a resume past the gap played. The
-/// AU the demuxer marked as its first since the open or seek is the real start, never stale
-/// pre-seek audio (that was pushed before the mark), so it and the next 2 s are fed regardless.
+/// and the video lane stops [`MAX_FEED_AHEAD_NS`] in — and the throttle would hold the audio AU,
+/// far past both.
+/// Nothing moved again: the picture buffered forever, while a resume past the gap played. So the
+/// AU the demuxer marked as its first since the open or seek and the next 2 s are fed regardless.
 /// 2 s is under the throttle's own audio lead ([`MAX_FEED_AHEAD_NS`] + [`AUDIO_SLACK_NS`]), so a
 /// track that starts on time is fed exactly as before.
 ///
@@ -3274,30 +3248,8 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
             if es == 1 && key != 0 {
                 let completing_in_place_seek = eng.flushed;
                 let mut segment_installed = false;
-                // In-place seek: drop a keyframe that landed well AHEAD of the target — it's a stale
-                // frame from the pre-flush read position (the reopen+av_seek hasn't taken effect yet),
-                // not the real post-seek keyframe. Capped so a failed av_seek can't hang the rebase.
-                if eng.flushed {
-                    let target = SHARED.seek_target_ns.load(Ordering::Relaxed);
-                    let stale = target >= 0
-                        && (pts - target > SEEK_STALE_AHEAD_NS
-                            || target - pts > SEEK_STALE_BEHIND_NS);
-                    if stale && eng.rebase_drops < MAX_REBASE_DROPS {
-                        eng.rebase_drops += 1;
-                        if eng.rebase_drops == 1 {
-                            log(&format!(
-                                "rebase: dropping stale kf pts={}s (target {}s)",
-                                pts / 1_000_000_000,
-                                target / 1_000_000_000
-                            ));
-                        }
-                        eng.pending_video = None;
-                        continue;
-                    }
-                }
-                // The landing, as the Dolby Vision guard meets it: AFTER the stale-keyframe drop (a
-                // stale keyframe is no landing) and BEFORE any `Seek`, `setTimeToDecode` or
-                // `pts_shift` write, so a withdrawn landing leaves the pipeline untouched. Not for a
+                // The landing, as the Dolby Vision guard meets it: BEFORE any `Seek`, `setTimeToDecode`
+                // or `pts_shift` write, so a withdrawn landing leaves the pipeline untouched. Not for a
                 // flushed keyframe in `Reload` mode: it anchors nothing and the pump's own reload is
                 // on its way.
                 if !(eng.flushed && super::seek_mode() == SeekMode::Reload) && meet_dv_landing(eng, pts, key) {
@@ -3542,8 +3494,8 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
 
 /// Whether an audio AU at fed pts `fp` is in its timeline's lead-in: it is the AU the demuxer
 /// marked as the first since its open or seek (`opens`), or lies within [`AUDIO_LEAD_IN_NS`] past
-/// the one that was accepted (`start`). Lead-in audio is fed ahead of the clock: neither the
-/// stale-ahead drop nor the feed-ahead throttle applies to it.
+/// the one that was accepted (`start`). Lead-in audio is fed ahead of the clock: the feed-ahead
+/// throttle does not apply to it.
 fn audio_lead_in(fp: i64, opens: bool, start: Option<i64>) -> bool {
     opens || start.is_some_and(|s| fp >= s && fp - s < AUDIO_LEAD_IN_NS)
 }
@@ -3584,27 +3536,6 @@ fn feed_audio_lane(mt: &MainThread, eng: &mut Engine) {
         let first_pts = SHARED.first_audio_pts.load(Ordering::Acquire);
         let opens = first_pts != i64::MIN && pts == first_pts;
         let lead_in = audio_lead_in(fp, opens, eng.audio_start_fp);
-        // Stale drifted audio from before a seek's reopen: far AHEAD of the freshly-anchored video.
-        // Drop it (else it poisons max_fed_audio_pts and stalls the audio clock → playback sticks).
-        // Only until audio has flowed since the open or seek: audio the demuxer read past a
-        // backpressured video sink is far ahead too, legitimately (see `audio_stale_ahead`).
-        let audio_opened = eng.audio_start_fp.is_some() || eng.max_fed_audio_pts > 0;
-        if audio_stale_ahead(fp, lead_in, eng.max_fed_video_pts, audio_opened) {
-            eng.pending_audio = None;
-            eng.audio_stale_dropped = eng.audio_stale_dropped.saturating_add(1);
-            // Silent drops are how a remux lost 75 s of its audio upstream: say so, paced.
-            if eng.audio_stale_dropped == 1 || eng.audio_stale_dropped % AUDIO_STALE_LOG_EVERY == 0 {
-                log(&format!(
-                    "feed: audio dropped as stale ahead: fed={}ms is {}ms past the video fed so far \
-                     ({}ms), before any audio of this timeline was accepted ({} dropped since the open/seek)",
-                    fp / 1_000_000,
-                    (fp - eng.max_fed_video_pts) / 1_000_000,
-                    eng.max_fed_video_pts / 1_000_000,
-                    eng.audio_stale_dropped
-                ));
-            }
-            continue;
-        }
         if fp < eng.max_fed_audio_pts - STALE_BACKJUMP_NS {
             eng.pending_audio = None; // stale (a big backward jump)
             continue;
@@ -4443,7 +4374,7 @@ mod prime_livelock_tests {
             eos_pushed: false,
             rebase_pending: false,
             anchor_at_rebase: false,
-            rebase_drops: 0,
+            seek_generation: 0,
             seek_armed_at: 0,
             seek_retries: 0,
             flushed: false,
@@ -4452,7 +4383,6 @@ mod prime_livelock_tests {
             max_fed_video_pts: 0,
             max_fed_audio_pts: 0,
             audio_start_fp: None,
-            audio_stale_dropped: 0,
             feed_pace: FeedPace::default(),
             seek_base_pts: 0,
             prime_play: true,
@@ -4536,7 +4466,7 @@ mod prime_livelock_tests {
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mut eng = engine_after_reload();
         push_one_segment(&mut eng);
@@ -4603,7 +4533,7 @@ mod prime_livelock_tests {
         let _slow = SlowFeed::arm(step_us);
         let mt = unsafe { nj_base::task::MainThread::assume() };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
         let mut eng = engine_after_reload();
         push_one_segment(&mut eng);
         let mut ticks = 0;
@@ -4647,7 +4577,7 @@ mod prime_livelock_tests {
         let _slow = SlowFeed::arm(1_000);
         let mt = unsafe { nj_base::task::MainThread::assume() };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mut eng = engine_after_reload();
         push_one_segment(&mut eng);
@@ -4696,7 +4626,7 @@ mod prime_livelock_tests {
         let mt = unsafe { nj_base::task::MainThread::assume() };
         const PRES: i64 = 10_000_000_000;
         SHARED.pres_fed.store(PRES, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mut eng = engine_after_reload();
         eng.prime_play = false;
@@ -4740,7 +4670,7 @@ mod prime_livelock_tests {
         let old = SHARED.hls_prime_runway_ms.swap(3_000, Ordering::Relaxed);
         let _restore = Restore { runway: old };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         let mut eng = engine_after_reload();
@@ -4789,7 +4719,7 @@ mod prime_livelock_tests {
         };
         let _restore = restore;
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         let mut eng = engine_after_reload();
@@ -4848,7 +4778,7 @@ mod prime_livelock_tests {
             trial_reserve: SHARED.hls_trial_reserve_ms.swap(500, Ordering::Relaxed),
         };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         let mut eng = engine_after_reload();
@@ -4958,7 +4888,7 @@ mod prime_livelock_tests {
             paused: old_paused,
         };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
         SHARED.begin_hls_recovery();
         SHARED.observe_hls_recovery(500_000, std::time::Duration::from_secs(2));
 
@@ -5225,7 +5155,7 @@ mod prime_livelock_tests {
             rebuffering: SHARED.hls_rebuffering.swap(true, Ordering::Relaxed),
         };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         let mut eng = engine_after_reload();
@@ -5281,7 +5211,7 @@ mod prime_livelock_tests {
             rebuffering: SHARED.hls_rebuffering.swap(true, Ordering::Relaxed),
         };
         SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
 
         let mt = unsafe { nj_base::task::MainThread::assume() };
         let mut eng = engine_after_reload();
@@ -5353,7 +5283,7 @@ mod offset_reload_tests {
         // What `reload_transcode_start` leaves behind: the reset's presented position, no seek armed,
         // and the conversion's offset armed.
         SHARED.pres_fed.store(0, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
         SHARED.pts_shift.store(0, Ordering::Relaxed);
         arm_offset_rebase(OFFSET_NS);
         let mut eng = super::prime_livelock_tests::engine_after_reload();
@@ -6728,8 +6658,8 @@ mod audio_lead_in_tests {
 /// failing WEB-DL (E-AC-3 with an MKV `Delay` of 11.008 s): `SMP Play`, `feed v#1..v#4`, the
 /// demuxer's `first audio at 11008ms`, then no `feed a#` line at all and `timeline playing t=0s`
 /// for good. Starfish's clock waits for audio, so `pres_fed` stays 0 and the video lane stops
-/// [`MAX_FEED_AHEAD_NS`] in; the audio lane dropped every AU as stale because each was more than
-/// [`AUDIO_STALE_AHEAD_NS`] past that video. These tests drive the real lanes through
+/// [`MAX_FEED_AHEAD_NS`] in; the audio lane must not wait for that clock as well, however far past
+/// it the first AU lies. This drives the real lanes through
 /// [`feed_both_lanes`] against the host feed seam, in the state a progressive start leaves:
 /// Play already issued, nothing presented (`pres_fed` 0, not [`PRES_NONE`]).
 #[cfg(all(test, feature = "hostsim"))]
@@ -6751,8 +6681,8 @@ mod late_audio_start_tests {
     }
 
     /// An engine past `SMP Play` at offset 0 holding the film's first 12 s: video from 0, audio
-    /// from [`AUDIO_DELAY_NS`]. `first_audio` is what the demuxer published as its first audio.
-    fn started_with_late_audio(first_audio: i64) -> Engine {
+    /// from [`AUDIO_DELAY_NS`], which the demuxer published as its first audio.
+    fn started_with_late_audio() -> Engine {
         let mut eng = super::prime_livelock_tests::engine_after_reload();
         eng.prime_play = false;
         let au = [0u8; 64];
@@ -6764,7 +6694,7 @@ mod late_audio_start_tests {
         for i in 0..200 {
             crate::aq::aq_push(qa, au.as_ptr(), au.len() as c_int, AUDIO_DELAY_NS + i * A_STEP_NS, 1, 2);
         }
-        SHARED.first_audio_pts.store(first_audio, Ordering::Relaxed);
+        SHARED.first_audio_pts.store(AUDIO_DELAY_NS, Ordering::Relaxed);
         eng
     }
 
@@ -6778,7 +6708,7 @@ mod late_audio_start_tests {
     fn arm() -> Restore {
         crate::player::ffi_host::force_clocksink_for_test(true);
         SHARED.pres_fed.store(0, Ordering::Relaxed);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
         Restore
     }
 
@@ -6786,12 +6716,13 @@ mod late_audio_start_tests {
     fn a_track_whose_audio_starts_late_reaches_the_sink() {
         let _serial = nj_base::testlock::serial();
         let _restore = arm();
-        let mut eng = started_with_late_audio(AUDIO_DELAY_NS);
+        let mut eng = started_with_late_audio();
         run_ticks(&mut eng);
 
         // Precondition: the video lane fed and then stopped at the throttle, as on the device.
         assert!(
-            eng.max_fed_video_pts > 0 && eng.max_fed_video_pts < AUDIO_DELAY_NS - AUDIO_STALE_AHEAD_NS,
+            eng.max_fed_video_pts > 0
+                && eng.max_fed_video_pts < AUDIO_DELAY_NS - MAX_FEED_AHEAD_NS - AUDIO_SLACK_NS,
             "PRECONDITION FAILED, not the defect: video fed to {}ns — the host sink is not armed \
              or the throttle did not hold the video lane short of the audio",
             eng.max_fed_video_pts
@@ -6802,39 +6733,26 @@ mod late_audio_start_tests {
             "the lead-in was fed ahead of the clock (audio to {}ns)",
             eng.max_fed_audio_pts
         );
-        // Past the lead-in the throttle holds the audio — held, not dropped as stale.
+        // Past the lead-in the throttle holds the audio.
         let next = eng.pending_audio.as_ref().map(|n| unsafe { crate::aq::au_fields(n.0) }.2);
         assert_eq!(next, Some(eng.max_fed_audio_pts + A_STEP_NS), "the next AU waits for the clock");
     }
-
-    #[test]
-    fn audio_far_ahead_that_does_not_open_the_timeline_is_still_dropped_as_stale() {
-        let _serial = nj_base::testlock::serial();
-        let _restore = arm();
-        // The demuxer has not marked these AUs: stale pre-seek audio looks exactly like this.
-        let mut eng = started_with_late_audio(i64::MIN);
-        run_ticks(&mut eng);
-
-        assert!(eng.max_fed_video_pts > 0, "PRECONDITION FAILED: the host sink fed no video");
-        assert_eq!(eng.max_fed_audio_pts, 0, "stale audio must not reach the sink");
-        assert_eq!(eng.audio_start_fp, None);
-    }
 }
 
-/// **Audio the demuxer read past a backpressured video sink is fed, not dropped as stale**
+/// **Audio the demuxer read past a backpressured video sink is fed, not dropped**
 /// (upstream #1343). While the video sink answers BufferFull the demuxer keeps reading: a full
 /// video queue is 4-6.6 s of a 4K remux, and the audio interleaved with it is that far past
-/// `max_fed_video_pts`. The stale-ahead guard used to drop every such AU, silently — on the
-/// reporter's set 75 s of a 204 s remux's audio — because it measured against the fed video even
-/// after this timeline's audio had flowed. The guard exists for pre-seek audio at the HEAD of the
-/// queue, so it now applies only until audio has been accepted since the open or seek.
+/// `max_fed_video_pts`. A guard that took audio so far ahead for audio from before a seek used to
+/// drop every such AU, silently — on the reporter's set 75 s of a 204 s remux's audio. How far an
+/// AU is from the fed video says nothing about where it was read; the lanes take only what was
+/// read under the current seek ([`seek_demuxer`]).
 #[cfg(all(test, feature = "hostsim"))]
 mod backpressured_audio_tests {
     use super::*;
 
     const FED_VIDEO_NS: i64 = 20_000_000_000;
     const A_STEP_NS: i64 = 32_000_000;
-    /// The first queued AU: past the fed video by more than [`AUDIO_STALE_AHEAD_NS`].
+    /// The first queued AU: past the fed video by more than the throttle would allow.
     const FIRST_QUEUED_NS: i64 = FED_VIDEO_NS + 5_500_000_000;
     const QUEUED: i64 = 15;
 
@@ -6850,14 +6768,12 @@ mod backpressured_audio_tests {
     /// A playing engine whose audio has flowed since 1 s, whose video lane is parked at
     /// [`FED_VIDEO_NS`] behind a full sink, and whose audio queue holds [`QUEUED`] AUs the
     /// demuxer read past it. Presentation is unknown, so the feed-ahead throttle is lifted.
-    fn backpressured(audio_flowed: bool) -> Engine {
+    fn backpressured() -> Engine {
         let mut eng = super::prime_livelock_tests::engine_after_reload();
         eng.prime_play = false;
         eng.max_fed_video_pts = FED_VIDEO_NS;
-        if audio_flowed {
-            eng.audio_start_fp = Some(1_000_000_000);
-            eng.max_fed_audio_pts = FIRST_QUEUED_NS - A_STEP_NS;
-        }
+        eng.audio_start_fp = Some(1_000_000_000);
+        eng.max_fed_audio_pts = FIRST_QUEUED_NS - A_STEP_NS;
         let au = [0u8; 64];
         let qa = &mut **eng.aq_audio.as_mut().unwrap() as *mut crate::aq::AuQueue;
         for i in 0..QUEUED {
@@ -6870,7 +6786,7 @@ mod backpressured_audio_tests {
 
     fn arm() -> Restore {
         crate::player::ffi_host::force_clocksink_for_test(true);
-        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+        *SHARED.demux_seek.lock().unwrap() = None;
         Restore
     }
 
@@ -6885,24 +6801,13 @@ mod backpressured_audio_tests {
     fn audio_read_past_a_full_video_sink_reaches_the_sink() {
         let _serial = nj_base::testlock::serial();
         let _restore = arm();
-        let mut eng = backpressured(true);
+        let mut eng = backpressured();
         run_ticks(&mut eng);
         assert_eq!(
             eng.max_fed_audio_pts,
             FIRST_QUEUED_NS + (QUEUED - 1) * A_STEP_NS,
-            "every queued AU was fed, none dropped as stale"
+            "every queued AU was fed, none dropped"
         );
-        assert_eq!(eng.audio_stale_dropped, 0);
-    }
-
-    #[test]
-    fn stale_audio_before_this_timeline_flowed_is_still_dropped_and_counted() {
-        let _serial = nj_base::testlock::serial();
-        let _restore = arm();
-        let mut eng = backpressured(false);
-        run_ticks(&mut eng);
-        assert_eq!(eng.max_fed_audio_pts, 0, "stale audio must not reach the sink");
-        assert_eq!(eng.audio_stale_dropped, QUEUED as u32);
     }
 }
 

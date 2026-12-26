@@ -9896,9 +9896,9 @@ pub(crate) fn demux(
                 // INNER read loop
                 loop {
                     // Direct-play seek (and the armed resume, which is just a seek published before
-                    // the first read): the pump leaves a target ns in SHARED.seek_to_ns and THIS
+                    // the first read): the pump leaves a target in SHARED.demux_seek and THIS
                     // thread — the only one that ever touches `fmt` — av_seek_frame's between two
-                    // av_read_frame calls. A transcode leaves seek_to_ns=-1 (start.mkv is already
+                    // av_read_frame calls. A transcode leaves none (start.mkv is already
                     // 0-based at &offset) and so skips this.
                     //
                     // It used to be an INTERRUPT instead: the pump shutdown(2)'d the socket to break
@@ -9908,11 +9908,11 @@ pub(crate) fn demux(
                     // so libavformat treats a read error as recoverable, calls seek_cb, and gets a
                     // brand-new connection at the same offset — av_read_frame never returned an
                     // error, the inner loop never broke, and no reopen ever happened. Every
-                    // direct-play seek ran out the stuck-watchdog on PRE-seek packets
-                    // (`rebase: dropping stale kf` at the old position) and escalated to a full
-                    // reload. Seeking here needs no interrupt at all, so nothing can race it.
-                    let seek_ns = SHARED.seek_to_ns.swap(-1, Ordering::Acquire);
-                    if seek_ns >= 0 {
+                    // direct-play seek ran out the stuck-watchdog on PRE-seek packets and
+                    // escalated to a full reload. Seeking here needs no interrupt at all; what this
+                    // thread still pushes before it gets here, the lanes refuse (`aq_take_only`).
+                    let seek = SHARED.demux_seek.lock().unwrap().take();
+                    if let Some(crate::player::DemuxSeek { target_ns: seek_ns, generation }) = seek {
                         // These are content from the old seek epoch until the first new packets land.
                         // Reset both the buffer facts and the transfer-window hysteresis together so
                         // a seek cannot splice old reserve into a new low-rate observation.
@@ -9947,6 +9947,13 @@ pub(crate) fn demux(
                             "ff: seek {}s rv={sr}",
                             seek_ns / 1_000_000_000
                         ));
+                        if sr >= 0 {
+                            // A failed seek leaves the reader where it was. For an in-place seek what
+                            // it reads there is no landing, and stays refused until the pump asks again
+                            // or reloads. A fresh Load's lanes take it: the resume starts there instead.
+                            crate::aq::aq_reads_under(aq_p, generation);
+                            crate::aq::aq_reads_under(aqa_p, generation);
+                        }
                         headroom.restart(aq_p);
                         SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
                         if let Some(conv) = converter.as_mut() {

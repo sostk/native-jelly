@@ -75,7 +75,7 @@ direct-play capability.
   `/Sessions/Playing` at the first picture, then `/Progress` every 10 s and at once on
   `player::report_now` — pause, resume, seek, track change). The **demux thread body is `ff::demux`** (spawned by `engine::start_bufferfeed`): open
   the part URL, read+convert packets, push AUs to the two lanes; **and service seeks** — it
-  `av_seek_frame`s on `seek_to_ns` between two `av_read_frame` calls, which is the whole seek
+  `av_seek_frame`s on `demux_seek` between two `av_read_frame` calls, which is the whole seek
   mechanism (nothing interrupts it; see the seek gotcha below).
 - `shared.rs` — the engine's cross-thread transport, callback and clock state (each field replaces a
   C `volatile` global — `g_*`). Route ownership and route-changing intents are the separate
@@ -233,9 +233,16 @@ something.
   Image subtitles (PGS/VobSub) retain their decoder and their own authoring canvas. `ff::sub_canvas`
   reads that canvas via `avcodec_parameters_from_context` (no guessed struct offset), and
   `appkit::player_hud::sub_screen_rect` scales it into the video rectangle.
-- **A seek NEVER interrupts the demuxer.** The pump publishes the target in `seek_to_ns` and the
+- **A seek NEVER interrupts the demuxer.** The pump publishes the target in `demux_seek` and the
   demux thread — the only thread that touches the `AVFormatContext` — `av_seek_frame`s on it
-  between two reads. Do not reintroduce an interrupt: the pump used to `shutdown(2)` the socket to
+  between two reads. So it goes on pushing from its old position until it comes round, and in steady
+  playback it is parked in a push there, 5 to 10 s ahead of the playhead. That position can be
+  nearer to the target than the real landing, so no timestamp tells the two apart; the **generation**
+  does (`engine::seek_demuxer`): each in-place seek has a number, the lanes refuse whatever was read
+  under an earlier one (`aq::aq_take_only`), and the demuxer goes over to the new number only when
+  its `av_seek_frame` has succeeded. The first keyframe the video lane gives is therefore the
+  landing. The stuck watchdog's retry keeps the number, unless a newer target came in meanwhile.
+  Do not reintroduce an interrupt: the pump used to `shutdown(2)` the socket to
   break the read so the outer loop would reopen and seek, and it could not work, because our AVIO
   is **seekable** (`seek_cb` reopens with a byte `Range`), so libavformat treats the broken read as
   recoverable, calls `seek_cb`, gets a fresh connection at the same offset and reads on.
