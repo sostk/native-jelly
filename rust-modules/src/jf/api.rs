@@ -324,6 +324,15 @@ impl<'a> Jf<'a> {
         parse(path, &r.body)
     }
 
+    pub(crate) fn movie_guide_status(&self) -> Option<bool> {
+        let (status, plugin) = self.get_status::<serde_json::Value>("/MovieGuide/Status");
+        match status {
+            Some(200) => Some(plugin.is_some_and(|p| p["Version"] == 1)),
+            Some(401 | 403 | 404) => Some(false),
+            _ => None,
+        }
+    }
+
     fn get_status<T: DeserializeOwned>(&self, path: &str) -> (Option<i32>, Option<T>) {
         match self.send(path, Method::Get, None) {
             None => (None, None),
@@ -1395,7 +1404,17 @@ mod tests {
         assert_eq!(states(jf.home_shelves(12).unwrap()), [row("livetv", Some(1)), row("television", Some(1))]);
         assert_eq!(states(jf.library_shelves(section, 12).unwrap()), [row("inprogress", Some(1)), row("recentlyadded", Some(1))]);
         assert!(jf.continue_watching_items(12).unwrap().1);
-        assert!(!crate::jf::livetv::guide(server.sid).unwrap().schedule_missing);
+        assert!(server.seen().iter().all(|p| !p.contains("/MovieGuide/Status")));
+        assert!(!crate::jf::livetv::guide(server.sid, |_| {}).unwrap().schedule_missing);
+        client.movie_guide_gen.store(client.token_gen(), std::sync::atomic::Ordering::Relaxed);
+        let mut early = false;
+        let guide = crate::jf::livetv::guide(server.sid, |tv| {
+            assert_eq!(tv.channels.len(), 1);
+            assert!(server.seen().iter().all(|p| !p.contains("/MovieGuide/Schedule")));
+            early = true;
+        }).unwrap();
+        assert!(early && !guide.channels.is_empty());
+        client.movie_guide_gen.store(0, std::sync::atomic::Ordering::Relaxed);
 
         fail(&["/Items/Latest", "/LiveTv", "/Shows/NextUp"]);
         assert_eq!(states(jf.home_shelves(12).unwrap()), [row("livetv", None), row("television", None)]);
@@ -1405,7 +1424,7 @@ mod tests {
         assert_eq!((deck.len(), whole), (1, false));
 
         fail(&["/LiveTv/Programs"]);
-        let guide = crate::jf::livetv::guide(server.sid).unwrap();
+        let guide = crate::jf::livetv::guide(server.sid, |_| {}).unwrap();
         assert_eq!((guide.channels.len(), guide.schedule_missing), (1, true));
 
         fail(&["/Items/Latest", "/UserItems/Resume", "/Shows/NextUp"]);

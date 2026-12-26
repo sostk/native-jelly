@@ -131,6 +131,9 @@ pub struct Client {
     // share a value: a cache that only compares "did this number move" therefore also flushes
     // when `client()` starts answering with a different server.
     token_gen: AtomicU32,
+    /// Token generation that discovered the optional Movie Guide plugin on Home.
+    pub(crate) movie_guide_gen: AtomicU32,
+    guide_probing: std::sync::Mutex<Option<u32>>,
     /// **Grant epoch**: which IDENTITY the token speaks for, as opposed to which token string it
     /// is. Moves only when a token is revoked (blanked) or admitted after a revocation — the two
     /// edges every change of who is asking passes through, because the registry blanks a slot's
@@ -276,6 +279,8 @@ impl Client {
             token: RwLock::new(token.to_owned()),
             client_id: client_id.to_owned(),
             token_gen: AtomicU32::new(generation),
+            movie_guide_gen: AtomicU32::new(0),
+            guide_probing: std::sync::Mutex::new(None),
             grant_epoch: AtomicU32::new(generation),
             instance_gen: generation,
             data_io_disabled: std::sync::atomic::AtomicBool::new(false),
@@ -342,6 +347,30 @@ impl Client {
     /// compiling untouched.
     pub fn token_gen(&self) -> u32 {
         self.token_gen.load(Relaxed)
+    }
+    // Serialize only admission and publication. A new credential can start
+    // immediately even if an earlier network request is still in flight.
+    pub(crate) fn begin_guide_probe(&self) -> Option<u32> {
+        let mut active = self.guide_probing.lock().ok()?;
+        let generation = self.token_gen();
+        if *active == Some(generation) { return None; }
+        *active = Some(generation);
+        Some(generation)
+    }
+
+    pub(crate) fn finish_guide_probe(&self, generation: u32, found: Option<bool>) -> bool {
+        let Ok(mut active) = self.guide_probing.lock() else { return false };
+        if *active != Some(generation) { return false; }
+        *active = None;
+        let Some(found) = found else { return false };
+        if self.token_gen() != generation { return false; }
+        self.movie_guide_gen.store(if found { generation } else { 0 }, Relaxed);
+        true
+    }
+
+    pub(crate) fn has_movie_guide(&self) -> bool {
+        let generation = self.movie_guide_gen.load(Relaxed);
+        generation != 0 && generation == self.token_gen()
     }
     pub(crate) fn instance_gen(&self) -> u32 { self.instance_gen }
     /// Resource capability only. Revocation is irreversible for this incarnation and never
@@ -1124,6 +1153,23 @@ mod tests {
         assert_eq!(IpVersion::of_host("192.0.2.1"), Some(IpVersion::V4));
         assert_eq!(IpVersion::of_host("2001:db8::1"), Some(IpVersion::V6));
         assert_eq!(IpVersion::of_host("server.example"), None);
+    }
+
+    #[test]
+    fn retokened_guide_probe_does_not_wait_for_or_get_overwritten_by_the_old_probe() {
+        let c = a_client("guide", "one");
+        let old = c.begin_guide_probe().unwrap();
+        assert!(c.begin_guide_probe().is_none());
+        c.set_token("two");
+        let new = c.begin_guide_probe().unwrap();
+        assert!(c.finish_guide_probe(new, Some(true)));
+        assert!(!c.finish_guide_probe(old, Some(false)));
+        assert!(c.has_movie_guide());
+        let next = c.begin_guide_probe().unwrap();
+        assert!(!c.finish_guide_probe(old, None));
+        assert_eq!(c.begin_guide_probe(), None);
+        assert!(c.finish_guide_probe(next, Some(false)));
+        assert!(!c.has_movie_guide());
     }
 
     /// The token generation is per-CLIENT (it was a process-global `TOKEN_GEN`). Two properties

@@ -14,7 +14,7 @@ pub(crate) struct ChromeSnapshot {
     binding: Option<(u32, u32)>,
     playlist_server: Option<crate::catalog::ServerId>,
     tabs_have_playlists: bool,
-    /// The current server's Home has an On Now shelf, so it has Live TV ([`Self::note_live_tv`]).
+    /// The server has tuner channels or the Movie Guide plugin.
     live_tv: bool,
     tabs_have_live: bool,
     profile_generation: Option<u32>,
@@ -106,7 +106,7 @@ impl ChromeSnapshot {
 
     pub(crate) fn playlist_server(&self) -> Option<crate::catalog::ServerId> { self.playlist_server }
 
-    /// Whether the current server has Live TV, as Home's On Now shelf shows it. Read at the next
+    /// Whether the current server offers a guide. Read at the next
     /// refresh, which then offers or withdraws the Live TV pill.
     pub(crate) fn note_live_tv(&mut self, on: bool) { self.live_tv = on; }
 

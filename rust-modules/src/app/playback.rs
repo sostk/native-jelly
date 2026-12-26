@@ -413,6 +413,8 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     // callers used to pass `last_input + HUD_LINGER_MS`, a timestamp taken BEFORE the blocking
     // resolve above, so a load longer than the 4.5 s linger expired the HUD before it was ever
     // drawn and the user got a blank screen instead of a transport.
+    // A channel tune has its own station ident. Keys and Pause still reveal the HUD.
+    let hud_ms = if ps.movie_channel.is_some() { 0 } else { hud_ms };
     bridge.seed_player_hud(hud_ms);
     if let Some(player) = super::bridge::player_mut(pages) {
         player.hud = HudState::IDLE;
@@ -788,6 +790,7 @@ pub(crate) fn exit_player(
     refresh_hubs_at: &mut u32,
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
+    ps.movie_channel = None;
     ps.cinema = None;
     ps.sleep = crate::route::SleepTimer::OFF;
     crate::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
@@ -812,13 +815,14 @@ pub(crate) fn exit_player(
     *refresh_hubs_at = clock::now().wrapping_add(800).max(1);
 }
 
-/// The episode is OVER — drained to EOS, or the user skipped a `final` credits marker.
+/// The item is over, either drained to EOS or skipped past a final credits marker.
+/// Movie channels advance in guide order, independently of the episode preference.
 /// Starts the queued episode when the show has one, else leaves the player exactly as
 /// `exit_player` would. There is no interstitial: "always the next episode" — except under the
 /// Next episode preference `Off` or a sleep timer set to the end of the video, which leave the
 /// player here like a film.
 ///
-/// Returns whether playback was handed off to Up Next (`true`) or the player was left (`false`).
+/// Returns true for a handoff (including a pending channel refill), false for an exit.
 /// `exit_player`'s `PopTo` only PARKS the navigation (`Dispatcher::request`, applied at the next
 /// commit), so `app.route()` still reads `Player` for the rest of this frame; a caller that needs
 /// to tell a real exit from an Up Next handoff — `dev::scenarios::maybe_replay_after_eos` is the
@@ -830,6 +834,27 @@ pub(crate) fn finish_playback(
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
+    if let Some(mut channel) = ps.movie_channel.take() {
+        use crate::route::ChannelStep;
+        if channel.profile == crate::catalog::session::current_gen() {
+            let already_stopped = channel.waiting;
+            let step = channel.advance();
+            if !already_stopped && step != ChannelStep::Exhausted {
+                ps.finished = true;
+                close_player_overlays(pages);
+                crate::player::stop_bufferfeed(ps, pa);
+            }
+            if step == ChannelStep::Waiting {
+                ps.movie_channel = Some(channel);
+                return true;
+            }
+            if step == ChannelStep::Ready && request_channel_movie(ps, bridge.metadata_mut(), channel, 0) {
+                return start_playback(ps, pa, 0, Origin::Unchanged, HUD_LINGER_MS, None, pages, bridge);
+            }
+        }
+        exit_player(ps, pa, refresh_hubs_at, pages);
+        return false;
+    }
     if let Some(mut cinema) = ps.cinema.take() {
         if crate::route::play_pending() { crate::route::cancel_play(ps); }
         close_player_overlays(pages);
@@ -942,6 +967,45 @@ pub(crate) fn play_up_next(
     // Leaving for the next episode is finishing this one (`route::scrobble_stop` takes the flag).
     ps.finished = true;
     play_queue_episode(ps, pa, hud_ms, pages, bridge, u)
+}
+
+pub(super) fn request_channel_movie(
+    ps: &mut crate::route::PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    mut channel: crate::route::MovieChannel,
+    resume_ns: i64,
+) -> bool {
+    let Some(item) = channel.films.get(channel.index) else { return false };
+    if !crate::route::request_play_movie_with(ps, meta, item, &movie_ctx(item), resume_ns, None) {
+        return false;
+    }
+    follow_new_playing(meta, item.sid, item.rk.clone());
+    channel.tuned_at = clock::now();
+    if channel.films.len() - channel.index <= 3 && channel.refill.is_none() {
+        let tail = &channel.films[channel.films.len() - 1];
+        if let Some(after) = crate::jf::ids::guid_of_key(&tail.rk) {
+            let (sid, number, profile) = (tail.sid, channel.number, channel.profile);
+            let name = channel.name.clone();
+            let result = channel.refill.get_or_insert_with(Default::default).clone();
+            if !nj_base::task::spawn_small("guide-refill", move || {
+                let next = std::panic::catch_unwind(|| {
+                    if crate::catalog::session::current_gen() != profile { return None; }
+                    let slots = crate::jf::livetv::channel_next(sid, number, &name, &after)?;
+                    Some(slots.into_iter().filter_map(|slot| Some(crate::catalog_fetch::PmsMovie {
+                        sid, rk: crate::jf::ids::rating_key(slot.movie_id.as_deref()?),
+                        title: slot.name, dur_ns: (slot.end_ms - slot.start_ms) * 1_000_000,
+                        ..Default::default()
+                    })).collect())
+                }).ok().flatten();
+                let _ = result.set(next);
+                nj_machine::idle::invalidate();
+            }) {
+                channel.refill = None;
+            }
+        }
+    }
+    ps.movie_channel = Some(channel);
+    true
 }
 
 fn cinema_item(cinema: &crate::route::Cinema) -> (&crate::catalog_fetch::PmsMovie, Option<crate::metadata::TrackChoice>) {
@@ -1378,10 +1442,40 @@ pub(crate) fn land_play_then_observe<S: ?Sized>(
 mod paused_seek_tests {
     use super::*;
 
+    // No pump runs here to land the seek. Leaving SHARED.seeking set overrides
+    // even a freshly seeded playback state in subsequent HUD visibility tests.
+    struct RestoreSeek {
+        seeking: bool,
+        display: i64,
+        target: i64,
+        resume: bool,
+    }
+
+    impl RestoreSeek {
+        fn capture() -> Self {
+            Self {
+                seeking: crate::player::SHARED.seeking.load(Relaxed),
+                display: crate::player::SHARED.seek_display_ns.load(Relaxed),
+                target: seek_pending(),
+                resume: resume_pend(),
+            }
+        }
+    }
+
+    impl Drop for RestoreSeek {
+        fn drop(&mut self) {
+            crate::player::SHARED.seeking.store(self.seeking, Relaxed);
+            crate::player::SHARED.seek_display_ns.store(self.display, Relaxed);
+            crate::player::TX.seek_to_ns.store(self.target, Relaxed);
+            set_resume_pend(self.resume);
+        }
+    }
+
     /// Every state this touches is a crate global, so the body holds `testlock::serial()`.
     #[test]
     fn a_scrub_commit_taken_while_paused_arms_the_repause_instead_of_resuming() {
         let _g = nj_base::testlock::serial();
+        let _restore = RestoreSeek::capture();
         let was_paused = crate::player::TX.paused.load(Relaxed);
         crate::player::TX.paused.store(true, Relaxed);
         let mut repause_at = 0i64;
@@ -1407,6 +1501,7 @@ mod paused_seek_tests {
     #[test]
     fn a_scrub_commit_taken_while_playing_arms_no_repause() {
         let _g = nj_base::testlock::serial();
+        let _restore = RestoreSeek::capture();
         let was_paused = crate::player::TX.paused.load(Relaxed);
         crate::player::TX.paused.store(false, Relaxed);
         set_resume_pend(false);

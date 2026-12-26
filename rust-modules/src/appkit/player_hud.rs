@@ -1185,6 +1185,13 @@ pub(crate) fn draw_readout(
         draw_failed_readout(ps, Painter::root(), failure_focus, measure);
         return;
     }
+    if let Some(channel) = ps.movie_channel.as_ref().filter(|c| c.tuning(now)) {
+        if let Some(mark) = crate::ui::icons::station(&channel.name) {
+            let rect = Rect::new((SCR_W - 300.0) * 0.5, (SCR_H - 168.0) * 0.5, 300.0, 168.0);
+            crate::ui::icons::draw(Painter::root(), mark, rect, theme::STATION_INK);
+            return;
+        }
+    }
     StatusOverlay::new(readout_frame(), caption, kind)
         .phase(now)
         .draw(&hud_env(), Painter::root());

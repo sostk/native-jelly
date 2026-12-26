@@ -135,7 +135,7 @@ pub(crate) enum AppFx {
     /// Read the Live TV guide of `sid` ([`crate::jf::livetv::guide`]) off the loop.
     LiveGuide {
         sid: crate::catalog::ServerId,
-        reply: std::sync::mpsc::Sender<Result<crate::jf::livetv::Guide, crate::jf::livetv::Error>>,
+        reply: std::sync::mpsc::Sender<crate::jf::livetv::GuideUpdate>,
     },
     /// Mark item `id` (a row key or an item id) a favourite of `sid`'s user (`on`), or unmark it
     /// ([`crate::jf::favourites::set`]) off the loop; the reply echoes both and whether the server
@@ -1274,6 +1274,8 @@ pub(crate) enum PlayIntent {
     /// boundary, and once Detail's `selected` becomes an owned per-page snapshot (rather than a
     /// process-wide catalog read) there is no `'static` row left to borrow.
     Movie(crate::catalog_fetch::PmsMovie),
+    /// A snapshot starting at the selected airing. Only its first film joins mid-stream.
+    Channel(std::sync::Arc<[crate::catalog_fetch::PmsMovie]>, u32, String),
 }
 
 pub(crate) trait ContentLike: AppLike<Memory = PageMemory> {}

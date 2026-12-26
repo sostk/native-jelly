@@ -11,8 +11,9 @@
 //!   selected programme: its name, its channel, its times, how long is left in it (or until it
 //!   starts), and what it is about.
 //!
-//! Pressing a channel, or any of its programmes, watches the channel now: a channel plays live, and
-//! the tab offers no recordings. Switching views keeps the selected channel: the toolbar hands it to
+//! Pressing a tuner programme watches the channel now. Movie Guide channels instead resolve a
+//! library item at the elapsed time. Their future cells open details, and they never preview.
+//! Switching views keeps the selected channel: the toolbar hands it to
 //! the other view's group (`Fx::Remember`), which seats on it.
 //!
 //! In the guide, Left and Right walk a channel's programmes, and the window follows in half-hour steps once the
@@ -31,9 +32,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
-use crate::jf::livetv::{Channel, Error, Guide, Programme};
+use crate::jf::livetv::{Channel, Error, GuideUpdate, Programme};
 use crate::appkit::channel_entry::{self, NumberEntry};
-use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab, PlayIntent};
+use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentArg, ContentReq, HomeTab, PlayIntent};
 use crate::ui::card_row;
 use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
 use crate::ui::frame::Budget;
@@ -168,6 +169,55 @@ struct Row {
     at: usize,
 }
 
+impl Row {
+    fn tune(&self, selected: Option<&Programme>, age: i64) -> Option<ContentReq> {
+        let (play, resume_ns) = if self.channel.is_movie_channel() {
+            let slot = selected.or_else(|| self.channel.on_at(age))?;
+            if slot.end_ms <= age { return None; }
+            if slot.start_ms > age {
+                let rk = crate::jf::ids::rating_key(slot.movie_id.as_deref()?);
+                return Some(ContentReq::Present(ContentArg::Detail { sid: self.movie.sid, rk }));
+            }
+            // The same on-demand route as a movie card, including normal source and track
+            // selection. Use the schedule at OK, never the viewer's saved resume position.
+            // Keep consecutive airings (even repeats), stopping at a gap in the schedule.
+            let mut movies = Vec::new();
+            let mut expected = slot.start_ms;
+            for airing in self.channel.programmes.iter().skip_while(|p| p.start_ms < slot.start_ms) {
+                let Some(id) = airing.movie_id.as_deref() else { break };
+                if airing.start_ms != expected { break; }
+                movies.push(PmsMovie {
+                    sid: self.movie.sid, rk: crate::jf::ids::rating_key(id), title: airing.name.clone(),
+                    dur_ns: (airing.end_ms - airing.start_ms) * 1_000_000, ..Default::default()
+                });
+                expected = airing.end_ms;
+            }
+            if movies.is_empty() { return None; }
+            (PlayIntent::Channel(movies.into(), self.channel.number.parse().ok()?, self.channel.item.name.clone()), (age - slot.start_ms) * 1_000_000)
+        } else {
+            if self.movie.part.is_empty() { return None; }
+            (PlayIntent::Movie(self.movie.clone()), 0)
+        };
+        Some(ContentReq::Play { play, resume_ns, tracks: None })
+    }
+
+    fn logo(&self, p: Painter, rect: Rect) {
+        if self.channel.is_movie_channel() {
+            if let Some(mark) = crate::ui::icons::station(&self.movie.title) {
+                crate::ui::icons::draw(p, mark, rect, theme::STATION_INK);
+            } else {
+                // Custom stations have no artwork. Never give them another channel's identity.
+                p.rrect(rect, CELL_RADIUS, CELL_RADIUS, theme::GUIDE_CELL_AIRING);
+                let side = rect.h * 0.55;
+                let play = Rect::new(rect.x + (rect.w - side) / 2.0, rect.y + (rect.h - side) / 2.0, side, side);
+                crate::ui::icons::draw(p, Icon::Play, play, theme::STATION_INK);
+            }
+        } else {
+            card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&self.movie))), rect, 1.0, &STYLE, None);
+        }
+    }
+}
+
 /// A cell of the guide: a channel, and one of its programmes or, with none left, the channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cell {
@@ -186,14 +236,14 @@ pub(crate) struct LiveTvScreen {
     favourites_only: bool,
     /// Favourite marks sent to the server, answered `(channel id, on, taken)`.
     marks: (mpsc::Sender<(String, bool, bool)>, Receiver<(String, bool, bool)>),
-    receipt: Option<Receiver<Result<Guide, Error>>>,
+    receipt: Option<Receiver<GuideUpdate>>,
     failed: bool,
     /// The tick the guide landed on; `None` before the first answer.
     landed: Option<u32>,
     /// The tick the last read answered on, landed or failed: the next is due [`REFRESH_MS`] after.
     answered: u32,
-    /// The wall-clock moment the guide was read (Unix seconds) and the TV's offset from UTC then.
-    read_unix_s: i64,
+    /// The wall-clock moment the guide was read (Unix milliseconds) and the TV's offset from UTC then.
+    read_unix_ms: i64,
     offset_s: i64,
     /// The latest tick seen, so a draw can age the programmes.
     now: u32,
@@ -250,10 +300,10 @@ fn readout(channel: &Channel, name: &str, programme: Option<&Programme>, age_ms:
     Readout { title: p.name.clone(), meta: meta.join("  ·  "), overview: p.overview.clone() }
 }
 
-/// The axis's origin `age_ms` after a guide read at `read_unix_s`: the start of the half hour now
+/// The axis's origin `age_ms` after a guide read at `read_unix_ms`: the start of the half hour now
 /// is in on the TV's clock (`offset_s` ahead of UTC), in programme time.
-fn origin_ms(read_unix_s: i64, offset_s: i64, age_ms: i64) -> i64 {
-    let local_ms = (read_unix_s + offset_s) * 1000 + age_ms;
+fn origin_ms(read_unix_ms: i64, offset_s: i64, age_ms: i64) -> i64 {
+    let local_ms = read_unix_ms + offset_s * 1000 + age_ms;
     age_ms - local_ms.rem_euclid(HALF_HOUR_MS)
 }
 
@@ -358,7 +408,7 @@ fn around(hole: Rect) -> impl Iterator<Item = Rect> {
 impl LiveTvScreen {
     pub(crate) fn new(entry: EntryId, sid: ServerId) -> Self {
         Self { entry, sid, lineup: Vec::new(), rows: Vec::new(), favourites_only: false, marks: mpsc::channel(),
-            receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
+            receipt: None, failed: false, landed: None, answered: 0, read_unix_ms: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
             wait: Default::default(), list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false,
@@ -371,15 +421,15 @@ impl LiveTvScreen {
         self.landed.map_or(0, |at| i64::from(self.now.wrapping_sub(at)))
     }
 
-    fn origin(&self) -> i64 { origin_ms(self.read_unix_s, self.offset_s, self.age_ms()) }
+    fn origin(&self) -> i64 { origin_ms(self.read_unix_ms, self.offset_s, self.age_ms()) }
 
     /// Programme time `ms` on the TV's clock.
     fn clock(&self, ms: i64) -> String {
-        crate::ui::fmt::time_of_day(self.read_unix_s + ms.div_euclid(1000), self.offset_s)
+        crate::ui::fmt::time_of_day((self.read_unix_ms + ms).div_euclid(1000), self.offset_s)
     }
 
     fn slot(&self, p: &Programme) -> u32 {
-        (self.read_unix_s + p.start_ms.div_euclid(1000)).div_euclid(60).rem_euclid(SLOT_SPAN) as u32
+        (self.read_unix_ms + p.start_ms).div_euclid(MINUTE_MS).rem_euclid(SLOT_SPAN) as u32
     }
 
     fn elem(&self, cell: Cell) -> u32 {
@@ -616,6 +666,7 @@ impl LiveTvScreen {
     /// Holding OK on a channel marks it a favourite, or unmarks one.
     fn toggle_favourite<H: AppLike>(&mut self, channel: usize, fx: &mut Effects<'_, H>) {
         let Some(row) = self.rows.get(channel) else { return };
+        if row.channel.is_movie_channel() { return; }
         let (at, on, id) = (row.at, !row.channel.favourite, row.channel.item.id.clone());
         self.set_mark(at, on);
         fx.push(Fx::App(AppFx::Favourite { sid: self.sid, id, on, reply: self.marks.0.clone() }));
@@ -674,22 +725,38 @@ impl LiveTvScreen {
 
     fn poll<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
         let Some(receipt) = &self.receipt else { return };
-        let result = match receipt.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err(Error::Failed),
+        let (result, complete) = match receipt.try_recv() {
+            Ok(GuideUpdate::Tuner(tv)) => (Ok(tv), false),
+            Ok(GuideUpdate::Complete(result)) => (result, true),
+            Err(TryRecvError::Disconnected) => (Err(Error::Failed), true),
             Err(TryRecvError::Empty) => return,
         };
-        self.receipt = None;
+        if complete { self.receipt = None; }
         self.answered = self.now;
         match result {
             Ok(mut guide) => {
                 if guide.schedule_missing {
-                    guide.keep_schedule(self.lineup.iter().map(|row| &row.channel), self.read_unix_s);
+                    guide.keep_schedule(self.lineup.iter().map(|row| &row.channel), self.read_unix_ms);
+                }
+                // Keep existing movie rows stable during a tuner refresh.
+                if !complete {
+                    let shift = self.read_unix_ms - guide.read_unix_ms;
+                    for row in self.lineup.iter().filter(|r| r.channel.is_movie_channel()) {
+                        let mut movie = row.channel.clone();
+                        for p in &mut movie.programmes {
+                            p.start_ms += shift;
+                            p.end_ms += shift;
+                        }
+                        guide.channels.push(movie);
+                    }
+                }
+                if self.landed.is_none() && guide.channels.first().is_some_and(Channel::is_movie_channel) {
+                    self.view = Show::Guide;
                 }
                 self.failed = false;
                 self.landed = Some(self.now);
-                self.read_unix_s = guide.read_unix_s;
-                self.offset_s = crate::ui::fmt::local_offset_s(guide.read_unix_s);
+                self.read_unix_ms = guide.read_unix_ms;
+                self.offset_s = crate::ui::fmt::local_offset_s(guide.read_unix_ms.div_euclid(1000));
                 self.lineup = guide.channels.into_iter().take(MAX_CHANNELS).enumerate().map(|(at, channel)| Row {
                     movie: crate::catalog_fetch::jf_row::row(&channel.item, self.sid, 0),
                     channel,
@@ -810,7 +877,7 @@ impl LiveTvScreen {
         let occupied = crate::player::preview::occupies();
         if !occupied { self.previewing = None; }
         let want = self.preview_channel(focus).and_then(|c| self.rows.get(c))
-            .filter(|row| !row.movie.part.is_empty());
+            .filter(|row| !row.channel.is_movie_channel() && !row.movie.part.is_empty());
         let blocked = want.is_some_and(|row|
             crate::player::preview::live_blocked(crate::route::item_sid(row.movie.sid), &row.movie.rk));
         let want_rk = want.map(|row| row.movie.rk.as_str());
@@ -863,10 +930,10 @@ impl LiveTvScreen {
             Show::Guide => self.cell(elem).map(|c| c.channel),
         };
         let Some(row) = channel.and_then(|c| self.rows.get(c)) else { return };
-        if row.movie.part.is_empty() { return; }
-        fx.push(Fx::App(AppFx::Content(ContentReq::Play {
-            play: PlayIntent::Movie(row.movie.clone()), resume_ns: 0, tracks: None,
-        })));
+        let selected = self.cell(elem).and_then(|cell| self.programme(cell));
+        if let Some(request) = row.tune(selected, self.age_ms()) {
+            fx.push(Fx::App(AppFx::Content(request)));
+        }
     }
 
     /// The guide's channel column: the logo, then the channel's name over its number.
@@ -874,7 +941,7 @@ impl LiveTvScreen {
         let row = &self.rows[channel];
         let y = self.row_y(channel, self.scroll.pos);
         let logo = Rect::new(MARGIN_X, y, LOGO_W, ROW_H);
-        card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
+        row.logo(p, logo);
         let name_w = if row.channel.favourite { NAME_W - STAR - space::XS } else { NAME_W };
         let name = measure.fit_line(&row.movie.title, name_w, size::LABEL, true);
         let label = Label::new(name.as_ptr(), size::LABEL, theme::TEXT_PRIMARY).bold().h(HAlign::Left);
@@ -910,7 +977,7 @@ impl LiveTvScreen {
         p.rrect(drawn, LIST_RADIUS, LIST_RADIUS, fill);
         let y = rest.y;
         let logo = Rect::new(MARGIN_X + space::XS, y + space::XS, LIST_LOGO_W, LIST_LOGO_H);
-        card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
+        row.logo(p, logo);
 
         // The number and name on the upper line.
         let line_h = (LIST_ROW_H - 2.0 * space::XS - METER_H) / 2.0;
@@ -968,7 +1035,7 @@ impl LiveTvScreen {
             p.rrect(VIDEO, LIST_RADIUS, LIST_RADIUS, theme::GUIDE_CELL);
             let logo = Rect::new(VIDEO.x + (VIDEO.w - PANEL_LOGO_W) / 2.0, VIDEO.y + (VIDEO.h - PANEL_LOGO_H) / 2.0,
                 PANEL_LOGO_W, PANEL_LOGO_H);
-            card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
+            row.logo(p, logo);
         }
         let mut y = VIDEO.y + VIDEO.h + space::MD;
         let name = if row.channel.number.is_empty() { row.movie.title.clone() }
@@ -1020,7 +1087,8 @@ impl LiveTvScreen {
                 }
             }
         }
-        let hint = if row.channel.favourite { msg::jellyfin_livetv_hold_to_remove() } else { msg::jellyfin_livetv_hold_to_add() };
+        let hint = if row.channel.is_movie_channel() { msg::jellyfin_livetv_join_movie() }
+            else if row.channel.favourite { msg::jellyfin_livetv_hold_to_remove() } else { msg::jellyfin_livetv_hold_to_add() };
         let text = measure.fit_line(hint, PANEL_W, size::CAPTION, false);
         Label::new(text.as_ptr(), size::CAPTION, theme::TEXT_TERTIARY).h(HAlign::Left).v(VAlign::CapTop)
             .draw(p, Rect::new(PANEL_X, PANEL_BOTTOM + space::SM, PANEL_W, 0.0));
@@ -1046,7 +1114,7 @@ impl LiveTvScreen {
     fn draw_cell(&self, p: Painter, cell: Cell, focused: bool, press: f32, measure: &dyn Measure) -> Option<Rect> {
         let rect = self.cell_rect(cell, self.scroll.pos, self.pan.pos)?;
         let programme = self.programme(cell);
-        let airing = programme.is_none_or(|p| p.start_ms <= self.age_ms());
+        let airing = programme.is_none_or(|p| p.start_ms <= self.age_ms() && self.age_ms() < p.end_ms);
         let (fill, ink, sub) = if focused { (theme::ACCENT, theme::INK_ON_ACCENT, theme::INK_ON_ACCENT) }
             else if airing { (theme::GUIDE_CELL_AIRING, theme::TEXT_PRIMARY, theme::TEXT_SECONDARY) }
             else { (theme::GUIDE_CELL, theme::TEXT_READING, theme::TEXT_TERTIARY) };
@@ -1177,6 +1245,18 @@ impl LiveTvScreen {
         let press = press_scale(f.press.scale);
         for channel in first..(first + ROWS + 2).min(self.rows.len()) {
             self.draw_channel(clipped, channel, f.measure);
+            // Paint only the elapsed portion inside this half hour. Keep it
+            // out of cells(), focus traversal and pointer hit testing.
+            let row = &self.rows[channel].channel;
+            if row.is_movie_channel() {
+                for (i, slot) in row.programmes.iter().enumerate() {
+                    if slot.end_ms > self.age_ms() { break; }
+                    if slot.end_ms > self.origin() {
+                        let cell = Cell { channel, programme: Some(i) };
+                        let _ = self.draw_cell(clipped, cell, false, 1.0, f.measure);
+                    }
+                }
+            }
             for cell in self.cells(channel) {
                 let on = focused == Some(cell);
                 let Some(rect) = self.draw_cell(clipped, cell, on, if on { press } else { 1.0 }, f.measure)
@@ -1407,7 +1487,7 @@ impl LogicalState for LiveTvScreen {
     fn write(&self, c: &mut Canon) {
         c.u32(u32::from(self.sid.raw())).bool(self.receipt.is_some()).bool(self.failed)
             .option(self.landed.map(|at| self.now.wrapping_sub(at)), |c, age| { c.u32(age); })
-            .bool(self.view == Show::Guide).u64(self.read_unix_s as u64).u64(self.offset_s as u64)
+            .bool(self.view == Show::Guide).u64(self.read_unix_ms as u64).u64(self.offset_s as u64)
             .u32(self.lineup.len() as u32);
         for row in &self.lineup {
             let ch = &row.channel;
@@ -1434,7 +1514,7 @@ mod tests {
     const HOUR_MS: i64 = 60 * MINUTE_MS;
 
     fn programme(name: &str, start_min: i64, end_min: i64) -> Programme {
-        Programme { name: name.into(), overview: format!("About {name}."), start_ms: start_min * MINUTE_MS,
+        Programme { movie_id: None, name: name.into(), overview: format!("About {name}."), start_ms: start_min * MINUTE_MS,
             end_ms: end_min * MINUTE_MS }
     }
 
@@ -1444,6 +1524,29 @@ mod tests {
     }
 
     fn clock(ms: i64) -> String { format!("@{}", ms / MINUTE_MS) }
+
+    #[test]
+    fn movie_channel_joins_at_airtime_and_future_cells_open_details() {
+        let mut channel = channel();
+        channel.item.kind = "MovieGuide".into();
+        let id = "0123456789abcdef0123456789abcdef";
+        let next = "abcdef0123456789abcdef0123456789";
+        channel.programmes[0].movie_id = Some(id.into());
+        channel.programmes[1].movie_id = Some(next.into());
+        let mut screen = guide(1_765_092_600, vec![channel]);
+        let row = &screen.rows[0];
+        let Some(ContentReq::Play { play: PlayIntent::Channel(movies, ..), resume_ns, .. }) =
+            row.tune(None, 12_345) else { panic!("expected a library movie") };
+        assert_eq!(movies.len(), 2);
+        assert_eq!(crate::jf::ids::guid_of_key(&movies[0].rk).as_deref(), Some(id));
+        assert_eq!(crate::jf::ids::guid_of_key(&movies[1].rk).as_deref(), Some(next));
+        assert_eq!(resume_ns, (40 * MINUTE_MS + 12_345) * 1_000_000);
+        let later = &row.channel.programmes[1];
+        assert!(matches!(row.tune(Some(later), 0), Some(ContentReq::Present(ContentArg::Detail { .. }))));
+        assert!(matches!(row.tune(None, later.start_ms), Some(ContentReq::Play { resume_ns: 0, .. })));
+        assert!(row.tune(None, later.end_ms).is_none());
+        assert!(marks_sent(|fx| screen.toggle_favourite(0, fx)).is_empty());
+    }
 
     #[test]
     fn the_readout_names_the_programme_its_channel_times_and_what_is_left() {
@@ -1468,7 +1571,7 @@ mod tests {
     /// moves it.
     #[test]
     fn the_axis_starts_on_the_local_half_hour() {
-        let read = 1_765_000_000 - 1_765_000_000 % 1800 + 10 * 60; // ten minutes past a UTC half hour
+        let read = (1_765_000_000 - 1_765_000_000 % 1800 + 10 * 60) * 1000; // ten minutes past a UTC half hour
         assert_eq!(origin_ms(read, 0, 0), -10 * MINUTE_MS);
         assert_eq!(origin_ms(read, 0, 25 * MINUTE_MS), 20 * MINUTE_MS);
         assert_eq!(origin_ms(read, 45 * 60, 0), -25 * MINUTE_MS);
@@ -1542,10 +1645,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fractional_read_keeps_the_next_minute_on_its_boundary() {
+        let mut screen = guide(900, vec![]);
+        screen.read_unix_ms += 500;
+        let p = Programme { start_ms: 59_500, ..Default::default() };
+        assert_eq!(screen.origin(), -900_500);
+        assert_eq!(screen.slot(&p), 16);
+        assert_eq!(screen.clock(p.start_ms), crate::ui::fmt::time_of_day(960, 0));
+    }
+
     fn guide(read_unix_s: i64, channels: Vec<Channel>) -> LiveTvScreen {
         let mut screen = LiveTvScreen::new(EntryId(7), ServerId::UNSET);
         screen.landed = Some(0);
-        screen.read_unix_s = read_unix_s;
+        screen.read_unix_ms = read_unix_s * 1000;
         screen.lineup = channels.into_iter().enumerate().map(|(at, channel)| Row { movie: PmsMovie::default(), channel, at }).collect();
         screen.show();
         screen

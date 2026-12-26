@@ -1559,7 +1559,11 @@ fn hand_off(app: &mut App, fr: &Frame) {
         // on the last frame.
         let failed_intro = app.player.session.cinema.is_some()
             && crate::player::state(&app.player.session) == crate::player::PlaybackState::Error;
-        if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && (crate::player::ended() || failed_intro)
+        // A skipped credits segment may have retired the engine before the
+        // refill arrived. The worker wakes the loop, never starts playback.
+        let channel_ready = app.player.session.movie_channel.as_ref().is_some_and(|c| c.handoff_due());
+        if playback_may_run(app) && super::bridge::player(&app.pages).is_some()
+            && (crate::player::ended() || failed_intro || channel_ready)
             && !hold_for_still_watching(app, fr.now)
         {
             let handed_off_to_up_next = finish_playback(&mut app.player.session,

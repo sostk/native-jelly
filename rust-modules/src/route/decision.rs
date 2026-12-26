@@ -100,7 +100,93 @@ pub(crate) struct Cinema {
     pub(crate) index: usize,
 }
 
+type ChannelRefill = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<[PmsMovie]>>>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChannelStep { Ready, Waiting, Exhausted }
+
+/// Immutable guide snapshot, shared by frame publications. The index identifies the
+/// current airing, since a channel can schedule the same movie more than once.
+#[derive(Clone)]
+pub(crate) struct MovieChannel {
+    pub(crate) films: std::sync::Arc<[PmsMovie]>,
+    pub(crate) number: u32,
+    pub(crate) name: std::sync::Arc<str>,
+    pub(crate) profile: u32,
+    pub(crate) tuned_at: u32,
+    pub(crate) refill: Option<ChannelRefill>,
+    pub(crate) waiting: bool,
+    pub(crate) index: usize,
+}
+
+impl MovieChannel {
+    pub(crate) fn tuning(&self, now: u32) -> bool {
+        // A tune can be requested just after the current frame sampled its tick.
+        let elapsed = now.wrapping_sub(self.tuned_at);
+        elapsed < 8_000 || elapsed > u32::MAX - 1_000
+    }
+
+    // Never wait for the network on the render thread. A failed fetch can retry
+    // on the next transition. A late reply after Back has no consumer.
+    pub(crate) fn advance(&mut self) -> ChannelStep {
+        if self.index + 1 < self.films.len() {
+            self.index += 1;
+            if matches!(self.refill.as_ref().and_then(|r| r.get()), Some(None)) {
+                self.refill = None;
+            }
+            return ChannelStep::Ready;
+        }
+        let Some(request) = &self.refill else { return ChannelStep::Exhausted };
+        let Some(result) = request.get() else {
+            self.waiting = true;
+            return ChannelStep::Waiting;
+        };
+        let Some(next) = result.as_ref().filter(|films| !films.is_empty()) else {
+            return ChannelStep::Exhausted;
+        };
+        self.films = next.clone();
+        self.index = 0;
+        self.refill = None;
+        self.waiting = false;
+        ChannelStep::Ready
+    }
+
+    pub(crate) fn handoff_due(&self) -> bool {
+        self.waiting && self.refill.as_ref().is_some_and(|r| r.get().is_some())
+    }
+}
+
+#[test]
+fn channel_swaps_only_at_boundary_and_retries_failure() {
+    let mut c = MovieChannel {
+        films: vec![PmsMovie::default(), PmsMovie::default()].into(), index: 0,
+        number: 930, name: "Universal".into(), profile: 0, tuned_at: u32::MAX,
+        refill: Some(Default::default()), waiting: false,
+    };
+    assert!(c.tuning(u32::MAX - 1) && c.tuning(0) && !c.tuning(7999));
+    assert!(c.refill.as_ref().unwrap().set(None).is_ok());
+    assert_eq!(c.advance(), ChannelStep::Ready);
+    assert!(c.refill.is_none());
+    c.refill = Some(Default::default());
+    assert_eq!(c.advance(), ChannelStep::Waiting);
+    assert_eq!(c.advance(), ChannelStep::Waiting);
+    assert_eq!(c.index, 1);
+    assert!(!c.handoff_due());
+    let mut failed = c.clone();
+    failed.refill = Some(Default::default());
+    assert!(failed.refill.as_ref().unwrap().set(None).is_ok());
+    assert!(failed.handoff_due());
+    assert_eq!(failed.advance(), ChannelStep::Exhausted);
+    assert!(c.refill.as_ref().unwrap().set(Some(vec![PmsMovie::default()].into())).is_ok());
+    assert!(c.handoff_due());
+    assert_eq!(c.advance(), ChannelStep::Ready);
+    assert!(!c.handoff_due());
+    assert_eq!((c.index, c.films.len()), (0, 1));
+    assert_eq!(c.advance(), ChannelStep::Exhausted);
+}
+
 pub(crate) struct PlaybackSession {
+    pub(crate) movie_channel: Option<MovieChannel>,
     pub(crate) cinema: Option<Cinema>,
     /// The viewer's sleep timer. It outlives the item: only leaving the player puts it back to off.
     pub(crate) sleep: super::SleepTimer,
@@ -450,6 +536,7 @@ impl PlaybackSession {
     /// Nothing playing: what the module holds before the first play, and the value the static is
     /// born as. Every String empty, every id 0 or `UNSET`, both HUD buffers NUL.
     pub(crate) const IDLE: PlaybackSession = PlaybackSession {
+        movie_channel: None,
         cinema: None,
         sleep: super::SleepTimer::OFF,
         direct_play_mode: DirectPlayMode::Auto,
@@ -548,6 +635,7 @@ impl PlaybackSession {
     /// it or silently dropping it.
     pub(crate) fn publication(&self) -> PlaybackSession {
         let PlaybackSession {
+            movie_channel,
             cinema,
             sleep,
             direct_play_mode,
@@ -610,6 +698,7 @@ impl PlaybackSession {
             open_recovery,
         } = self;
         PlaybackSession {
+            movie_channel: movie_channel.clone(),
             cinema: cinema.clone(),
             sleep: *sleep,
             direct_play_mode: *direct_play_mode,
@@ -6672,6 +6761,12 @@ fn request_play_inner(
     // until `apply_plan` replaces it, which is what lets a still-running playback keep answering
     // for itself while the next one resolves.
     { let s = &mut *ps; {
+        // Track and quality retries retain the channel. Unrelated plays do not.
+        if s.movie_channel.as_ref().is_some_and(|c| {
+            !c.films.get(c.index).is_some_and(|film| film.sid == sid && &film.rk == rk)
+        }) {
+            s.movie_channel = None;
+        }
         // A replacement play cannot inherit an interrupted pre-show.
         if s.cinema.as_ref().is_some_and(|c| c.movie.sid != sid || c.clips.get(c.index).map(|clip| &clip.rk) != Some(rk)) {
             s.cinema = None;
@@ -7350,6 +7445,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
         let now_ms = s.now_ms;
         let preview = request.as_ref().is_some_and(|r| r.preview);
         *s = PlaybackSession {
+            movie_channel: s.movie_channel.take(),
             cinema: s.cinema.take(),
             sleep: s.sleep,
             direct_play_mode: plan.direct_play_mode,

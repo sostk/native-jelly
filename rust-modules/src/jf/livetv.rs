@@ -1,7 +1,7 @@
 //! The Live TV guide: every channel in the server's order, each with its programmes from the one on
 //! now to [`HORIZON_S`] ahead. Programme times are kept RELATIVE to the moment the answer was read
 //! ([`Programme::start_ms`]), so a reader ages them by how long ago it received the guide; the
-//! guide also carries that moment ([`Guide::read_unix_s`]) for a reader that labels a time axis.
+//! guide also carries that moment ([`Guide::read_unix_ms`]) for a reader that labels a time axis.
 use super::api::Q;
 use super::models::BaseItemDto;
 use super::signed_in::{RequestError, SignedIn};
@@ -19,6 +19,8 @@ const PER_CHANNEL: i64 = 48;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Programme {
+    /// A library item to play on demand. Tuner programmes always play their channel.
+    pub movie_id: Option<String>,
     pub name: String,
     pub overview: String,
     /// When it starts and ends, in milliseconds from the moment the guide was read; a programme
@@ -42,6 +44,10 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
+    pub(crate) fn is_movie_channel(&self) -> bool {
+        self.item.kind == "MovieGuide"
+    }
+
     /// The programme on air `at_ms` after the guide was read.
     pub(crate) fn on_at(&self, at_ms: i64) -> Option<&Programme> {
         self.programmes.iter().find(|p| p.start_ms <= at_ms && at_ms < p.end_ms)
@@ -56,20 +62,23 @@ impl Channel {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Guide {
     pub channels: Vec<Channel>,
-    /// The moment the guide was read, in Unix seconds: programme time 0.
-    pub read_unix_s: i64,
+    /// The moment the guide was read, in Unix milliseconds: programme time 0.
+    pub read_unix_ms: i64,
     /// The schedule request failed: the channels carry at most the programme on now.
     pub schedule_missing: bool,
 }
 
 impl Guide {
-    /// Fill a missing schedule from the guide read before, at `read_unix_s`: what it listed for each
+    /// Fill a missing schedule from the guide read before, at `read_unix_ms`: what it listed for each
     /// channel, has not ended yet and does not clash with what this one did read.
-    pub(crate) fn keep_schedule<'a>(&mut self, before: impl Iterator<Item = &'a Channel>, read_unix_s: i64) {
-        let shift = (read_unix_s - self.read_unix_s) * 1000;
+    pub(crate) fn keep_schedule<'a>(&mut self, before: impl Iterator<Item = &'a Channel>, read_unix_ms: i64) {
+        let shift = read_unix_ms - self.read_unix_ms;
         let before: std::collections::HashMap<&str, &Channel> =
-            before.map(|channel| (channel.item.id.as_str(), channel)).collect();
+            before.filter(|c| !c.is_movie_channel()).map(|channel| (channel.item.id.as_str(), channel)).collect();
         for channel in &mut self.channels {
+            // Only tuner listings failed. Plugin rows have their own schedule
+            // and share an empty tuner ID, so they cannot be joined by it.
+            if channel.is_movie_channel() { continue; }
             let Some(had) = before.get(channel.item.id.as_str()) else { continue };
             let fresh = std::mem::take(&mut channel.programmes);
             let kept: Vec<Programme> = had.programmes.iter().cloned()
@@ -104,9 +113,136 @@ struct Page {
     items: Vec<BaseItemDto>,
 }
 
-/// Read the guide from `sid`'s signed-in user. A server with no Live TV answers no channels.
-pub(crate) fn guide(sid: ServerId) -> Result<Guide, Error> {
+pub(crate) enum GuideUpdate {
+    Tuner(Guide),
+    Complete(Result<Guide, Error>),
+}
+
+/// The two sources fail independently. A viewer with movie channels needs no tuner permission.
+pub(crate) fn guide(sid: ServerId, publish_tuner: impl FnOnce(Guide)) -> Result<Guide, Error> {
     let session = SignedIn::capture(sid)?;
+    let tuner = tuner_guide(&session);
+    if !crate::catalog::client_for(sid).is_some_and(|c| c.has_movie_guide()) {
+        return tuner;
+    }
+    // A slow or absent plugin must never hold an existing tuner guide
+    // hostage. The same receipt delivers a merged answer later.
+    if !session.is_current() { return Err(Error::Forbidden); }
+    if let Ok(tv) = &tuner {
+        if !tv.channels.is_empty() { publish_tuner(tv.clone()); }
+    }
+    let movies = session.send(Method::Get, "/MovieGuide/Schedule", None)
+        .map_err(Error::from)
+        .and_then(|body| movie_guide(&body));
+    if !session.is_current() { return Err(Error::Forbidden); }
+    match (tuner, movies) {
+        (Ok(mut tv), Ok(mut guide)) => {
+            if tv.channels.is_empty() { return Ok(guide); }
+            // Rebase the tuner timestamps to the same clock the plugin used.
+            let delta = tv.read_unix_ms - guide.read_unix_ms;
+            for slot in tv.channels.iter_mut().flat_map(|c| &mut c.programmes) {
+                slot.start_ms += delta;
+                slot.end_ms += delta;
+            }
+            tv.read_unix_ms = guide.read_unix_ms;
+            tv.channels.append(&mut guide.channels);
+            Ok(tv)
+        }
+        (Ok(tv), Err(_)) if !tv.channels.is_empty() => Ok(tv),
+        (_, result) => result,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Schedule {
+    now_ms: i64,
+    channels: Vec<MovieChannel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct MovieChannel {
+    number: u32,
+    name: String,
+    programs: Vec<Slot>,
+    #[serde(default)]
+    previous: Vec<Slot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Slot {
+    id: String,
+    name: String,
+    #[serde(default)]
+    overview: String,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+/// Only the selected channel, anchored to the last queued film. This also
+/// works when the viewer has paused long enough to outlive the guide window.
+pub(crate) fn channel_next(sid: ServerId, number: u32, name: &str, after: &str) -> Option<Vec<Programme>> {
+    let session = SignedIn::capture(sid).ok()?;
+    let path = format!("/MovieGuide/Next?number={number}&after={after}");
+    let body = session.send(Method::Get, &path, None).ok()?;
+    if !session.is_current() { return None; }
+    let mut rows = movie_guide(&body).ok()?.channels;
+    let row = rows.pop()?;
+    if !rows.is_empty() || row.item.name != name || row.number != number.to_string()
+        || row.programmes.len() > 8 || row.programmes[0].start_ms != 0
+        || row.programmes.windows(2).any(|w| w[0].end_ms != w[1].start_ms) {
+        return None;
+    }
+    Some(row.programmes)
+}
+
+fn movie_guide(body: &[u8]) -> Result<Guide, Error> {
+    let Schedule { now_ms, channels } = crate::http::compression::parse(body).map_err(|_| Error::Failed)?;
+    if !(0..=253_402_300_799_999).contains(&now_ms) { return Err(Error::Failed); }
+    let mut guide = Guide { channels: Vec::new(), read_unix_ms: now_ms, schedule_missing: false };
+    for source in channels.into_iter().take(48) {
+        let mut programmes = Vec::new();
+        let mut previous_end = None;
+        for slot in source.programs.into_iter().take(PER_CHANNEL as usize) {
+            let start = slot.start_ms.saturating_sub(now_ms);
+            let end = slot.end_ms.saturating_sub(now_ms);
+            if slot.id.len() != 32 || !slot.id.bytes().all(|b| b.is_ascii_hexdigit())
+                || start < -604_800_000 || end > 604_800_000 || end <= 0
+                || end.saturating_sub(start) < 60_000 || previous_end.is_some_and(|at| at > start) {
+                continue;
+            }
+            programmes.push(Programme { movie_id: Some(slot.id), name: slot.name,
+                overview: slot.overview, start_ms: start, end_ms: end });
+            previous_end = Some(end);
+        }
+        if programmes.is_empty() { continue; }
+        // History is separate on the wire so it never displaces a queued film
+        // or changes the current slot for earlier clients.
+        let mut boundary = programmes[0].start_ms;
+        let mut history = Vec::new();
+        for slot in source.previous.into_iter().rev().take(30) {
+            let start = slot.start_ms.saturating_sub(now_ms);
+            let end = slot.end_ms.saturating_sub(now_ms);
+            if end != boundary || end > 0 || end <= -1_800_000 || start < -604_800_000
+                || end.saturating_sub(start) < 60_000 { break; }
+            history.push(Programme { movie_id: None, name: slot.name, overview: String::new(),
+                start_ms: start, end_ms: end });
+            boundary = start;
+        }
+        history.reverse();
+        history.append(&mut programmes);
+        let programmes = history;
+        guide.channels.push(Channel {
+            item: BaseItemDto { kind: "MovieGuide".into(), name: source.name, ..Default::default() },
+            number: source.number.to_string(), favourite: false, programmes,
+        });
+    }
+    Ok(guide)
+}
+
+fn tuner_guide(session: &SignedIn) -> Result<Guide, Error> {
     let read = |path: String| -> Result<Vec<BaseItemDto>, Error> {
         let body = session.send(Method::Get, &path, None)?;
         Ok(crate::http::compression::parse::<Page>(&body).map_err(|_| Error::Failed)?.items)
@@ -126,7 +262,7 @@ pub(crate) fn guide(sid: ServerId) -> Result<Guide, Error> {
             .b("EnableUserData", false).i("Limit", PER_CHANNEL * channels.len() as i64).build())
     };
     let schedule_missing = upcoming.is_err();
-    Ok(Guide { channels: assemble(channels, &upcoming.unwrap_or_default(), now_s), read_unix_s: now_s, schedule_missing })
+    Ok(Guide { channels: assemble(channels, &upcoming.unwrap_or_default(), now_s), read_unix_ms: now_s * 1000, schedule_missing })
 }
 
 /// One channel's programmes in start order: none that has ended by the read, and none overlapping
@@ -147,6 +283,7 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
         let start = iso_to_unix(p.start_date.as_deref()?);
         let end = iso_to_unix(p.end_date.as_deref()?);
         (start > 0 && end > start).then(|| Programme {
+            movie_id: None,
             name: p.name.clone(),
             overview: p.overview.clone().unwrap_or_default(),
             start_ms: (start - now_s) * 1000,
@@ -190,6 +327,29 @@ mod tests {
     }
 
     #[test]
+    fn movie_history_fills_the_left_edge_without_becoming_playable() {
+        let guide = movie_guide(br#"{"NowMs":900000,"Channels":[{"Number":901,"Name":"Drama",
+            "Previous":[{"Id":"","Name":"Past","StartMs":0,"EndMs":840000}],
+            "Programs":[{"Id":"00000000000000000000000000000001","Name":"Current","StartMs":840000,"EndMs":2000000}]}]}"#).unwrap();
+        let row = &guide.channels[0];
+        assert_eq!(row.programmes[0].name, "Past");
+        assert!(row.programmes[0].movie_id.is_none());
+        assert_eq!(row.on_at(0).unwrap().name, "Current");
+    }
+
+    #[test]
+    fn movie_guide_preserves_both_live_and_wall_clock_offsets() {
+        let guide = movie_guide(br#"{"NowMs":900500,"Channels":[{"Number":901,"Name":"Drama",
+            "Programs":[{"Id":"00000000000000000000000000000001","Name":"Current","StartMs":840000,"EndMs":960000},
+                        {"Id":"00000000000000000000000000000002","Name":"Next","StartMs":960000,"EndMs":1080000}]}]}"#).unwrap();
+        let row = &guide.channels[0];
+        assert_eq!(row.on_at(0).unwrap().start_ms, -60_500);
+        let next = row.after(0).unwrap();
+        assert_eq!(next.start_ms, 59_500);
+        assert_eq!(guide.read_unix_ms + next.start_ms, 960_000);
+    }
+
+    #[test]
     fn a_timestamp_reads_back_as_the_same_instant() {
         for s in ["2026-12-07T04:30:00Z", "2024-02-29T23:59:59Z", "1999-12-31T00:00:00Z"] {
             assert_eq!(iso(iso_to_unix(s)), s);
@@ -213,7 +373,7 @@ mod tests {
         assert_eq!(guide.iter().map(|c| c.item.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
         assert_eq!(guide[0].number, "1");
         assert_eq!(names(&guide[0]), ["Test Card Hour", "The Tone Show", "Bars After Dark"]);
-        assert_eq!(guide[0].on_at(0), Some(&Programme { name: "Test Card Hour".into(), overview: String::new(),
+        assert_eq!(guide[0].on_at(0), Some(&Programme { movie_id: None, name: "Test Card Hour".into(), overview: String::new(),
             start_ms: -40 * 60_000, end_ms: 20 * 60_000 }));
         assert_eq!(guide[0].after(0).map(|p| (p.name.as_str(), p.start_ms)), Some(("The Tone Show", 20 * 60_000)));
         // Nothing on air: the next is the soonest to start.
@@ -259,8 +419,8 @@ mod tests {
         let before = assemble(vec![channel("c1"), channel("gone")], &listed, then);
         let mut on = channel("c1");
         on.current_program = Some(Box::new(programme("c1", "On now", "2026-12-07T05:05:00Z", "2026-12-07T05:30:00Z")));
-        let mut guide = Guide { channels: assemble(vec![on, channel("new")], &[], now), read_unix_s: now, schedule_missing: true };
-        guide.keep_schedule(before.iter(), then);
+        let mut guide = Guide { channels: assemble(vec![on, channel("new")], &[], now), read_unix_ms: now * 1000, schedule_missing: true };
+        guide.keep_schedule(before.iter(), then * 1000);
         let shown: Vec<_> = guide.channels[0].programmes.iter().map(|p| (p.name.as_str(), p.start_ms / 60_000)).collect();
         assert_eq!(shown, [("On now", -5), ("Next", 20)]);
         assert!(guide.channels[1].programmes.is_empty());

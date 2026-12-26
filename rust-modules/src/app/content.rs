@@ -363,6 +363,12 @@ fn request_play_intent_with(
         }
         crate::screens::registry::PlayIntent::Movie(m) =>
             crate::route::request_play_movie_with(session, meta, m, &super::playback::movie_ctx(m), resume_ns, tracks),
+        crate::screens::registry::PlayIntent::Channel(films, number, name) =>
+            super::playback::request_channel_movie(session, meta,
+                crate::route::MovieChannel {
+                    films: films.clone(), index: 0, number: *number, name: name.as_str().into(),
+                    profile: crate::catalog::session::current_gen(), tuned_at: 0, refill: None, waiting: false,
+                }, resume_ns),
     }
 }
 

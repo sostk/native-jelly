@@ -843,7 +843,8 @@ impl Bridge {
                 _ => HomeTab::Home,
             };
             d.nav.tabs.strip_fallback = Some(tab.strip_elem());
-            self.chrome.note_live_tv(self.hubs.view().has_identifier(crate::jf::LIVE_SHELF));
+            self.chrome.note_live_tv(self.hubs.view().has_identifier(crate::jf::LIVE_SHELF)
+                || (self.home_io.is_none() && crate::catalog::client_opt().is_some_and(|c| c.has_movie_guide())));
             if let Some(io) = &self.home_io {
                 refresh_chrome(&mut self.chrome, &self.measure, self.directory.view(),
                     Some((&io.profile, &io.preferences)));
@@ -1549,7 +1550,12 @@ impl Bridge {
             }
             AppFx::LiveGuide { sid, reply } => {
                 nj_base::task::spawn_small("live-guide", move || {
-                    let _ = reply.send(crate::jf::livetv::guide(sid));
+                    use crate::jf::livetv::GuideUpdate;
+                    let result = crate::jf::livetv::guide(sid, |tv| {
+                        let _ = reply.send(GuideUpdate::Tuner(tv));
+                        nj_machine::idle::invalidate();
+                    });
+                    let _ = reply.send(GuideUpdate::Complete(result));
                     nj_machine::idle::invalidate();
                 });
             }

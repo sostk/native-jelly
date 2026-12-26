@@ -600,6 +600,8 @@ pub const CARD_PLACEHOLDER: [f32; 4] = COOL_850;
 pub const GUIDE_CELL: [f32; 4] = with_a(WHITE, 0.07);
 /// A Live TV guide cell whose programme is on air now: one weight up from [`GUIDE_CELL`].
 pub const GUIDE_CELL_AIRING: [f32; 4] = with_a(WHITE, 0.14);
+pub const STATION_INK: [f32; 4] = WHITE;
+
 /// The Live TV guide's "now" rule across the schedule.
 pub const GUIDE_NOW_LINE: [f32; 4] = ACCENT;
 /// How much of the programme on air has gone, on a Live TV channel row and in its panel: the elapsed

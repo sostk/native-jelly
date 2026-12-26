@@ -2427,6 +2427,7 @@ fn a_show_trailer_disc_plays_the_extra_not_the_on_deck_episode() {
             assert_ne!(context.as_str(), crate::metadata::TRAILER_CONTEXT);
         }
         (PlayIntent::Movie(_), _) => {}
+        (PlayIntent::Channel(..), _) => panic!("detail cannot tune a channel"),
     }
     clear();
 }
@@ -3540,6 +3541,7 @@ fn play_from_a_shelf_card_without_a_part_plays_the_loaded_items_file() {
     let (_, fx) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAY), Some(hero::ELEM_PLAY));
     let (part, vcodec, acodec) = match play_item(&fx).expect("Play must request playback") {
         (PlayIntent::Movie(m), _) => (m.part.clone(), m.vcodec.clone(), m.acodec.clone()),
+        (PlayIntent::Channel(..), _) => panic!("detail cannot tune a channel"),
         (PlayIntent::Item { part, vcodec, acodec, .. }, _) => (part.clone(), vcodec.clone(), acodec.clone()),
     };
     assert_eq!(part, "/Videos/movie/stream.mkv?static=true&MediaSourceId=v2");

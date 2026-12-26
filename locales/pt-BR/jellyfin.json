@@ -105,6 +105,7 @@
   "jellyfin.livetv.later": "Depois",
   "jellyfin.livetv.no_channel": "Nenhum canal {number}",
   "jellyfin.livetv.favourites": "Favoritos",
+  "jellyfin.livetv.join_movie": "Pressione OK para assistir ao filme em andamento",
   "jellyfin.livetv.hold_to_add": "Segure OK para adicionar aos Favoritos",
   "jellyfin.livetv.hold_to_remove": "Segure OK para remover dos Favoritos",
   "jellyfin.favourites.title": "Favoritos",

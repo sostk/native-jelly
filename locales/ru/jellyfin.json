@@ -105,6 +105,7 @@
   "jellyfin.livetv.later": "Далее",
   "jellyfin.livetv.no_channel": "Нет канала {number}",
   "jellyfin.livetv.favourites": "Избранное",
+  "jellyfin.livetv.join_movie": "Нажмите OK, чтобы смотреть фильм в эфире",
   "jellyfin.livetv.hold_to_add": "Удерживайте OK, чтобы добавить в избранное",
   "jellyfin.livetv.hold_to_remove": "Удерживайте OK, чтобы убрать из избранного",
   "jellyfin.favourites.title": "Избранное",

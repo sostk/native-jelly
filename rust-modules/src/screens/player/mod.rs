@@ -716,6 +716,12 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                     // video. `app/run.rs`'s own motion arm did this and then RETURNED, so the page
                     // never saw a pointer event at all.
                     InputKind::Pointer { .. } => {
+                        // Motion carried over from the guide click must not pin
+                        // the transport. Explicit clicks and keys still work.
+                        if ps.movie_channel.as_ref().is_some_and(|c| c.tuning(input.at.ms) || !crate::player::seen_frame())
+                            && self.hud.until == 0 {
+                            return Handled::Yes;
+                        }
                         self.drop_transport_tap();
                         self.seek_burst.reset();
                         self.hud.dismissed = false;

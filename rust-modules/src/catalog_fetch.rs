@@ -749,6 +749,22 @@ struct SourceBuild {
     cw_partial: bool,
 }
 
+/// Coalesce optional probes per client. No Home task waits for the result.
+fn discover_movie_guide(c: &'static crate::catalog::Client) {
+    let Some(generation) = c.begin_guide_probe() else { return };
+    if !nj_base::task::spawn_small("guide-status", move || {
+        let result = catch_unwind(|| {
+            if c.token_gen() != generation { return None; }
+            c.jf()?.movie_guide_status()
+        }).ok().flatten();
+        if c.finish_guide_probe(generation, result) {
+            nj_machine::idle::invalidate();
+        }
+    }) {
+        c.finish_guide_probe(generation, None);
+    }
+}
+
 /// GET one source's hubs and project them. `None` = the request failed (transport, HTTP, or
 /// parse), which is NOT the same as a server with nothing on it (`Some` with an empty build) —
 /// that distinction is the whole reason an empty library reads as Ready and not as an error.
@@ -1724,6 +1740,9 @@ pub(crate) fn spawn_fetch(adapter: &Arc<PmsAdapter>, request: HubRequest) -> boo
     nj_base::task::spawn_small("hubs", move || {
         let (client, sid) = (request.client.resource, request.sid);
         let build = catch_unwind(move || fetch_source(client, sid)).ok().flatten();
+        if build.is_some() && client.jf().is_some() {
+            discover_movie_guide(client);
+        }
         // Outside the panic guard: every admitted worker answers, including a panicking fetch.
         worker_adapter.results.lock().unwrap_or_else(|e| e.into_inner()).push(request.complete(build));
     })

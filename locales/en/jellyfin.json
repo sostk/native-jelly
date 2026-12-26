@@ -453,6 +453,10 @@
     "value": "Favourites",
     "description": "Live TV tab: the switch that shows only the channels the user marked as favourites"
   },
+  "jellyfin.livetv.join_movie": {
+    "value": "Press OK to join the movie in progress",
+    "description": "Movie Guide channel list hint for playback at the current point in the schedule"
+  },
   "jellyfin.livetv.hold_to_add": {
     "value": "Hold OK to add to Favourites",
     "description": "Live TV channel list: hint under the selected channel's details, which is not a favourite; holding the remote's OK button marks it"

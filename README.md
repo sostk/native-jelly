@@ -44,6 +44,10 @@ interface and architecture are his work; see [credits](docs/credits.md).
   as favourites in Jellyfin; select one to open it. Mark or unmark a movie, show or episode with
   the star after its details page's buttons, and a person with **Add to Favourites**. Live TV
   channels are marked by holding OK in the channel list.
+- Install the optional [Movie Guide plugin](https://github.com/pikamus/jellyfin-movie-guide)
+  on your Jellyfin server to add scheduled movie channels to Live TV. Select a channel
+  to join the current movie in progress. The next movie starts automatically.
+  The app ships its own station artwork in `assets/icons/stations.json`.
 - Type, Sort and Filter stay visible as you scroll through a library grid. Click a control
   with the pointer, or press Left from the first column to reach Filter. Down returns to the grid.
 - Open an item, as a chosen user, from a launcher ([deep link](docs/deep-link.md))

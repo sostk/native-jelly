@@ -105,6 +105,7 @@
   "jellyfin.livetv.later": "Později",
   "jellyfin.livetv.no_channel": "Kanál {number} neexistuje",
   "jellyfin.livetv.favourites": "Oblíbené",
+  "jellyfin.livetv.join_movie": "Stisknutím OK přejdete na právě vysílanou část filmu",
   "jellyfin.livetv.hold_to_add": "Podržením OK přidáte do oblíbených",
   "jellyfin.livetv.hold_to_remove": "Podržením OK odeberete z oblíbených",
   "jellyfin.favourites.title": "Oblíbené",

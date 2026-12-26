@@ -4,6 +4,9 @@
 //! at a given pixel size we rasterize it (nj_gfx::svg → nanosvg), upload it once as a GL texture
 //! (cached), and draw it through the Painter with a per-state tint. Main/GL-thread only.
 //!
+//! Full-colour rectangular station logos are the exception. They share the same
+//! bounded texture cache but keep their RGB and their wide aspect ratio.
+//!
 //! ## Authoring contract (what an asset may contain)
 //!
 //! The result is a **mask**: only alpha survives, so gradients and multi-colour fills are wasted
@@ -34,6 +37,7 @@ use std::ptr::addr_of_mut;
 // an Option<Icon> per cell and an assertion that cannot print the two sides is one nobody reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
+    Station(u8),
     /// Two people joined by one agreement line. A one-colour stroked mask that NanoSVG can
     /// rasterize at icon and artwork sizes without unsupported filters.
     Agreement,
@@ -285,8 +289,41 @@ pub(crate) const fn band(id: Icon) -> f32 {
     }
 }
 
+/// Assets shared by Native Jelly and the Movie Guide plugin. The lettering is
+/// outlined so the logo will render identically without depending on TV fonts.
+#[derive(serde::Deserialize)]
+struct Station {
+    name: String,
+    svg: String,
+}
+
+fn stations() -> &'static [Station] {
+    static MARKS: std::sync::OnceLock<Vec<Station>> = std::sync::OnceLock::new();
+    MARKS.get_or_init(|| serde_json::from_str(include_str!("../../../assets/icons/stations.json"))
+        .expect("embedded channel artwork"))
+}
+
+pub(crate) fn station(name: &str) -> Option<Icon> {
+    let index = stations().iter().position(|m| m.name.eq_ignore_ascii_case(name))?;
+    Some(Icon::Station(u8::try_from(index).ok()?))
+}
+
+#[test]
+fn station_marks_are_distinct_and_include_the_holiday_pair() {
+    let marks = stations();
+    assert!(marks.len() >= 29 && marks.len() <= 256);
+    for (i, mark) in marks.iter().enumerate() {
+        assert_eq!(station(&mark.name), Some(Icon::Station(i as u8)));
+        assert!(!marks[..i].iter().any(|m| m.svg == mark.svg));
+    }
+    assert_ne!(station("Christmas Classics"), station("Christmas Now"));
+    assert_eq!(station("Custom"), None);
+    assert_eq!(station("DRAMA"), station("Drama"));
+}
+
 fn src(id: Icon) -> &'static str {
     match id {
+        Icon::Station(index) => &stations()[index as usize].svg,
         Icon::Agreement => include_str!("../../../assets/icons/agreement.svg"),
         Icon::Cc => include_str!("../../../assets/icons/cc.svg"),
         Icon::Audio => include_str!("../../../assets/icons/audio.svg"),
@@ -390,7 +427,12 @@ fn tex_for(id: Icon, px: i32) -> c_uint {
         // doc claim ("a runaway caller cannot blow the cache open-ended") actually true: keyed on
         // the raw `px`, a caller sweeping through distinct oversized values still minted one
         // entry per value, unbounded, the clamp having capped only the RASTER, not the cache.
-        let raster_px = icon_raster_px(px);
+        // Two station sizes cover the guide/list and the larger channel panel.
+        // Sharing the smaller size saves a separate texture per list row.
+        let wide = matches!(id, Icon::Station(_));
+        let raster_px = if wide {
+            if px <= 160 { 160 } else { 304 }
+        } else { icon_raster_px(px) };
         if let Some(e) = cache.iter().find(|e| e.id == id && e.px == raster_px) {
             return e.tex;
         }
@@ -398,7 +440,9 @@ fn tex_for(id: Icon, px: i32) -> c_uint {
         // rasterised at physical size and still drawn into the same logical rect.
         let target = raster_px * nj_base::surface::render_scale();
         let hi = target * SS;
-        let tex = match nj_gfx::svg::rasterize(src(id), hi, hi) {
+        let height = if wide { target * 9 / 16 } else { hi };
+        let tex = match nj_gfx::svg::rasterize(src(id), if wide { target } else { hi }, height) {
+            Some(rgba) if wide => upload_rgba(0, target, height, rgba.as_ptr()),
             Some(rgba) => {
                 let small = downsample_alpha(&rgba, hi, SS);
                 upload_rgba(0, target, target, small.as_ptr())

@@ -36,7 +36,8 @@ use std::os::raw::c_int;
 #[inline]
 pub(crate) fn hud_visible(ps: &crate::route::PlaybackSession, now: u32, until: u32, is_paused: bool, dismissed: bool) -> bool {
     ((now < until || is_paused) && !dismissed)
-        || (crate::player::loading(ps) && !super::seek_jump::seek_stays_hidden(ps, dismissed))
+        || (crate::player::loading(ps) && !ps.movie_channel.as_ref().is_some_and(|c| c.tuning(now) || !crate::player::seen_frame())
+            && !super::seek_jump::seek_stays_hidden(ps, dismissed))
 }
 
 // (`struct HeldKey` stood here — WHICH key the remote is holding, as one value: the sym the
@@ -249,6 +250,9 @@ impl HudState {
     /// review). Comparison is plain `>`, matching [`hud_visible`]'s own non-wrapping `now < until`.
     #[inline]
     pub(crate) fn extend(&mut self, now: u32, ms: u32) {
+        // A silent channel mount has no deadline, including when the frame
+        // tick predates the call to start_playback.
+        if ms == 0 { return; }
         let want = now.saturating_add(ms).max(1);
         if want > self.until {
             self.until = want;
@@ -562,6 +566,24 @@ mod hud_visibility_tests {
         });
         with_state(PlaybackState::Buffering, || {
             assert!(hud_visible(&ps, 10_000, 1_000, false, true));
+        });
+    }
+
+    #[test]
+    fn channel_mount_does_not_pin_the_transport() {
+        let mut hud = HudState::IDLE;
+        hud.extend(1_001, 0);
+        assert_eq!(hud.until, 0);
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        ps.movie_channel = Some(crate::route::MovieChannel {
+            films: Default::default(), index: 0, number: 901, name: "Drama".into(),
+            profile: 0, tuned_at: 1_001, refill: None, waiting: false,
+        });
+        with_state(PlaybackState::Buffering, || {
+            assert!(!hud.visible(&ps, 1_000, false));
+            assert!(hud.visible(&ps, 1_002, true));
+            hud.extend(1_003, HUD_LINGER_MS);
+            assert!(hud.visible(&ps, 1_004, false));
         });
     }
 
