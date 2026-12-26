@@ -2,7 +2,7 @@
 //! nj_run: the pending-seek handler, the ACB-bind state machine (Stage), and the
 //! feed dispatch. All ACB/Starfish control calls happen here on the main thread.
 use super::engine::{
-    arm_live_clock_prime, drain_aq, feed_both_lanes, feed_sample, Engine, Source,
+    admit_new_timeline_report, arm_live_clock_prime, drain_aq, feed_both_lanes, feed_sample, Engine, Source,
 };
 use super::shared::{HlsPauseCompletion, HlsPrimeKind, HlsSeekPause, Stage};
 use super::{seek_mode, SeekMode, ACB_OK, SHARED, TX};
@@ -1680,7 +1680,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         // eng.flushed → feed_stream fires setTimeToDecode+sendSegmentEvent on the first post-seek
         // keyframe. disp_base=0 (rebase to the landed keyframe).
         eng.flushed = true;
-        eng.presentation_rearm_pending = false;
+        eng.direct_rebuffer_since_ms = None; // a stall hold ends with the position it waited at
         SHARED.seek_to_ns.store(t, Release); // the demux thread's av_seek target
         SHARED.seek_target_ns.store(t, Relaxed); // rebase guard: reject stale drifted keyframes
         SHARED.disp_base.store(0, Relaxed);
@@ -1939,6 +1939,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // issuing Play. NOT while a seek is armed: on a resume the seek is armed before PLAYING, so
     // feeding first would present the file start for a frame before the seek repositions — a
     // visible jump. ----------
+    admit_new_timeline_report(eng); // the stall check and the throttle below read the position
     maybe_begin_hls_rebuffer(ps, mt, eng);
     if eng.stage >= Stage::Playing && TX.feed_allowed() && TX.seek_to_ns.load(Relaxed) < 0 {
         if stream {
@@ -2680,3 +2681,7 @@ mod native_seek_pump_tests {
 #[cfg(all(test, feature = "hostsim"))]
 #[path = "dv_start_pump_tests.rs"]
 mod dv_start_pump_tests;
+
+#[cfg(all(test, feature = "hostsim"))]
+#[path = "seek_hold_tests.rs"]
+mod seek_hold_tests;

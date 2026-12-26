@@ -275,6 +275,15 @@ something.
   `frames` in the presented callback, cleared **only** in `reset_session`. The HUD divides its two
   busy indicators on it (`appkit::player_hud::busy_surface`); anything else asking "has this session put
   a picture on the panel" wants `player::seen_frame()`, not `frames() > 0`.
+- **A position report after a seek can be the old picture's.** Callback type 0 names the picture on
+  the panel (`sf_on_event`), and after an in-place seek that is the old one until the first new
+  picture is shown. Nothing the pipeline sends marks the change, so the gate in `shared.rs` keeps
+  reports back until one names a picture that has been fed since the landing
+  (`engine::admit_new_timeline_report`). Read `pres_fed`, `playpos_ns` and `frames`, which no other
+  callback moves, and never a raw one.
+- **A stall hold is a pause the player took, and a seek takes it over** (`Shared::prepare_seek_pause`):
+  the hold ends with the position it waited at. Anything that wants the clock held has to accept every
+  `Held` phase; only a Pause or Play being issued is a transition to wait for.
 - **App-switch lifecycle** (handled in `app/run.rs`, the frame loop; the machine and the
   transport-pause contract are `player/lifecycle.rs`, which `app::lifecycle` re-exports; details in
   the `docs/agent-reference.md` gotchas): OS

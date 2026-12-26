@@ -237,9 +237,7 @@ enum NativeSessionPhase {
     Idle,
     Active {
         epoch: u32,
-        /// Type-0 presentation callbacks are admitted only for the current media timeline. An
-        /// in-place seek closes this while old decoded frames are flushed, then the first real
-        /// post-seek keyframe reopens it.
+        /// Type-0 presentation callbacks are admitted only for the current media timeline.
         presentation_gate: NativePresentationGate,
         /// See [`LoadCall`]. Epoch-scoped exactly like `presentation_gate`: a late `load_thread`
         /// from a SUPERSEDED session can never flip this for a newer one, because
@@ -288,13 +286,14 @@ pub(crate) enum EventScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativePresentationGate {
-    Armed,
-    Disarmed,
-    /// The first post-discontinuity AU is inside `sf_feed`. Firmware can publish the buffer to a
-    /// GStreamer worker before Feed returns, so retain the newest position callback until the
-    /// caller learns whether that exact AU was accepted.
-    PendingArm {
-        latched: Option<i64>,
+    Open,
+    /// An in-place seek has left the old timeline, and no report is known to be of the new one. A
+    /// report names the picture on the panel (`player::sf_on_event`), which stays the old one until
+    /// the first new picture is shown, and no callback marks that moment. So the newest report is
+    /// kept for the main thread, which knows what has been fed
+    /// ([`Shared::admit_native_presentation`]).
+    AfterSeek {
+        newest: Option<i64>,
     },
 }
 
@@ -1033,7 +1032,7 @@ impl Shared {
         let epoch = state.next();
         state.phase = NativeSessionPhase::Active {
             epoch,
-            presentation_gate: NativePresentationGate::Armed,
+            presentation_gate: NativePresentationGate::Open,
             load_call: LoadCall::InFlight,
             load_issued_at: Instant::now(),
         };
@@ -1297,7 +1296,8 @@ impl Shared {
         )
     }
 
-    /// Fence pre-seek presentations while retaining non-frame Load/error callbacks. Locking is a
+    /// Keep position reports back until one is known to be of the new timeline
+    /// ([`Self::admit_native_presentation`]), while Load and error callbacks still pass. Locking is a
     /// drain barrier for a type-0 callback already inside the old timeline.
     pub(crate) fn begin_native_media_discontinuity(&self, epoch: u32) -> bool {
         let mut state = self
@@ -1310,60 +1310,22 @@ impl Shared {
                 presentation_gate,
                 ..
             } if epoch != 0 && *active == epoch => {
-                *presentation_gate = NativePresentationGate::Disarmed;
+                *presentation_gate = NativePresentationGate::AfterSeek { newest: None };
                 true
             }
             _ => false,
         }
     }
 
-    /// Admit presentation callbacks again after the new timeline's first keyframe is identified.
-    #[cfg(test)]
-    pub(crate) fn arm_native_presentations(&self, epoch: u32) -> bool {
-        let mut state = self
-            .native_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match &mut state.phase {
-            NativeSessionPhase::Active {
-                epoch: active,
-                presentation_gate,
-                ..
-            } if epoch != 0 && *active == epoch => {
-                *presentation_gate = NativePresentationGate::Armed;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Start a two-phase callback admission around the exact post-seek keyframe Feed. No lock is
-    /// held across FFI: firmware may re-enter synchronously on another release even though the
-    /// audited 4.10.2 path currently dispatches through a GStreamer worker.
-    pub(crate) fn begin_native_presentation_probe(&self, epoch: u32) -> bool {
-        let mut state = self
-            .native_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match &mut state.phase {
-            NativeSessionPhase::Active {
-                epoch: active,
-                presentation_gate,
-                ..
-            } if epoch != 0 && *active == epoch => {
-                *presentation_gate = NativePresentationGate::PendingArm { latched: None };
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Commit an accepted Feed and replay at most the newest presentation which raced its return.
-    pub(crate) fn commit_native_presentation_probe(
+    /// Take the newest position report the in-place seek has kept back, if it can be the new
+    /// timeline's: `shown` are the fed positions a picture of that timeline can have. The first such
+    /// report goes to `apply`, and from then on reports pass by themselves; any other is dropped.
+    pub(crate) fn admit_native_presentation(
         &self,
         epoch: u32,
-        replay: impl FnOnce(i64),
-    ) -> bool {
+        shown: std::ops::RangeInclusive<i64>,
+        apply: impl FnOnce(i64),
+    ) {
         let mut state = self
             .native_session
             .lock()
@@ -1374,41 +1336,17 @@ impl Shared {
             ..
         } = &mut state.phase
         else {
-            return false;
+            return;
+        };
+        let NativePresentationGate::AfterSeek { newest } = presentation_gate else {
+            return;
         };
         if epoch == 0 || *active != epoch {
-            return false;
+            return;
         }
-        let NativePresentationGate::PendingArm { latched } = *presentation_gate else {
-            return false;
-        };
-        *presentation_gate = NativePresentationGate::Armed;
-        if let Some(num) = latched {
-            replay(num);
-        }
-        true
-    }
-
-    /// Discard callbacks observed while a BufferFull/error Feed was outstanding and keep the old
-    /// timeline fenced. The retained AU will open a fresh probe on its next attempt.
-    pub(crate) fn reject_native_presentation_probe(&self, epoch: u32) -> bool {
-        let mut state = self
-            .native_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match &mut state.phase {
-            NativeSessionPhase::Active {
-                epoch: active,
-                presentation_gate,
-                ..
-            } if epoch != 0
-                && *active == epoch
-                && matches!(presentation_gate, NativePresentationGate::PendingArm { .. }) =>
-            {
-                *presentation_gate = NativePresentationGate::Disarmed;
-                true
-            }
-            _ => false,
+        if let Some(num) = newest.take().filter(|num| shown.contains(num)) {
+            *presentation_gate = NativePresentationGate::Open;
+            apply(num);
         }
     }
 
@@ -1472,13 +1410,9 @@ impl Shared {
             return None;
         }
         if class == NativeEventClass::Presentation {
-            match presentation_gate {
-                NativePresentationGate::Armed => {}
-                NativePresentationGate::Disarmed => return None,
-                NativePresentationGate::PendingArm { latched } => {
-                    *latched = Some(num);
-                    return None;
-                }
+            if let NativePresentationGate::AfterSeek { newest } = presentation_gate {
+                *newest = Some(num);
+                return None;
             }
         }
         let result = event(EventScope::Live);
@@ -1904,9 +1838,11 @@ impl Shared {
         }
     }
 
-    /// Reserve the native Pause that makes an in-place seek safe. A seek requested from an
-    /// existing user hold reuses that physical Pause. Only an explicit paused-frame preroll
-    /// transfers ownership to the seek prime; an ordinary hold remains resumable by the viewer.
+    /// Reserve the native Pause that makes an in-place seek safe. A clock that is held already, by
+    /// the viewer or by a stall, stays held: the seek reuses that physical Pause, and a stall hold
+    /// ends with it, because the position it waited at is left. Only an explicit paused-frame preroll
+    /// transfers a user hold to the seek prime; an ordinary one remains resumable by the viewer.
+    /// `None` while a Pause or Play is being issued.
     pub(crate) fn prepare_seek_pause(&self, paused_preroll: bool) -> Option<HlsSeekPause> {
         let mut clock = self.hls_clock.lock().unwrap_or_else(|e| e.into_inner());
         match clock.phase {
@@ -1918,10 +1854,11 @@ impl Shared {
                 };
                 Some(HlsSeekPause::Issue(token))
             }
-            HlsClockPhase::Held {
-                hold:
-                    ClockHold::User | ClockHold::Initial | ClockHold::Seek | ClockHold::ResumePrime,
-            } => {
+            HlsClockPhase::Held { hold } => {
+                if hold == ClockHold::Rebuffer {
+                    clock.recovery = HlsRecoveryEpoch::idle();
+                    self.hls_rebuffering.store(false, Ordering::Release);
+                }
                 if clock.user_held && paused_preroll {
                     clock.user_held = false;
                     clock.resume_acb_pending = true;
@@ -1931,10 +1868,7 @@ impl Shared {
                 };
                 Some(HlsSeekPause::AlreadyHeld)
             }
-            HlsClockPhase::Held {
-                hold: ClockHold::Rebuffer,
-            }
-            | HlsClockPhase::PauseIssuing { .. }
+            HlsClockPhase::PauseIssuing { .. }
             | HlsClockPhase::PlayIssuing { .. }
             | HlsClockPhase::Stopping => None,
         }

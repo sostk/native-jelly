@@ -2254,6 +2254,15 @@ pub(crate) fn vplane_take() -> (u32, u32) {
 /// TICKS, not frames — which is what `pump`'s `frames >= 2` gate really means (≈400 ms of
 /// playback, not two pictures) and what `app::diagnostics` really shows.
 ///
+/// **It names the picture on the panel, not where the clock is.** libpf reads the video sink's
+/// `current-pts` (`display-pts` where the sink has it) every 200 ms while the pipeline is in PLAYING,
+/// and calls when the value has changed (`CustomPipeline::updatePeriodicalInfo` and `GetPlayInfo`,
+/// read in the libraries of webOS 4.4.3 and 11.2). After a flushing seek the old picture stays until
+/// the first new one is shown, so a report in between is a position of the timeline that was left.
+/// No callback marks the end of that: "playing" (type 26) tells the pipeline's state, not a picture.
+/// An in-place seek therefore checks its first report against what it has fed
+/// (`engine::admit_new_timeline_report`).
+///
 /// The consequence for diagnosis: this callback can say the pipeline still believes it is
 /// presenting, and cannot say the picture is smooth. The video plane's real cadence is not
 /// observable from this process at all — the evidence for that lives in the TV's own kernel log
@@ -2984,51 +2993,32 @@ mod tests {
             "an old type-0 callback cannot prove the new seek presented"
         );
 
-        assert!(SHARED.arm_native_presentations(epoch));
-        sf_on_event(epoch, 0, 8_000_000_000, std::ptr::null());
-        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 1);
-        assert_eq!(
-            SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire),
-            8_000_000_000,
-        );
-
-        SHARED.retire_native_session(epoch);
-        SHARED.reset_session();
-    }
-
-    #[test]
-    fn post_seek_feed_commits_or_discards_callbacks_that_race_its_reply() {
-        let _guard = nj_base::testlock::serial();
-        SHARED.reset_session();
-        let epoch = SHARED.begin_native_session().expect("native session");
-        assert!(SHARED.begin_native_media_discontinuity(epoch));
-
-        // A BufferFull/error Feed may race a position callback, but the AU was not accepted. The
-        // callback is latched during the call and discarded with its failed transaction.
-        assert!(SHARED.begin_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
-        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
-        assert!(SHARED.reject_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 7_500_000_000, std::ptr::null());
-        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
-
-        // On the retained AU's accepted retry, a callback which arrives before Feed returns is
-        // replayed exactly once at commit and later callbacks flow normally.
-        assert!(SHARED.begin_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 8_000_000_000, std::ptr::null());
-        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
-        assert!(SHARED.commit_native_presentation_probe(epoch, |num| {
+        // Neither when the main thread looks at it: it is not among the pictures of the new
+        // timeline, whichever side of them it lies on. It is gone then, and does not come back when
+        // more has been fed.
+        let admit = |shown| SHARED.admit_native_presentation(epoch, shown, |num| {
             sf_on_event_inner(0, num, std::ptr::null(), shared::EventScope::Live)
-        }));
+        });
+        admit(2_000_000_000..=3_000_000_000);
+        admit(2_000_000_000..=9_000_000_000);
+        sf_on_event(epoch, 0, 1_000_000_000, std::ptr::null());
+        admit(2_000_000_000..=9_000_000_000);
+        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // The first picture of the new timeline is applied once, and later ones pass by themselves.
+        sf_on_event(epoch, 0, 2_000_000_000, std::ptr::null());
+        assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
+        admit(2_000_000_000..=9_000_000_000);
+        admit(2_000_000_000..=9_000_000_000);
         assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 1);
         assert_eq!(
             SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire),
-            8_000_000_000
+            2_000_000_000,
         );
-        sf_on_event(epoch, 0, 8_200_000_000, std::ptr::null());
+        sf_on_event(epoch, 0, 2_200_000_000, std::ptr::null());
         assert_eq!(SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 2);
 
-        assert!(SHARED.retire_native_session(epoch));
+        SHARED.retire_native_session(epoch);
         SHARED.reset_session();
     }
 

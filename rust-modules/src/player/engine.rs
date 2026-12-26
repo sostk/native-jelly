@@ -191,9 +191,6 @@ pub(crate) struct Engine {
     pub flushed: bool,      // Kodi m_flushed: set on an in-place seek flush; the first
     // post-flush keyframe triggers setTimeToDecode + sendSegmentEvent (the fresh GStreamer
     // segment a bare flush() omits), then clears this.
-    /// The post-seek keyframe has installed its segment but has not yet been accepted by
-    /// Starfish. Native presentation callbacks remain fenced until that exact AU returns `O`.
-    pub presentation_rearm_pending: bool,
     pub max_fed_video_pts: i64, // high-water fed pts, VIDEO lane (g_max_fed_pts)
     pub max_fed_audio_pts: i64, // high-water fed pts, AUDIO lane (two-lane feed)
     /// Fed pts of the AU that opened this timeline's audio — the one the demuxer marked as its
@@ -1967,7 +1964,6 @@ fn start_bufferfeed_inner(
         seek_retries: 0,
         flushed: false,
         release_after_error: false,
-        presentation_rearm_pending: false,
         max_fed_video_pts: 0,
         max_fed_audio_pts: 0,
         audio_start_fp: None,
@@ -2983,15 +2979,29 @@ pub(crate) fn direct_rebuffer_ready(
 /// Arm a prime at the current physical playhead without moving the clock. Runtime rebuffer and a
 /// viewer Resume from a queued stream are the same pipeline boundary: Starfish is already Paused,
 /// accepted media may remain ahead of the presented tail, and both application queues may continue
-/// the same validated timeline behind it.
+/// the same validated timeline behind it. After an in-place seek no picture may have been reported
+/// yet: the playhead is then still at the landing, which is what the prime measures from already.
 pub(crate) fn arm_live_clock_prime(eng: &mut Engine) {
     let presented = SHARED.pres_fed.load(Ordering::Relaxed);
-    eng.seek_base_pts = if presented == PRES_NONE {
-        eng.max_fed_video_pts.min(eng.max_fed_audio_pts.max(0))
-    } else {
-        presented
-    };
+    if presented != PRES_NONE {
+        eng.seek_base_pts = presented;
+    }
     eng.prime_play = true;
+}
+
+/// After an in-place seek, take a position report as the new timeline's once it names a picture of
+/// it: one from the landed keyframe to the newest the pipeline has accepted. A picture from before
+/// the seek that lies in that stretch (a skip back by less than has been fed since) cannot be told
+/// apart and is taken. It is within what has been read, so it does not read as a stall. While playing,
+/// the next report corrects it; a paused seek may stop on it and show the old position.
+pub(crate) fn admit_new_timeline_report(eng: &Engine) {
+    if eng.rebase_pending {
+        return; // not landed: nothing of the new timeline has been fed
+    }
+    let landed = (eng.seek_base_pts + pts_nudge_ns()).max(0);
+    SHARED.admit_native_presentation(eng.native_epoch, landed..=eng.max_fed_video_pts, |num| {
+        super::sf_on_event_inner(0, num, std::ptr::null(), super::shared::EventScope::Live)
+    });
 }
 
 /// **Start the clock once both lanes are buffered past the seek base** — video to [`PRIME_NS`]
@@ -3113,7 +3123,10 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
         }
         (HlsPrimeKind::Fresh | HlsPrimeKind::Resume, _) => balanced_runway_ready,
     };
-    if decoder_ready && boundary_ready && TX.feed_allowed() {
+    // Past the file's last access unit nothing can refill a Direct Play hold (the rule
+    // `pump::stall_hold_applies` begins none by): what the lanes hold is the rest of the film.
+    let rest_of_the_file = eng.direct_rebuffer_since_ms.is_some() && eng.eos_pushed;
+    if (rest_of_the_file || decoder_ready && boundary_ready) && TX.feed_allowed() {
         let Some((play_token, recovery)) =
             SHARED.reserve_hls_prime_play(prime_kind, candidate_generation, recovery)
         else {
@@ -3272,8 +3285,6 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
         }
         if eng.rebase_pending {
             if es == 1 && key != 0 {
-                let completing_in_place_seek = eng.flushed;
-                let mut segment_installed = false;
                 // In-place seek: drop a keyframe that landed well AHEAD of the target — it's a stale
                 // frame from the pre-flush read position (the reopen+av_seek hasn't taken effect yet),
                 // not the real post-seek keyframe. Capped so a failed av_seek can't hang the rebase.
@@ -3341,7 +3352,6 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
                         eng.pending_video = None;
                         break;
                     }
-                    segment_installed = true;
                     eng.flushed = false;
                 } else if eng.flushed && super::seek_mode() != SeekMode::Segment {
                     // Flushed but not in a mode that anchors in place: a refused native `Seek`
@@ -3369,7 +3379,6 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
                         1
                     };
                     let seg = unsafe { sink().send_segment(mt) };
-                    segment_installed = seg != 0;
                     log(&format!("in-place seek: setTimeToDecode({pts}) rv={ok} setContentInfo={ci} sendSegment={seg}"));
                     if seg == 0 {
                         // The pipeline ptr wasn't reachable, so NO fresh GStreamer segment was
@@ -3416,10 +3425,6 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
                 }
                 eng.rebase_pending = false; // releases the AUDIO lane (which holds until this clears)
                 eng.seek_base_pts = pts + SHARED.pts_shift.load(Ordering::Relaxed); // fed-pts base
-                                                                                    // Installing a SEGMENT is not acceptance of the AU which establishes it. Keep
-                                                                                    // callbacks fenced across BufferFull/error and arm only below, after this exact
-                                                                                    // retained keyframe has returned `O` from sf_feed.
-                eng.presentation_rearm_pending = completing_in_place_seek && segment_installed;
                 log(&format!(
                     "rebase: first post-seek keyframe pts={pts} -> pts_shift={} irap={}",
                     SHARED.pts_shift.load(Ordering::Relaxed),
@@ -3467,27 +3472,7 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
         if slice.spent(fed, starved) {
             break;
         }
-        let presentation_probe = if eng.presentation_rearm_pending {
-            let armed = SHARED.begin_native_presentation_probe(eng.native_epoch);
-            if !armed {
-                log("rebase: native presentation epoch retired before post-seek Feed");
-            }
-            armed
-        } else {
-            false
-        };
         let r = nj_base::diag::spans::span("sfv", || unsafe { sink().feed(mt, data, len as u32, fp, es) });
-        if presentation_probe {
-            if (r as u8) == b'O' {
-                if !SHARED.commit_native_presentation_probe(eng.native_epoch, |num| {
-                    super::sf_on_event_inner(0, num, std::ptr::null(), super::shared::EventScope::Live)
-                }) {
-                    log("rebase: native presentation probe lost its epoch after accepted Feed");
-                }
-            } else if !SHARED.reject_native_presentation_probe(eng.native_epoch) {
-                log("rebase: native presentation probe lost its epoch after rejected Feed");
-            }
-        }
         // **Only an ACCEPTED feed advances the mark.** `max_fed_*_pts` is the high-water of what
         // the PIPELINE holds and `try_prime` starts the clock off it, so counting a rejected AU
         // primes against media the decoder never received. This advanced before the reply was read
@@ -3524,9 +3509,6 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
                 .dg_feed_state
                 .store(if (r as u8) == b'B' { 2 } else { 3 }, Ordering::Relaxed);
             break;
-        }
-        if eng.presentation_rearm_pending {
-            eng.presentation_rearm_pending = false;
         }
         SHARED.dg_feed_state.store(1, Ordering::Relaxed); // accepting
                                                           // COUNTED HERE, below the reply test, so `Fed` means AUs the pipeline TOOK. Counted above
@@ -4448,7 +4430,6 @@ mod prime_livelock_tests {
             seek_retries: 0,
             flushed: false,
         release_after_error: false,
-            presentation_rearm_pending: false,
             max_fed_video_pts: 0,
             max_fed_audio_pts: 0,
             audio_start_fp: None,
