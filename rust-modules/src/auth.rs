@@ -640,7 +640,8 @@ pub(crate) fn execute_session_registry(plan: &owner::RegistryPlan, client_id: &s
                 server.tier,
                 crate::catalog::IpVersion::of_host(&server.address),
             );
-            let id = register_observed_origin("", &server.origin(), token, server.resolve_pin().as_ref(), connection, client_id);
+            let id = register_observed_origin(&primary_machine(&server.origin()), &server.origin(), token,
+                server.resolve_pin().as_ref(), connection, client_id);
             crate::catalog::set_current(id);
         }
         owner::RegistryPlan::Activate { source, ipv6, same_identity } => {
@@ -718,6 +719,17 @@ fn retire_grant_on_https(machine_id: &str, origin: &Origin) {
     }
 }
 
+/// The machine id a primary at `origin` is registered under. A Jellyfin server's is its own
+/// `PublicSystemInfo.Id`, as the seat its sign-in registered holds it, in the grant table's `jf:`
+/// namespace ([`crate::catalog::grant::jellyfin_machine`]): the registry learns a machine id only
+/// from a Plex server, and without one everything remembered per server — the Home pins, the last
+/// library, a library's sort — was refused. A Plex primary (or a Jellyfin seat
+/// not yet probed) registers with none, and the registry learns it from the server as before.
+fn primary_machine(origin: &Origin) -> String {
+    crate::jf::seat::get(origin).map(|seat| seat.server_id).filter(|id| !id.is_empty())
+        .map(|id| crate::catalog::grant::jellyfin_machine(&id)).unwrap_or_default()
+}
+
 /// Shared resource installer. Dev boot supplies its captured device identity so registration
 /// cannot mint/read a session file; legacy boot callers can use the already-loaded session cache.
 ///
@@ -743,7 +755,7 @@ pub(crate) fn install_captured_registry(origin: &Origin, address: &str, token: &
     };
     let primary_connection =
         crate::catalog::ConnectionFacts::new(tier, crate::catalog::IpVersion::of_host(address));
-    let id = register("", origin, token, pin, primary_connection);
+    let id = register(&primary_machine(origin), origin, token, pin, primary_connection);
     crate::catalog::set_current(id);
     for source in extras {
         let Some(origin) = source.origin() else { continue };

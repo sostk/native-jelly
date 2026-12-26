@@ -181,6 +181,45 @@ fn a_boot_primary_install_of_a_plex_direct_origin_derives_ip_from_the_stored_add
     crate::catalog::reset_servers_for_test();
 }
 
+/// A Jellyfin primary used to be registered with NO machine id — the registry learns one only from
+/// a Plex server — so everything remembered per server (the Home pins, the last library, a
+/// library's sort) was refused for it. Installed after its sign-in, at boot
+/// (`DevInstall`) and at a sign-in or user switch (`Primary`), it is registered under its own
+/// server id in the grant table's `jf:` namespace; a Plex primary still registers with none.
+#[test]
+fn a_jellyfin_primary_is_registered_under_its_own_server_id() {
+    let _g = nj_base::testlock::serial();
+    crate::catalog::reset_servers_for_test();
+    crate::jf::seat::reset_for_test();
+    let origin = Origin::parse("https://192.0.2.10:8096").unwrap();
+    crate::jf::seat::register_with(&origin, crate::jf::seat::Seat {
+        server_id: "0123456789abcdef0123456789abcdef".into(), ..Default::default()
+    });
+    install_captured_registry(&origin, origin.host(), "jf-token", None, None, &[], Some("cid"));
+    let machine = |id| crate::catalog::client_for(id).map(|c| c.machine_id().to_owned());
+    assert_eq!(machine(crate::catalog::current_server()).as_deref(),
+        Some("jf:0123456789abcdef0123456789abcdef"));
+
+    crate::catalog::reset_servers_for_test();
+    assert!(execute_session_registry(&owner::RegistryPlan::Primary {
+        server: crate::catalog::session::ServerRef {
+            address: origin.host().to_owned(), port: i64::from(origin.port()),
+            origin_url: origin.server_url(), ..Default::default()
+        },
+        token: "jf-token".into(),
+    }, "cid"));
+    assert_eq!(machine(crate::catalog::current_server()).as_deref(),
+        Some("jf:0123456789abcdef0123456789abcdef"), "a sign-in's install too");
+
+    // a Plex primary registers with none, as before: the registry learns it from the server
+    crate::catalog::reset_servers_for_test();
+    let plex = Origin::parse("https://192.0.2.20:32400").unwrap();
+    install_captured_registry(&plex, plex.host(), "tok", None, None, &[], Some("cid"));
+    assert_eq!(machine(crate::catalog::current_server()).as_deref(), Some(""));
+    crate::jf::seat::reset_for_test();
+    crate::catalog::reset_servers_for_test();
+}
+
 /// Our own server registers first and is the primary, whatever order plex.tv listed the account
 /// in — because the registry makes the first registration `current` when nothing is yet, so the
 /// ordering is what stops a boot coming up pointed at a friend's server and building Home from
