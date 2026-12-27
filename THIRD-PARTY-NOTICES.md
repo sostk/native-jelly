@@ -405,13 +405,13 @@ No optional `dolby_vision` C API, XML or serde feature is enabled.
 
 | Package | Version | Declared licence | Copyright |
 |---|---|---|---|
-| anyhow | 1.0.104 | MIT OR Apache-2.0 | David Tolnay |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 | David Tolnay |
 | bitstream-io | 4.10.0 | MIT/Apache-2.0 | 2017 Brian Langenberger |
 | bitvec | 1.1.1 | MIT | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | bitvec_helpers | 4.0.2 | MIT | Copyright (c) 2026 quietvoid |
 | crc | 3.4.0 | MIT OR Apache-2.0 | 2017 crc-rs Developers |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 | Akhil Velagapudi |
-| dolby_vision | 3.4.0 | MIT | Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`ff.rs`); used unmodified, with no optional features |
+| dolby_vision | 3.5.0 | MIT | Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`ff.rs`); used unmodified, with no optional features |
 | funty | 2.0.0 | MIT | Copyright (c) 2020 myrrlyn (Alexander Payne) |
 | no_std_io2 | 0.9.4 | Apache-2.0 OR MIT | 2020-2021 Brendan Molloy |
 | radium | 0.7.0 | MIT | Copyright (c) 2019 kneecaw (Nika Layzell) |
@@ -420,7 +420,8 @@ No optional `dolby_vision` C API, XML or serde feature is enabled.
 | wyz | 0.5.1 | MIT | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 
 The three `tests/fixtures/dovi-p7-*-rpu.bin` files are unmodified dovi_tool test assets,
-Copyright quietvoid, MIT, from commit `614c816b6446dcd1dbaf433403d499a6026fbb5a`.
+Copyright quietvoid, MIT, from commit `614c816b6446dcd1dbaf433403d499a6026fbb5a`, and
+`tests/fixtures/dovi-p81-cmv40-rpu.bin` is another, from commit `d1abe0e27ff2c7ab3339614d06db9f8a058af6b2`.
 Their source paths and conversion oracle are recorded in `tests/fixtures/README.md`.
 
 ### 2.5 Compiler runtime fragments statically linked into `nativejelly`

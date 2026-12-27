@@ -525,6 +525,13 @@ synchronization and seeking are TV checks. The many-audio fixture uses MP2 at or
 TrueHD until the app began converting TrueHD to AC-3).
 
 
+### Dolby Vision RPU with a cinemascope active area
+
+`dovi-p81-cmv40-rpu.bin` is one Profile 8.1 RPU with CM v4.0 metadata whose level 5 states 280 rows of
+bars above and below: dovi_tool's `assets/tests/cmv40_full_rpu.bin` at commit
+`d1abe0e27ff2c7ab3339614d06db9f8a058af6b2` (MIT; see `THIRD-PARTY-NOTICES.md`), copied unmodified.
+`ff_dv_active_area_tests.rs` corrects it, and the FEL one below, whose level 5 states 276 and 277.
+
 ### Dolby Vision Profile 7 RPU fixtures
 
 `dovi-p7-mel-rpu.bin` and `dovi-p7-fel-rpu.bin` are one Profile 7 RPU each (MEL and FEL), and
