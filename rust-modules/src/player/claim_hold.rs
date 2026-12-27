@@ -112,6 +112,16 @@ pub(crate) fn hold_for_test(serial: u64, restore_play: bool) {
     store(&mut slot(), Some(Hold { serial, restore_play }));
 }
 
+/// The playback is being parked while a claim is out: withdraw it (its pick stays queued) and give
+/// back the transport it held, so that the restore plays if the viewer was playing.
+pub(crate) fn withdraw_for_park() {
+    if let Some(serial) = crate::route::requeue_claim_for_park() {
+        if take(serial) {
+            super::lifecycle::set_paused(false);
+        }
+    }
+}
+
 /// Drop any hold without touching the transport: the playback it belonged to is gone (teardown
 /// resets the transport itself).
 pub(crate) fn clear() {

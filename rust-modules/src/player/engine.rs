@@ -2092,7 +2092,8 @@ pub(crate) enum ResumeOutcome {
 }
 
 pub(crate) fn resume_at(ps: &mut crate::route::PlaybackSession, resume_ns: i64) -> ResumeOutcome {
-    if resume_ns <= 0 {
+    // A conversion that stays across a suspend may start later in the film than its beginning.
+    if resume_ns <= 0 && !crate::route::is_transcoding(ps) {
         return ResumeOutcome::Prepared;
     }
     if crate::route::url(ps).is_empty() {

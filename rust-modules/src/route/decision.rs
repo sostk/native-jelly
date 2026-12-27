@@ -2137,6 +2137,25 @@ pub(crate) fn claim_in_flight() -> bool {
     )
 }
 
+/// Take back a claim whose server half is still on a worker, and queue its pick again: the Engine
+/// it was to reload is going away, and no other could start while the claim holds the reducer.
+/// Only a user's `Retranscode` outlives the frame it was claimed in. Returns the claim's serial.
+pub(crate) fn requeue_claim_for_park() -> Option<u64> {
+    let serial = {
+        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        let ControlPhase::Applying(serial) = control.phase else { return None };
+        control.phase = ControlPhase::Stable;
+        let newer = control.pending_user.take();
+        control.pending_user = Some(match newer {
+            Some(newer) => merge_user_route_intent(Some(UserRouteIntent::Retranscode), newer, false),
+            None => UserRouteIntent::Retranscode,
+        });
+        serial
+    };
+    discard_retranscode_claim_slot(); // an answer already posted; a later one is dropped as stale
+    Some(serial)
+}
+
 /// Whether `ControlPhase` is still `Applying(serial)` for exactly this serial — the "owns" check a
 /// worker landing must pass before it may touch `PlaybackSession`, and the player's presentation
 /// hold's test that its claim is still flying. False after a teardown, a fresh playback request or
@@ -6497,6 +6516,45 @@ pub(crate) fn surface_sid() -> ServerId {
     crate::catalog::current_server()
 }
 
+/// What the resolve in flight was asked with beyond `PlaybackSession::request`: its retry context
+/// and its trace generation.
+static PLAY_ASKED: Mutex<Option<(Option<RetryContext>, u32)>> = Mutex::new(None);
+
+/// A play whose server has not answered yet, as it was asked for. A session parked during the
+/// resolve keeps it, because the park throws the answer away ([`cancel_play`]).
+#[derive(Debug)]
+pub(crate) struct UnansweredPlay {
+    request: PlaybackRequest,
+    retry: Option<RetryContext>,
+    trace_generation: u32,
+}
+
+impl UnansweredPlay {
+    pub(crate) fn sid(&self) -> ServerId {
+        self.request.sid
+    }
+}
+
+/// The play being resolved, if one is. MAIN THREAD, and before [`cancel_play`].
+pub(crate) fn unanswered_play(ps: &PlaybackSession) -> Option<UnansweredPlay> {
+    if !play_pending() {
+        return None;
+    }
+    let (retry, trace_generation) = (*PLAY_ASKED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some(UnansweredPlay { request: ps.request.clone()?, retry, trace_generation })
+}
+
+/// Ask for `play` again, to start at `resume_ns`: the same playback, not a new one.
+pub(crate) fn ask_again(
+    ps: &mut PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    play: &UnansweredPlay,
+    resume_ns: i64,
+) -> bool {
+    let retry = play.retry.map(|retry| RetryContext { resume_ns, ..retry });
+    request_play_inner(ps, meta, play.request.clone(), resume_ns, retry, Some(play.trace_generation), false)
+}
+
 /// MAIN THREAD, NON-BLOCKING. On acceptance, publishes the HUD strings immediately, supersedes an
 /// in-flight resolve and spawns a worker; the caller flips the route this same frame. While a
 /// PMS/native route transition owns the reducer, returns `false` without mutating request/session
@@ -6760,6 +6818,7 @@ fn request_play_inner(
         *PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, resume_ns));
     }
     PLAY_BUSY.store(true, Ordering::SeqCst);
+    *PLAY_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((retry, trace_generation));
     let (rk, part, vc, ac) = (request.rk, request.part, request.vcodec, request.acodec);
     let spawned = nj_base::task::spawn_small("resolve", move || {
         if drain_previous {

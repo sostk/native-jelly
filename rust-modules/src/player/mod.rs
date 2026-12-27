@@ -570,6 +570,11 @@ pub(crate) fn video_viewport(width: i32, height: i32) -> video_geometry::Viewpor
 pub(crate) fn playpos_ns() -> i64 {
     SHARED.playpos_ns.load(Relaxed)
 }
+/// A parked session has no Engine to publish its playhead, and the teardown zeroed it: show the
+/// place it will be restored to, so the transport, and a jump asked for meanwhile, go from there.
+pub(crate) fn show_parked_at(ns: i64) {
+    SHARED.playpos_ns.store(ns, Relaxed);
+}
 pub(crate) fn frames() -> i32 {
     SHARED.frames.load(Relaxed)
 }
@@ -657,7 +662,7 @@ pub(crate) fn state(ps: &crate::route::PlaybackSession) -> shared::PlaybackState
     // Resolving is DERIVED here rather than stored: the pump owns `pb_state` but only runs once
     // an engine exists, which is false for the whole resolve window. Deriving in the one reader
     // keeps a single writer instead of poking the state in from the frame loop.
-    if crate::route::play_pending() || SHARED.start_queued.load(Relaxed) {
+    if crate::route::play_pending() || SHARED.start_queued.load(Relaxed) || lifecycle::restore_owed().is_some() {
         return shared::PlaybackState::Resolving;
     }
     // …and so is the PRE-FLIGHT refusal, for exactly the same reason: `/decision` answers before a
