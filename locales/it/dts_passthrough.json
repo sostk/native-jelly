@@ -1,0 +1,20 @@
+{
+  "settings.playback.dts_passthrough": "DTS al ricevitore",
+  "settings.playback.dts_passthrough.copy": "Invia le tracce DTS senza modifiche a un ricevitore AV o a una soundbar, che le decodifica. Su HDMI eARC/ARC, DTS-HD MA viaggia dentro il pass-through Dolby Digital Plus della TV; DTS:X e DTS-HD MA ad alto bitrate richiedono anche il supporto HBR, che l'impostazione Atmos, TrueHD e DTS:X qui sotto può aggiungere su una TV con root. Altrimenti, e sull'uscita ottica, DTS viene riprodotto con il suo core 5.1. Lascialo disattivato se il tuo ricevitore non decodifica DTS. Si usa solo quando l'audio della TV esce da quell'uscita; imposta Uscita audio digitale su Pass Through.",
+  "settings.playback.truehd_passthrough": "Dolby TrueHD al ricevitore",
+  "settings.playback.truehd_passthrough.copy": "Invia le tracce Dolby TrueHD e Atmos senza modifiche a un ricevitore AV o a una soundbar, che le decodifica. Richiede il supporto HBR, che l'impostazione Atmos, TrueHD e DTS:X qui sotto può aggiungere su una TV con root; senza, o con questa opzione disattivata, TrueHD viene convertito in Dolby Digital dalla TV. Si usa solo quando l'audio della TV esce da quell'uscita; imposta Uscita audio digitale su Pass Through.",
+  "settings.playback.hbr_support": "Atmos, TrueHD e DTS:X (root)",
+  "settings.playback.hbr_support.copy": "Richiede una TV con root e Homebrew Channel. TrueHD e Atmos, DTS:X e DTS-HD MA a bitrate pieno richiedono il collegamento HDMI eARC della TV nella modalità a 8 canali ad alto bitrate (HBR), che LG non rende accessibile alle app. Native Jelly non include il modulo del kernel che la sblocca: Scarica e installa lo preleva dal repository GitHub di Native Jelly, lo verifica e lo carica nel kernel della TV subito e a ogni avvio. Rimuovi annulla tutto.",
+  "settings.playback.hbr_support.installed": "Installato",
+  "settings.playback.hbr_support.not_installed": "Non installato",
+  "settings.playback.hbr_support.install": "Scarica e installa",
+  "settings.playback.hbr_support.remove": "Rimuovi",
+  "settings.playback.hbr_support.question": "Installare il modulo del kernel HBR?",
+  "settings.playback.hbr_support.body": "Native Jelly scaricherà il modulo earc_route (GPL-2.0, circa 30 KB) da github.com/sostk/native-jelly, lo confronterà con la copia con cui è stata compilata questa versione e lo installerà come root tramite Homebrew Channel. Viene eseguito nel kernel della TV e si ricarica a ogni avvio. È stato provato su una LG C1; su una TV per cui non è stato compilato si rifiuta di caricarsi e non cambia nulla. Usalo a tuo rischio.",
+  "settings.playback.hbr_support.confirm": "Installa",
+  "settings.playback.hbr_support.installing": "Scaricamento e installazione…",
+  "settings.playback.hbr_support.removing": "Rimozione…",
+  "settings.playback.hbr_support.no_root": "Serve una TV con root e Homebrew Channel.",
+  "settings.playback.hbr_support.download_failed": "Impossibile scaricare il modulo. Controlla la connessione e riprova.",
+  "settings.playback.hbr_support.refused": "La TV ha rifiutato: {why}"
+}

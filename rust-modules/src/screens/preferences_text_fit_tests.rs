@@ -207,6 +207,7 @@ fn the_subtitle_mode_readouts_are_pinned_in_every_language() {
             "zh-Hant" => "音訊非字幕語言時",
             "pt-BR" => "Áudio fora do idioma da legenda",
             "cs" => "Když zvuk není v jazyce titulků",
+            "it" => "Audio in lingua diversa",
             _ => "Калі гук не на мове субцітраў",
         };
         assert_eq!(readouts[1], want, "{}", language.tag());

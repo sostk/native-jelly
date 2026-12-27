@@ -1,0 +1,10 @@
+{
+  "settings.playback.instant_dpad_seeking": "Salto immediato con le frecce",
+  "settings.playback.instant_dpad_seeking.copy": "Con i controlli nascosti, Sinistra/Destra si sposta dell'intervallo impostato. Con Disattivo vengono mostrati prima i controlli. Con i controlli visibili, lo scorrimento funziona come sempre.",
+  "settings.playback.instant_dpad_seeking.off": "Disattivo",
+  "settings.playback.instant_dpad_seeking.on": "Attivo",
+  "settings.playback.episode_navigation": "Pulsanti Precedente/Successivo",
+  "settings.playback.episode_navigation.copy": "Mostra la navigazione tra episodi accanto a Sottotitoli e Audio. È indipendente dalla riproduzione automatica dell'episodio successivo.",
+  "settings.playback.back_hides_controls": "Indietro nasconde i controlli",
+  "settings.playback.back_hides_controls.copy": "Con i controlli sullo schermo, Indietro prima li nasconde e un secondo Indietro esce dalla riproduzione. Con Disattivo si esce al primo Indietro."
+}

@@ -207,6 +207,26 @@ fn czech_resolves_with_four_plural_forms() {
 }
 
 #[test]
+fn italian_resolves_with_three_plural_forms() {
+    for tag in ["it", "it-IT", "it_IT.UTF-8", "it-CH", "it-Latn-IT"] {
+        let cx = LocaleContext::resolve(Preference::System, Some(tag), None, None, None);
+        assert_eq!(cx.language(), Language::It, "{tag}");
+    }
+    let cx = LocaleContext::resolve(Preference::It, None, None, None, None);
+    assert_eq!(cx.format_locale(), "it-IT");
+    for (n, category) in [
+        (0, PluralCategory::Other), (1, PluralCategory::One), (2, PluralCategory::Other),
+        (21, PluralCategory::Other), (1_000_000, PluralCategory::Many),
+    ] {
+        assert_eq!(cx.plural(n), category, "{n}");
+    }
+    let p = Preference::It;
+    assert_eq!(Preference::from_tag(p.tag()), p);
+    assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!("it"));
+    assert_eq!(serde_json::from_value::<Preference>(serde_json::json!("it")).unwrap(), p);
+}
+
+#[test]
 fn pseudo_locale_exercises_expansion_without_changing_arguments() {
     let mut cx = LocaleContext::resolve(Preference::En, None, None, None, None);
     cx.language = Language::Pseudo;
