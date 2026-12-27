@@ -961,6 +961,7 @@ enum RootId {
     TrailerAutoplay,
     CinemaMode,
     ShowClock,
+    ShowTitles,
     CompressLibrary,
     RootBack,
     HoldAcceleration,
@@ -986,6 +987,7 @@ impl FormId for RootId {
             RootId::TrailerAutoplay => 6,
             RootId::CinemaMode => 11,
             RootId::ShowClock => 13,
+            RootId::ShowTitles => 15,
             RootId::CompressLibrary => 14,
             RootId::Privacy => 7,
             RootId::Legal => 8,
@@ -1008,6 +1010,7 @@ enum Action {
     TrailerAutoplay,
     CinemaMode,
     ShowClock,
+    ShowTitles,
     HoldAcceleration,
     CompressLibrary,
     /// A server's "connect without encryption" switch.
@@ -1025,6 +1028,7 @@ pub(crate) struct RootPage {
     pending_trailer: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_cinema: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_clock: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
+    pending_titles: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_hold: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     pending_compress: Option<(bool, nj_base::storage_worker::TypedTicket<bool>)>,
     /// The Jellyfin plaintext answers, by row — the `(row id, allowed)` each switch shows
@@ -1044,6 +1048,7 @@ struct RootState {
     trailer_autoplay: bool,
     cinema_mode: bool,
     show_clock: bool,
+    show_titles: bool,
     hold_acceleration: bool,
     compress_library: bool,
     language: nj_platform::i18n::Preference,
@@ -1057,6 +1062,7 @@ impl LogicalState for RootState {
         w.u32(self.sel.0).bool(self.auto_sign_in).bool(self.trailer_autoplay).bool(self.hold_acceleration).str(self.language.tag());
         if self.cinema_mode { w.bool(true); }
         if self.show_clock { w.str("clock"); }
+        if self.show_titles { w.str("titles"); }
         // Written only when off, its non-default, and named so it cannot hash like the unnamed
         // switch above.
         if !self.compress_library { w.str("compress_library_data=off"); }
@@ -1117,6 +1123,7 @@ struct RootInputs {
     trailer_autoplay: bool,
     cinema_mode: bool,
     show_clock: bool,
+    show_titles: bool,
     hold_acceleration: bool,
     compress_library: bool,
     language: nj_platform::i18n::Preference,
@@ -1230,6 +1237,15 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         )
         .item_if(
             signed_in,
+            RootId::ShowTitles,
+            RowKind::Toggle,
+            Action::ShowTitles,
+            Row::new(nj_platform::i18n::msg::settings_titles_title())
+                .detail(nj_platform::i18n::msg::settings_titles_detail())
+                .toggle(inputs.show_titles),
+        )
+        .item_if(
+            signed_in,
             RootId::ShowClock,
             RowKind::Toggle,
             Action::ShowClock,
@@ -1294,14 +1310,14 @@ impl RootPage {
             form: FormTable::new(super::registry::BAND),
             session_watch: Default::default(),
             session_snapshot: Default::default(),
-            pending_auto: None, pending_trailer: None, pending_cinema: None, pending_clock: None, pending_hold: None, pending_compress: None,
+            pending_auto: None, pending_trailer: None, pending_cinema: None, pending_clock: None, pending_titles: None, pending_hold: None, pending_compress: None,
             plaintext_rows: Vec::new(),
             pending_plaintext: None,
             grant_seen: crate::catalog::grant::revision(),
             state: RootState {
                 sel: RowKey(0),
                 auto_sign_in: false,
-                trailer_autoplay: true, cinema_mode: false, show_clock: false,
+                trailer_autoplay: true, cinema_mode: false, show_clock: false, show_titles: false,
                 hold_acceleration: true,
                 compress_library: crate::catalog::session::COMPRESS_LIBRARY_DATA_DEFAULT,
                 language: nj_platform::i18n::Preference::System,
@@ -1324,6 +1340,7 @@ impl RootPage {
         let trailer_autoplay = self.pending_trailer.as_ref().map_or_else(|| sess.trailer_autoplay(), |(value, _)| *value);
         let cinema_mode = self.pending_cinema.as_ref().map_or_else(|| sess.cinema_mode, |(value, _)| *value);
         let show_clock = self.pending_clock.as_ref().map_or_else(|| sess.show_clock, |(value, _)| *value);
+        let show_titles = self.pending_titles.as_ref().map_or_else(|| sess.show_titles, |(value, _)| *value);
         let hold_acceleration = self.pending_hold.as_ref().map_or_else(|| sess.hold_acceleration(), |(value, _)| *value);
         let compress_library = self.pending_compress.as_ref().map_or_else(|| sess.compress_library_data(), |(value, _)| *value);
         // Several Plex Home profiles, or several Jellyfin users kept on this television: either
@@ -1333,13 +1350,14 @@ impl RootPage {
         self.state.trailer_autoplay = trailer_autoplay;
         self.state.cinema_mode = cinema_mode;
         self.state.show_clock = show_clock;
+        self.state.show_titles = show_titles;
         self.state.hold_acceleration = hold_acceleration;
         self.state.compress_library = compress_library;
         self.state.language = nj_platform::i18n::saved_preference();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, language: self.state.language, plaintext,
+            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, show_titles, hold_acceleration, compress_library, language: self.state.language, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.table.compact = false;
@@ -1446,6 +1464,14 @@ impl RootPage {
                 }
                 self.rebuild(directory);
             }
+            Action::ShowTitles => {
+                let on = !self.state.show_titles;
+                if let Ok(ticket) = crate::catalog::session::queue_update_ticket(move |current|
+                    (current.show_titles != on).then(|| { let mut next = current.clone(); next.show_titles = on; next })) {
+                    self.pending_titles = Some((on, ticket));
+                }
+                self.rebuild(directory);
+            }
             Action::HoldAcceleration => {
                 let on = !self.state.hold_acceleration;
                 if let Ok(ticket) = crate::catalog::session::queue_update_ticket(move |current|
@@ -1507,7 +1533,7 @@ impl Machine<InnerHost> for RootPage {
             }
             ScreenEvent::Tick(t) => {
                 let mut landed = self.session_watch.changed();
-                for pending in [&mut self.pending_auto, &mut self.pending_trailer, &mut self.pending_cinema, &mut self.pending_clock, &mut self.pending_hold, &mut self.pending_compress] {
+                for pending in [&mut self.pending_auto, &mut self.pending_trailer, &mut self.pending_cinema, &mut self.pending_clock, &mut self.pending_titles, &mut self.pending_hold, &mut self.pending_compress] {
                     if pending.as_ref().is_some_and(|(_, ticket)| !matches!(ticket.try_recv(),
                         Err(std::sync::mpsc::TryRecvError::Empty))) {
                         // Read AFTER the receipt: the worker may have installed Locked/Blocked

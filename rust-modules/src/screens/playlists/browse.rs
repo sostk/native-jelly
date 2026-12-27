@@ -310,7 +310,7 @@ impl PlaylistsScreen {
     fn scroll_for(&self, elem: Option<u32>) -> f32 {
         let Some(e) = elem else { return 0.0 };
         match self.index(e) {
-            Some(index) => (index / COLS) as f32 * poster_grid::ROW_PITCH,
+            Some(index) => (index / COLS) as f32 * poster_grid::row_pitch(),
             None if self.grid_group(e).is_some() || e >= crate::ui::dispatch::STRIP_BASE => 0.0,
             None => self.scroll.pos,
         }

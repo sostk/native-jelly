@@ -1476,6 +1476,7 @@ impl HomeScreen {
                     &RowStyle::HOME,
                     item.resume_frac(),
                 );
+                card_row::resting_title(p, rect, scale, &RowStyle::HOME, &item.title, measure);
             }
         }
         self.draw_focused_cell(view, env, p, press_scale, focused, measure);

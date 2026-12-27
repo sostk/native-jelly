@@ -285,6 +285,11 @@ impl LibraryScreen {
                     .settling(model.motion.settle_lag(model.elems.len(), col, style)), f.measure);
         } else {
             card_row::draw_tile(p, art, rect, scale, style, resume);
+            if card_row::always_titles() {
+                if let Some(title) = shelf_label(shelf, col).title {
+                    card_row::resting_title(p, rect, scale, style, &title.to_string_lossy(), f.measure);
+                }
+            }
         }
         if shelf.landscape {
             crate::ui::widgets::still_overlay(p, &tile_facts::of(item), rect, style.tile_radius(rect, scale), shelf.is_continue, f.measure);

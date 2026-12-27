@@ -15,6 +15,8 @@
   "settings.cinema.detail": "Vinhetas e trailers do servidor antes do filme.",
   "settings.clock.title": "Mostrar relógio",
   "settings.clock.detail": "A hora no canto superior direito da tela.",
+  "settings.titles.title": "Mostrar títulos",
+  "settings.titles.detail": "Títulos sob cada pôster, não só o selecionado.",
   "settings.compression.title": "Compactar dados da biblioteca",
   "settings.compression.detail": "Listas menores. Vídeo e imagens não mudam.",
   "settings.trailers.title": "Trailers automáticos",

@@ -604,6 +604,10 @@ pub struct Session {
     /// **The clock at the top right** (`appkit::wall_clock`). Install-wide, off unless asked for.
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     pub(crate) show_clock: bool,
+    /// **A title under every poster** (`ui::card_row::always_titles`), not only under the
+    /// focused one. Install-wide, off unless asked for; every shelf then reserves the label band.
+    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) show_titles: bool,
     /// Ask the server for gzip on the Jellyfin API. `None` until the switch is used, so
     /// [`COMPRESS_LIBRARY_DATA_DEFAULT`] decides ([`Session::compress_library_data`]).
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
@@ -786,6 +790,8 @@ struct CanonicalSessionPreferences {
     cinema_mode: bool,
     #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
     show_clock: bool,
+    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "std::ops::Not::not")]
+    show_titles: bool,
     #[serde(default, deserialize_with = "de_soft_opt_bool", skip_serializing_if = "Option::is_none")]
     compress_library_data: Option<bool>,
     #[serde(default, deserialize_with = "de_soft_subtitle_tone")]
@@ -854,6 +860,7 @@ impl Default for CanonicalSessionPreferences {
             trailer_autoplay: true,
             cinema_mode: false,
             show_clock: false,
+            show_titles: false,
             compress_library_data: None,
             subtitle_tone: SubtitleTone::White,
             subtitle_size: SubtitleSize::Medium,
@@ -929,6 +936,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         trailer_autoplay: session.trailer_autoplay,
         cinema_mode: session.cinema_mode,
         show_clock: session.show_clock,
+        show_titles: session.show_titles,
         compress_library_data: session.compress_library_data,
         subtitle_tone: session.subtitle_tone,
         subtitle_size: session.subtitle_size,
@@ -1016,6 +1024,7 @@ pub(crate) fn join_canonical(
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
+        show_titles: preferences.show_titles,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
@@ -1062,6 +1071,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         trailer_autoplay: preferences.trailer_autoplay,
         cinema_mode: preferences.cinema_mode,
         show_clock: preferences.show_clock,
+        show_titles: preferences.show_titles,
         compress_library_data: preferences.compress_library_data,
         subtitle_tone: preferences.subtitle_tone,
         subtitle_size: preferences.subtitle_size,
@@ -6626,6 +6636,21 @@ mod playback_navigation_preferences_tests {
                 serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
                 assert_eq!(restored.player_title(), title);
             }
+        }
+    }
+
+    #[test]
+    fn show_titles_is_opt_in_and_survives_the_split_and_join() {
+        for json in ["{}", r#"{"show_titles":"unknown"}"#, r#"{"show_titles":null}"#] {
+            let session: Session = serde_json::from_str(json).unwrap();
+            assert!(!session.show_titles);
+            assert!(!serde_json::to_string(&session).unwrap().contains("show_titles"));
+        }
+        let session = Session { show_titles: true, ..Default::default() };
+        let (public, protected) = split_canonical(&session).unwrap();
+        for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap()] {
+            assert!(restored.show_titles);
         }
     }
 

@@ -149,7 +149,7 @@ impl Layout {
     }
 
     pub(super) fn grid_pitch(&self) -> f32 {
-        self.card_h() + crate::ui::card_row::LABEL_BAND_COLLAPSED + crate::ui::consts::UNDER_LABEL_AIR
+        self.card_h() + crate::ui::card_row::band_collapsed() + crate::ui::consts::UNDER_LABEL_AIR
     }
 
     pub(super) fn cell_x(&self, col: usize) -> f32 {

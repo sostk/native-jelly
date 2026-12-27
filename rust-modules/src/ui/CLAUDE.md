@@ -393,6 +393,10 @@ tried first. None of it is reconstructable from the code without repeating the m
 
 Library All uses the shared caption-band policy for movies, shows, seasons and episodes:
 only the focused row opens its caption; a bounded set of springs closes rows left behind.
+With Settings → Show titles on, every row holds the whole band and every card carries its title
+(`card_row::resting_title`), so nothing opens or closes. Build a pitch from
+`card_row::band_collapsed()`/`band_open()`, never from `LABEL_BAND_COLLAPSED`/`BAND_OPEN`, or the
+geometry is right only with the switch off.
 Live and target geometry include these bands, so painting, paging, scrolling and restored
 viewports agree. Episode rows use landscape stills. `Art::Still` supplies the label ground;
 `widgets::still_overlay` draws its labels and resume bar afterward. Both the artwork and

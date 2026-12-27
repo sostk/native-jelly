@@ -750,7 +750,7 @@ fn tile_paint_bounds(rect: Rect, scale: f32, labelled: bool) -> Rect {
 pub(crate) fn paint_visible(p: Painter, rect: Rect, scale: f32, labelled: bool) -> bool {
     // Recording follows the buffered composition's text queries, including its offscreen rows.
     if p.is_recording() { return true; }
-    let mut bounds = tile_paint_bounds(rect, scale, labelled);
+    let mut bounds = tile_paint_bounds(rect, scale, labelled || always_titles());
     bounds.x += p.dx();
     bounds.y += p.dy();
     let visible = bounds.intersect(Rect::FULL);
@@ -942,7 +942,8 @@ pub(crate) fn draw_focused(
 /// amber progress fraction (`None` = not in progress), `label` the FOCUSED tile's [`TileLabel`]
 /// (`TileLabel::default()` for a row that captions every tile through `extra` instead), and `extra`
 /// any per-tile caption drawn for EVERY tile (cast names/roles). `label` is invoked for the focused
-/// index only. `axis_span` widens the cull band where captions should survive slightly off-screen.
+/// index, and for every drawn index while every poster is captioned ([`always_titles`]): an
+/// unfocused tile's [`resting_title`] is its title. `axis_span` widens the cull band where captions should survive slightly off-screen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn strip<'a>(
     p: Painter,
@@ -974,6 +975,11 @@ pub(crate) fn strip<'a>(
         let s = row.scale(i);
         let rect = tile_rect(i, sty.margin_x, pitch, 0.0, row_y, size).scaled(s);
         draw_tile(pr, art(i), rect, s, sty, resume(i));
+        if always_titles() {
+            if let Some(t) = label(i).title {
+                resting_title(pr, rect, s, sty, &t.to_string_lossy(), measure);
+            }
+        }
         extra(pr, i, x, false);
     }
     if focus_col >= 0 && (focus_col as usize) < n {
@@ -1110,6 +1116,7 @@ pub(crate) const UNDER_LABEL_H: f32 = UNDER_DROP + UNDER_LINE_H + UNDER_LINE_GAP
 
 /// **What an UNFOCUSED shelf reserves where the focused one reserves [`UNDER_LABEL_H`]** — the
 /// collapsed half of the band, and the reason it is a subtraction rather than a taste number.
+/// This is the value with Settings → Show titles OFF; live geometry reads [`band_collapsed`].
 ///
 /// A shelf's label block only exists while that shelf holds focus. Reserving all 92px of it on
 /// every shelf all the time — which is what `consts::ROW_PITCH` did until 2026-09-05 — spends most
@@ -1127,6 +1134,67 @@ pub(crate) const UNDER_LABEL_H: f32 = UNDER_DROP + UNDER_LINE_H + UNDER_LINE_GAP
 pub(crate) const LABEL_BAND_COLLAPSED: f32 =
     crate::ui::theme::space::LG - crate::ui::consts::UNDER_LABEL_AIR;
 
+// ---- Titles under every poster (Settings → Show titles) ----------------------------------------
+//
+// Off, only the focused tile is captioned and only its shelf opens the label band (above). On,
+// every tile carries its title, so every shelf holds the band open all the time — nothing below a
+// shelf moves when focus walks onto it — and each title keeps to its own card: the budget is the
+// card less [`RESTING_TITLE_PAD`] a side, and a focused title that still overflows it marquees
+// inside that width rather than reaching into its neighbours (see [`under_budget`]).
+
+static ALWAYS_TITLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    /// Tests run on parallel threads; the switch is per test thread there, so one test turning it
+    /// on cannot move another test's geometry.
+    static ALWAYS_TITLES_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is every poster captioned (Settings → Show titles)? The app sets it from the session once per
+/// frame ([`set_always_titles`]); this layer cannot read the session itself.
+#[inline]
+pub(crate) fn always_titles() -> bool {
+    #[cfg(test)]
+    {
+        ALWAYS_TITLES_TEST.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        ALWAYS_TITLES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Apply the Show titles preference. Returns whether it changed, so the caller can ask for a frame.
+pub(crate) fn set_always_titles(on: bool) -> bool {
+    #[cfg(test)]
+    {
+        ALWAYS_TITLES_TEST.with(|c| c.replace(on)) != on
+    }
+    #[cfg(not(test))]
+    {
+        ALWAYS_TITLES.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+    }
+}
+
+/// Air kept clear on each side of a title inside its own card's width when every poster is
+/// captioned, so two neighbouring titles never run into each other: with the 30px gap between
+/// cards, two titles are at least `gap + 2 × this` apart.
+pub(crate) const RESTING_TITLE_PAD: f32 = theme::space::XS;
+
+/// The band an UNFOCUSED shelf reserves: [`LABEL_BAND_COLLAPSED`], or the whole [`UNDER_LABEL_H`]
+/// while every poster is captioned. Every pitch is built from this, never from the constant.
+#[inline]
+pub(crate) fn band_collapsed() -> f32 {
+    if always_titles() { UNDER_LABEL_H } else { LABEL_BAND_COLLAPSED }
+}
+
+/// How much a shelf grows when it takes focus — [`BAND_OPEN`], or nothing while every poster is
+/// captioned (the band is already open).
+#[inline]
+pub(crate) fn band_open() -> f32 {
+    UNDER_LABEL_H - band_collapsed()
+}
+
 /// The label band a shelf reserves at expansion `e` (0 collapsed → 1 focused) — **the ONE
 /// expression every screen's row pitch is built from**, so Home, the Library, Search and the person
 /// page cannot collapse by three different amounts.
@@ -1135,7 +1203,7 @@ pub(crate) const LABEL_BAND_COLLAPSED: f32 =
 /// `consts::ROW_PITCH - UNDER_LABEL_H`, and `under_band(1.0)` is `UNDER_LABEL_H` exactly, so a
 /// focused shelf is byte-identical to the geometry that existed before the band could close.
 pub(crate) fn under_band(e: f32) -> f32 {
-    LABEL_BAND_COLLAPSED + (UNDER_LABEL_H - LABEL_BAND_COLLAPSED) * e.clamp(0.0, 1.0)
+    band_collapsed() + band_open() * e.clamp(0.0, 1.0)
 }
 
 /// **How much of the focused label block may be on screen at expansion `e`** — and this is solved
@@ -1169,7 +1237,8 @@ pub(crate) fn band_reveal(e: f32) -> f32 {
 pub(crate) const ROW_PITCH_FIXED: f32 = crate::ui::consts::ROW_PITCH - UNDER_LABEL_H;
 
 /// How much a shelf GROWS when it takes focus — the travel of [`under_band`], and what one focus
-/// move costs (or reclaims) in document height.
+/// move costs (or reclaims) in document height — with Settings → Show titles OFF; live geometry
+/// reads [`band_open`], which is 0 while every poster is captioned.
 pub(crate) const BAND_OPEN: f32 = UNDER_LABEL_H - LABEL_BAND_COLLAPSED;
 
 /// **The SETTLED top of shelf `r`** in a column of uniform shelves whose fixed pitch is
@@ -1183,9 +1252,9 @@ pub(crate) const BAND_OPEN: f32 = UNDER_LABEL_H - LABEL_BAND_COLLAPSED;
 /// GOING and both springs run one fixed distance, so their difference (which is what the eye sees:
 /// the row's screen y) is itself a single critically-damped move.
 pub(crate) fn settled_top(r: usize, focus: Option<usize>, pitch_fixed: f32) -> f32 {
-    r as f32 * (pitch_fixed + LABEL_BAND_COLLAPSED)
+    r as f32 * (pitch_fixed + band_collapsed())
         + if focus.is_some_and(|f| f < r) {
-            BAND_OPEN
+            band_open()
         } else {
             0.0
         }
@@ -1497,9 +1566,50 @@ fn title_w(text: *const c_char, measure: &dyn nj_machine::machine::Measure) -> f
 /// caches on *every frame of the animation*, and both clear wholesale at 512 entries, so one walk
 /// of a 24-tile shelf evicts every other screen's wrapped text. It also reflowed the title's line
 /// breaks mid-pop. The block's y anchor is already unscaled two lines up, for the same reason.
+///
+/// **While every poster is captioned the budget is the card's own width** less
+/// [`RESTING_TITLE_PAD`] a side: a focused title reaching into its neighbours would print over
+/// their titles, so it marquees inside its own card instead.
 #[inline]
 fn under_budget(sty: &RowStyle) -> f32 {
-    2.0 * sty.w + 2.0 * sty.gap
+    if always_titles() {
+        resting_budget(sty)
+    } else {
+        2.0 * sty.w + 2.0 * sty.gap
+    }
+}
+
+/// The width an unfocused tile's title may use: its card, less [`RESTING_TITLE_PAD`] a side.
+#[inline]
+fn resting_budget(sty: &RowStyle) -> f32 {
+    (sty.w - 2.0 * RESTING_TITLE_PAD).max(0.0)
+}
+
+/// **An unfocused tile's title, when every poster is captioned** — one line under the card, centred
+/// on it and elided to [`resting_budget`], in the secondary ink so the focused tile's title (primary,
+/// bold, the only one that marquees) still reads as the selection. A no-op while the preference is
+/// off, so a caller can draw it unconditionally after [`draw_tile`].
+///
+/// `rect` and `s` are what `draw_tile` took: the line anchors to the UNSCALED card bottom, so a
+/// neighbour's pop never moves it, exactly like the focused block.
+pub(crate) fn resting_title(
+    p: Painter,
+    rect: Rect,
+    s: f32,
+    sty: &RowStyle,
+    title: &str,
+    measure: &dyn nj_machine::machine::Measure,
+) {
+    if !always_titles() || title.is_empty() {
+        return;
+    }
+    let (sz, bold) = (theme::size::LABEL, false);
+    let budget = resting_budget(sty);
+    let text = nj_gfx::text::elide_by(title, budget, false, |t| measure.width_str(t, sz, bold));
+    let Ok(text) = std::ffi::CString::new(text) else { return };
+    let w = measure.width(&text, sz, bold);
+    let y = rect.y + rect.h * 0.5 + (rect.h / s) * 0.5 + UNDER_DROP;
+    p.text(text.as_ptr(), rect.cx() - w * 0.5, y, sz, theme::TEXT_SECONDARY, 0, 0);
 }
 
 /// **Where a focused tile's label block actually lands on the panel** — its left edge and its
@@ -2481,5 +2591,84 @@ mod exact_rest_regressions {
             for _ in 0..120 { row.update(12, Some(4), &style, dt); }
             assert_eq!(row.scale(3), 1.0, "a released cell must leave the focus shader exactly");
         }
+    }
+
+    /// Settings → Show titles for the length of a test (per test thread, see [`always_titles`]).
+    struct TitlesOn;
+    impl TitlesOn {
+        fn new() -> Self {
+            set_always_titles(true);
+            TitlesOn
+        }
+    }
+    impl Drop for TitlesOn {
+        fn drop(&mut self) {
+            set_always_titles(false);
+        }
+    }
+
+    /// With every poster captioned every shelf holds the whole label band: focus moving onto a
+    /// shelf moves nothing beneath it, and the focused caption is on screen from the first frame.
+    #[test]
+    fn with_every_poster_captioned_no_shelf_opens_or_closes() {
+        let _on = TitlesOn::new();
+        assert_eq!(under_band(0.0), UNDER_LABEL_H);
+        assert_eq!(under_band(1.0), UNDER_LABEL_H);
+        assert_eq!(band_open(), 0.0);
+        assert_eq!(band_reveal(0.0), 1.0, "nothing to wait for: the room is already there");
+        for r in 0..6 {
+            assert_eq!(settled_top(r, None, ROW_PITCH_FIXED), settled_top(r, Some(0), ROW_PITCH_FIXED));
+        }
+        assert_eq!(settled_top(1, None, ROW_PITCH_FIXED), crate::ui::consts::ROW_PITCH);
+        let mut row = CardRow::new();
+        for _ in 0..90 { row.update(12, Some(3), &RowStyle::HOME, 1.0 / 60.0); }
+        assert_eq!(row.under_band(), UNDER_LABEL_H);
+    }
+
+    /// Each title keeps inside its own card, less [`RESTING_TITLE_PAD`] a side — an unfocused one
+    /// elided, the focused one's block exactly as wide (it marquees inside that width) — so two
+    /// neighbours' titles never touch.
+    #[test]
+    fn with_every_poster_captioned_each_title_keeps_inside_its_own_card() {
+        use nj_machine::machine::Measure;
+        let _on = TitlesOn::new();
+        let measure = &nj_base::fontcov::advances::ShippedMeasure;
+        let sty = RowStyle::HOME;
+        let long = "Wallace & Gromit: The Curse of the Were-Rabbit";
+        for x in [MARGIN_X, 700.0, SCR_W - MARGIN_X - CARD_W] {
+            let rect = Rect::new(x, 300.0, sty.w, sty.h);
+            for title in [long, "Up"] {
+                let drawn = crate::ui::draw_census::capture_runs(|| {
+                    resting_title(Painter::recording(), rect, 1.0, &sty, title, measure)
+                });
+                assert_eq!(drawn.len(), 1);
+                let run = &drawn[0];
+                let w = measure.width_str(&run.text, run.size, run.bold);
+                assert!(run.at.x >= rect.x + RESTING_TITLE_PAD - 0.01, "{title} at {x}");
+                assert!(run.at.x + w <= rect.x + rect.w - RESTING_TITLE_PAD + 0.01, "{title} at {x}");
+                assert!((run.at.x + w * 0.5 - rect.cx()).abs() < 0.5, "centred on its card");
+                assert_eq!(run.text != title, title == long, "only the long title is elided");
+            }
+            let at = place_label(Painter::root(), rect, &sty, under_budget(&sty), 0.0);
+            assert!(at.centred);
+            assert!(at.x >= rect.x + RESTING_TITLE_PAD - 0.01);
+            assert!(at.x + at.w <= rect.x + rect.w - RESTING_TITLE_PAD + 0.01);
+        }
+    }
+
+    /// Off (the default), nothing changes: no title under an unfocused tile, the focused label may
+    /// reach into its neighbours, and an unfocused shelf closes its band.
+    #[test]
+    fn with_titles_off_only_the_focused_tile_is_captioned() {
+        let measure = &nj_base::fontcov::advances::ShippedMeasure;
+        let sty = RowStyle::HOME;
+        let rect = Rect::new(700.0, 300.0, sty.w, sty.h);
+        let drawn = crate::ui::draw_census::capture_runs(|| {
+            resting_title(Painter::recording(), rect, 1.0, &sty, "Up", measure)
+        });
+        assert!(drawn.is_empty());
+        assert!(under_budget(&sty) > sty.w);
+        assert_eq!(under_band(0.0), LABEL_BAND_COLLAPSED);
+        assert_eq!(band_open(), BAND_OPEN);
     }
 }

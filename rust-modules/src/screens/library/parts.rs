@@ -554,6 +554,11 @@ impl<H: LibraryLike> Part<H> for GridPart {
             }
             let resume = if item.kind == 3 { None } else { item.resume_frac() };
             card_row::draw_tile(p, grid_art(item), rect, scale, &style, resume);
+            if card_row::always_titles() {
+                if let Some(title) = grid_label(item).title {
+                    card_row::resting_title(p, rect, scale, &style, &title.to_string_lossy(), f.measure);
+                }
+            }
             if item.kind == 3 {
                 crate::ui::widgets::still_overlay(p, &tile_facts::of(item), rect, style.tile_radius(rect, scale), false, f.measure);
             }

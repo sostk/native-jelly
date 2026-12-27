@@ -66,7 +66,8 @@ pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rec
 /// `band` is this shelf's live label-band expansion ([`CardRow::band_expand`]), 0 collapsed → 1
 /// focused. The band is the SHARED collapse every other screen uses, not a fixed reservation: a
 /// shelf that holds no focus draws no label, so it gives the room back and the next section's
-/// heading rises to the design system's own region gap behind it.
+/// heading rises to the design system's own region gap behind it. With Settings → Show titles on,
+/// every tile is captioned and the band stays open — the same reason the cast row never collapses.
 pub(crate) fn block_h(band: f32) -> f32 {
     LABEL_H + RowStyle::HOME.h + card_row::under_band(band)
 }

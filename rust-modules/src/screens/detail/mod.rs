@@ -828,7 +828,7 @@ impl DetailScreen {
             7 => &self.collection,
             _ => return 0.0,
         };
-        card_row::BAND_OPEN * row.band_expand().clamp(0.0, 1.0)
+        card_row::band_open() * row.band_expand().clamp(0.0, 1.0)
     }
 
     /// Sum of [`DetailScreen::band_open`] over every section that flows ABOVE `section` — the whole

@@ -210,6 +210,7 @@ pub(crate) unsafe fn run(app: &mut App) {
         crate::player::engine::poll_release_frame(&mut app.player.session, &mut app.adapters.player);
         app.player.session.repair_status = app.player.repair.state();
         app.bridge.publish_playback(&app.player.session, was_player);
+        show_titles_tick();
         hold_tick(app, fr.now);
         // The container runs its frame: the pending navigation's commit (at `PageDip`'s floor),
         // then the owned screens' inputs, ticks, timers and effects. `app/bridge.rs` is the seam.
@@ -3252,6 +3253,14 @@ static GRID_SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// `now` and not yet taken, delivered as that many `Edge::Repeat` events of `Source::Hold`, before
 /// the dispatcher runs the frame. Runs identically while recording and while replaying, on the
 /// frame's own clock, which is why a replay regenerates these steps rather than reading them.
+/// Settings → Show titles reaches the poster shelves, which cannot read the session, here: once a
+/// frame, before anything lays a shelf out. A change asks for a frame, since every shelf re-pitches.
+fn show_titles_tick() {
+    if crate::ui::card_row::set_always_titles(crate::catalog::session::peek().show_titles) {
+        nj_machine::idle::invalidate();
+    }
+}
+
 fn hold_tick(app: &mut App, now: u32) {
     if !app.hold.holding() {
         crate::ui::hold::set_shelf_pace(0);

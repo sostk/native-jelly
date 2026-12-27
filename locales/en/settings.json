@@ -63,6 +63,14 @@
     "value": "The time at the top right of the screen.",
     "description": "Settings root, System section: the line under the Show clock switch. While a film plays the clock is only on screen with the playback controls."
   },
+  "settings.titles.title": {
+    "value": "Show titles",
+    "description": "Settings root: title of the on/off switch that prints each item's title under every poster, not only under the focused one"
+  },
+  "settings.titles.detail": {
+    "value": "Titles under every poster, not only the selected one.",
+    "description": "Settings root: the line under the Show titles switch"
+  },
   "settings.compression.title": {
     "value": "Compress library data",
     "description": "Library compression switch in Settings: title"

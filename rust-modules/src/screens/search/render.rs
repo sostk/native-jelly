@@ -445,6 +445,7 @@ pub(super) fn tile<H: SearchLike>(
         );
     } else {
         card_row::draw_tile(p, art, rect, scale, &style, resume);
+        card_row::resting_title(p, rect, scale, &style, item.title(), f.measure);
     }
     if let (Kind::Episode, Item::Media(media)) = (model.kind, item) {
         crate::ui::widgets::still_overlay(p, &tile_facts::of(media), rect, style.tile_radius(rect, scale), false, f.measure);

@@ -15,6 +15,8 @@
   "settings.cinema.detail": "Заставки и трейлеры перед фильмом.",
   "settings.clock.title": "Показывать часы",
   "settings.clock.detail": "Время в правом верхнем углу экрана.",
+  "settings.titles.title": "Показывать названия",
+  "settings.titles.detail": "Названия под всеми постерами, а не под одним.",
   "settings.compression.title": "Сжимать данные библиотеки",
   "settings.compression.detail": "Списки меньше. Видео и картинки без изменений.",
   "settings.trailers.title": "Показывать трейлеры автоматически",

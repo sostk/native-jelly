@@ -521,6 +521,7 @@ impl CollectionScreen {
         } else {
             card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(item))), rect, scale,
                 &crate::ui::poster_grid::STYLE, resume);
+            card_row::resting_title(p, rect, scale, &crate::ui::poster_grid::STYLE, &item.title, measure);
         }
         if !persistent.is_empty() {
             widgets::poster_label(p, rect,
@@ -535,7 +536,7 @@ impl CollectionScreen {
     /// Whether member `index`'s row rests wholly above the content edge — the row over the one a
     /// snapped scroll put on the edge (C2), which would otherwise show its last few pixels there.
     fn above_edge(&self, index: usize) -> bool {
-        self.cell(index).y + CARD_H <= CONTENT_TOP - (crate::ui::poster_grid::ROW_PITCH - CARD_H) + 0.5
+        self.cell(index).y + CARD_H <= CONTENT_TOP - (crate::ui::poster_grid::row_pitch() - CARD_H) + 0.5
     }
 
     fn draw_grid<H: ContentLike + CollectionLike>(&self, f: &mut DrawFrame<'_, '_, H>, collection: &Collection) {

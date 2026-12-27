@@ -309,6 +309,8 @@
   "settings.account.sign_out_of": "Odhlásit uživatele {name}",
   "settings.clock.title": "Zobrazit hodiny",
   "settings.clock.detail": "Čas v pravém horním rohu obrazovky.",
+  "settings.titles.title": "Zobrazit názvy",
+  "settings.titles.detail": "Názvy pod každým plakátem, nejen pod vybraným.",
   "settings.compression.title": "Komprimovat data knihovny",
   "settings.compression.detail": "Menší seznamy a detaily. Video a obrázky beze změny.",
   "settings.hold_acceleration.title": "Zrychlený posun",

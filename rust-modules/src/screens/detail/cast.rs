@@ -86,8 +86,8 @@ pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rec
 
 /// The cast row's under-band is FIXED, and it is the one detail shelf that may not take the shared
 /// collapse: it draws a name and a role under EVERY headshot, focused or not, so the room is
-/// occupied on every frame. Related and Extras draw only the focused tile's label, which is what
-/// lets them give it back ([`super::related::block_h`]). Measured on the panel first: collapsed,
+/// occupied on every frame. Related and Extras draw only the focused tile's label (while
+/// Settings → Show titles is off), which is what lets them give it back ([`super::related::block_h`]). Measured on the panel first: collapsed,
 /// the cast names printed straight through the Extras heading.
 pub(crate) fn block_h() -> f32 {
     LABEL_H + RowStyle::CAST.h + UNDER_H.max(card_row::UNDER_LABEL_H + FOCUS_POP)

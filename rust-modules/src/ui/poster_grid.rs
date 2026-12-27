@@ -4,21 +4,26 @@
 //! [`GridBands`] is the collapsing caption band every grid row uses (lifted from the Library's
 //! All grid, which still owns its own rail-aware layout and reads the bands through
 //! [`GridBand`]): only the focused row reserves `card_row::UNDER_LABEL_H` under its posters, and
-//! rows below it move down by what that row grows. [`CardPops`] is the focus pop of the cards of
+//! rows below it move down by what that row grows — unless Settings → Show titles is on, when every
+//! row reserves it, [`growth_before`] is zero and the bands move nothing. [`CardPops`] is the focus pop of the cards of
 //! every wall. The free functions are the six-column grid of a page without an alphabet rail (the
 //! Collection page and the playlists) — row pitch, band-aware cell placement, culling window and reveal arithmetic, so draw, focus placement, scrolling and
 //! paging all describe the same cells. [`neighbour`], [`settled`] and [`growth_before`] are
 //! column-count agnostic, and the Library's rail-aware layout uses them too.
 
-use crate::ui::card_row::{self, RowStyle, LABEL_BAND_COLLAPSED, UNDER_LABEL_H};
+use crate::ui::card_row::{self, RowStyle, UNDER_LABEL_H};
 use crate::ui::consts::{CARD_H, CARD_W, MARGIN_X, MARGIN_Y, SCR_H, SCR_W, UNDER_LABEL_AIR};
 use crate::ui::{Rect, Spring};
 
 pub(crate) const COLS: usize = 6;
 pub(crate) const GAP: f32 = (SCR_W - 2.0 * MARGIN_X - COLS as f32 * CARD_W) / (COLS as f32 - 1.0);
 pub(crate) const STYLE: RowStyle = RowStyle { gap: GAP, ..RowStyle::HOME };
-/// A COLLAPSED row's pitch; a row whose band is open adds its share of `card_row::BAND_OPEN`.
-pub(crate) const ROW_PITCH: f32 = CARD_H + LABEL_BAND_COLLAPSED + UNDER_LABEL_AIR;
+/// A COLLAPSED row's pitch; a row whose band is open adds its share of `card_row::band_open`.
+/// A function, not a constant: with every poster captioned (`card_row::always_titles`) every row
+/// holds the whole label band.
+pub(crate) fn row_pitch() -> f32 {
+    CARD_H + card_row::band_collapsed() + UNDER_LABEL_AIR
+}
 
 /// Only the focused and closing bands are represented, independent of catalog size.
 /// Sixteen spans more row moves than a complete spring at normal remote repeat speed.
@@ -204,12 +209,12 @@ pub(crate) fn rows(len: usize) -> usize { len.div_ceil(COLS) }
 /// How far every open band above row `row` pushes it down.
 pub(crate) fn growth_before(row: usize, bands: &[GridBand]) -> f32 {
     bands.iter().filter(|band| band.row < row)
-        .map(|band| card_row::under_band(band.expansion) - LABEL_BAND_COLLAPSED).sum()
+        .map(|band| card_row::under_band(band.expansion) - card_row::band_collapsed()).sum()
 }
 
 /// Row `row`'s top in document space (before scroll), with every open band above it counted.
 pub(crate) fn row_top(row: usize, top: f32, bands: &[GridBand]) -> f32 {
-    top + row as f32 * ROW_PITCH + growth_before(row, bands)
+    top + row as f32 * row_pitch() + growth_before(row, bands)
 }
 
 pub(crate) fn cell(index: usize, top: f32, scroll: f32, bands: &[GridBand]) -> Rect {
@@ -268,8 +273,8 @@ pub(crate) fn neighbour(index: usize, len: usize, cols: usize, dir: crate::ui::s
 /// collapsed pitch alone says, so an open band shifting rows down never culls a visible one.
 pub(crate) fn visible(len: usize, top: f32, scroll: f32) -> std::ops::Range<usize> {
     if len == 0 { return 0..0; }
-    let first = ((scroll - top - CARD_H - UNDER_LABEL_H) / ROW_PITCH).floor().max(0.0) as usize;
-    let last = ((scroll + SCR_H - top) / ROW_PITCH).ceil().max(0.0) as usize + 1;
+    let first = ((scroll - top - CARD_H - UNDER_LABEL_H) / row_pitch()).floor().max(0.0) as usize;
+    let last = ((scroll + SCR_H - top) / row_pitch()).ceil().max(0.0) as usize + 1;
     first.saturating_mul(COLS)..last.saturating_mul(COLS).min(len)
 }
 
@@ -285,7 +290,7 @@ mod tests {
         assert_eq!((a.w, a.h), (CARD_W, CARD_H));
         assert!(b.x + b.w <= SCR_W - MARGIN_X + 0.01);
         assert_eq!(next.x, a.x);
-        assert!((next.y - a.y - ROW_PITCH).abs() < 0.01);
+        assert!((next.y - a.y - row_pitch()).abs() < 0.01);
     }
 
     /// C2: a row focused below the first scrolls the page so a row's top rests exactly on the
@@ -360,5 +365,19 @@ mod tests {
         let before = bands.geometry();
         bands.focus(Some(199), true);
         assert_eq!(bands.geometry(), before, "moving horizontally does not close the same row");
+    }
+
+    /// With every poster captioned (Settings → Show titles) every grid row holds the whole label
+    /// band: an open band pushes nothing down, and the pitch is the focused row's.
+    #[test]
+    fn with_every_poster_captioned_every_row_keeps_the_label_band() {
+        assert!(row_pitch() < CARD_H + UNDER_LABEL_H + UNDER_LABEL_AIR);
+        card_row::set_always_titles(true);
+        let pitch = row_pitch();
+        let open = settled(Some(1));
+        let moved = cell(12, 400.0, 0.0, &open).y - cell(12, 400.0, 0.0, &[]).y;
+        card_row::set_always_titles(false);
+        assert_eq!(pitch, CARD_H + UNDER_LABEL_H + UNDER_LABEL_AIR);
+        assert_eq!(moved, 0.0);
     }
 }

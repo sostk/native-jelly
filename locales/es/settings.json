@@ -15,6 +15,8 @@
   "settings.cinema.detail": "Reproduce intros y tráileres antes de la película.",
   "settings.clock.title": "Mostrar reloj",
   "settings.clock.detail": "La hora en la esquina superior derecha.",
+  "settings.titles.title": "Mostrar títulos",
+  "settings.titles.detail": "Títulos bajo cada póster, no solo el seleccionado.",
   "settings.compression.title": "Comprimir datos de la biblioteca",
   "settings.compression.detail": "Listas más ligeras. Vídeo e imágenes sin cambios.",
   "settings.trailers.title": "Tráileres automáticos",

@@ -350,6 +350,7 @@ impl FavouritesScreen {
                         card_row::draw_focused(p, art(m), rect, scale, &style, resume, &label, f.measure);
                     } else {
                         card_row::draw_tile(p, art(m), rect, scale, &style, resume);
+                        card_row::resting_title(p, rect, scale, &style, &m.title, f.measure);
                     }
                     if still {
                         widgets::still_overlay(p, &tile_facts::of(m), rect, style.tile_radius(rect, scale), false, f.measure);
@@ -362,6 +363,7 @@ impl FavouritesScreen {
                         card_row::draw_focused(p, art, rect, scale, &style, None, &label, f.measure);
                     } else {
                         card_row::draw_tile(p, art, rect, scale, &style, None);
+                        card_row::resting_title(p, rect, scale, &style, &person.name, f.measure);
                     }
                 }
             }

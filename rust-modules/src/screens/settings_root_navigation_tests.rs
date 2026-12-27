@@ -697,9 +697,30 @@ fn the_show_clock_switch_saves_on_and_off() {
     }
 }
 
+/// Show titles saves both ways, and what it saves is what the frame loop hands the poster shelves.
+#[test]
+fn the_show_titles_switch_saves_on_and_off() {
+    let _g = nj_base::testlock::serial();
+    let _sess = multi_user_session("root-show-titles");
+    let mut root = RootPage::new(EntryId(0), cx(None).views);
+    assert!(!crate::catalog::session::peek().show_titles, "off until asked for");
+    assert!(root.form.index_of_key(RowKey(root_key(RootId::ShowTitles))).is_some(), "the switch is offered");
+    for want in [true, false] {
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Session, &mut present);
+        root.activate(root_key(RootId::ShowTitles), cx(None).views, &mut fx);
+        assert_eq!(root.state.show_titles, want, "shown at once");
+        nj_base::storage_worker::drain_for_test();
+        assert_eq!(crate::catalog::session::peek().show_titles, want, "and saved");
+        root.pending_titles = None;
+        root.rebuild(cx(None).views);
+    }
+}
+
 fn inputs_for(signed_in: bool) -> RootInputs {
     RootInputs {
-        signed_in, multi_user: true, library_count: 3, auto_sign_in: false, trailer_autoplay: true, cinema_mode: false, compress_library: false, show_clock: false, hold_acceleration: true,
+        signed_in, multi_user: true, library_count: 3, auto_sign_in: false, trailer_autoplay: true, cinema_mode: false, compress_library: false, show_clock: false, show_titles: false, hold_acceleration: true,
         language: nj_platform::i18n::Preference::System, plaintext: Vec::new(),
     }
 }
