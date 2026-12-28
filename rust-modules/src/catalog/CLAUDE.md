@@ -8,8 +8,9 @@ plex.tv, `X-Plex-Token`, or PMS REST callers on the product path.
 
 The HTTP client is `client.rs` (one server) and the registry that holds them is `servers.rs`.
 Library/hubs/metadata reads (`library.rs`/`hubs.rs`/`models.rs`) and playback ops (`transcoder.rs`,
-`timeline.rs`) stay here as the facade; `route/` holds playback *state* (`decision.rs`) + policy
-(`plan.rs`), never a query string. Jellyfin endpoints belong in `jf/`.
+`timeline.rs`) stay here as the facade. What a read does while the television has no network yet, and
+what ends the waits of `retry.rs` when it has one, is `network.rs`. `route/` holds playback *state*
+(`decision.rs`) + policy (`plan.rs`), never a query string. Jellyfin endpoints belong in `jf/`.
 
 Historical notes below describe the PlxNative PMS + plex.tv client this module was renamed from.
 Treat them as design history for leftover types (`origin`, `grant`, `account`, `probe`) that may

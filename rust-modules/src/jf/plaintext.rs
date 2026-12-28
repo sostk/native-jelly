@@ -84,8 +84,8 @@ pub fn admit(origin: &Origin, server_id: &str) -> Result<(), AuthError> {
     prove(origin, server_id)
 }
 
-/// [`admit`] where consent is needed.
-fn prove(origin: &Origin, server_id: &str) -> Result<(), AuthError> {
+/// [`admit`] where consent is needed ([`needs_consent`]).
+pub(crate) fn prove(origin: &Origin, server_id: &str) -> Result<(), AuthError> {
     if super::store::plaintext_choice(server_id, origin) != Some(true) {
         return Err(AuthError::NeedsConsent);
     }

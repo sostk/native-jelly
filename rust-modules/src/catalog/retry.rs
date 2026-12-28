@@ -6,7 +6,7 @@
 //! same request set, so a plex module could not name either one without naming upward. They live
 //! here now and `pms` / `stores` re-export them: the data layer's own spelling is unchanged.
 
-use super::{ServerId, MAX_SERVERS};
+use super::{network, ServerId, MAX_SERVERS};
 
 /// The backoff ladder's ends. A TV parked on a sleeping server must keep trying — that IS the
 /// feature — without ever becoming a request loop, so the wait doubles from `MIN` to a `MAX`
@@ -25,16 +25,19 @@ pub(crate) fn backoff_secs(fails: u32) -> f32 {
 /// much of [`backoff_secs`]' wait is left.
 ///
 /// It counts the time of the frames that pump its owner, not their number: a frame is not a unit of
-/// time on a television that draws thirty of them a second.
+/// time on a television that draws thirty of them a second. When the television gets its network back
+/// the wait is over, however long it still was, and the ladder starts again ([`network::returns`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Retry { fails: u32, left_us: u32 }
+pub(crate) struct Retry { fails: u32, left_us: u32, returns: u32 }
 
 impl Retry {
     /// Nothing has failed: what this holds back is asked at once.
-    pub(crate) const READY: Self = Self { fails: 0, left_us: 0 };
+    pub(crate) const READY: Self = Self { fails: 0, left_us: 0, returns: 0 };
 
     /// The attempt failed, or could not start.
     pub(crate) fn failed(&mut self) {
+        let returns = network::returns();
+        if self.returns != returns { *self = Self { returns, ..Self::READY }; }
         self.fails = self.fails.saturating_add(1);
         self.left_us = (backoff_secs(self.fails) * 1_000_000.0) as u32;
     }
@@ -42,15 +45,15 @@ impl Retry {
     /// what has to be asked at once is set to [`Self::READY`].
     pub(crate) fn answered(&mut self) { self.fails = 0; }
     pub(crate) fn tick(&mut self, dt_us: u32) { self.left_us = self.left_us.saturating_sub(dt_us); }
-    pub(crate) fn waiting(&self) -> bool { self.left_us > 0 }
+    pub(crate) fn waiting(&self) -> bool { self.left_us > 0 && self.returns == network::returns() }
     /// Failures in a row.
     pub(crate) fn fails(&self) -> u32 { self.fails }
 
     /// As it is right after the `fails`-th failure in a row.
     #[cfg(test)]
     pub(crate) fn after(fails: u32) -> Self {
-        let mut retry = Self { fails: fails - 1, left_us: 0 };
-        retry.failed();
+        let mut retry = Self::READY;
+        for _ in 0..fails { retry.failed(); }
         retry
     }
 }
@@ -157,5 +160,17 @@ mod tests {
             retry.failed();
             assert_eq!(waited_ms(&mut retry, frame_us), 2_000, "an answer starts the ladder again");
         }
+    }
+
+    #[test]
+    fn a_wait_is_over_when_the_network_is_back() {
+        let mut retry = Retry::after(5);
+        assert!(retry.waiting());
+        network::reconnected();
+        assert!(!retry.waiting(), "asked at once");
+        assert_eq!(retry.fails(), 5, "which is no answer yet");
+        retry.failed();
+        assert_eq!(retry, Retry::after(1), "and the ladder starts again");
+        assert!(retry.waiting());
     }
 }

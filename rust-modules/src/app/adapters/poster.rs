@@ -229,6 +229,9 @@ struct Pslot {
     /// ([`schedule_retry`]), because the clock is the loop's and a worker may not read it: at the
     /// next [`begin_frame`] for a slot a draw has asked for, else at the first draw that does.
     retry_at: Option<u32>,
+    /// `network::returns` when it was scheduled: a television that has its network back waits no
+    /// longer, and counts its `attempts` anew.
+    retry_returns: u32,
     /// The due deadline already requested its one present. Without this latch an off-screen retry
     /// would invalidate every loop iteration forever because no draw visits it to re-queue it.
     retry_wake_sent: bool,
@@ -277,6 +280,7 @@ impl Pslot {
         grant_epoch: 0,
         frame: 0,
         retry_at: None,
+        retry_returns: 0,
         retry_wake_sent: false,
         attempts: 0,
         server_errors: 0,
@@ -300,12 +304,17 @@ fn retry_backoff(attempts: u8) -> Duration {
 /// Is a `P_RETRY` slot's wait over? An unscheduled one is not (it has no wait yet); the tick
 /// comparison wraps, like every `app::clock` comparison.
 fn retry_due(s: &Pslot, now: u32) -> bool {
-    s.state == P_RETRY && s.retry_at.is_some_and(|t| now.wrapping_sub(t) < u32::MAX / 2)
+    s.state == P_RETRY && s.retry_at.is_some_and(|t| now.wrapping_sub(t) < u32::MAX / 2
+        || s.retry_returns != crate::catalog::network::returns())
 }
 
 /// MAIN thread. Give a parked slot its deadline: the backoff from `now`, on the [`RETRY_GRID_MS`]
-/// grid.
+/// grid. The failures counted before the television had its network back do not lengthen it.
 fn schedule_retry(s: &mut Pslot, now: u32) {
+    let returns = crate::catalog::network::returns();
+    if s.retry_returns != returns {
+        (s.retry_returns, s.attempts) = (returns, 1);
+    }
     let at = now.wrapping_add(retry_backoff(s.attempts).as_millis() as u32);
     let past = at % RETRY_GRID_MS;
     s.retry_at = Some(if past == 0 { at } else { at.wrapping_add(RETRY_GRID_MS - past) });
@@ -3664,6 +3673,15 @@ mod tests {
         assert!(retry_due(&s, 9_000));
         s.retry_at = Some(u32::MAX - 100);
         assert!(retry_due(&s, 50), "the tick wraps like every app::clock comparison");
+        let fail = |s: &mut Pslot| { park_retry(s); schedule_retry(s, 60_000); s.retry_at.unwrap() - 60_000 };
+        assert_eq!([(); 6].map(|_| fail(&mut s)), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]);
+        assert!(!retry_due(&s, 60_000));
+        crate::catalog::network::reconnected();
+        assert!(retry_due(&s, 60_000), "the network is back");
+        assert_eq!([(); 2].map(|_| fail(&mut s)), [1_000, 2_000], "so the waits start again");
+        assert!(!retry_due(&s, 60_000));
+        let mut first = Pslot::ZERO;
+        assert_eq!([(); 2].map(|_| fail(&mut first)), [1_000, 2_000], "as they do for a slot that never waited");
         s.state = P_FAILED;
         assert!(!retry_due(&s, 60_000), "FAILED is never due");
     }

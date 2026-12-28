@@ -4,6 +4,8 @@
 //! The Session owner speaks plex.tv only, so a Jellyfin sign-in never passes through it. Adopting
 //! one registers the seat, keeps the token (`jf::store`) and queues the same landing a Session
 //! handoff takes (`bridge::follow_auth_landing`), which installs the server and enters Home.
+use crate::catalog::network;
+use crate::jf::auth::AuthError;
 use crate::jf::store::Stored;
 use crate::screens::registry::{JfAuthCmd, JfAuthReply};
 use nj_base::eventlog::log;
@@ -325,11 +327,16 @@ pub(super) fn finish_sign_outs() {
 }
 
 /// The re-admission of a server reached without encryption: one attempt in flight at most, the
-/// next one not before `due` (frame ms).
+/// next one not before `due` (frame ms), or once the television has its network back.
 struct Readmit {
     in_flight: bool,
     due: u32,
+    /// How long the next attempt waits, from the frame that finds the last one ended: it may have
+    /// waited for the network itself.
+    wait_ms: Option<u32>,
     attempt: u32,
+    /// [`network::returns`] when `due` and `attempt` were set.
+    returns: u32,
     /// The error the last failed attempt was logged with — so a server that stays away for an
     /// hour says so a few times while the back-off grows, then again only when the reason changes.
     last_logged: Option<crate::jf::auth::AuthError>,
@@ -338,10 +345,21 @@ struct Readmit {
 }
 
 static READMIT: std::sync::Mutex<Readmit> =
-    std::sync::Mutex::new(Readmit { in_flight: false, due: 0, attempt: 0, last_logged: None, proved: None });
+    std::sync::Mutex::new(Readmit::new(0));
 
-/// The back-off step from which a repeated failure is no longer logged. Attempts grow 5 s, 10 s,
-/// 20 s, 40 s; past that the delay stops growing, and so does anything new a repeat could say.
+impl Readmit {
+    const fn new(returns: u32) -> Self {
+        Self { in_flight: false, due: 0, wait_ms: None, attempt: 0, returns, last_logged: None, proved: None }
+    }
+}
+
+/// The wait after the `failures`-th failure in a row: 5 s, 10 s, 20 s, then 40 s.
+fn readmit_wait_ms(failures: u32) -> u32 {
+    5_000 << failures.saturating_sub(1).min(3)
+}
+
+/// The back-off step from which a repeated failure is no longer logged: the delay
+/// ([`readmit_wait_ms`]) stops growing, and so does anything new a repeat could say.
 const READMIT_LOGGED_ATTEMPTS: u32 = 4;
 
 /// The event-log line for a failed re-admission, or `None` when it would only repeat the last
@@ -366,7 +384,8 @@ fn readmit_failure_line(
 /// the network (the app returning to the foreground) and is never minted when the server could not
 /// be proved (it was off at boot), and Settings can turn it back on; in each case the server is
 /// proved again here on a worker — never by asking the person again — and the token the registry
-/// blanked is put back ([`reconnect`]). Backs off from 5 s to a minute between attempts; costs two
+/// blanked is put back ([`reconnect`]). Backs off between attempts ([`readmit_wait_ms`]), but is no
+/// failure and asks on while the television has no network yet ([`network::patiently`]); costs two
 /// locks when there is nothing to do.
 pub(super) fn step_plaintext(now: u32) {
     let Some(user) = crate::jf::store::current() else { return };
@@ -376,7 +395,13 @@ pub(super) fn step_plaintext(now: u32) {
     }
     // Taken before the grant is read: the worker grants first and leaves its proof after, so a proof
     // in hand always meets the grant it earned.
-    let proved = READMIT.lock().unwrap_or_else(|e| e.into_inner()).proved.take();
+    let proved = {
+        let mut r = READMIT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait_ms) = r.wait_ms.take() {
+            r.due = now.wrapping_add(wait_ms);
+        }
+        r.proved.take()
+    };
     if crate::jf::plaintext::granted(&origin) {
         if let Some(proved) = proved {
             reconnect(&user, &origin, &proved, |origin, token|
@@ -390,23 +415,32 @@ pub(super) fn step_plaintext(now: u32) {
     }
     {
         let mut r = READMIT.lock().unwrap_or_else(|e| e.into_inner());
-        if r.in_flight || now.wrapping_sub(r.due) > u32::MAX / 2 {
+        // An attempt that ended since the lock above has its wait counted from the next frame.
+        if r.in_flight || r.wait_ms.is_some() {
+            return;
+        }
+        if r.returns != network::returns() {
+            (r.returns, r.due, r.attempt) = (network::returns(), now, 0);
+        }
+        if now.wrapping_sub(r.due) > u32::MAX / 2 {
             return;
         }
         r.in_flight = true;
     }
     nj_base::task::spawn_small("jf readmit", move || {
-        let outcome = crate::jf::plaintext::admit(&origin, &server_id);
+        let outcome = network::patiently(&origin, || match crate::jf::plaintext::prove(&origin, &server_id) {
+            Err(AuthError::Unreachable) => None,
+            answered => Some(answered),
+        }).unwrap_or(Err(AuthError::Unreachable));
         let admitted = outcome.is_ok();
         let mut r = READMIT.lock().unwrap_or_else(|e| e.into_inner());
         r.in_flight = false;
         r.proved = admitted.then(|| (origin, user.token));
-        // Counted uncapped (saturating) so the log can tell the fifth failure from the fourth;
-        // the delay below still stops growing at 40 s.
+        // Counted uncapped (saturating) so the log can tell the fifth failure from the fourth.
         let failures = if admitted { 0 } else { r.attempt.saturating_add(1) };
         r.attempt = failures;
-        let wait_ms = (5_000u32 << failures.min(3)).min(60_000);
-        r.due = now.wrapping_add(wait_ms);
+        let wait_ms = readmit_wait_ms(failures);
+        r.wait_ms = Some(wait_ms);
         match outcome {
             Ok(()) => r.last_logged = None,
             Err(error) => {
@@ -430,6 +464,7 @@ fn reconnect(user: &Stored, origin: &crate::catalog::Origin, proved: &(crate::ca
         return;
     }
     install(origin, &user.token);
+    network::reconnected();
     log(&format!("jf: unencrypted connection to {} proved again — reconnected", origin.log_form()));
 }
 
@@ -574,8 +609,117 @@ mod sign_out_wait_tests {
 }
 
 #[cfg(test)]
+mod readmit_network_tests {
+    use super::*;
+    use crate::catalog::network::testing::{Server, Television};
+    use std::time::Duration;
+
+    const ID: &str = "cccccccccccccccccccccccccccccccc";
+
+    fn answer(path: &str) -> String {
+        if path.starts_with("/System/Info/Public") {
+            format!(r#"{{"Id":"{ID}","ServerName":"Home","Version":"10.11.0"}}"#)
+        } else {
+            r#"{"Items":[],"TotalRecordCount":0}"#.into()
+        }
+    }
+
+    /// Somebody signed in at `server`, whose unencrypted connection they allowed, on a store build
+    /// that could not ask it who it is: the server has no credential.
+    fn signed_in(server: &Server) -> impl Drop {
+        struct Leave { _session: crate::catalog::session::TempSession, _store: crate::catalog::origin::StorePolicyForTest }
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                crate::jf::plaintext::withdraw(ID);
+                crate::jf::store::forget_everything();
+                crate::catalog::reset_servers_for_test();
+                crate::catalog::grant::reset_for_test();
+                crate::jf::seat::reset_for_test();
+            }
+        }
+        let leave = Leave {
+            _session: crate::catalog::session::TempSession::new("jf-readmit-network"),
+            _store: crate::catalog::origin::StorePolicyForTest::new(),
+        };
+        crate::catalog::reset_servers_for_test();
+        crate::catalog::grant::reset_for_test();
+        crate::jf::store::forget_everything();
+        let who = Stored::new(&server.origin, &crate::jf::auth::SignedIn {
+            token: "token".into(), user_id: "a".repeat(32), user_name: "person".into(), server_id: ID.into(),
+            server_name: "Home".into(), server_version: "10.11".into(), device_user: "person".into(), image_tag: String::new(),
+        });
+        crate::jf::store::set_plaintext(ID, "Home", &server.origin, true);
+        crate::jf::seat::register_with(&server.origin, who.seat());
+        crate::jf::store::set_live(Some(who));
+        crate::catalog::install(&server.origin, "token", None, crate::catalog::ConnectionFacts::default());
+        assert_eq!(crate::catalog::client_for(crate::catalog::server_ids().next().unwrap()).unwrap().current_token(), "");
+        *READMIT.lock().unwrap() = Readmit::new(network::returns());
+        leave
+    }
+
+    /// The loop's frames from `now` on, 5 ms each, until `done`. The time they took.
+    fn frames(now: &mut u32, mut done: impl FnMut(u32) -> bool) -> u32 {
+        let began = *now;
+        while !done(*now - began) {
+            assert!(*now - began < 5_000, "it never came");
+            step_plaintext(*now);
+            *now += 5;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *now - began
+    }
+
+    /// **A page's request survives the start of the television.** The app is opened before there is a
+    /// network, so the server could not be proved and has no credential either. Once the network is
+    /// there it is proved, and the page's one request is answered, with the credential, at once.
+    #[test]
+    fn a_request_is_answered_once_the_network_is_there_and_the_server_proved() {
+        let _g = nj_base::testlock::serial();
+        let server = Server::start(answer);
+        let _leave = signed_in(&server);
+        let television = Television::without_network(&server.origin);
+        let client = crate::catalog::client_for(crate::catalog::server_ids().next().unwrap()).unwrap();
+        let page = std::thread::spawn(move || {
+            let _store = crate::catalog::origin::StorePolicyForTest::new(); // it is the thread's
+            client.jf().unwrap().sections().is_some()
+        });
+        let mut now = 10;
+        frames(&mut now, |ms| ms > 300);
+        assert!(!page.is_finished(), "there is nothing to say yet");
+        assert_eq!(READMIT.lock().unwrap().attempt, 0, "nor has the server failed");
+
+        server.up();
+        television.gets_a_network();
+        let took = frames(&mut now, |_| page.is_finished());
+        assert!(page.join().unwrap());
+        assert!(took < 1_500, "{took} ms");
+        assert_eq!(READMIT.lock().unwrap().attempt, 0, "without a failure in between");
+    }
+
+    /// A server that is away is asked again after 5 s, unless the network was away and is back.
+    #[test]
+    fn a_server_that_was_not_proved_is_asked_again_when_the_network_is_back() {
+        let _g = nj_base::testlock::serial();
+        let server = Server::start(answer);
+        let _leave = signed_in(&server);
+        let _television = Television::with_network(&server.origin);
+        let mut now = 10;
+        frames(&mut now, |_| { let r = READMIT.lock().unwrap(); r.attempt == 1 && !r.in_flight });
+        step_plaintext(now);
+        let (due, asked) = (now + 5_000, server.requests().len());
+        now = due - 1_000;
+        frames(&mut now, |ms| ms > 100);
+        assert_eq!(server.requests().len(), asked, "not before its time");
+        server.up();
+        network::reconnected();
+        frames(&mut now, |_| crate::jf::plaintext::granted(&server.origin));
+        assert!(now < due, "{now} of {due}");
+    }
+}
+
+#[cfg(test)]
 mod readmit_log_tests {
-    use super::readmit_failure_line;
+    use super::{readmit_failure_line, readmit_wait_ms};
     use crate::jf::auth::AuthError;
 
     /// Issue #66: every failed re-admission was silent. The first few now say why, with the delay
@@ -583,8 +727,9 @@ mod readmit_log_tests {
     /// CHANGED error is said again, however late.
     #[test]
     fn failed_readmissions_are_logged_until_the_backoff_settles() {
-        let line = readmit_failure_line(1, &AuthError::Unreachable, None, 10_000).expect("first failure is logged");
-        assert_eq!(line, "jf: unencrypted connection not proved again (attempt 1: Unreachable) — retrying in 10s");
+        let line = readmit_failure_line(1, &AuthError::Unreachable, None, readmit_wait_ms(1)).expect("first failure is logged");
+        assert_eq!(line, "jf: unencrypted connection not proved again (attempt 1: Unreachable) — retrying in 5s");
+        assert_eq!([1, 2, 3, 4, 5, u32::MAX].map(readmit_wait_ms), [5_000, 10_000, 20_000, 40_000, 40_000, 40_000]);
         for attempt in 2..=4 {
             assert!(
                 readmit_failure_line(attempt, &AuthError::Unreachable, Some(&AuthError::Unreachable), 40_000).is_some(),

@@ -1,7 +1,7 @@
 //! Keeps a user-initiated Jellyfin operation bound to the sign-in that admitted it.
 //! Each request checks the live server slot and sends the captured credential.
 use super::api::Jf;
-use crate::catalog::{self, Client, ServerId};
+use crate::catalog::{self, network, Client, ServerId};
 use crate::http::Method;
 
 pub(super) enum RequestError {
@@ -54,10 +54,12 @@ impl SignedIn {
         if !self.is_current() {
             return Err(RequestError::Changed);
         }
-        let reply = self
-            .jf
-            .send_as(&self.auth, path, method, body)
-            .ok_or(RequestError::Unavailable)?;
+        // A read waits for the television's network, a write is asked once: as `Jf::send` has it.
+        let ask = || self.jf.send_as(&self.auth, path, method, body);
+        let reply = match method {
+            Method::Get => network::patiently(self.client.origin(), ask),
+            _ => ask(),
+        }.ok_or(RequestError::Unavailable)?;
         if !self.is_current() {
             return Err(RequestError::Changed);
         }

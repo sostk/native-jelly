@@ -929,6 +929,9 @@ pub(crate) unsafe fn construct(
     let jf_stored = (!controlled && !forced_login && dev_token.is_empty())
         .then(|| crate::jf::store::load(&session)).flatten()
         .and_then(|s| s.origin().map(|origin| (origin, s)));
+    if !controlled {
+        crate::catalog::network::opened(jf_stored.as_ref().map(|(origin, _)| origin));
+    }
     if let Some((origin, stored)) = &jf_stored {
         crate::jf::seat::register_with(origin, stored.seat());
         log(&format!("boot: stored Jellyfin sign-in at {}", origin.log_form()));

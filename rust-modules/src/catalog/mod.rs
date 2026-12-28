@@ -77,6 +77,10 @@ pub(crate) mod pins;
 // them under their historical names.
 pub(crate) mod retry;
 
+// Has the television a network yet — what a request does while there is none, and the moment every
+// wait of `retry` is over because there is one again.
+pub(crate) mod network;
+
 // The re-exports are the public surface the call sites import.
 pub(crate) use client::ArtFetch;
 pub(crate) use client::JsonDeadlineOutcome;

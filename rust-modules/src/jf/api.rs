@@ -13,6 +13,7 @@ use super::{convert, ids, seat, url};
 use crate::http::Method;
 use crate::catalog::collections::CollectionOutcome;
 use crate::catalog::{
+    network,
     Client, Hub, LibrarySection, MediaContainer, Meta, MetaType, Metadata, SectionQuery,
     SortOption, Tag,
 };
@@ -280,8 +281,17 @@ impl<'a> Jf<'a> {
         url::authorization(&self.identity(), &self.c.current_token())
     }
 
+    /// A read waits for the television's network ([`network::patiently`]). A write is asked once.
     fn send(&self, path: &str, method: Method, body: Option<&[u8]>) -> Option<crate::http::Reply> {
-        self.send_as(&self.auth_header(), path, method, body)
+        // The credential is read for every attempt: it may be here only by then.
+        let ask = || self.send_as(&self.auth_header(), path, method, body);
+        if method != Method::Get { return ask(); }
+        network::patiently(self.origin(), || {
+            let withheld = self.token().is_empty();
+            // For a moment an unencrypted server is proved and its credential not back yet
+            // (`app::jf_login::reconnect`). What it refuses then, it was not really asked.
+            ask().filter(|reply| !(withheld && reply.status == 401))
+        })
     }
 
     /// A queued edit keeps the credential of the viewer who requested it, even if the TV switches profiles.

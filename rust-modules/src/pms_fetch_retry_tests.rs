@@ -386,3 +386,96 @@ fn a_failed_next_up_keeps_the_next_episodes_and_nothing_else() {
     landed_ok(&mut s, deck(vec![item("other", "", 9)], false));
     assert_eq!(rks(&s), ["other"], "an answer without next episodes is an answer");
 }
+
+/// Home's frames for `ms`, or until its state is `end`. Returns it, with the time that took.
+fn frames(o: &mut Owner, ms: u64, end: HubState) -> (HubState, std::time::Duration) {
+    let began = std::time::Instant::now();
+    loop {
+        let adapter = Arc::clone(&o.adapter);
+        let _endpoints = pump_with_landings(&mut o.state, &adapter, 0.005, || take_landings(&adapter));
+        let state = hub_state(&o.state);
+        if state == end || began.elapsed().as_millis() as u64 >= ms { return (state, began.elapsed()); }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Home of somebody signed in at `server`, which has one library with one film.
+fn home_at(server: &network::testing::Server) -> Owner {
+    crate::catalog::reset_servers_for_test();
+    crate::jf::seat::reset_for_test();
+    crate::jf::seat::register_with(&server.origin, crate::jf::seat::Seat { user_id: "1".repeat(32), ..Default::default() });
+    crate::catalog::register_for_test("", server.origin.host(), server.origin.port(), "token", "cid");
+    let mut o = Owner::default();
+    reset(&mut o.state, &o.adapter);
+    o
+}
+
+fn one_film(path: &str) -> String {
+    let (library, film) = ("a".repeat(32), "b".repeat(32));
+    if path.starts_with("/UserViews") {
+        format!(r#"{{"Items":[{{"Id":"{library}","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"}}],"TotalRecordCount":1}}"#)
+    } else if path.starts_with("/Items/Latest") {
+        format!(r#"[{{"Id":"{film}","Name":"A film","Type":"Movie","ImageTags":{{"Primary":"p"}}}}]"#)
+    } else {
+        r#"{"Items":[],"TotalRecordCount":0}"#.into()
+    }
+}
+
+/// The television was just switched on: it has no network when Home asks. That is no failure of the
+/// server's, so Home goes on loading, and has its shelves as soon as there is a network.
+#[test]
+fn home_loads_until_the_television_has_its_network() {
+    let _g = nj_base::testlock::serial();
+    let server = network::testing::Server::start(one_film);
+    let mut o = home_at(&server);
+    let television = network::testing::Television::without_network(&server.origin);
+    let (state, _) = frames(&mut o, 500, HubState::Failed);
+    assert_eq!(state, HubState::Loading);
+    assert!(!server.requests().is_empty(), "and it did ask");
+
+    server.up();
+    television.gets_a_network();
+    let (state, took) = frames(&mut o, 5_000, HubState::Ready);
+    assert_eq!(state, HubState::Ready);
+    assert!(took.as_millis() < 1_500, "{took:?}");
+    assert_eq!(hub_count(&o.state), 1);
+    crate::catalog::reset_servers_for_test();
+    crate::jf::seat::reset_for_test();
+}
+
+/// Without a network for too long, Home says that the server cannot be reached, and is as quick to
+/// ask again when the network comes after all, whatever was left of its wait.
+#[test]
+fn home_fails_without_a_network_and_asks_again_as_soon_as_there_is_one() {
+    let _g = nj_base::testlock::serial();
+    let server = network::testing::Server::start(one_film);
+    let mut o = home_at(&server);
+    let television = network::testing::Television::without_network(&server.origin);
+    television.has_waited();
+    assert_eq!(frames(&mut o, 5_000, HubState::Failed).0, HubState::Failed);
+    (o.state.srcs[0].retry_n, o.state.srcs[0].retry_s) = (5, 30.0);
+    assert_eq!(frames(&mut o, 200, HubState::Ready).0, HubState::Failed);
+
+    server.up();
+    television.gets_a_network();
+    let (state, took) = frames(&mut o, 5_000, HubState::Ready);
+    assert_eq!(state, HubState::Ready);
+    assert!(took.as_millis() < 1_500, "{took:?}");
+    crate::catalog::reset_servers_for_test();
+    crate::jf::seat::reset_for_test();
+}
+
+/// On a television with a network, a server that does not answer is said to at once.
+#[test]
+fn home_fails_at_once_when_only_the_server_is_away() {
+    let _g = nj_base::testlock::serial();
+    let server = network::testing::Server::start(one_film);
+    let mut o = home_at(&server);
+    let _television = network::testing::Television::with_network(&server.origin);
+    let (state, took) = frames(&mut o, 5_000, HubState::Failed);
+    assert_eq!(state, HubState::Failed);
+    assert!(took.as_millis() < 1_500, "{took:?}");
+    assert!(o.state.srcs[0].retry_s > 1.0, "and asked again after the usual wait");
+    crate::catalog::reset_servers_for_test();
+    crate::jf::seat::reset_for_test();
+}

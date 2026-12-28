@@ -894,6 +894,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // lost one is queued for a fresh discovery (requested by the upgrade retry's frame
             // step) that re-proves eligibility before minting again (`plex::grant`).
             crate::catalog::grant::network_changed();
+            // It may also have none yet: a television wakes faster than its network.
+            crate::catalog::network::opened(crate::jf::store::current().and_then(|user| user.origin()).as_ref());
             // Reacquire only on DID foreground, before playback restoration and rendering.
             restore_window(app.win);
             nj_machine::idle::invalidate();
@@ -2474,6 +2476,8 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // verifies. Route-unconditional — the upgrade is owed whatever is on screen.
         let upgrades = app.plaintext_upgrade.due(fr.now);
         super::bridge::execute_endpoint_outcomes(&mut app.pages, upgrades);
+        // The one look for a network that was missing: it ends every wait that was for it.
+        crate::catalog::network::step();
         // …and a Jellyfin server reached without encryption is proved again whenever its grant
         // has ended (`jf::plaintext`), but not to reconnect users a deletion is signing out.
         if app.bridge.erase_after_sign_outs {

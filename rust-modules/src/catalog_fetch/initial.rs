@@ -106,6 +106,7 @@ impl Initial {
             hub_gen: self.generation,
             last_sections_gen: self.sections_generation,
             catalog_gen: self.catalog_generation,
+            returns: 0,
         };
         let adapter = super::PmsAdapter {
             results: Mutex::new(Vec::new()),

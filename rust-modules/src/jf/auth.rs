@@ -223,8 +223,17 @@ fn parse_public_users(body: &[u8]) -> Result<Vec<PublicUser>, AuthError> {
 
 /// Probe each of `candidates` in turn ([`super::address::candidates`]) and answer with the first
 /// that is a Jellyfin server. When none is, the most telling failure wins: a server that is not set
-/// up says more than one that is not Jellyfin, which says more than silence.
+/// up says more than one that is not Jellyfin, which says more than silence. Silence from all of
+/// them waits for the television's network ([`crate::catalog::network::patiently`]).
 pub fn probe_first(candidates: &[Origin], client_id: &str) -> Result<(Origin, PublicSystemInfo), AuthError> {
+    let Some(server) = candidates.first() else { return Err(AuthError::Unreachable) };
+    crate::catalog::network::patiently(server, || match probe_each(candidates, client_id) {
+        Err(AuthError::Unreachable) => None,
+        answered => Some(answered),
+    }).unwrap_or(Err(AuthError::Unreachable))
+}
+
+fn probe_each(candidates: &[Origin], client_id: &str) -> Result<(Origin, PublicSystemInfo), AuthError> {
     let rank = |e: &AuthError| match e {
         AuthError::NotSetUp => 3,
         AuthError::NotJellyfin => 2,

@@ -22,7 +22,7 @@
 //! modules. `ci/allow/mutators.txt`'s `# count: 0` already
 //! proves no PRODUCTION line outside `pms`/`stores::hubs` spells the old direct-call form; this
 //! is the part that keyword-level `pub(super)` genuinely cannot add on top of that count.
-use crate::catalog::ServerId;
+use crate::catalog::{network, ServerId};
 use std::os::raw::c_int;
 use std::panic::catch_unwind;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -179,6 +179,8 @@ pub(crate) struct PmsState {
     /// Moves every time the published catalog is replaced. See the retired `CATALOG_GEN` static's
     /// doc.
     pub(crate) catalog_gen: u32,
+    /// [`network::returns`] when the sources were last counted down to their next attempt.
+    returns: u32,
 }
 
 impl Default for PmsState {
@@ -191,6 +193,7 @@ impl Default for PmsState {
             hub_gen: 0,
             last_sections_gen: 0,
             catalog_gen: 0,
+            returns: 0,
         }
     }
 }
@@ -2000,7 +2003,10 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
     // backoff owed) or a Loading whose worker landed stale and was dropped — the latter owes
     // nothing, so it re-kicks on the spot rather than wedging that source on a spinner forever.
     if let Some(dt) = dt {
+        let returns = network::returns();
+        let network_is_back = std::mem::replace(&mut state.returns, returns) != returns;
         for s in srcs.iter_mut() {
+            if network_is_back { (s.retry_n, s.retry_s) = (0, 0.0); }
             if s.state != HubState::Ready && !s.fetching && retry_due(s, dt) {
                 if let Some(request) = kick_with(cur, adapter, s, &mut *launch) { endpoints.insert(request); }
             }
