@@ -144,11 +144,15 @@ impl<'a> Capabilities<'a> {
     }
 
     /// Audio codecs the pipeline feeds AND this television decodes, in Jellyfin's spelling.
-    /// Then the formats the app converts to AC-3 itself (`devcaps::CONVERTED_AUDIO_CODECS`), when
-    /// this attempt's converter is usable.
+    /// Then the formats the app converts to AC-3 itself (`devcaps::CONVERTED_AUDIO_CODECS`), and
+    /// DTS when the fallback converter is usable (`devcaps::Caps::converts_dts_fallback`), without
+    /// duplicating codecs already listed natively.
     pub(crate) fn audio_codecs(&self) -> Vec<&'a str> {
         let mut codecs: Vec<&'a str> = self.device.audio.split(',').filter(|c| !c.is_empty()).map(jf_codec).collect();
         codecs.extend(self.converted_audio_codecs());
+        if self.device.converts_dts_fallback() && !codecs.contains(&"dts") {
+            codecs.push("dts");
+        }
         codecs
     }
 
@@ -192,16 +196,35 @@ impl<'a> Capabilities<'a> {
         let mut limits: Vec<(&'a str, u32)> = limits.into_iter()
             .map(|(c, ch)| (jf_codec(c), devcaps::source_channel_ceiling(c, ch))).collect();
         limits.extend(self.converted_channel_limits());
+        if device.converts_dts_fallback() {
+            let max = device.converted_dts_max_channels();
+            if let Some((_, slot)) = limits.iter_mut().find(|(c, _)| *c == "dts") {
+                *slot = (*slot).max(max);
+            } else {
+                limits.push(("dts", max));
+            }
+        }
         limits
     }
 
     /// Firmware exclusions retained by Strict Original, independently of the
     /// ordinary device ceilings that Forced mode intentionally omits.
-    pub(crate) fn forced_audio_channel_limits(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.device.native_audio_limits.iter()
-            .filter(|(codec, max)| **max > 0 && self.device.forced_feeds_audio(codec) && !self.device.converts_audio(codec))
+    pub(crate) fn forced_audio_channel_limits(&self) -> Vec<(&str, u32)> {
+        let dts_fallback = self.device.converts_dts_fallback();
+        let mut limits: Vec<(&str, u32)> = self.device.native_audio_limits.iter()
+            .filter(|(codec, max)| {
+                **max > 0
+                    && self.device.forced_feeds_audio(codec)
+                    && !self.device.converts_audio(codec)
+                    && !(dts_fallback && codec.as_str() == "dts")
+            })
             .map(|(codec, max)| (jf_codec(codec), devcaps::source_channel_ceiling(codec, *max)))
             .chain(self.converted_channel_limits())
+            .collect();
+        if dts_fallback {
+            limits.push(("dts", self.device.converted_dts_max_channels()));
+        }
+        limits
     }
 
     /// The highest measured channel count of any audio codec, `None` when none was measured.
@@ -487,6 +510,45 @@ mod tests {
         assert!(caps.pipeline_audio_codecs().contains(&"dts"));
         let no_row = soc(true, "aac,ac3");
         assert!(!Capabilities::of(&no_row, DvCapability::Unknown).pipeline_audio_codecs().contains(&"dts"), "no DTS row, no DTS");
+    }
+
+    #[test]
+    fn dts_fallback_advertises_dts_once_with_converter_ceiling() {
+        let mut no_dts = soc(true, "aac,ac3");
+        no_dts.dts_audio_converter = true;
+        let caps = Capabilities::of(&no_dts, DvCapability::Unknown);
+        assert_eq!(caps.audio_codecs(), ["aac", "ac3", "dts"]);
+        assert_eq!(caps.pipeline_audio_codecs(), ["aac", "ac3", "eac3", "dts"]);
+        assert_eq!(caps.audio_channel_limits(), [("dts", 8)]);
+        assert_eq!(caps.forced_audio_channel_limits(), [("dts", 8)]);
+
+        let mut with_both = no_dts.clone();
+        with_both.audio_converter = true;
+        let caps = Capabilities::of(&with_both, DvCapability::Unknown);
+        assert_eq!(caps.audio_codecs().iter().filter(|&&c| c == "dts").count(), 1);
+        assert_eq!(caps.audio_channel_limits().iter().filter(|(c, _)| *c == "dts").count(), 1);
+        assert!(caps.audio_channel_limits().contains(&("dts", 8)));
+        assert!(caps.audio_codecs().contains(&"truehd"));
+
+        let mut stereo_native = soc(true, "aac,ac3,dts");
+        stereo_native.audio_channels.insert("dts".into(), 2);
+        stereo_native.dts_audio_converter = true;
+        let caps = Capabilities::of(&stereo_native, DvCapability::Unknown);
+        assert_eq!(caps.audio_codecs().iter().filter(|&&c| c == "dts").count(), 1);
+        assert_eq!(caps.audio_channel_limits().iter().filter(|(c, _)| *c == "dts").count(), 1);
+        assert_eq!(caps.audio_channel_limits(), [("dts", 8)]);
+
+        let mut native6 = soc(true, "aac,ac3,dts");
+        native6.audio_channels.insert("dts".into(), 6);
+        native6.dts_audio_converter = true;
+        let caps = Capabilities::of(&native6, DvCapability::Unknown);
+        assert_eq!(caps.audio_codecs().iter().filter(|&&c| c == "dts").count(), 1);
+        assert_eq!(caps.audio_channel_limits(), [("dts", 8)]);
+
+        let passthrough = no_dts.clone().with_dts_passthrough();
+        let caps = Capabilities::of(&passthrough, DvCapability::Unknown);
+        assert_eq!(caps.audio_codecs().iter().filter(|&&c| c == "dts").count(), 1);
+        assert_eq!(caps.audio_channel_limits(), [("dts", 8)]);
     }
 
     #[test]

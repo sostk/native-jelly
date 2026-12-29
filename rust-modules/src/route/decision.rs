@@ -423,6 +423,8 @@ pub(crate) struct PlaybackSession {
     /// value comes with every plan ([`apply_plan`]), so its rung, its counted Loads and a pending
     /// proof are the request's own and never reach the next one.
     open_recovery: super::open_recovery::OpenRecovery,
+    /// True while the live Load converted its audio to AC-3 on the TV (`player::engine`).
+    audio_converted_on_tv: bool,
 }
 
 /// What the server actually did with a requested Plex Pass audio enhancement (issue #266) — as
@@ -510,6 +512,7 @@ impl PlaybackSession {
         resolved_as_preview: false,
         attempt_caps: None,
         open_recovery: super::open_recovery::OpenRecovery::NEW,
+        audio_converted_on_tv: false,
     };
 }
 
@@ -608,6 +611,7 @@ impl PlaybackSession {
             resolved_as_preview,
             attempt_caps,
             open_recovery,
+            audio_converted_on_tv,
         } = self;
         PlaybackSession {
             cinema: cinema.clone(),
@@ -671,6 +675,7 @@ impl PlaybackSession {
             resolved_as_preview: *resolved_as_preview,
             attempt_caps: attempt_caps.clone(),
             open_recovery: open_recovery.clone(),
+            audio_converted_on_tv: *audio_converted_on_tv,
         }
     }
 }
@@ -7430,6 +7435,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             resolved_as_preview: preview,
             attempt_caps: plan.caps,
             open_recovery: super::open_recovery::OpenRecovery::NEW,
+            audio_converted_on_tv: false,
         };
     } };
     if let (crate::catalog::TranscodeDelivery::FixedHls { .. }, Some(rung)) = (
@@ -7971,12 +7977,31 @@ fn retranscode_as(
 
 // ---- C3: the request's audio-conversion recovery (`super::open_recovery`) -------------------
 
+/// Record whether the live Load declared converted AC-3 on the TV (`player::engine`).
+pub(crate) fn set_audio_converted_on_tv(ps: &mut PlaybackSession, on: bool) {
+    ps.audio_converted_on_tv = on;
+}
+
 /// The audio the live route feeds the pipeline: the Load's declared codec and the carried
 /// track's width. A conversion's output codec (AAC) is never under suspicion
 /// (`open_recovery::suspect`), so a transcode route answers harmlessly too.
 pub(crate) fn fed_audio(ps: &PlaybackSession) -> Option<super::open_recovery::FedAudio> {
     (!ps.stream_acodec.is_empty())
         .then(|| super::open_recovery::FedAudio::new(&ps.stream_acodec, stream_achannels(ps)))
+}
+
+/// Like [`fed_audio`], accounting for an on-TV AC-3 conversion: a pipeline refusal or stall is
+/// against AC-3 (never blamed on native DTS), while [`OpenFailure::HeaderUnsupported`] names the
+/// source codec so `convert_refused_audio` falls back to server transcoding.
+pub(crate) fn fed_audio_for_failure(
+    ps: &PlaybackSession,
+    failure: super::open_recovery::OpenFailure,
+) -> Option<super::open_recovery::FedAudio> {
+    if ps.audio_converted_on_tv && failure != super::open_recovery::OpenFailure::HeaderUnsupported {
+        return (!ps.stream_acodec.is_empty())
+            .then(|| super::open_recovery::FedAudio::new("ac3", stream_achannels(ps)));
+    }
+    fed_audio(ps)
 }
 
 /// A route feeding this audio natively, for the pump's tests.
@@ -8026,7 +8051,11 @@ pub(crate) fn convert_refused_audio(
     audio: &super::open_recovery::FedAudio,
     offset_secs: i64,
 ) -> Option<String> {
-    let narrowed = attempt_caps(ps).without_audio(&audio.codec, audio.channels);
+    let narrowed = if ps.audio_converted_on_tv && nj_platform::devcaps::audio_codec_id(&audio.codec) == "dts" {
+        attempt_caps(ps).without_converter_audio(&audio.codec, audio.channels)
+    } else {
+        attempt_caps(ps).without_audio(&audio.codec, audio.channels)
+    };
     ps.attempt_caps = Some(std::sync::Arc::new(narrowed));
     let contract = crate::catalog::EncodeContract {
         remux: false,

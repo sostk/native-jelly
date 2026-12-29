@@ -652,7 +652,7 @@ fn recover_refused_audio(
     use crate::route::open_recovery::{Action, OpenFacts};
     let facts = OpenFacts {
         failure,
-        audio: crate::route::fed_audio(ps),
+        audio: crate::route::fed_audio_for_failure(ps, failure),
         seen_picture: SHARED.seen_frame.load(Relaxed),
         forced: crate::route::forced_direct_play(ps),
         pending_original: crate::route::original_recovery_pending(),

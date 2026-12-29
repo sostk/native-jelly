@@ -1058,15 +1058,25 @@ fn audio_payload_codec(codec: &str) -> Option<(&'static str, u8)> {
     }
 }
 
-/// The Load's audio declaration for a streamed track: the pipeline's own name for audio it decodes
-/// ([`audio_payload_codec`]), else AC-3 when this attempt converts the track on the television
-/// (`ff_audio_convert.rs`; `converted` is then true), else `None` — a codec the Load cannot name.
-fn load_audio_codec(codec: &str, caps: &nj_platform::devcaps::Caps) -> Option<(&'static str, u8, bool)> {
-    match audio_payload_codec(codec) {
-        Some((name, diagnostic)) => Some((name, diagnostic, false)),
-        None if caps.converts_audio(codec) => Some(("AC3", 1, true)),
-        None => None,
+/// The Load's audio declaration for a streamed track: DTS receiver passthrough wins first
+/// (`dts_receiver_ready` is true only when `caps.dts_passthrough` is set and the fresh sound
+/// output is a receiver); else on-TV conversion to AC-3 for `CONVERTED_AUDIO_CODECS` and for
+/// fallback DTS tracks the set cannot decode natively (`caps.converts_audio_track`); else the
+/// pipeline's own native name ([`audio_payload_codec`]); else `None`.
+fn load_audio_codec(
+    codec: &str,
+    channels: i64,
+    caps: &nj_platform::devcaps::Caps,
+    dts_receiver_ready: bool,
+) -> Option<(&'static str, u8, bool)> {
+    let is_dts = nj_platform::devcaps::audio_codec_id(codec) == "dts";
+    if is_dts && dts_receiver_ready {
+        return Some(("DTS", 4, false));
     }
+    if caps.converts_audio_track(codec, channels) {
+        return Some(("AC3", 1, true));
+    }
+    audio_payload_codec(codec).map(|(name, diagnostic)| (name, diagnostic, false))
 }
 
 /// One shared identification-header definition for the Load and demux guard.
@@ -1660,6 +1670,7 @@ fn start_bufferfeed_inner(
     // The LG-side audio name the payload ended up carrying, hoisted so the `load:` line below can
     // report it. "-" is the video-only case, where there is no audio ES to name.
     let mut audio_declared: &str = "-";
+    let mut convert_audio = false;
     let mut dts_iec = false;
     // ...and the video name beside it, for the same reason and to keep the codec->name mapping
     // written ONCE (`LoadVideo`): the `load:` line below would otherwise re-read the route and
@@ -1687,6 +1698,7 @@ fn start_bufferfeed_inner(
         // video-only case, where `dg_load_a == 0` is the whole explanation for silence.
         SHARED.dg_load_v.store(lv.diag_code(), Ordering::Relaxed);
         if no_audio {
+            crate::route::set_audio_converted_on_tv(ps, false);
             SHARED.dg_load_a.store(0, Ordering::Relaxed);
             // A static payload declares its own envelope; say so on the `load:` line.
             sink_env = static_envelope(lv);
@@ -1703,14 +1715,17 @@ fn start_bufferfeed_inner(
             // wrong string leaves the audio ES unconfigured, and with audioSync the video
             // sink slaves to the dead audio clock and stalls (verified: video-only plays).
             let codec = crate::route::stream_acodec(ps);
-            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, &crate::route::attempt_caps(ps)) else {
+            let achannels = crate::route::stream_achannels(ps);
+            let caps = crate::route::attempt_caps(ps);
+            let dts_receiver = nj_platform::devcaps::audio_codec_id(&codec) == "dts"
+                && receiver_ready(caps.dts_passthrough, "DTS");
+            let Some((ac, diagnostic, converted)) = load_audio_codec(&codec, achannels, &caps, dts_receiver) else {
                 log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
                 SHARED.demux_failed.store(true, Ordering::Release);
                 return Err(crate::route::RouteStartResult::StartFailed);
             };
             // Lossless audio: TrueHD as MAT bursts on the HBR carrier instead of the AC-3 converter; only
             // when the earc_route lease is granted (MAT needs the 8-channel link).
-            let caps = crate::route::attempt_caps(ps);
             let truehd = converted
                 && nj_platform::devcaps::audio_codec_id(&codec).as_ref() == "truehd"
                 && caps.truehd_passthrough
@@ -1723,10 +1738,12 @@ fn start_bufferfeed_inner(
                 log("start_bufferfeed: TrueHD as MAT bursts over the DD+ pass-through carrier (HBR)");
             }
             let converted = converted && !truehd;
+            convert_audio = converted;
+            crate::route::set_audio_converted_on_tv(ps, converted);
             if converted {
                 log(&format!("start_bufferfeed: {codec} audio is converted to AC3 on the television"));
             }
-            dts_iec = ac == "DTS" && receiver_ready(caps.dts_passthrough, "DTS");
+            dts_iec = ac == "DTS" && dts_receiver;
             // Lossless audio: DTS-HD over the DD+ carrier (es_carrier) replaces the PCM core carrier;
             // `pump` falls back to the core if LG's DD+ route turns out not to be in pass-through.
             let carrier = dts_iec && crate::player::es_carrier::available();
@@ -1886,7 +1903,7 @@ fn start_bufferfeed_inner(
             let abr = crate::route::hls_abr_control(ps);
             let auto_original = crate::route::auto_original_watch(ps);
             stream_th = nj_base::task::spawn("demux", move || {
-                crate::ff::demux(origin, path, acodec, achannels, dts_iec, expected_p7, runtime_ns, abr, auto_original, aqp, aqap, hsp)
+                crate::ff::demux(origin, path, acodec, achannels, convert_audio, dts_iec, expected_p7, runtime_ns, abr, auto_original, aqp, aqap, hsp)
             });
             if stream_th.is_none() {
                 // Nothing will ever fill the AU queues, so there is no session to start. `hs` is
@@ -6226,11 +6243,31 @@ mod sink_envelope_tests {
     #[test]
     fn converted_audio_is_declared_as_ac3_only_with_the_converter() {
         let on = nj_platform::devcaps::Caps { audio_converter: true, ..nj_platform::devcaps::Caps::assumed() };
-        assert_eq!(load_audio_codec("truehd", &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("pcm_s24le", &on), Some(("AC3", 1, true)));
-        assert_eq!(load_audio_codec("eac3", &on), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
-        assert_eq!(load_audio_codec("truehd", &nj_platform::devcaps::Caps::assumed()), None);
-        assert_eq!(load_audio_codec("unknown", &on), None);
+        assert_eq!(load_audio_codec("truehd", 8, &on, false), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("pcm_s24le", 6, &on, false), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("eac3", 6, &on, false), Some(("AC3 PLUS", 2, false)), "native audio is never converted");
+        assert_eq!(load_audio_codec("truehd", 8, &nj_platform::devcaps::Caps::assumed(), false), None);
+        assert_eq!(load_audio_codec("unknown", 2, &on, false), None);
+
+        // DTS fallback: converts only when native DTS is unavailable and receiver passthrough is off.
+        let mut dts_on = on.clone();
+        dts_on.dts_audio_converter = true;
+        assert_eq!(load_audio_codec("dts", 6, &dts_on, false), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("dca", 8, &dts_on, false), Some(("AC3", 1, true)));
+        assert_eq!(load_audio_codec("dts", 6, &dts_on.clone().with_dts_passthrough(), true), Some(("DTS", 4, false)), "receiver passthrough wins");
+        let mut gst_off = dts_on.clone();
+        gst_off.native_audio_limits.insert("dts".into(), 0);
+        assert_eq!(load_audio_codec("dts", 6, &gst_off, false), Some(("AC3", 1, true)), "gstcool disabling native DTS must still convert on TV");
+        let mut native6 = dts_on.clone();
+        native6.audio = "aac,ac3,eac3,dts".into();
+        native6.audio_channels.insert("dts".into(), 6);
+        assert_eq!(load_audio_codec("dts", 6, &native6, false), Some(("DTS", 4, false)), "native DTS/6 stays native");
+        assert_eq!(load_audio_codec("dca", 8, &native6, false), Some(("DTS", 4, false)), "DTS-HD 7.1 stays native core");
+        let mut native2 = dts_on;
+        native2.audio = "aac,ac3,eac3,dts".into();
+        native2.audio_channels.insert("dts".into(), 2);
+        assert_eq!(load_audio_codec("dts", 2, &native2, false), Some(("DTS", 4, false)));
+        assert_eq!(load_audio_codec("dts", 6, &native2, false), Some(("AC3", 1, true)));
     }
 
     #[test]

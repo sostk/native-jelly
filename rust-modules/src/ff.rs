@@ -451,6 +451,7 @@ nj_base::dynlib! {
     // Image-subtitle software decode (PGS/VobSub/DVB → paletted bitmap). The classic 3.x
     // API: decode_subtitle2 fills an AVSubtitle the caller must avsubtitle_free.
     fn avcodec_find_decoder(id: c_int) -> *const AVCodec;
+    fn avcodec_find_decoder_by_name(name: *const c_char) -> *const AVCodec;
     fn avcodec_alloc_context3(codec: *const AVCodec) -> *mut AVCodecContext;
     fn avcodec_parameters_to_context(ctx: *mut AVCodecContext, par: *const AVCodecParameters) -> c_int;
     fn avcodec_open2(ctx: *mut AVCodecContext, codec: *const AVCodec, opts: *mut *mut AVDictionary) -> c_int;
@@ -1727,11 +1728,18 @@ pub(crate) fn boot() {
                  libav*-plx; refusing to demux",
             );
         }
-        // The audio converter needs the ABI above and an AC-3 encoder in the build; each source
-        // decoder is checked when a track is opened (`ff_audio_convert.rs`).
+        // The audio converter needs the ABI above and an AC-3 encoder in the build; DTS fallback
+        // conversion additionally checks for the `dca` decoder. Each source decoder is also
+        // checked when a track is opened (`ff_audio_convert.rs`).
         let converter = !bad && !avcodec_find_encoder_by_name(b"ac3\0".as_ptr() as *const c_char).is_null();
+        let dts_converter = converter && !avcodec_find_decoder_by_name(b"dca\0".as_ptr() as *const c_char).is_null();
         nj_platform::devcaps::set_audio_converter(converter);
-        crate::player::log(&format!("ff: audio converter (lossless -> AC3) {}", if converter { "on" } else { "off" }));
+        nj_platform::devcaps::set_dts_audio_converter(dts_converter);
+        crate::player::log(&format!(
+            "ff: audio converter (lossless -> AC3) {}, dts fallback {}",
+            if converter { "on" } else { "off" },
+            if dts_converter { "on" } else { "off" }
+        ));
     }
     // Phase A dev trigger: /tmp/nativejelly-ffprobe holds a media URL to open + dump streams,
     // confirming the FFmpeg-3.3 struct offsets against known media before we build on them.
@@ -9219,6 +9227,7 @@ pub(crate) fn demux(
     path: String,
     acodec: String,
     achannels: i64,
+    convert_audio: bool,
     dts_iec: bool,
     expected_p7: bool,
     runtime_ns: i64,
@@ -9607,7 +9616,7 @@ pub(crate) fn demux(
                 if thd_carrier {
                     crate::player::log("ff: TrueHD as MAT bursts on the HBR carrier");
                 }
-                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && audio_convert::wants_conversion(&acodec) && !thd_carrier {
+                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && convert_audio && !thd_carrier {
                     match audio_convert::Converter::open(stream_codecpar(*streams.add(ai as usize))) {
                         Ok(c) => {
                             crate::player::log(&format!("ff: audio convert on: {}", c.desc));
@@ -9656,10 +9665,10 @@ pub(crate) fn demux(
                 if es_carrier {
                     crate::player::log("ff: DTS-HD frames as IEC 61937 type IV bursts, 3 per silent E-AC-3 carrier frame");
                 }
-                if dts_audio {
+                if dts_audio && converter.is_none() {
                     crate::player::log("ff: DTS core extraction on (DTS-HD extensions discarded)");
                 }
-                if dts_iec {
+                if dts_iec && converter.is_none() {
                     crate::player::log("ff: DTS core as IEC 61937 bursts in S16LE stereo PCM");
                 }
                 if let Some((fi, ch)) = aac_adts {

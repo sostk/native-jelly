@@ -198,3 +198,49 @@ fn the_refused_video_ceiling_never_raises_a_route() {
     assert_eq!(refused_video_ceiling(None), REFUSED_VIDEO_CEILING);
     assert_eq!(refused_video_ceiling(Some(Ceiling { max_kbps: 80_000, max_w: 3840, max_h: 2160 })), REFUSED_VIDEO_CEILING);
 }
+
+/// On-TV DTS conversion feeds AC-3 to the pipeline: a decoder refusal or stall must not blame
+/// native DTS, while `HeaderUnsupported` still names `"dts"` so `convert_refused_audio` narrows
+/// the converter limit and falls back to server transcoding.
+#[test]
+fn converted_dts_failure_does_not_record_native_dts_refusal() {
+    let mut ps = PlaybackSession::IDLE;
+    ps.stream_acodec = "dts".into();
+    ps.cur_audio = Some(CarriedAudio::from_stream(&crate::metadata::Stream {
+        codec: "dts".into(), channels: 6, ..Default::default()
+    }, 0));
+    set_audio_converted_on_tv(&mut ps, true);
+
+    assert_eq!(fed_audio_for_failure(&ps, OpenFailure::Refused { num: Some(200) }), Some(FedAudio::new("ac3", 6)));
+    assert_eq!(fed_audio_for_failure(&ps, OpenFailure::Stalled), Some(FedAudio::new("ac3", 6)));
+    assert_eq!(fed_audio_for_failure(&ps, OpenFailure::HeaderUnsupported), Some(FedAudio::new("dts", 6)));
+
+    let mut recovery = crate::route::open_recovery::OpenRecovery::NEW;
+    let step = recovery.on_failure(&OpenFacts {
+        failure: OpenFailure::Refused { num: Some(200) },
+        audio: fed_audio_for_failure(&ps, OpenFailure::Refused { num: Some(200) }),
+        seen_picture: false,
+        forced: false,
+        pending_original: false,
+        video_native: true,
+        auto_original: false,
+    });
+    assert_eq!(step.record, None, "AC-3 refusal during conversion must never record native DTS");
+    assert_eq!(step.action, Action::Pass);
+
+    let mut recovery = crate::route::open_recovery::OpenRecovery::NEW;
+    let step = recovery.on_failure(&OpenFacts {
+        failure: OpenFailure::HeaderUnsupported,
+        audio: fed_audio_for_failure(&ps, OpenFailure::HeaderUnsupported),
+        seen_picture: false,
+        forced: false,
+        pending_original: false,
+        video_native: true,
+        auto_original: false,
+    });
+    assert_eq!(step.record, None);
+    assert_eq!(step.action, Action::Convert(FedAudio::new("dts", 6)));
+
+    set_audio_converted_on_tv(&mut ps, false);
+    assert_eq!(fed_audio_for_failure(&ps, OpenFailure::Refused { num: Some(200) }), Some(FedAudio::new("dts", 6)));
+}

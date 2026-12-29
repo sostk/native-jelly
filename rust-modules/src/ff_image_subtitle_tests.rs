@@ -276,6 +276,7 @@ fn a_refused_p7_stream_frees_its_image_subtitle_decoders() {
         "aac".into(),
         0,
         false,
+        false,
         true, // expected_p7
         0,
         None,

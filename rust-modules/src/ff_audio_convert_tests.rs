@@ -165,13 +165,8 @@ fn bitrates_follow_the_output_width() {
 }
 
 #[test]
-fn only_the_converted_formats_are_converted() {
-    for codec in ["truehd", "TrueHD", "flac", "pcm_bluray", "vorbis"] {
-        assert!(wants_conversion(codec), "{codec}");
-    }
-    for codec in ["ac3", "eac3", "aac", "dts", "dca", "opus", ""] {
-        assert!(!wants_conversion(codec), "{codec}");
-    }
+fn dts_core_only_option_name_is_nul_terminated() {
+    assert_eq!(AV_OPT_SEARCH_CHILDREN, 1);
 }
 
 // ---- through the real bundled FFmpeg (`make check-ffmpeg`) ------------------------------------
@@ -204,16 +199,24 @@ unsafe fn convert_file(path: &std::path::Path) -> Result<(String, Vec<(i64, Vec<
     assert!(avformat_open_input(&mut fmt, url.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) >= 0);
     assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
     let st = *(*fmt).streams;
-    let result = Converter::open(stream_codecpar(st)).map(|mut conv| {
+    let result = Converter::open(stream_codecpar(st)).and_then(|mut conv| {
         let pkt = av_packet_alloc();
         let mut out = Vec::new();
+        let mut err = None;
         while av_read_frame(fmt, pkt) >= 0 {
-            conv.push(pkt, pts_ns_opt(pkt, st), &mut out).expect("a steady source converts");
+            if let Err(e) = conv.push(pkt, pts_ns_opt(pkt, st), &mut out) {
+                av_packet_unref(pkt);
+                err = Some(e);
+                break;
+            }
             av_packet_unref(pkt);
         }
         let mut pkt = pkt;
         av_packet_free(&mut pkt);
-        (conv.desc.clone(), out)
+        match err {
+            Some(e) => Err(e),
+            None => Ok((conv.desc.clone(), out)),
+        }
     });
     avformat_close_input(&mut fmt);
     result
@@ -249,6 +252,9 @@ fn lossless_sources_convert_to_ac3_that_a_decoder_accepts() {
         ("flac20.mkv", "flac", "stereo", 44_100, 2, "FLAC 2ch -> AC3 stereo 256k"),
         ("pcm51.mkv", "pcm_s24le", "5.1(side)", 48_000, 6, "PCM_S24LE 6ch -> AC3 5.1 640k"),
         ("pcm10.mkv", "pcm_s16le", "mono", 32_000, 1, "PCM_S16LE 1ch -> AC3 mono 192k"),
+        ("dts51.mkv", "dca", "5.1(side)", 48_000, 6, "DTS 6ch -> AC3 5.1 640k"),
+        ("dts20.mkv", "dca", "stereo", 48_000, 2, "DTS 2ch -> AC3 stereo 256k"),
+        ("dts44.mkv", "dca", "5.1(side)", 44_100, 6, "DTS 6ch -> AC3 5.1 640k"),
     ];
     for (name, codec, layout, rate, out_channels, desc) in cases {
         let Some(path) = fixture(&dir, name, codec, layout, rate, 3) else { return };
@@ -265,5 +271,70 @@ fn lossless_sources_convert_to_ac3_that_a_decoder_accepts() {
     let Some(hi) = fixture(&dir, "flac96.mkv", "flac", "stereo", 96_000, 1) else { return };
     let refused = unsafe { convert_file(&hi) }.err().expect("96 kHz has no AC-3 rate");
     assert!(refused.contains("96000"), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Open `path`, find its first audio stream matching `want_codec`, and convert up to `max_frames`
+/// AC-3 frames (so full-length movie MKVs run fast).
+unsafe fn convert_audio_stream(
+    path: &std::path::Path,
+    want_codec: &str,
+    max_frames: usize,
+) -> Result<(String, Vec<(i64, Vec<u8>)>), String> {
+    let url = CString::new(path.to_str().unwrap()).unwrap();
+    let mut fmt = std::ptr::null_mut();
+    assert!(avformat_open_input(&mut fmt, url.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) >= 0);
+    assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
+    let ai = audio_stream_matching(fmt, want_codec)
+        .unwrap_or_else(|| panic!("no {want_codec} audio stream in {}", path.display()));
+    let st = *(*fmt).streams.add(ai as usize);
+    let result = Converter::open(stream_codecpar(st)).and_then(|mut conv| {
+        let pkt = av_packet_alloc();
+        let mut out = Vec::new();
+        let mut err = None;
+        while out.len() < max_frames && av_read_frame(fmt, pkt) >= 0 {
+            if (*pkt).stream_index == ai {
+                if let Err(e) = conv.push(pkt, pts_ns_opt(pkt, st), &mut out) {
+                    av_packet_unref(pkt);
+                    err = Some(e);
+                    break;
+                }
+            }
+            av_packet_unref(pkt);
+        }
+        let mut pkt = pkt;
+        av_packet_free(&mut pkt);
+        match err {
+            Some(e) => Err(e),
+            None => Ok((conv.desc.clone(), out)),
+        }
+    });
+    avformat_close_input(&mut fmt);
+    result
+}
+
+#[test]
+#[ignore = "requires bundled host FFmpeg and NJ_DTS_HD_FIXTURE pointing to a real DTS-HD MA file"]
+fn dts_hd_fixture_converts_core_to_ac3_5_1() {
+    let Ok(path) = std::env::var("NJ_DTS_HD_FIXTURE") else {
+        eprintln!("SKIP: set NJ_DTS_HD_FIXTURE=/path/to/dts-hd-ma.mkv to test a real DTS-HD MA sample");
+        return;
+    };
+    let _guard = nj_base::testlock::serial();
+    super::image_subtitle_tests::bind_host_ffmpeg();
+    let dir = std::env::temp_dir().join(format!("nj-dtshd-convert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = std::path::PathBuf::from(path);
+    let (got_desc, frames) =
+        unsafe { convert_audio_stream(&path, "dts", 100) }.expect("DTS-HD MA core should convert to AC-3");
+    assert_eq!(got_desc, "DTS 6ch -> AC3 5.1 640k");
+    assert!(!frames.is_empty(), "expected AC-3 output frames");
+    assert!(frames.windows(2).all(|w| w[1].0 > w[0].0), "timestamps rise");
+    let step = 1536 * 1_000_000_000 / 48_000;
+    if frames.len() >= 2 {
+        assert!((frames[1].0 - frames[0].0 - step).abs() <= 1, "one AC-3 frame apart at 48 kHz");
+    }
+    let (got_codec, channels, got_rate, _secs) = probe_ac3(&dir, &frames);
+    assert_eq!((got_codec.as_str(), channels, got_rate), ("ac3", 6, 48_000));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -29,6 +29,9 @@ const AC3_RATES: [i32; 3] = [48_000, 44_100, 32_000];
 /// How far a packet's timestamp may stray from the sample count before the count is re-anchored.
 pub(super) const REANCHOR_NS: i64 = 100_000_000;
 
+/// `av_opt_set`'s `search_flags`: look in the object's children (where `dca`'s `core_only` lives).
+const AV_OPT_SEARCH_CHILDREN: c_int = 1;
+
 // FFmpeg's `AV_CH_*` channel bits (libavutil/channel_layout.h), stable across majors.
 const FL: u64 = 1 << 0;
 const FR: u64 = 1 << 1;
@@ -303,25 +306,38 @@ unsafe fn peek_i32(base: *const c_void, off: usize) -> i32 {
 }
 
 #[inline]
+unsafe fn peek_u64(base: *const c_void, off: usize) -> u64 {
+    *((base as *const u8).add(off) as *const u64)
+}
+
+#[inline]
 unsafe fn frame_plane(frame: *const c_void, i: usize) -> *mut u8 {
     *((frame as *const u8).add(OFF_FRAME_DATA + i * std::mem::size_of::<*mut u8>()) as *const *mut u8)
 }
 
-/// The decoder, the AC-3 encoder and the mix between them, for one opened track.
-pub(super) struct Converter {
-    dec: *mut AVCodecContext,
+/// The opened AC-3 encoder, mix, and framing state — created lazily from the first decoded frame
+/// so decoders whose `core_only` output differs from `AVCodecParameters` (e.g. DTS-HD MA 7.1 at
+/// 96 kHz decoding as a 5.1 / 48 kHz core) are configured from the real output shape.
+struct Encoder {
     enc: *mut AVCodecContext,
-    dec_frame: *mut c_void,
-    enc_frame: *mut c_void,
-    pkt: *mut AVPacket,
     mix: Mix,
     fifo: Fifo,
     frame_size: usize,
     rate: i32,
     in_channels: i32,
+}
+
+/// The decoder, and the lazily opened AC-3 encoder + mix behind it, for one opened track.
+pub(super) struct Converter {
+    dec: *mut AVCodecContext,
+    dec_frame: *mut c_void,
+    enc_frame: *mut c_void,
+    pkt: *mut AVPacket,
+    encoder: Option<Encoder>,
+    source_name: String,
     /// Packets the decoder rejected, for one log line per run of them.
     bad_packets: u32,
-    /// "TRUEHD 8ch -> AC3 5.1 640k", for the log.
+    /// "TRUEHD 8ch -> AC3 5.1 640k", once the first frame has decoded.
     pub desc: String,
 }
 
@@ -329,128 +345,161 @@ pub(super) struct Converter {
 unsafe impl Send for Converter {}
 
 impl Converter {
-    /// Open a converter for the stream `cp` describes, or say why not.
+    /// Open a converter decoder for the stream `cp` describes, or say why not. The AC-3 encoder and
+    /// mix are opened on the first decoded frame so `core_only` DTS-HD tracks configure from the
+    /// core's actual sample rate and channel layout rather than the container's extension metadata.
     pub(super) unsafe fn open(cp: *const AVCodecParameters) -> Result<Converter, String> {
         let name = std::ffi::CStr::from_ptr(avcodec_get_name((*cp).codec_id)).to_string_lossy().into_owned();
-        let rate = (*cp).sample_rate;
-        if !AC3_RATES.contains(&rate) {
-            return Err(format!("{name} at {rate} Hz: AC-3 carries 48, 44.1 and 32 kHz only"));
-        }
-        let layout = &(*cp).ch_layout;
-        let Some(mix) = plan_mix(layout.order, layout.nb_channels, layout.u_mask) else {
-            return Err(format!(
-                "{name} layout order={} channels={} mask={:#x} has no AC-3 mix",
-                layout.order, layout.nb_channels, layout.u_mask
-            ));
-        };
         let codec = avcodec_find_decoder((*cp).codec_id);
         if codec.is_null() {
             return Err(format!("no {name} decoder in this build"));
         }
-        let mut c = Converter {
+        if avcodec_find_encoder_by_name(b"ac3\0".as_ptr() as *const c_char).is_null() {
+            return Err("no AC-3 encoder in this build".into());
+        }
+        let c = Converter {
             dec: avcodec_alloc_context3(codec),
-            enc: std::ptr::null_mut(),
             dec_frame: av_frame_alloc(),
             enc_frame: av_frame_alloc(),
             pkt: av_packet_alloc(),
-            fifo: Fifo::new(mix.out_channels, rate),
-            frame_size: 0,
-            rate,
-            in_channels: layout.nb_channels,
+            encoder: None,
             bad_packets: 0,
-            desc: String::new(),
-            mix,
+            desc: format!("{} (pending first frame)", name.to_uppercase()),
+            source_name: name,
         };
         if c.dec.is_null() || c.dec_frame.is_null() || c.enc_frame.is_null() || c.pkt.is_null() {
             return Err("allocation failed".into());
         }
-        if avcodec_parameters_to_context(c.dec, cp) < 0 || avcodec_open2(c.dec, codec, std::ptr::null_mut()) < 0 {
-            return Err(format!("{name} decoder would not open"));
+        if c.source_name == "dts" {
+            // Decode only the DTS core (skipping costly XLL/XBR/X96 extensions); best-effort.
+            let rv = av_opt_set(
+                c.dec as *mut c_void,
+                b"core_only\0".as_ptr() as *const c_char,
+                b"1\0".as_ptr() as *const c_char,
+                AV_OPT_SEARCH_CHILDREN,
+            );
+            crate::player::log(&format!(
+                "ff: audio convert: dts core_only=1 {}",
+                if rv >= 0 { "enabled" } else { "unavailable" }
+            ));
         }
+        if avcodec_parameters_to_context(c.dec, cp) < 0 || avcodec_open2(c.dec, codec, std::ptr::null_mut()) < 0 {
+            return Err(format!("{} decoder would not open", c.source_name));
+        }
+        Ok(c)
+    }
+
+    unsafe fn open_encoder(&mut self, order: c_int, channels: i32, mask: u64, rate: i32) -> Result<(), String> {
+        let name = self.source_name.as_str();
+        if !AC3_RATES.contains(&rate) {
+            return Err(format!("{name} at {rate} Hz: AC-3 carries 48, 44.1 and 32 kHz only"));
+        }
+        let Some(mix) = plan_mix(order, channels, mask) else {
+            return Err(format!(
+                "{name} layout order={order} channels={channels} mask={mask:#x} has no AC-3 mix"
+            ));
+        };
         let ac3 = avcodec_find_encoder_by_name(b"ac3\0".as_ptr() as *const c_char);
         if ac3.is_null() {
             return Err("no AC-3 encoder in this build".into());
         }
-        c.enc = avcodec_alloc_context3(ac3);
-        if c.enc.is_null() {
+        let mut enc = avcodec_alloc_context3(ac3);
+        if enc.is_null() {
             return Err("allocation failed".into());
         }
-        let bitrate = ac3_bitrate(c.mix.out_channels);
+        let bitrate = ac3_bitrate(mix.out_channels);
         // Format, rate and layout go in through a library-allocated AVCodecParameters (its fields
         // are modelled and asserted; AVCodecContext's are not, and FFmpeg 9 has no `sample_fmt`
         // option): read the fresh context out, set the three, copy it back. The bit rate is an
         // ordinary option, set after, since the copy carries the parameters' own (zero) rate.
         let par = avcodec_parameters_alloc();
         if par.is_null() {
+            avcodec_free_context(&mut enc);
             return Err("allocation failed".into());
         }
-        let copied = avcodec_parameters_from_context(par, c.enc) >= 0 && {
+        let copied = avcodec_parameters_from_context(par, enc) >= 0 && {
             (*par).format = fmt::FLTP;
             (*par).sample_rate = rate;
             (*par).ch_layout = AVChannelLayout {
                 order: ORDER_NATIVE,
-                nb_channels: c.mix.out_channels as c_int,
-                u_mask: c.mix.out_mask,
+                nb_channels: mix.out_channels as c_int,
+                u_mask: mix.out_mask,
                 opaque: std::ptr::null_mut(),
             };
-            avcodec_parameters_to_context(c.enc, par) >= 0
+            avcodec_parameters_to_context(enc, par) >= 0
         };
         avcodec_parameters_free(&mut { par });
         if !copied {
+            avcodec_free_context(&mut enc);
             return Err("AC-3 encoder parameters would not copy".into());
         }
         let b = std::ffi::CString::new(bitrate.to_string()).unwrap();
-        let r = av_opt_set(c.enc as *mut c_void, b"b\0".as_ptr() as *const c_char, b.as_ptr(), 0);
+        let r = av_opt_set(enc as *mut c_void, b"b\0".as_ptr() as *const c_char, b.as_ptr(), 0);
         if r < 0 {
+            avcodec_free_context(&mut enc);
             return Err(format!("AC-3 encoder refused b={bitrate} ({r})"));
         }
-        let r = avcodec_open2(c.enc, ac3, std::ptr::null_mut());
+        let r = avcodec_open2(enc, ac3, std::ptr::null_mut());
         if r < 0 {
+            avcodec_free_context(&mut enc);
             return Err(format!("AC-3 encoder would not open ({r})"));
         }
         // Read the encoder's settings back through the library's own copy (sizes are its
         // problem): the rate, width, format and frame size it actually opened with.
         let par = avcodec_parameters_alloc();
         if par.is_null() {
+            avcodec_free_context(&mut enc);
             return Err("allocation failed".into());
         }
-        let ok = avcodec_parameters_from_context(par, c.enc) >= 0
+        let ok = avcodec_parameters_from_context(par, enc) >= 0
             && (*par).sample_rate == rate
-            && (*par).ch_layout.nb_channels as usize == c.mix.out_channels
+            && (*par).ch_layout.nb_channels as usize == mix.out_channels
             && (*par).format == fmt::FLTP
             && (*par).frame_size > 0;
         let frame_size = (*par).frame_size;
         avcodec_parameters_free(&mut { par });
         if !ok {
+            avcodec_free_context(&mut enc);
             return Err("AC-3 encoder self-check failed".into());
         }
-        c.frame_size = frame_size as usize;
-        let f = c.enc_frame;
+        let f = self.enc_frame;
         poke_i32(f, OFF_FRAME_NB_SAMPLES, frame_size);
         poke_i32(f, OFF_FRAME_FORMAT, fmt::FLTP);
         poke_i32(f, OFF_FRAME_SAMPLE_RATE, rate);
         *((f as *mut u8).add(OFF_FRAME_CH_LAYOUT) as *mut AVChannelLayout) = AVChannelLayout {
             order: ORDER_NATIVE,
-            nb_channels: c.mix.out_channels as c_int,
-            u_mask: c.mix.out_mask,
+            nb_channels: mix.out_channels as c_int,
+            u_mask: mix.out_mask,
             opaque: std::ptr::null_mut(),
         };
         if av_frame_get_buffer(f, 0) < 0 {
+            avcodec_free_context(&mut enc);
             return Err("AC-3 frame buffer allocation failed".into());
         }
-        c.desc = format!(
+        self.desc = format!(
             "{} {}ch -> AC3 {} {}k",
-            name.to_uppercase(),
-            c.in_channels,
-            c.mix.out_name,
+            self.source_name.to_uppercase(),
+            channels,
+            mix.out_name,
             bitrate / 1000
         );
-        Ok(c)
+        crate::player::log(&format!("ff: audio convert ready: {}", self.desc));
+        let fifo = Fifo::new(mix.out_channels, rate);
+        self.encoder = Some(Encoder {
+            enc,
+            mix,
+            fifo,
+            frame_size: frame_size as usize,
+            rate,
+            in_channels: channels,
+        });
+        Ok(())
     }
 
     /// Decode one demuxed packet and append the finished AC-3 frames to `out` as (content time ns,
     /// bytes). `pts_ns` is the packet's own timestamp. An undecodable packet is skipped; `Err` is
-    /// a stream that changed shape mid-play, which the caller treats as unfeedable.
+    /// an unconvertible source or a stream that changed shape mid-play, which the caller treats as
+    /// unfeedable.
     pub(super) unsafe fn push(&mut self, pkt: *mut AVPacket, pts_ns: Option<i64>, out: &mut Vec<(i64, Vec<u8>)>) -> Result<(), String> {
         if avcodec_send_packet(self.dec, pkt) < 0 {
             self.bad_packets += 1;
@@ -466,13 +515,22 @@ impl Converter {
             let samples = peek_i32(f, OFF_FRAME_NB_SAMPLES).max(0) as usize;
             let format = peek_i32(f, OFF_FRAME_FORMAT);
             let rate = peek_i32(f, OFF_FRAME_SAMPLE_RATE);
+            let order = peek_i32(f, OFF_FRAME_CH_LAYOUT);
             let channels = peek_i32(f, OFF_FRAME_CH_LAYOUT + 4);
-            if rate != self.rate || channels != self.in_channels {
+            let mask = peek_u64(f, OFF_FRAME_CH_LAYOUT + 8);
+            if self.encoder.is_none() {
+                if let Err(e) = self.open_encoder(order, channels, mask, rate) {
+                    av_frame_unref(f);
+                    return Err(e);
+                }
+            }
+            let st = self.encoder.as_mut().unwrap();
+            if rate != st.rate || channels != st.in_channels {
                 av_frame_unref(f);
                 return Err(format!("source changed to {rate} Hz / {channels}ch mid-stream"));
             }
             // Only the packet's first frame carries its timestamp; the rest continue the count.
-            let anchored = self.fifo.anchor(if first { pts_ns } else { None });
+            let anchored = st.fifo.anchor(if first { pts_ns } else { None });
             first = false;
             if anchored {
                 let Some(bps) = bytes_per_sample(format) else {
@@ -487,7 +545,7 @@ impl Converter {
                         if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, len) }
                     })
                     .collect();
-                if !mix_into(format, &planes, ch, samples, &self.mix, &mut self.fifo.chans) {
+                if !mix_into(format, &planes, ch, samples, &st.mix, &mut st.fifo.chans) {
                     av_frame_unref(f);
                     return Err("decoded frame is shorter than it says".into());
                 }
@@ -499,19 +557,20 @@ impl Converter {
     }
 
     unsafe fn encode(&mut self, out: &mut Vec<(i64, Vec<u8>)>) -> Result<(), String> {
-        while let Some((pts, planes)) = self.fifo.pop(self.frame_size) {
+        let Some(st) = self.encoder.as_mut() else { return Ok(()) };
+        while let Some((pts, planes)) = st.fifo.pop(st.frame_size) {
             let f = self.enc_frame;
             if av_frame_make_writable(f) < 0 {
                 return Err("AC-3 frame not writable".into());
             }
             for (c, plane) in planes.iter().enumerate() {
-                std::ptr::copy_nonoverlapping(plane.as_ptr(), frame_plane(f, c) as *mut f32, self.frame_size);
+                std::ptr::copy_nonoverlapping(plane.as_ptr(), frame_plane(f, c) as *mut f32, st.frame_size);
             }
-            poke_i64(f, OFF_FRAME_PTS, (i128::from(pts) * i128::from(self.rate) / 1_000_000_000) as i64);
-            if avcodec_send_frame(self.enc, f) < 0 {
+            poke_i64(f, OFF_FRAME_PTS, (i128::from(pts) * i128::from(st.rate) / 1_000_000_000) as i64);
+            if avcodec_send_frame(st.enc, f) < 0 {
                 return Err("AC-3 encoder refused a frame".into());
             }
-            while avcodec_receive_packet(self.enc, self.pkt) == 0 {
+            while avcodec_receive_packet(st.enc, self.pkt) == 0 {
                 let p = self.pkt;
                 if !(*p).data.is_null() && (*p).size > 0 {
                     out.push((pts, std::slice::from_raw_parts((*p).data, (*p).size as usize).to_vec()));
@@ -525,7 +584,9 @@ impl Converter {
     /// A seek: forget the decoder's state and the samples in hand; the next packet re-anchors.
     pub(super) unsafe fn reset(&mut self) {
         avcodec_flush_buffers(self.dec);
-        self.fifo.reset();
+        if let Some(st) = self.encoder.as_mut() {
+            st.fifo.reset();
+        }
     }
 }
 
@@ -535,8 +596,10 @@ impl Drop for Converter {
             av_packet_free(&mut self.pkt);
             av_frame_free(&mut self.enc_frame);
             av_frame_free(&mut self.dec_frame);
-            if !self.enc.is_null() {
-                avcodec_free_context(&mut self.enc);
+            if let Some(mut st) = self.encoder.take() {
+                if !st.enc.is_null() {
+                    avcodec_free_context(&mut st.enc);
+                }
             }
             if !self.dec.is_null() {
                 avcodec_free_context(&mut self.dec);
