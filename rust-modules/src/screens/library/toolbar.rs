@@ -26,7 +26,7 @@ impl LibraryScreen {
     }
 
     /// Every library lists more than one type ([`crate::browse::LibraryType::offered`]), so TYPE
-    /// always leads; FILTER goes while the listed type takes no filters (collections), and CLEAR
+    /// always leads; FILTER goes while the listed type takes no filters (collections, folders), and CLEAR
     /// follows it while one is on.
     pub(super) fn toolbar_elems(&self) -> &'static [u32] {
         match (self.listed.filters(), self.filtered) {

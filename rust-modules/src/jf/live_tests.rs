@@ -81,7 +81,7 @@ fn live_sections_page_sort_and_filter() {
     let Some(movies) = first_section(c, "movie") else { return };
     let j = c.jf().expect("a Jellyfin seat");
     let page = j
-        .section_page(&SectionQuery { section_key: movies, sort: "addedAt:desc", filters: &[], start: 0, size: 5, include_meta: true }, &[], &|| true)
+        .section_page(&SectionQuery { section_key: movies, sort: "addedAt:desc", filters: &[], start: 0, size: 5, include_meta: true, folders: false }, &[], &|| true)
         .expect("page");
     eprintln!("movies: total {} page {}", page.total, page.items.len());
     assert!(page.total >= page.items.len() as i64);
@@ -97,7 +97,7 @@ fn live_sections_page_sort_and_filter() {
     eprintln!("genres: {}", genres.directory.len());
     if let Some(g) = genres.directory.first() {
         let f = vec![("genre".to_string(), g.key.clone())];
-        let p = j.section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &f, start: 0, size: 50, include_meta: false }, &[], &|| true).expect("genre page");
+        let p = j.section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &f, start: 0, size: 50, include_meta: false, folders: false }, &[], &|| true).expect("genre page");
         assert!(p.total <= page.total);
     }
     let before = |letter| j.count_before(movies, "Movie", &[], letter).expect("letter count");
@@ -154,7 +154,7 @@ fn live_playback_decisions_reports_and_watched_state() {
     let c = &l.client;
     let Some(movies) = first_section(c, "movie") else { return };
     let page = c.jf().expect("a Jellyfin seat")
-        .section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &[], start: 0, size: 1, include_meta: false }, &[], &|| true)
+        .section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &[], start: 0, size: 1, include_meta: false, folders: false }, &[], &|| true)
         .expect("page");
     let rk = ids::rating_key(&page.items[0].id);
     let d = c.metadata(&rk).expect("detail");

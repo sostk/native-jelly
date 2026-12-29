@@ -5,7 +5,7 @@
 //! `SeriesId`/`SeriesName`, `IndexNumber`/`ParentIndexNumber`, `ChildCount`/`RecursiveItemCount`,
 //! the image tags and `MediaSources[0]`. The row it builds is the one `parse_item` builds from the
 //! same item, field for field (graded below), so nothing a screen draws or a cache keys on moves.
-use super::{clean, PmsMovie, KIND_CHANNEL, KIND_COLLECTION};
+use super::{clean, is_container, PmsMovie, KIND_CHANNEL, KIND_COLLECTION, KIND_FOLDER};
 use crate::catalog::ServerId;
 use crate::jf::models::BaseItemDto;
 use crate::jf::{convert, ids, images, ticks};
@@ -27,6 +27,7 @@ fn row_kind(jf_type: &str) -> c_int {
         "Season" => 2,
         "Episode" => 3,
         "BoxSet" => KIND_COLLECTION,
+        "Folder" | "CollectionFolder" => KIND_FOLDER,
         "TvChannel" => KIND_CHANNEL,
         _ => 0,
     }
@@ -61,8 +62,9 @@ pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
         }
         _ => {}
     }
-    // A collection has no watch or resume state of its own (see `parse_item`). A show or season
-    // counts its episodes: `RecursiveItemCount` of them, `UnplayedItemCount` still to watch.
+    // A collection or a folder has no watch or resume state of its own (see `parse_item`). A show
+    // or season counts its episodes: `RecursiveItemCount` of them, `UnplayedItemCount` still to
+    // watch.
     let leaves = it.recursive_item_count.or(it.child_count).unwrap_or(0);
     let viewed_leaves = match ud.unplayed_item_count {
         Some(unplayed) => (leaves - unplayed).max(0),
@@ -71,15 +73,15 @@ pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
     };
     m.unwatched = match kind {
         1 | 2 => viewed_leaves == 0 && leaves > 0,
-        KIND_COLLECTION | KIND_CHANNEL => false,
+        KIND_COLLECTION | KIND_FOLDER | KIND_CHANNEL => false,
         _ => !ud.played,
     };
     m.watched = match kind {
         1 | 2 => leaves > 0 && viewed_leaves >= leaves,
-        KIND_COLLECTION | KIND_CHANNEL => false,
+        KIND_COLLECTION | KIND_FOLDER | KIND_CHANNEL => false,
         _ => ud.played,
     };
-    if kind == KIND_COLLECTION {
+    if is_container(kind) {
         m.child_count = it.child_count.unwrap_or(0).max(0);
     }
     m.title = clean(&it.name);
@@ -87,7 +89,7 @@ pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
     m.year = it.production_year.unwrap_or(0) as c_int;
     m.rating = clean(it.official_rating.as_deref().unwrap_or(""));
     m.dur_ns = ticks::to_ms(it.run_time_ticks.unwrap_or(0)) * 1_000_000;
-    m.resume_ms = if kind == KIND_COLLECTION { 0 } else { ticks::to_ms(ud.playback_position_ticks) };
+    m.resume_ms = if is_container(kind) { 0 } else { ticks::to_ms(ud.playback_position_ticks) };
     // Poster: an episode wears its series' poster (its own image is a 16:9 still, kept in `still`
     // for landscape tiles); a season without one of its own borrows the series'.
     (m.thumb, m.still) = images::poster_and_still(it);
@@ -175,12 +177,30 @@ mod tests {
                 "UserData":{"PlaybackPositionTicks":600000000,"PlayCount":2,"Played":true}}"#,
             r#"{"Id":"eeeeeeeeeeeee000000000000000001f","Type":"BoxSet","Name":"Odd","ChildCount":-1}"#,
             r#"{"Id":"fffffffffffff000000000000000000a","Type":"Trailer","Name":"Clip"}"#,
+            r#"{"Id":"0000000000000000000000000000f01d","Type":"Folder","Name":"Western","IsFolder":true,
+                "ChildCount":3,"ImageTags":{"Primary":"fd"},
+                "UserData":{"PlaybackPositionTicks":600000000,"PlayCount":2,"Played":true,"UnplayedItemCount":1}}"#,
+            r#"{"Id":"0000000000000000000000000000f02d","Type":"Folder","Name":"Bare","IsFolder":true}"#,
         ];
         for json in fixtures {
             for sec in [0, 77] {
                 same_as_converted(&dto(json), sec);
             }
         }
+    }
+
+    /// A folder on disk is a folder row: its size, its own image when it has one, and no watch or
+    /// resume state whatever its `UserData` says — the same container rule a collection follows.
+    #[test]
+    fn a_folder_is_a_container_row_without_watch_state() {
+        let folder = dto(r#"{"Id":"0000000000000000000000000000f01d","Type":"Folder","Name":"Western","IsFolder":true,
+            "ChildCount":3,"ImageTags":{"Primary":"fd"},"UserData":{"PlaybackPositionTicks":600000000,"Played":true}}"#);
+        let m = row(&folder, ServerId::from_raw(2), 7);
+        assert_eq!((m.kind, m.child_count, m.title.as_str()), (crate::catalog_fetch::KIND_FOLDER, 3, "Western"));
+        assert!(!m.thumb.is_empty(), "the folder's own image is its poster");
+        assert!(!m.watched && !m.unwatched && m.resume_ms == 0);
+        let bare = dto(r#"{"Id":"0000000000000000000000000000f02d","Type":"Folder","Name":"Bare"}"#);
+        assert!(row(&bare, ServerId::from_raw(2), 7).thumb.is_empty(), "no image: the neutral folder tile");
     }
 
     /// Tells the two readings apart only where local time is ahead of UTC, e.g. under `TZ=UTC-8`;

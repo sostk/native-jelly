@@ -313,7 +313,7 @@ pub(crate) struct BrowseSection {
 /// in a TV library — and the only type the user's Unwatched/Genre filters and the client-side
 /// Plays sort apply to without qualification. Which values a section offers is
 /// [`LibraryType::offered`]: a movie library lists its films or its collections, a TV library its
-/// shows, seasons, episodes or collections.
+/// shows, seasons, episodes or collections, and every library its folders on disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibraryType {
     #[default]
@@ -323,14 +323,20 @@ pub(crate) enum LibraryType {
     /// The section's collections — `all?type=18`, measured on PMS to page with `totalSize`, to
     /// answer `firstCharacter?type=18` and to declare `titleSort` as its only sort.
     Collections,
+    /// The library's folders as they are on the server's disk, one level at a time: the library's
+    /// top folder's direct children, sub-folders first and then videos, each group by name
+    /// (`jf::Jf::section_page` with [`crate::catalog::SectionQuery::folders`]). A sub-folder opens
+    /// its own page, which lists ITS children the same way (`collection`, a folder page).
+    Folders,
 }
 
 impl LibraryType {
-    /// The TYPE menu's rows for a section of `kind`, in menu order.
+    /// The TYPE menu's rows for a section of `kind`, in menu order. Folders ends every menu, so
+    /// the control reads the same on the Movies, TV Shows and Others tabs.
     pub(crate) fn offered(kind: SecKind) -> &'static [LibraryType] {
         match kind {
-            SecKind::Movie | SecKind::Other => &[Self::Primary, Self::Collections],
-            SecKind::Show => &[Self::Primary, Self::Seasons, Self::Episodes, Self::Collections],
+            SecKind::Movie | SecKind::Other => &[Self::Primary, Self::Collections, Self::Folders],
+            SecKind::Show => &[Self::Primary, Self::Seasons, Self::Episodes, Self::Collections, Self::Folders],
         }
     }
 
@@ -357,6 +363,7 @@ impl LibraryType {
             (Self::Seasons, _) => nj_platform::i18n::msg::browse_kind_seasons_in(locale),
             (Self::Episodes, _) => nj_platform::i18n::msg::browse_kind_episodes_in(locale),
             (Self::Collections, _) => nj_platform::i18n::msg::browse_kind_collections_in(locale),
+            (Self::Folders, _) => nj_platform::i18n::msg::browse_kind_folders_in(locale),
         }
     }
 
@@ -371,6 +378,7 @@ impl LibraryType {
             (Self::Seasons, _) => nj_platform::i18n::msg::browse_library_no_seasons(library),
             (Self::Episodes, _) => nj_platform::i18n::msg::browse_library_no_episodes(library),
             (Self::Collections, _) => nj_platform::i18n::msg::browse_library_no_collections(library),
+            (Self::Folders, _) => nj_platform::i18n::msg::browse_library_no_folders(library),
         }
     }
 
@@ -384,15 +392,17 @@ impl LibraryType {
             (Self::Seasons, _) => Some(3),
             (Self::Episodes, _) => Some(4),
             (Self::Collections, _) => Some(18),
+            (Self::Folders, _) => None,
         }
     }
 
     /// Do the Unwatched and value filters (genre, tag) apply? A collection has no watch state of
     /// its own and no genre or tag, so all are hidden — and not sent — while collections are
-    /// listed. The section's Unwatched switch is kept for when its own type is listed again (a
+    /// listed; a folder listing is the disk as it is, folders and videos together, which no filter
+    /// describes. The section's Unwatched switch is kept for when its own type is listed again (a
     /// genre or tag never survives a type change: it names one type's menu).
     pub(crate) fn filters(self) -> bool {
-        self != Self::Collections
+        !matches!(self, Self::Collections | Self::Folders)
     }
 
     /// A kind-independent code for canonical encodings and menu identities.
@@ -402,6 +412,7 @@ impl LibraryType {
             Self::Seasons => 1,
             Self::Episodes => 2,
             Self::Collections => 3,
+            Self::Folders => 4,
         }
     }
 }
@@ -2562,6 +2573,7 @@ impl BrowseState {
             .map(|sort| sort.query(state.sort_desc))
             .unwrap_or_default();
         let mut filters = state.base_filters(section.kind);
+        let folders = state.library_type == LibraryType::Folders;
         let (plan, picks, match_all) = (state.plan.clone(), state.picks(), state.match_all);
         // Every listing but the section's own default is ordered by the menu it has just
         // discovered — seasons and episodes by Show, collections by the Title they declare.
@@ -2582,7 +2594,7 @@ impl BrowseState {
                 filters.extend(plan.server.iter().cloned());
                 let query = SectionQuery {
                     section_key: key, sort: &sort, filters: &filters,
-                    start: from, size: PAGE as i64, include_meta,
+                    start: from, size: PAGE as i64, include_meta, folders,
                 };
                 let page = fetch_listing_page(client, sid, &query, confirm_sort, restore.as_ref(), &plan.keep, &alive);
                 (Some(plan), page)
@@ -2796,6 +2808,9 @@ impl Listing {
         alive: &dyn Fn() -> bool) -> Option<Self> {
         match client.jf() {
             Some(j) => j.section_page(query, keep, alive).map(Self::Jf),
+            // The folder listing is a Jellyfin read; the PMS path (design history, no product
+            // traffic) has no such listing, so it is answered as one that could not be read.
+            None if query.folders => None,
             None => client.section_items_query(query).map(Self::Plex),
         }
     }
@@ -3436,6 +3451,7 @@ pub(crate) fn execute_discovery(request: DiscoveryRequest) -> bool {
                             start: 0,
                             size: 0,
                             include_meta: false,
+                            folders: false,
                         };
                         if let Some(page) = Listing::fetch(client, &q, &[], &|| true) {
                             out.push((k, page.total_size()));
@@ -3879,14 +3895,14 @@ mod localized_type_tests {
     fn library_type_titles_translate_without_changing_the_pms_query_type() {
         use nj_platform::i18n::{LocaleContext, Preference};
         for (preference, expected) in [
-            (Preference::En, ["Movies", "Collections", "TV Shows", "Seasons", "Episodes", "Collections"]),
-            (Preference::Es, ["Películas", "Colecciones", "Series", "Temporadas", "Episodios", "Colecciones"]),
-            (Preference::Be, ["Фільмы", "Калекцыі", "Серыялы", "Сезоны", "Серыі", "Калекцыі"]),
+            (Preference::En, ["Movies", "Collections", "Folders", "TV Shows", "Seasons", "Episodes", "Collections", "Folders"]),
+            (Preference::Es, ["Películas", "Colecciones", "Carpetas", "Series", "Temporadas", "Episodios", "Colecciones", "Carpetas"]),
+            (Preference::Be, ["Фільмы", "Калекцыі", "Папкі", "Серыялы", "Сезоны", "Серыі", "Калекцыі", "Папкі"]),
         ] {
             let locale = LocaleContext::resolve(preference, None, None, None, None);
             let rows = LibraryType::offered(SecKind::Movie).iter().map(|&t| (t, SecKind::Movie))
                 .chain(LibraryType::offered(SecKind::Show).iter().map(|&t| (t, SecKind::Show)));
-            let wire = [None, Some(18), Some(2), Some(3), Some(4), Some(18)];
+            let wire = [None, Some(18), None, Some(2), Some(3), Some(4), Some(18), None];
             for (((kind, section), wire_type), title) in rows.zip(wire).zip(expected) {
                 assert_eq!(kind.title_in(section, &locale), title);
                 assert_eq!(kind.plex_type(section), wire_type);

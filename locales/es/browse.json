@@ -454,5 +454,13 @@
   "browse.collection.items": "Elementos",
   "browse.collection.order.release": "Por fecha de estreno",
   "browse.collection.order.title": "Por orden alfabético",
-  "browse.collection.order.custom": "Orden personalizado"
+  "browse.collection.order.custom": "Orden personalizado",
+  "browse.kind.folders": "Carpetas",
+  "browse.library.no_folders": "Nada que ver en {library}",
+  "browse.folder.loading": "Cargando la carpeta…",
+  "browse.folder.empty": "Nada que ver en esta carpeta",
+  "browse.folder.unavailable": "Esta carpeta no está disponible para este perfil",
+  "browse.folder.kind": "Carpeta",
+  "browse.folder.meta": "{items} · Carpeta",
+  "browse.folder.order": "Primero las carpetas, luego por nombre"
 }

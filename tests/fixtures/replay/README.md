@@ -392,3 +392,14 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**The Library's Folders type (#233):** a collection page's argument records whether it is a folder on disk
+(`Collection{…,folder:bool}` in `ARG_SHAPE`), which moves the screen census, so `Recording::parse` refused all
+three anchors and Linux Simulator CI failed 6 of 6 replays (`replay: REFUSED — invalid or incompatible
+recording`, shape `(3, 5702851558509959791)` to `(3, 14912038965503796072)`). They were captured afresh on
+`869dce25` against the seed-1 mock server in the Linux simulator (`make sim-linux`, Xvfb, software GL;
+`tests/focusfp.sh --rec --only 1`, and `--only 6,12` with the software pacing above), each passing
+`tools/nativejelly-rec check`, and replaced with `tools/nativejelly-rec rerecord`, anchors preserved. The
+Home, Settings and Flow 12 recordings contain 377, 1313 and 931 frames. All three replayed SAME in Targets and
+Resolve on two consecutive runs of `tests/replay_fixtures.py`. Outbound network was not denied while
+recording; the flows only reach the mock server on 127.0.0.1. Nothing was hand-edited.

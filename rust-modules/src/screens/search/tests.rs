@@ -832,6 +832,7 @@ fn a_collection_hit_routes_by_rating_key_or_by_section_and_tag_id() {
             sec: 1,
             tag: 7,
             name: "Aardman Shorts".into(),
+            folder: false,
         }))
     );
 

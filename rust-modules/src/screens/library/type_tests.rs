@@ -178,6 +178,67 @@ fn ok_on_a_collection_card_requests_its_page() {
         "OK on a collection opens it, never plays it");
 }
 
+/// A movie section listed as its folders: the fixture's Cinema section, its first row a folder on
+/// disk and its second a film lying directly in the library's top folder.
+fn folders_fixture(total: usize) -> Fixture {
+    let mut fixture = Fixture::new();
+    let sid = crate::catalog::ServerId::from_raw(0);
+    let rows = [
+        crate::catalog_fetch::PmsMovie { sid, rk: "60001".into(), title: "Western".into(),
+            kind: crate::catalog_fetch::KIND_FOLDER, child_count: 3, ..Default::default() },
+        crate::catalog_fetch::PmsMovie { sid, rk: "60002".into(), title: "Demo".into(), ..Default::default() },
+    ].into_iter().take(total).collect();
+    fixture.listing = fixture.listing.with_library_type(LibraryType::Folders).with_total(total).with_page(0, rows);
+    fixture
+}
+
+/// **Folders take no filters either**, so FILTER leaves the heading row while they are listed, and
+/// the TYPE chip names them.
+#[test]
+fn a_folders_listing_hides_the_filter_control() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = folders_fixture(2);
+    let page = fixture.screen();
+    assert_eq!(page.listed(), LibraryType::Folders);
+    assert_eq!(page.toolbar_elems(), [TYPE, SORT]);
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &FILTER, &fixture.cx(None), At::Drawn).is_none());
+    assert_eq!(page.toolbar_chip(TYPE, &fixture.cx(None)).value.to_str().unwrap(), " · Folders");
+}
+
+/// An empty top folder says so in the library's words, and keeps TYPE to leave it by.
+#[test]
+fn an_empty_folders_listing_says_so_and_keeps_the_type_selector() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = folders_fixture(0);
+    let mut page = fixture.screen();
+    page.grid_fade = Xfade::new();
+    page.page_fade = Xfade::new();
+    page.relayout(None);
+    assert_eq!(page.readout, Readout::Empty);
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &TYPE, &fixture.cx(None), At::Drawn).is_some());
+    let (caption, reason) = page.status_text(&fixture.cx(None));
+    assert_eq!(caption.to_str().unwrap(), "Nothing to watch in Cinema");
+    assert!(reason.is_none());
+}
+
+/// OK on a folder tile asks for that tile, never playback: the app's shared `activate_card` routes
+/// a folder row to the folder's own page (pinned in `app/input.rs`).
+#[test]
+fn ok_on_a_folder_card_requests_its_page() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = folders_fixture(2);
+    let mut page = fixture.screen();
+    page.initial = false;
+    let elem = page.pair.detail.elems[0];
+    let mut output = Vec::new();
+    let mut present = nj_machine::present::Present::new();
+    assert_eq!(page.activate(elem, false, &fixture.cx(Some(page.key(elem))),
+        &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present)), Handled::Yes);
+    assert!(output.iter().any(|effect| matches!(&effect.fx,
+        Fx::App(AppFx::Library(LibraryReq::Detail { rk, .. })) if rk == "60001")));
+    assert!(!output.iter().any(|effect| matches!(&effect.fx, Fx::App(AppFx::Library(LibraryReq::Play { .. })))));
+}
+
 /// The dev/scenario path to a listing type: `SetType` is the menu row's own edit, addressed to the
 /// section on the page.
 #[test]

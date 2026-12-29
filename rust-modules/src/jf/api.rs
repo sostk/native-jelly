@@ -127,6 +127,10 @@ const COUNT_REQUESTS: usize = 4;
 const READ_AHEAD: usize = 2;
 /// The largest batch of a listing read.
 const MAX_BATCH: i64 = 960;
+/// What a folder listing shows of a folder's children: sub-folders, and the kinds of video this app
+/// opens. Asked of the server rather than filtered here, so its count is the grid's — a book or a
+/// song in a mixed folder would otherwise leave holes in the pages.
+const FOLDER_ITEM_TYPES: &str = "Folder,CollectionFolder,Movie,Series,Season,Episode,Video,MusicVideo";
 
 /// Percent-encoded query assembly — the JF twin of `plex::QueryBuilder`, over the same encoder.
 #[derive(Clone)]
@@ -487,7 +491,10 @@ impl<'a> Jf<'a> {
     /// One page of a library grid: `/Items` under the library, typed, sorted, filtered, and then
     /// thinned to the items that carry every value in `keep`.
     ///
-    /// One loop serves every listing: read a batch, drop what `keep` refuses, and go on only while
+    /// A Folders listing ([`SectionQuery::folders`]) leaves before all of this, through
+    /// [`Self::folder_page`]: the disk as it is, one request a page, with no type, filter or `keep`.
+    ///
+    /// One loop serves every typed listing: read a batch, drop what `keep` refuses, and go on only while
     /// dropped items leave the page short. With an empty `keep` nothing is dropped, so that is one
     /// request. Otherwise the batches, doubling from `q.size` to [`MAX_BATCH`], carry only what
     /// `keep` is matched against, and the page's own items are then read in full by id.
@@ -495,6 +502,9 @@ impl<'a> Jf<'a> {
     /// `None` when a request fails, or once `alive` says nobody wants the answer any more.
     pub fn section_page(&self, q: &SectionQuery, keep: &[Keep], alive: &dyn Fn() -> bool) -> Option<JfPage> {
         let section_guid = ids::guid_of(q.section_key)?;
+        if q.folders {
+            return self.folder_page(&section_guid, q);
+        }
         let jf_type = self.section_type(&section_guid, q.filters)?;
         let (sort, order) = sort_by(if q.sort.is_empty() {
             match jf_type { "Episode" => "showOrder", "Season" => "seasonOrder", _ => "titleSort" }
@@ -584,6 +594,20 @@ impl<'a> Jf<'a> {
         #[cfg(not(feature = "devtriggers"))]
         let _ = batches;
         Some(JfPage { items, total, start: q.start, next, meta: q.include_meta.then(|| sort_menu(jf_type)), item_types: jf_type })
+    }
+
+    /// One page of the library's top folder as it is on disk ([`SectionQuery::folders`]): its
+    /// direct children, sub-folders first and then by name, under the one sort a folder listing
+    /// offers. Filters and `keep` do not apply to it.
+    fn folder_page(&self, section_guid: &str, q: &SectionQuery) -> Option<JfPage> {
+        let desc = q.sort.split(',').next().is_some_and(|first| first.ends_with(":desc"));
+        let r = self.items(folder_query(section_guid, desc)
+            .s("Fields", &format!("{GRID_FIELDS},SortName"))
+            .s("ImageTypeLimit", "1")
+            .s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb")
+            .b("EnableTotalRecordCount", true).i("StartIndex", q.start).i("Limit", q.size))?;
+        let meta = q.include_meta.then(|| Meta { types: vec![MetaType { active: 1, sort: vec![sort_option("titleSort", "Title", "asc")] }] });
+        Some(JfPage { total: r.total_record_count, items: r.items, start: q.start, next: None, meta, item_types: FOLDER_ITEM_TYPES })
     }
 
     /// Ask for every one of `asks` at once and return the answers in their order.
@@ -1059,6 +1083,14 @@ impl<'a> Jf<'a> {
         self.collection_query(q)
     }
 
+    /// One page of a folder's direct children as they are on disk — the folder page's listing, the
+    /// same question [`Self::section_page`] asks of a library's top folder.
+    pub(crate) fn folder_children(&self, rk: &str, start: i64, size: i64) -> CollectionOutcome<QueryResult<BaseItemDto>> {
+        let Some(guid) = self.guid(rk) else { return CollectionOutcome::Missing };
+        self.collection_query(folder_query(&guid, false).s("Fields", LIST_FIELDS)
+            .b("EnableTotalRecordCount", true).i("StartIndex", start).i("Limit", size))
+    }
+
     /// The BoxSets the item itself was added to, by name (`/Items/{id}/Collections`). The server
     /// leaves out those the user may not see, and an episode is not in its series' ones. Jellyfin
     /// 12 added the route; an older server answers `Missing`.
@@ -1142,6 +1174,14 @@ fn genre_values(f: &QueryFilters) -> Vec<LibrarySection> {
 /// The tag menu's rows, keyed by name: the listing filters by `Tags=<name>`.
 fn tag_values(f: &QueryFiltersLegacy) -> Vec<LibrarySection> {
     f.tags.iter().map(|t| value_row("tag", t.clone(), t)).collect()
+}
+
+/// A folder's direct children, of the kinds a folder listing shows, sub-folders first and each
+/// group by name — Z to A when `desc`, folders still first. `Recursive=false` is said, not left
+/// out: Jellyfin 12 takes a library asked for `IncludeItemTypes` as recursive when it is missing.
+fn folder_query(parent_guid: &str, desc: bool) -> Q {
+    Q::new("/Items").s("ParentId", parent_guid).s("IncludeItemTypes", FOLDER_ITEM_TYPES)
+        .b("Recursive", false).s("SortBy", "IsFolder,SortName").s("SortOrder", if desc { "Ascending,Descending" } else { "Ascending,Ascending" })
 }
 
 /// The library and filters a listing is under. The grid's page and a letter's count both pass
@@ -1413,7 +1453,7 @@ mod tests {
 
         // Without the library's type the shelves would be a film library's, and the grid an empty one.
         let grid = || jf.section_page(&SectionQuery { section_key: section, sort: "", filters: &[], start: 0, size: 60,
-            include_meta: false }, &[], &|| true).map(|page| page.item_types);
+            include_meta: false, folders: false }, &[], &|| true).map(|page| page.item_types);
         fail(&[]);
         assert_eq!(grid(), Some("Series"));
         fail(&["/UserViews"]);
@@ -1421,5 +1461,64 @@ mod tests {
         assert_eq!(grid(), None);
         fail(&[]);
         crate::catalog::set_current(before);
+    }
+
+    /// **The Folders listing is the library's top folder as it is on disk**: its direct children
+    /// (`ParentId` with `Recursive=false`), only the kinds this app can show, sub-folders first and
+    /// then by name; a folder is a folder row with its count and its own image, a film a film row;
+    /// the only sort it offers is by name. A folder's own page reads its children the same way.
+    #[test]
+    #[cfg(feature = "devtriggers")]
+    fn a_folders_listing_reads_one_level_of_the_disk_folders_first() {
+        const VIEW: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const WESTERN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fn answer(path: &str) -> String {
+            match path {
+                p if p.starts_with("/UserViews") =>
+                    format!(r#"{{"Items":[{{"Id":"{VIEW}","Name":"Film","Type":"CollectionFolder","CollectionType":"movies"}}],"TotalRecordCount":1}}"#),
+                p if p.starts_with("/Items?") => format!(r#"{{"Items":[
+                    {{"Id":"{WESTERN}","Name":"Western","SortName":"western","Type":"Folder","IsFolder":true,"ChildCount":3,"ImageTags":{{"Primary":"wt"}}}},
+                    {{"Id":"cccccccccccccccccccccccccccccccc","Name":"Alpha","SortName":"alpha","Type":"Movie","IsFolder":false}}],
+                    "TotalRecordCount":2,"StartIndex":0}}"#),
+                _ => "{}".into(),
+            }
+        }
+        let _guard = nj_base::testlock::serial();
+        assert!(nj_net::net::global_init());
+        let server = crate::catalog::rendezvous_test_support::Rendezvous::start(&[], answer);
+        let client = crate::catalog::client_for(server.sid).unwrap();
+        let jf = client.jf().expect("a Jellyfin seat");
+        let section = ids::intern(VIEW);
+        let page = jf.section_page(&SectionQuery { section_key: section, sort: "", filters: &[], start: 0, size: 60,
+            include_meta: true, folders: true }, &[], &|| true).expect("the folders page");
+        let asked = server.seen().into_iter().filter(|p| p.starts_with("/Items?")).collect::<Vec<_>>();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let asked = &asked[0];
+        assert!(asked.contains(&format!("ParentId={VIEW}")), "{asked}");
+        // Said, not left out: Jellyfin 12 takes a library asked for types as recursive by default.
+        assert!(asked.contains("Recursive=false"), "one level, never the whole tree: {asked}");
+        assert!(asked.contains("SortBy=IsFolder%2CSortName"), "{asked}");
+        assert!(asked.contains("IncludeItemTypes=Folder%2CCollectionFolder%2CMovie%2CSeries%2CSeason%2CEpisode%2CVideo%2CMusicVideo"),
+            "only what the app can show, so the server's count is the grid's: {asked}");
+        assert_eq!((page.total, page.items.len()), (2, 2));
+        let sorts: Vec<&str> = page.meta.as_ref().unwrap().types[0].sort.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(sorts, ["titleSort"], "a folder listing is ordered by name alone");
+        // What the tile needs arrives with the page (the row mapping is `jf_row`'s own test).
+        let (folder, film) = (&page.items[0], &page.items[1]);
+        assert_eq!((folder.kind.as_str(), folder.name.as_str(), folder.is_folder, folder.child_count),
+            ("Folder", "Western", true, Some(3)));
+        assert!(folder.image_tags.contains_key("Primary"), "a folder with an image of its own wears it");
+        assert_eq!((film.kind.as_str(), film.is_folder), ("Movie", false), "a film in the folder is an ordinary film");
+
+        // A sub-folder's page asks the same question of the folder.
+        let western = ids::rating_key(WESTERN);
+        let children = match jf.folder_children(&western, 0, 60) {
+            crate::catalog::collections::CollectionOutcome::Ok(children) => children,
+            _ => panic!("the folder's children"),
+        };
+        assert_eq!(children.items.len(), 2);
+        let asked = server.seen().into_iter().filter(|p| p.starts_with("/Items?")).last().unwrap();
+        assert!(asked.contains(&format!("ParentId={WESTERN}")) && asked.contains("Recursive=false")
+            && asked.contains("SortBy=IsFolder%2CSortName"), "{asked}");
     }
 }

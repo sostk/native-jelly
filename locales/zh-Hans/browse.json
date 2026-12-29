@@ -428,5 +428,13 @@
   "browse.library.match_any": "任意一个",
   "browse.library.match_all": "全部符合",
   "browse.library.genre_tag": "{genre} · {tag}",
-  "browse.library.tag": "标签"
+  "browse.library.tag": "标签",
+  "browse.kind.folders": "文件夹",
+  "browse.library.no_folders": "{library}中没有可观看的内容",
+  "browse.folder.loading": "正在加载文件夹…",
+  "browse.folder.empty": "此文件夹中没有可观看的内容",
+  "browse.folder.unavailable": "此用户无法查看该文件夹",
+  "browse.folder.kind": "文件夹",
+  "browse.folder.meta": "{items} · 文件夹",
+  "browse.folder.order": "文件夹在前，按名称排序"
 }

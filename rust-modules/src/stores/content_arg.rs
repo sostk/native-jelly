@@ -1,4 +1,4 @@
-//! The identity of a content page (a detail, a person, a collection), as the
+//! The identity of a content page (a detail, a person, a collection or a folder), as the
 //! navigation entry carries it. It is defined here, in the data layer, because a search hit names
 //! the page it opens (`search::CollectionHit::route`); `screens::registry` re-exports it for the
 //! screens and the app, which spell it `registry::ContentArg`.
@@ -17,7 +17,7 @@ impl nj_machine::machine::LogicalState for ContentArg {
             Self::Detail { sid, rk } => { c.u32(0).u32(u32::from(sid.raw())).str(rk); }
             Self::Person { sid, key, guid, name, thumb } => { c.u32(1).u32(u32::from(sid.raw())).str(key).str(guid).str(name).str(thumb); }
             Self::Collection(id) => {
-                c.u32(3).u32(u32::from(id.sid.raw())).str(&id.rk).u64(id.sec as u64).u64(id.tag as u64).str(&id.name);
+                c.u32(3).u32(u32::from(id.sid.raw())).str(&id.rk).u64(id.sec as u64).u64(id.tag as u64).str(&id.name).bool(id.folder);
             }
         }
     }

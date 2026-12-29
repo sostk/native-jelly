@@ -428,5 +428,13 @@
   "browse.library.match_any": "任意一個",
   "browse.library.match_all": "全部符合",
   "browse.library.genre_tag": "{genre} · {tag}",
-  "browse.library.tag": "標籤"
+  "browse.library.tag": "標籤",
+  "browse.kind.folders": "資料夾",
+  "browse.library.no_folders": "{library}中沒有可觀看的內容",
+  "browse.folder.loading": "正在載入資料夾…",
+  "browse.folder.empty": "此資料夾中沒有可觀看的內容",
+  "browse.folder.unavailable": "此使用者無法檢視該資料夾",
+  "browse.folder.kind": "資料夾",
+  "browse.folder.meta": "{items} · 資料夾",
+  "browse.folder.order": "資料夾在前，依名稱排序"
 }

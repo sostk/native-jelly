@@ -467,5 +467,13 @@
   "browse.collection.items": "Элементы",
   "browse.collection.order.release": "Па даце выхаду",
   "browse.collection.order.title": "Па алфавіце",
-  "browse.collection.order.custom": "Уласны парадак"
+  "browse.collection.order.custom": "Уласны парадак",
+  "browse.kind.folders": "Папкі",
+  "browse.library.no_folders": "У бібліятэцы {library} няма чаго глядзець",
+  "browse.folder.loading": "Загрузка папкі…",
+  "browse.folder.empty": "У гэтай папцы няма чаго глядзець",
+  "browse.folder.unavailable": "Гэтая папка недаступная для гэтага профілю",
+  "browse.folder.kind": "Папка",
+  "browse.folder.meta": "{items} · Папка",
+  "browse.folder.order": "Спачатку папкі, потым па назве"
 }

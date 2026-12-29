@@ -3458,6 +3458,10 @@ mod person_lifecycle_tests;
 mod collection_lifecycle_tests;
 
 #[cfg(test)]
+#[path = "folder_navigation_tests.rs"]
+mod folder_navigation_tests;
+
+#[cfg(test)]
 mod preference_effect_tests {
     use super::*;
     use crate::screens::registry::PreferenceCmd;

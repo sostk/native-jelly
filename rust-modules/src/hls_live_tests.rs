@@ -15,7 +15,7 @@ fn live_hls_rung_from_an_offset() {
     let c = &l.client;
     let Some(movies) = first_section(c, "movie") else { return };
     let page = c.jf().expect("a Jellyfin seat")
-        .section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &[], start: 0, size: 1, include_meta: false }, &[], &|| true)
+        .section_page(&SectionQuery { section_key: movies, sort: "titleSort", filters: &[], start: 0, size: 1, include_meta: false, folders: false }, &[], &|| true)
         .expect("page");
     let rk = ids::rating_key(&page.items[0].id);
     let rk = rk.as_str();

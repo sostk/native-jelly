@@ -50,6 +50,16 @@ pub(crate) const KIND_COLLECTION: c_int = 4;
 /// A Live TV channel: it plays when pressed (`app::input::activate_card`) from its live part
 /// (`jf::convert::live_part`), and has no page, watched state or resume point.
 pub(crate) const KIND_CHANNEL: c_int = 5;
+/// A folder on the server's disk (Jellyfin `Folder`), listed by the Library's Folders type and on a
+/// folder's own page. Like a collection it is a container: pressing it opens its page
+/// (`app::input::activate_card`), and it has no watch or resume state of its own.
+pub(crate) const KIND_FOLDER: c_int = 6;
+
+/// A row that groups others and opens a page of them — a collection or a folder. It has a size
+/// ([`PmsMovie::child_count`]) and no watch or resume state of its own, and no item menu.
+pub(crate) fn is_container(kind: c_int) -> bool {
+    kind == KIND_COLLECTION || kind == KIND_FOLDER
+}
 
 pub(crate) fn listable(type_str: &str) -> bool {
     matches!(type_str, "movie" | "show" | "season" | "episode")
@@ -280,6 +290,7 @@ pub(crate) fn parse_item(it: &crate::catalog::Metadata, sid: ServerId) -> PmsMov
         "season" => 2,
         "episode" => 3,
         "collection" => KIND_COLLECTION,
+        "folder" => KIND_FOLDER,
         _ => 0,
     };
     match m.kind {
@@ -306,17 +317,17 @@ pub(crate) fn parse_item(it: &crate::catalog::Metadata, sid: ServerId) -> PmsMov
     // movies/episodes key on viewCount absence (docs/pms-api.md §2)
     m.unwatched = match m.kind {
         1 | 2 => it.viewed_leaf_count == 0 && it.leaf_count > 0,
-        KIND_COLLECTION => false,
+        KIND_COLLECTION | KIND_FOLDER => false,
         _ => it.view_count == 0,
     };
     // …and DONE is its own question, not the negation of that one: for a container it takes ALL the
     // leaves, so a show three episodes in is neither (see the `watched` field's doc).
     m.watched = match m.kind {
         1 | 2 => it.leaf_count > 0 && it.viewed_leaf_count >= it.leaf_count,
-        KIND_COLLECTION => false,
+        KIND_COLLECTION | KIND_FOLDER => false,
         _ => it.view_count > 0,
     };
-    if m.kind == KIND_COLLECTION {
+    if is_container(m.kind) {
         m.child_count = it.child_count.max(0);
     }
     m.title = clean(&it.title);
@@ -327,7 +338,7 @@ pub(crate) fn parse_item(it: &crate::catalog::Metadata, sid: ServerId) -> PmsMov
     } else {
         0
     };
-    m.resume_ms = if m.kind == KIND_COLLECTION { 0 } else { it.view_offset };
+    m.resume_ms = if is_container(m.kind) { 0 } else { it.view_offset };
     // poster: prefer the show poster for episodes (grandparentThumb) so a landscape
     // episode still doesn't fill a portrait card
     let thumb = if it.grandparent_thumb.is_empty() {

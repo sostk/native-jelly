@@ -28,6 +28,9 @@ pub enum TileKind {
     /// A Live TV channel. Its artwork is the channel's LOGO, drawn whole on a plain card
     /// (`widgets::channel_logo_rect`) rather than cover-cropped like a poster.
     Channel,
+    /// A folder on the server's disk (the Library's Folders listing, a folder page): captioned
+    /// with its size like a collection, and drawn as the neutral folder tile when it has no image.
+    Folder,
     Other,
 }
 
@@ -73,7 +76,7 @@ pub struct TileFacts<'a> {
     pub season_index: i32,
     /// An episode's number within its season.
     pub ep_index: i32,
-    /// A collection's member count; 0 on every other kind.
+    /// A collection's member count, a folder's child count; 0 on every other kind.
     pub child_count: i64,
     /// `Some` while the item is in progress — see [`Resume`].
     pub resume: Option<Resume>,

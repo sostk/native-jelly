@@ -454,5 +454,13 @@
   "browse.collection.items": "Itens",
   "browse.collection.order.release": "Por data de lançamento",
   "browse.collection.order.title": "Em ordem alfabética",
-  "browse.collection.order.custom": "Ordem personalizada"
+  "browse.collection.order.custom": "Ordem personalizada",
+  "browse.kind.folders": "Pastas",
+  "browse.library.no_folders": "Nada para assistir em {library}",
+  "browse.folder.loading": "Carregando pasta…",
+  "browse.folder.empty": "Nada para assistir nesta pasta",
+  "browse.folder.unavailable": "Esta pasta não está disponível para este perfil",
+  "browse.folder.kind": "Pasta",
+  "browse.folder.meta": "{items} · Pasta",
+  "browse.folder.order": "Pastas primeiro, depois por nome"
 }

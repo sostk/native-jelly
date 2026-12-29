@@ -1698,7 +1698,7 @@ pub(crate) enum AppArg {
     FirstRunConsent(u8),
 }
 
-pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
+pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str,folder:bool}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      Playlists{sid:u32,item:Option<str>},LiveTv{sid:u32},Favourites{sid:u32},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
@@ -2392,7 +2392,10 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // what it was to restore; the detail page records the season and episode it is to be opened at, and
 // whether another page was on top.
 // Previous pin: 0x4634c5009fe21e42.
-const SCREEN_SHAPES_PIN: u64 = 0x50c61dd10460e53d;
+// A collection page's argument records whether it is a folder on disk (the Library's Folders
+// listing opens a folder's page through it).
+// Previous pin: 0x50c61dd10460e53d.
+const SCREEN_SHAPES_PIN: u64 = 0xc059c90aa9aed44e;
 
 #[cfg(test)]
 mod arg_tests {
@@ -2490,10 +2493,10 @@ mod arg_tests {
     fn collection_content_arg_has_the_pinned_canonical_field_order() {
         let sid = crate::catalog::ServerId::from_raw(7);
         let arg = ContentArg::Collection(crate::catalog::collections::CollectionRef {
-            sid, rk: "50077".into(), sec: 8, tag: 77, name: "Fixture".into(),
+            sid, rk: "50077".into(), sec: 8, tag: 77, name: "Fixture".into(), folder: false,
         });
         let mut expected = Canon::new();
-        expected.u32(3).u32(7).str("50077").u64(8).u64(77).str("Fixture");
+        expected.u32(3).u32(7).str("50077").u64(8).u64(77).str("Fixture").bool(false);
         assert_eq!(arg.hash(), expected.finish());
     }
 
@@ -2501,7 +2504,7 @@ mod arg_tests {
     fn collection_identity_never_compares_a_tag_with_a_rating_key() {
         let sid = crate::catalog::ServerId::from_raw(2);
         let by_rk = |rk: &str, tag| ContentArg::Collection(crate::catalog::collections::CollectionRef {
-            sid, rk: rk.into(), sec: 4, tag, name: "A".into(),
+            sid, rk: rk.into(), sec: 4, tag, name: "A".into(), folder: false,
         });
         // The rule itself is `CollectionRef::same_collection`'s (graded in `plex::collections`);
         // this pins that a page argument asks it rather than a copy.
@@ -2527,10 +2530,10 @@ mod arg_tests {
     #[test]
     fn collection_is_its_own_page_identity() {
         let a = AppArg::Content(ContentArg::Collection(crate::catalog::collections::CollectionRef {
-            sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 1, name: "A".into(),
+            sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 1, name: "A".into(), folder: false,
         }));
         let b = AppArg::Content(ContentArg::Collection(crate::catalog::collections::CollectionRef {
-            sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 9, name: "Renamed".into(),
+            sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 9, name: "Renamed".into(), folder: false,
         }));
         assert_eq!(a.id(), ScreenId(23));
         assert!(a.same_instance(&b));

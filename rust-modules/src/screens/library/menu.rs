@@ -1587,12 +1587,13 @@ mod tests {
 
     #[test]
     fn tv_type_menu_checks_and_commits_each_granularity() {
-        let types = [LibraryType::Primary, LibraryType::Seasons, LibraryType::Episodes, LibraryType::Collections];
+        let types = [LibraryType::Primary, LibraryType::Seasons, LibraryType::Episodes, LibraryType::Collections,
+            LibraryType::Folders];
         for (selected, current) in types.into_iter().enumerate() {
             let draft = lay(type_draft((SecKind::Show, false), current));
             assert_eq!(draft.selected, selected as i32);
             assert_eq!(draft.sections[0].rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
-                ["TV Shows", "Seasons", "Episodes", "Collections"]);
+                ["TV Shows", "Seasons", "Episodes", "Collections", "Folders"]);
             for (index, row) in draft.sections[0].rows.iter().enumerate() {
                 assert_eq!(row.checked, index == selected);
             }
@@ -1603,12 +1604,12 @@ mod tests {
     }
 
     #[test]
-    fn movie_type_menu_offers_movies_and_collections() {
-        for (selected, current) in [LibraryType::Primary, LibraryType::Collections].into_iter().enumerate() {
+    fn movie_type_menu_offers_movies_collections_and_folders() {
+        for (selected, current) in [LibraryType::Primary, LibraryType::Collections, LibraryType::Folders].into_iter().enumerate() {
             let draft = lay(type_draft((SecKind::Movie, false), current));
             assert_eq!(draft.selected, selected as i32);
             assert_eq!(draft.sections[0].rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
-                ["Movies", "Collections"]);
+                ["Movies", "Collections", "Folders"]);
             assert!(matches!(draft.rows[selected].1, Action::Edit(QueryEdit::LibraryType(kind)) if kind == current));
         }
         // The same checked row names a different menu in the other kind of library.
@@ -1616,11 +1617,28 @@ mod tests {
             lay(type_draft((SecKind::Show, false), LibraryType::Collections)).stamp);
     }
 
+    /// **The TYPE menu is the same shape on every tab**: Movies, TV Shows and Others each end on
+    /// Folders, and choosing it is the row's own edit.
+    #[test]
+    fn every_kind_of_library_offers_its_folders_last() {
+        for (kind, labels) in [
+            (SecKind::Movie, &["Movies", "Collections", "Folders"][..]),
+            (SecKind::Show, &["TV Shows", "Seasons", "Episodes", "Collections", "Folders"][..]),
+            (SecKind::Other, &["All", "Collections", "Folders"][..]),
+        ] {
+            let draft = lay(type_draft((kind, false), LibraryType::Folders));
+            assert_eq!(draft.sections[0].rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(), labels, "{kind:?}");
+            let last = labels.len() - 1;
+            assert_eq!(draft.selected, last as i32, "{kind:?}: Folders is checked while it is listed");
+            assert!(matches!(draft.rows[last].1, Action::Edit(QueryEdit::LibraryType(LibraryType::Folders))), "{kind:?}");
+        }
+    }
+
     #[test]
     fn an_assorted_library_names_its_own_listing_all() {
         let draft = lay(type_draft((SecKind::Movie, true), LibraryType::Primary));
         assert_eq!(draft.sections[0].rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
-            ["All", "Collections"]);
+            ["All", "Collections", "Folders"]);
         assert_eq!(draft.selected, 0);
         assert_ne!(type_draft((SecKind::Movie, true), LibraryType::Primary).stamp,
             lay(type_draft((SecKind::Movie, false), LibraryType::Primary)).stamp);

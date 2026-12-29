@@ -346,9 +346,10 @@ pub(crate) unsafe fn activate_card(
         play_item_now(ps, pa, mm, false, Origin::Here, hud_ms, ret.take(), pages, bridge);
         return;
     }
-    if mm.kind == crate::catalog_fetch::KIND_COLLECTION {
+    if crate::catalog_fetch::is_container(mm.kind) {
+        // A collection or a folder: its own grid page, never a detail or playback.
         let arg = crate::screens::registry::AppArg::Content(
-            collection_content_arg(mm));
+            container_content_arg(mm));
         match ret.take() {
             Some(ret) => super::bridge::nav_push_with_return(pages, arg, ret),
             None => super::bridge::nav_push(pages, arg),
@@ -403,9 +404,14 @@ pub(crate) unsafe fn activate_card(
     }
 }
 
-fn collection_content_arg(mm: &crate::catalog_fetch::PmsMovie) -> crate::screens::registry::ContentArg {
-    crate::screens::registry::ContentArg::Collection(crate::catalog::collections::CollectionRef::by_rk(
-        mm.sid, &mm.rk, mm.sec, &mm.title))
+/// The page a container row opens: a collection's, or a folder's (`CollectionRef::folder`).
+fn container_content_arg(mm: &crate::catalog_fetch::PmsMovie) -> crate::screens::registry::ContentArg {
+    use crate::catalog::collections::CollectionRef;
+    crate::screens::registry::ContentArg::Collection(if mm.kind == crate::catalog_fetch::KIND_FOLDER {
+        CollectionRef::folder(mm.sid, &mm.rk, mm.sec, &mm.title)
+    } else {
+        CollectionRef::by_rk(mm.sid, &mm.rk, mm.sec, &mm.title)
+    })
 }
 
 /// The landing half of `activate_card`'s show/season Play — see [`MenuPlayAwait`]. Called every
@@ -594,12 +600,38 @@ mod activate_card_tests {
         unsafe { activate_card(&mut ps, &mut pa, &collection, false, 1000, None,
             &mut pages, &mut bridge, &mut menu_play_await, 0); }
         assert!(pages.has_pending_navigation(), "a collection must queue its own page");
-        assert!(matches!(collection_content_arg(&collection),
+        assert!(matches!(container_content_arg(&collection),
             crate::screens::registry::ContentArg::Collection(id)
                 if id.rk == "50001" && id.sec == 0 && id.tag == 0 && id.name.is_empty()));
         assert!(menu_play_await.is_none(), "a collection must not arm playback");
         assert!(!bridge.metadata_view().detail_loading(),
             "a collection must not request movie metadata");
+    }
+
+    /// **OK on a folder tile opens the folder's own page** — the same grid page a collection opens,
+    /// over the folder's children — and never its detail or playback.
+    #[test]
+    fn a_folder_card_opens_the_folders_page() {
+        let _guard = nj_base::testlock::serial();
+        let mut ps = crate::route::PlaybackSession::default();
+        let mt = unsafe { nj_base::task::MainThread::assume() };
+        let mut pa = crate::player::adapter::PlayerAdapter::new(mt);
+        let mut pages = crate::ui::dispatch::Dispatcher::<super::bridge::AppHost>::new();
+        let mut bridge = super::bridge::Bridge::for_test(|| 0);
+        let mut menu_play_await = None;
+        let folder = crate::catalog_fetch::PmsMovie { rk: "60001".into(), sec: 3, title: "Western".into(),
+            kind: crate::catalog_fetch::KIND_FOLDER, part: "/Videos/x/stream".into(), ..Default::default() };
+        unsafe { activate_card(&mut ps, &mut pa, &folder, false, 1000, None,
+            &mut pages, &mut bridge, &mut menu_play_await, 0); }
+        assert!(pages.has_pending_navigation(), "a folder must queue its own page");
+        assert!(matches!(container_content_arg(&folder),
+            crate::screens::registry::ContentArg::Collection(id)
+                if id.folder && id.rk == "60001" && id.sec == 3 && id.name == "Western"));
+        assert!(matches!(container_content_arg(&crate::catalog_fetch::PmsMovie { rk: "50001".into(),
+            kind: crate::catalog_fetch::KIND_COLLECTION, ..Default::default() }),
+            crate::screens::registry::ContentArg::Collection(id) if !id.folder));
+        assert!(menu_play_await.is_none() && !bridge.metadata_view().detail_loading(),
+            "a folder neither plays nor asks for a detail");
     }
 }
 

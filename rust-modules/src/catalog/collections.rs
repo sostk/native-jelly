@@ -12,6 +12,11 @@ use super::ServerId;
 /// `sec` + `tag` (the member-tag id space) for the collection store to resolve against the
 /// section's collection listing. `name` is the title shown until the collection's own metadata
 /// lands — it is never identity.
+///
+/// **A folder page is the same page over a different listing.** `folder` names a folder on the
+/// server's disk (a Library Folders tile, [`crate::catalog_fetch::KIND_FOLDER`]) rather than a
+/// collection: its page lists the folder's direct children, sub-folders first and then videos, by
+/// name, and a sub-folder opens a page of its own. A folder is always named by its ratingKey.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CollectionRef {
     pub(crate) sid: ServerId,
@@ -19,25 +24,33 @@ pub(crate) struct CollectionRef {
     pub(crate) sec: i64,
     pub(crate) tag: i64,
     pub(crate) name: String,
+    pub(crate) folder: bool,
 }
 
 impl CollectionRef {
     /// A link that knows the collection's ratingKey (a library tile).
     pub(crate) fn by_rk(sid: ServerId, rk: &str, sec: i64, name: &str) -> Self {
-        Self { sid, rk: rk.to_owned(), sec, tag: 0, name: name.to_owned() }
+        Self { sid, rk: rk.to_owned(), sec, tag: 0, name: name.to_owned(), folder: false }
+    }
+
+    /// A folder on the server's disk, by its ratingKey (a Folders tile, or a sub-folder on a folder
+    /// page).
+    pub(crate) fn folder(sid: ServerId, rk: &str, sec: i64, name: &str) -> Self {
+        Self { sid, rk: rk.to_owned(), sec, tag: 0, name: name.to_owned(), folder: true }
     }
 
     /// A link that knows only the collection's tag id within a section (a member's
     /// `collection.related` hub, a tag-shaped search hit).
     pub(crate) fn by_tag(sid: ServerId, sec: i64, tag: i64, name: &str) -> Self {
-        Self { sid, rk: String::new(), sec, tag, name: name.to_owned() }
+        Self { sid, rk: String::new(), sec, tag, name: name.to_owned(), folder: false }
     }
 
-    /// THE collection identity rule. Two ratingKeys compare when both sides carry one; otherwise
+    /// THE collection identity rule. A folder page is never the same page as a collection, whatever
+    /// their keys. Otherwise two ratingKeys compare when both sides carry one; otherwise
     /// the server, section and a non-zero tag id must all agree. A ratingKey is never compared
     /// with a tag id, and a zero tag names nothing.
     pub(crate) fn same_collection(&self, other: &Self) -> bool {
-        if self.sid != other.sid {
+        if self.sid != other.sid || self.folder != other.folder {
             return false;
         }
         if !self.rk.is_empty() && !other.rk.is_empty() {
@@ -223,7 +236,7 @@ mod tests {
     #[test]
     fn collection_identity_never_compares_a_tag_with_a_rating_key() {
         let sid = ServerId::from_raw(2);
-        let at = |rk: &str, tag| CollectionRef { sid, rk: rk.into(), sec: 4, tag, name: "A".into() };
+        let at = |rk: &str, tag| CollectionRef { sid, rk: rk.into(), sec: 4, tag, name: "A".into(), folder: false };
         assert!(at("50077", 77).same_collection(&at("50077", 99)),
             "two resolved identities compare their ratingKey");
         assert!(!at("50077", 77).same_collection(&at("50078", 77)),

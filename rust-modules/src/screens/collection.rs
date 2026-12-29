@@ -1,6 +1,11 @@
 //! Owned collection page: a Person-like header over a stable six-column portrait grid. The
 //! Collection store owns resolution and paging; this screen owns only presentation state and the
 //! identity→element registry that lets Back restore the exact member tile.
+//!
+//! **A folder page is this page over a folder on disk** ([`CollectionRef::folder`], opened from the
+//! Library's Folders listing): the same header and grid, its words a folder's ("Folder", "Folders
+//! first, then by name"), and OK on a sub-folder pushes that folder's own page, so BACK walks up
+//! one level at a time.
 
 use std::ffi::CString;
 
@@ -88,6 +93,10 @@ fn meta_key(collection: &Collection) -> (i64, bool) {
 /// The grid heading's annotation: the member order the collection's owner chose, when the
 /// server stated one.
 fn order_note(collection: &Collection) -> &'static str {
+    if collection.id.folder {
+        // The order the folder listing is asked in (`jf::Jf::folder_children`).
+        return nj_platform::i18n::msg::browse_folder_order();
+    }
     match collection.order {
         Some(CollectionOrder::Release) => nj_platform::i18n::msg::browse_collection_order_release(),
         Some(CollectionOrder::Title) => nj_platform::i18n::msg::browse_collection_order_title(),
@@ -103,12 +112,28 @@ fn head_alpha(scroll: f32) -> f32 {
     (1.0 - scroll / (GRID_TOP - CONTENT_TOP)).clamp(0.0, 1.0)
 }
 
-/// The header's meta line — "Collection · N items", or the kind alone ([`meta_key`]).
+/// The header's meta line — "N items · Collection" (a folder's "N items · Folder"), or the kind
+/// alone ([`meta_key`]).
 fn meta_line(collection: &Collection) -> CString {
+    let folder = collection.id.folder;
     match meta_key(collection) {
+        (_, true) if folder => nj_platform::i18n::msg::browse_folder_kind_c().to_owned(),
         (_, true) => nj_platform::i18n::msg::browse_collection_kind_c().to_owned(),
-        (count, false) => CString::new(nj_platform::i18n::msg::browse_collection_meta(&crate::ui::fmt::item_count(count)))
-            .unwrap_or_default(),
+        (count, false) => {
+            let items = crate::ui::fmt::item_count(count);
+            CString::new(if folder { nj_platform::i18n::msg::browse_folder_meta(&items) }
+                else { nj_platform::i18n::msg::browse_collection_meta(&items) }).unwrap_or_default()
+        }
+    }
+}
+
+/// Where OK on a member goes: a sub-folder on a folder page opens that folder's own page, anything
+/// else its detail page.
+fn member_arg(item: &PmsMovie) -> ContentArg {
+    if item.kind == crate::catalog_fetch::KIND_FOLDER {
+        ContentArg::Collection(CollectionRef::folder(item.sid, &item.rk, item.sec, &item.title))
+    } else {
+        ContentArg::Detail { sid: item.sid, rk: item.rk.clone() }
     }
 }
 
@@ -332,6 +357,14 @@ impl CollectionScreen {
     /// failure is the page-placed `Failed` read-out every page shares (`StatusOverlay::page`,
     /// `ui/CLAUDE.md` rule 4) — Home's and the Library's untyped "can't reach" verdict, so their
     /// glyph too — with its glyph shrunk under the live header rather than drawn over it.
+    /// The quiet read-out while the page's first answer is pending, in a folder's words or a
+    /// collection's — the page knows which before the store has anything to say.
+    fn loading_overlay<'a>(folder: bool, tick: u32) -> StatusOverlay<'a> {
+        let caption = if folder { nj_platform::i18n::msg::browse_folder_loading_c() }
+            else { nj_platform::i18n::msg::browse_collection_loading_c() };
+        StatusOverlay::new(Self::status_frame(), caption, StatusKind::Working).phase(tick)
+    }
+
     fn status_overlay<'a>(collection: Option<&Collection>, tick: u32,
         measure: &dyn nj_machine::machine::Measure) -> StatusOverlay<'a> {
         if let Some(c) = collection.filter(|c| Self::members_missing(c)) {
@@ -342,10 +375,13 @@ impl CollectionScreen {
                 .block(crate::appkit::unread::GLYPH, tiles).phase(tick);
             return if kind == StatusKind::Failed { overlay.action(nj_platform::i18n::msg::browse_action_retry_c()) } else { overlay };
         }
+        let folder = collection.is_some_and(|c| c.id.folder);
         match collection.map(|c| c.status).unwrap_or(CollectionStatus::Loading) {
-            CollectionStatus::Loading => StatusOverlay::new(Self::status_frame(), nj_platform::i18n::msg::browse_collection_loading_c(), StatusKind::Working).phase(tick),
-            CollectionStatus::Empty => StatusOverlay::new(Self::status_frame(), nj_platform::i18n::msg::browse_collection_empty_c(), StatusKind::Empty),
-            CollectionStatus::Unavailable => StatusOverlay::new(Rect::FULL, nj_platform::i18n::msg::browse_collection_unavailable_c(), StatusKind::Failed)
+            CollectionStatus::Loading => Self::loading_overlay(folder, tick),
+            CollectionStatus::Empty => StatusOverlay::new(Self::status_frame(), if folder { nj_platform::i18n::msg::browse_folder_empty_c() }
+                else { nj_platform::i18n::msg::browse_collection_empty_c() }, StatusKind::Empty),
+            CollectionStatus::Unavailable => StatusOverlay::new(Rect::FULL, if folder { nj_platform::i18n::msg::browse_folder_unavailable_c() }
+                else { nj_platform::i18n::msg::browse_collection_unavailable_c() }, StatusKind::Failed)
                 .page(crate::ui::icons::Icon::PersonBadgeXmark)
                 .reason(nj_platform::i18n::msg::browse_collection_unavailable_reason_c()),
             CollectionStatus::Failed => {
@@ -459,8 +495,9 @@ impl CollectionScreen {
         let name = if collection.title.is_empty() { &collection.id.name } else { &collection.title };
         if collection.header_ready() && collection.thumb.is_empty() {
             // No artwork of its own: the neutral tile the Library grid draws for the same
-            // collection — its mark and its name.
-            crate::ui::collection_tile::draw(p, art, art, theme::CARD_RING_RAD, name);
+            // collection or folder — its mark and its name.
+            let mark = if collection.id.folder { crate::ui::icons::Icon::Folder } else { crate::ui::icons::Icon::Collection };
+            crate::ui::collection_tile::draw(p, art, art, theme::CARD_RING_RAD, name, mark);
         } else {
             widgets::card(p, art,
                 Art::Thumb { sid: collection.id.sid.raw(), key: &collection.thumb, res: ART_RES },
@@ -680,8 +717,7 @@ impl<H: ContentLike + CollectionLike> Machine<H> for CollectionScreen {
             }
             ScreenEvent::PressCommit(_) => {
                 if let Some(item) = self.focused_item(cx.focus.current, cx) {
-                    fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::Push(
-                        ContentArg::Detail { sid: item.sid, rk: item.rk.clone() }))));
+                    fx.push(nj_machine::machine::Fx::App(AppFx::Content(ContentReq::Push(member_arg(item)))));
                 }
                 Handled::Yes
             }
@@ -731,7 +767,7 @@ impl<H: ContentLike + CollectionLike> Screen<H> for CollectionScreen {
                 }
             }
         } else {
-            Self::status_overlay(None, self.wait.ms(), f.measure).draw_measured(&Env::inert(), p, f.measure);
+            Self::loading_overlay(self.id.folder, self.wait.ms()).draw_measured(&Env::inert(), p, f.measure);
         }
     }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
@@ -767,7 +803,7 @@ mod tests {
 
     fn item(rk: &str) -> PmsMovie { PmsMovie { rk: rk.into(), title: rk.into(), ..Default::default() } }
     fn set() -> CollectionRef {
-        CollectionRef { sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 7, name: "Set".into() }
+        CollectionRef { sid: crate::catalog::ServerId::UNSET, rk: "50001".into(), sec: 1, tag: 7, name: "Set".into(), folder: false }
     }
     fn seeded() -> (crate::stores::collection::CollectionStore, CollectionScreen) {
         let mut store = crate::stores::collection::CollectionStore::default();
@@ -920,6 +956,69 @@ mod tests {
     fn screen_key(screen: &CollectionScreen, store: &crate::stores::collection::CollectionStore, index: usize)
         -> nj_machine::machine::FocusKey<u32> {
         screen.key_at(store.view().current().unwrap(), index)
+    }
+
+    fn folder(rk: &str, name: &str) -> CollectionRef {
+        CollectionRef::folder(crate::catalog::ServerId::UNSET, rk, 1, name)
+    }
+
+    /// A folder page over a sub-folder and a film, as the Folders listing reads a folder on disk.
+    fn folder_page() -> (crate::stores::collection::CollectionStore, CollectionScreen) {
+        let mut store = crate::stores::collection::CollectionStore::default();
+        store.run(CollectionCmd::Open { target: CollectionTarget { id: folder("60001", "Animazione"), want: PAGE_SIZE } });
+        let sub = PmsMovie { rk: "60002".into(), title: "Asterix".into(), sec: 1, child_count: 5,
+            kind: crate::catalog_fetch::KIND_FOLDER, ..Default::default() };
+        store.install_for_test(vec![sub, item("b")], CollectionStatus::Ready);
+        let mut screen = CollectionScreen::new(EntryId(9), folder("60001", "Animazione"));
+        screen.sync(store.view().current().unwrap(), &FixtureMeasure);
+        (store, screen)
+    }
+
+    /// **A folder page walks the disk one level at a time.** OK on a sub-folder opens that folder's
+    /// own page (never a detail, never playback); OK on a film opens its detail as on every page;
+    /// BACK goes up one level.
+    #[test]
+    fn a_folder_page_opens_a_sub_folder_as_its_own_page_and_back_goes_up() {
+        let (store, mut screen) = folder_page();
+        let press = |screen: &mut CollectionScreen, index| {
+            let key = screen.key_at(store.view().current().unwrap(), index);
+            step(screen, ScreenEvent::PressCommit(nj_machine::machine::PressId(1)), &cx(store.view(), Some(key)))
+        };
+        let out = press(&mut screen, 0);
+        assert!(out.iter().any(|e| matches!(&e.fx, nj_machine::machine::Fx::App(AppFx::Content(
+            ContentReq::Push(ContentArg::Collection(id)))) if id.folder && id.rk == "60002" && id.name == "Asterix")),
+            "a sub-folder opens a folder page of its own");
+        assert!(!out.iter().any(|e| matches!(&e.fx, nj_machine::machine::Fx::App(AppFx::Content(
+            ContentReq::Push(ContentArg::Detail { .. }))))));
+        let out = press(&mut screen, 1);
+        assert!(out.iter().any(|e| matches!(&e.fx, nj_machine::machine::Fx::App(AppFx::Content(
+            ContentReq::Push(ContentArg::Detail { rk, .. }))) if rk == "b")), "a film opens its detail");
+        let back = InputEvent { at: Tick::default(), source: nj_machine::machine::Source::RemoteFifo,
+            kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } };
+        let out = step(&mut screen, ScreenEvent::Input(back), &cx(store.view(), None));
+        assert!(out.iter().any(|e| matches!(&e.fx, nj_machine::machine::Fx::App(AppFx::Content(ContentReq::Back)))));
+    }
+
+    /// A folder page names itself a folder — on its meta line, over its grid ("Folders first, then
+    /// by name", the order the listing is in) and when it holds nothing to watch — never a
+    /// collection.
+    #[test]
+    fn a_folder_page_names_itself_a_folder() {
+        let (mut store, _) = folder_page();
+        let c = store.view().current().unwrap();
+        assert_eq!(meta_line(c).to_str().unwrap(), "2 items · Folder");
+        assert_eq!(order_note(c), "Folders first, then by name");
+        store.edit_for_test(|c| { c.items.clear(); c.child_count = 0; c.total = 0; c.status = CollectionStatus::Empty; });
+        let c = store.view().current().unwrap();
+        assert_eq!(meta_line(c).to_str().unwrap(), "Folder");
+        assert_eq!(CollectionScreen::status_overlay(Some(c), 0, &FixtureMeasure).caption,
+            nj_platform::i18n::msg::browse_folder_empty_c());
+        // Before its head is known the page waits in its own words (the draw passes `id.folder`).
+        assert_eq!(CollectionScreen::loading_overlay(true, 0).caption, nj_platform::i18n::msg::browse_folder_loading_c());
+        assert_eq!(CollectionScreen::loading_overlay(false, 0).caption, nj_platform::i18n::msg::browse_collection_loading_c());
+        store.edit_for_test(|c| c.status = CollectionStatus::Unavailable);
+        assert_eq!(CollectionScreen::status_overlay(store.view().current(), 0, &FixtureMeasure).caption,
+            nj_platform::i18n::msg::browse_folder_unavailable_c());
     }
 
     #[test]

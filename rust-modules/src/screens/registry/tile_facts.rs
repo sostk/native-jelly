@@ -19,7 +19,7 @@
 
 use std::os::raw::c_int;
 
-use crate::catalog_fetch::{PmsMovie, KIND_CHANNEL, KIND_COLLECTION};
+use crate::catalog_fetch::{PmsMovie, KIND_CHANNEL, KIND_COLLECTION, KIND_FOLDER};
 use crate::ui::tile::{Resume, TileFacts, TileKind};
 
 /// What `ui` reads of `m`. The result borrows from the row for `'a`, and carries the row's address
@@ -49,7 +49,8 @@ pub(crate) fn of(m: &PmsMovie) -> TileFacts<'_> {
     }
 }
 
-/// The row's numeric kind (`0` movie, `1` show, `2` season, `3` episode, `4` collection), named.
+/// The row's numeric kind (`0` movie, `1` show, `2` season, `3` episode, `4` collection, `5`
+/// channel, `6` folder), named.
 /// A value outside that table is [`TileKind::Other`], which the library reads as none of the three
 /// it draws differently.
 fn kind_of(kind: c_int) -> TileKind {
@@ -60,6 +61,7 @@ fn kind_of(kind: c_int) -> TileKind {
         3 => TileKind::Episode,
         KIND_COLLECTION => TileKind::Collection,
         KIND_CHANNEL => TileKind::Channel,
+        KIND_FOLDER => TileKind::Folder,
         _ => TileKind::Other,
     }
 }
@@ -94,7 +96,17 @@ mod tests {
         assert_eq!(kind(2), TileKind::Season);
         assert_eq!(kind(3), TileKind::Episode);
         assert_eq!(kind(KIND_COLLECTION), TileKind::Collection);
+        assert_eq!(kind(crate::catalog_fetch::KIND_FOLDER), TileKind::Folder);
         assert_eq!(kind(9), TileKind::Other);
+    }
+
+    /// A folder tile is captioned with its size, as a collection is: it has no year of its own.
+    #[test]
+    fn a_folder_tile_reads_its_size() {
+        let m = PmsMovie { kind: crate::catalog_fetch::KIND_FOLDER, title: "Western".into(), child_count: 3,
+            year: 1999, ..Default::default() };
+        let label = crate::ui::card_row::poster_label(&of(&m));
+        assert_eq!(label.caption.as_deref().and_then(|c| c.to_str().ok()), Some("3 items"));
     }
 
     #[test]

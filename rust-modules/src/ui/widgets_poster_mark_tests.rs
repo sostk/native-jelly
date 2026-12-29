@@ -128,21 +128,20 @@ fn a_leaf_asks_the_poster_and_gets_its_answer_unchanged() {
     }
 }
 
-/// A collection with no `thumb` draws the neutral tile (its mark and its name); one with a
-/// thumb is artwork and draws as an ordinary poster, as does every other kind.
+/// A collection or folder with no `thumb` draws the neutral tile (its mark and its name); one with
+/// a thumb is artwork and draws as an ordinary poster, as does every other kind.
 #[test]
-fn only_a_thumbless_collection_draws_the_neutral_tile() {
-    fn collection(thumb: &str) -> TileFacts<'_> {
-        TileFacts {
-            kind: TileKind::Collection,
-            title: "Empty Collection",
-            thumb,
-            ..Default::default()
-        }
+fn only_a_thumbless_container_draws_the_neutral_tile() {
+    use crate::ui::icons::Icon;
+    fn tile(kind: TileKind, thumb: &str) -> TileFacts<'_> {
+        TileFacts { kind, title: "Empty", thumb, ..Default::default() }
     }
-    assert_eq!(neutral_collection_name(Some(&collection(""))), Some("Empty Collection"));
-    assert_eq!(neutral_collection_name(Some(&collection("/library/metadata/50001/thumb/1"))), None);
-    assert_eq!(neutral_collection_name(Some(&TileFacts { title: "Film", ..Default::default() })), None,
+    assert_eq!(neutral_tile(Some(&tile(TileKind::Collection, ""))), Some(("Empty", Icon::Collection)));
+    assert_eq!(neutral_tile(Some(&tile(TileKind::Folder, ""))), Some(("Empty", Icon::Folder)));
+    assert_eq!(neutral_tile(Some(&tile(TileKind::Collection, "/library/metadata/50001/thumb/1"))), None);
+    assert_eq!(neutral_tile(Some(&tile(TileKind::Folder, "/Items/60001/Images/Primary"))), None,
+        "a folder with Jellyfin's own image draws that image");
+    assert_eq!(neutral_tile(Some(&TileFacts { title: "Film", ..Default::default() })), None,
         "a film without art keeps the ordinary skeleton");
-    assert_eq!(neutral_collection_name(None), None);
+    assert_eq!(neutral_tile(None), None);
 }

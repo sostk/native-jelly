@@ -30,7 +30,7 @@ fn content(arg: &crate::screens::registry::ContentArg) -> Value {
     match arg {
         ContentArg::Detail { sid, rk } => json!({"detail":[sid.raw(),rk]}),
         ContentArg::Person { sid, key, guid, name, thumb } => json!({"person":[sid.raw(),key,guid,name,thumb]}),
-        ContentArg::Collection(id) => json!({"collection":[id.sid.raw(),id.rk,id.sec,id.tag,id.name]}),
+        ContentArg::Collection(id) => json!({"collection":[id.sid.raw(),id.rk,id.sec,id.tag,id.name,id.folder]}),
     }
 }
 fn argument(arg: &crate::screens::registry::AppArg) -> Result<Value, &'static str> {
@@ -276,7 +276,7 @@ fn store(command: &crate::stores::StoreCmd) -> Result<Value, &'static str> {
         StoreCmd::Collection(cmd) => {
             use crate::stores::collection::CollectionCmd;
             json!({"collection":match cmd {
-                CollectionCmd::Open { target } => json!({"open":[target.id.sid.raw(),target.id.rk,target.id.sec,target.id.tag,target.id.name,target.want]}),
+                CollectionCmd::Open { target } => json!({"open":[target.id.sid.raw(),target.id.rk,target.id.sec,target.id.tag,target.id.name,target.id.folder,target.want]}),
                 CollectionCmd::Reset => json!("reset"),
                 CollectionCmd::SetWatchedLocal { .. } => return Err("unsupported controlled collection command"),
             }})
@@ -411,6 +411,28 @@ mod tests {
             assert!(!encoded.contains(&actual), "distinct requests must stay distinct");
             encoded.push(actual);
         }
+    }
+
+    /// A folder on disk and a collection with the same identity are different pages
+    /// (`CollectionRef::same_collection`), so the recorded Open must tell them apart, as the page's
+    /// own argument does.
+    #[test]
+    fn controlled_collection_open_records_whether_it_is_a_folder() {
+        use crate::stores::{collection::CollectionCmd, StoreCmd};
+        let open = |folder| {
+            super::store(&StoreCmd::Collection(CollectionCmd::Open {
+                target: crate::collection::CollectionTarget {
+                    id: crate::catalog::collections::CollectionRef {
+                        sid: crate::catalog::ServerId::from_raw(7), rk: "50077".into(), sec: 8, tag: 0,
+                        name: "s12345678".into(), folder,
+                    },
+                    want: 24,
+                },
+            }))
+            .unwrap()
+        };
+        assert_eq!(open(true), serde_json::json!({"collection":{"open":[7,"50077",8,0,"s12345678",true,24]}}));
+        assert_ne!(open(true), open(false));
     }
 
     /// `NavOp::SelectTab` was carved out of the old combined `Root`/`SelectTab` arm (TV

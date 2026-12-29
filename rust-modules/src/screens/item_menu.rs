@@ -24,8 +24,8 @@
 //! PERSON or a TAG has no rating key and no watch state at all, so every row this module can build
 //! would be absent and the hold would open an empty panel: the detail page's cast headshots, and the
 //! Cast & Crew rows of Search and Favourites (`search::Item::Tag` has no rating key). A collection has a rating
-//! key but no watch state and no row here either ([`has_actions`] refuses it), so a hold on a
-//! Collections tile opens the collection page as OK does. Two pages use the hold for something of their
+//! key but no watch state and no row here either ([`has_actions`] refuses it, and a folder on disk
+//! with it), so a hold on a Collections or Folders tile does nothing. Two pages use the hold for something of their
 //! own: an entry of a playlist offers its removal, and a Live TV channel is marked as a favourite.
 //!
 //! **The page answers the hold itself**: it names its focused element and sends the whole argument
@@ -180,7 +180,7 @@ pub(crate) const SHAPE: &str =
 /// Is `m` an item the menu has anything to offer? A leaf or a show/season — i.e. everything the
 /// home shelves carry. Kept as a predicate so the caller can decline to present an empty panel.
 pub(crate) fn has_actions(m: &PmsMovie) -> bool {
-    m.kind != crate::catalog_fetch::KIND_COLLECTION && !m.rk.is_empty()
+    !crate::catalog_fetch::is_container(m.kind) && !m.rk.is_empty()
 }
 
 /// A menu row's identity: which of the seven rows it is. Hand-assigned keys, never a position —
@@ -934,6 +934,14 @@ mod tests {
         let collection = PmsMovie { rk: "42".into(), kind: crate::catalog_fetch::KIND_COLLECTION,
             ..Default::default() };
         assert!(!has_actions(&collection), "a collection menu must not be openable before its page exists");
+    }
+
+    /// A folder has no item menu: marking a folder watched would write every title under it, and
+    /// it has nothing else to offer. A hold opens nothing, as on a collection.
+    #[test]
+    fn a_folder_has_no_item_menu_actions() {
+        let folder = PmsMovie { rk: "60001".into(), kind: crate::catalog_fetch::KIND_FOLDER, ..Default::default() };
+        assert!(!has_actions(&folder));
     }
 
     /// A show or season never offers *Play from Start* — there is no single part to start — and

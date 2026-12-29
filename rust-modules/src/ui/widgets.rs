@@ -660,10 +660,15 @@ pub(crate) fn channel_logo_rect(r: Rect, tw: f32, th: f32) -> Rect {
     Rect::new(inner.cx() - w * 0.5, inner.cy() - h * 0.5, w, h)
 }
 
-/// The name a poster card draws on the neutral collection tile, when it draws one: a collection
-/// row whose server sent no `thumb`. A thumb is artwork and draws as a poster.
-fn neutral_collection_name<'a>(m: Option<&TileFacts<'a>>) -> Option<&'a str> {
-    m.filter(|m| m.kind == TileKind::Collection && m.thumb.is_empty()).map(|m| m.title)
+/// The name and mark a poster card draws on the neutral tile, when it draws one: a collection or a
+/// folder row whose server sent no `thumb`. A thumb is artwork and draws as a poster.
+fn neutral_tile<'a>(m: Option<&TileFacts<'a>>) -> Option<(&'a str, crate::ui::icons::Icon)> {
+    let m = m.filter(|m| m.thumb.is_empty())?;
+    match m.kind {
+        TileKind::Collection => Some((m.title, crate::ui::icons::Icon::Collection)),
+        TileKind::Folder => Some((m.title, crate::ui::icons::Icon::Folder)),
+        _ => None,
+    }
 }
 
 pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, scale: f32, f: f32) {
@@ -697,11 +702,11 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
             // library drew skeletons for most tiles and OUR films for the few ratingKeys that
             // happen to collide — both servers number from 1, so collisions are the normal case.
             let (t, tw, th) = image;
-            if let Some(name) = neutral_collection_name(m.as_ref()) {
-                // A collection with no artwork of its own: nothing will ever resolve, so a skeleton
-                // would read as loading forever. It wears its mark and name instead, and no state
-                // mark — a collection has no watch state (`poster_mark`).
-                crate::ui::collection_tile::draw(p, frame, r, rad, name);
+            if let Some((name, mark)) = neutral_tile(m.as_ref()) {
+                // A collection or folder with no artwork of its own: nothing will ever resolve, so a
+                // skeleton would read as loading forever. It wears its mark and name instead, and no
+                // state mark — a container has no watch state (`poster_mark`).
+                crate::ui::collection_tile::draw(p, frame, r, rad, name, mark);
                 return;
             }
             if t != 0 {

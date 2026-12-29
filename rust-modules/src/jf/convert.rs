@@ -28,6 +28,7 @@ pub fn kind(jf_type: &str) -> &'static str {
         "Season" => "season",
         "Episode" => "episode",
         "BoxSet" => "collection",
+        "Folder" | "CollectionFolder" => "folder",
         "Person" => "person",
         "Trailer" | "Video" | "MusicVideo" => "clip",
         _ => "",
@@ -93,7 +94,7 @@ pub fn jf_type_of_number(n: i64) -> Option<&'static str> {
 }
 
 fn is_folder_kind(k: &str) -> bool {
-    matches!(k, "show" | "season" | "collection")
+    matches!(k, "show" | "season" | "collection" | "folder")
 }
 
 /// `2024-05-01T12:34:56.1234567Z` → unix seconds; 0 for anything unparseable (and for the

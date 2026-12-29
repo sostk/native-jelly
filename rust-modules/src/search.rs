@@ -268,6 +268,7 @@ impl CollectionHit {
                 sec: self.item.sec,
                 tag: self.tag,
                 name: self.item.title.clone(),
+                folder: false,
             }))
     }
 }

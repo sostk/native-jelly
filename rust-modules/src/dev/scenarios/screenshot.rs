@@ -121,11 +121,12 @@ fn parse_type(v: &str) -> Option<LibraryType> {
         "seasons" => LibraryType::Seasons,
         "episodes" => LibraryType::Episodes,
         "collections" => LibraryType::Collections,
+        "folders" => LibraryType::Folders,
         _ => return None,
     })
 }
 
-/// `/tmp/nativejelly-libtype=<movies|shows|seasons|episodes|collections>` — on the Library page,
+/// `/tmp/nativejelly-libtype=<movies|shows|seasons|episodes|collections|folders>` — on the Library page,
 /// choose that TYPE menu value the way its row does, once the section's listing is there. Done
 /// when the page's committed listing REPORTS that type; `libgrid` and `libmenu` wait for it, so a
 /// seat or a menu lands on the listing this trigger asked for.

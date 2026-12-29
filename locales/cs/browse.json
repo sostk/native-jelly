@@ -467,5 +467,13 @@
   "browse.collection.items": "Položky",
   "browse.collection.order.release": "Podle data vydání",
   "browse.collection.order.title": "Podle abecedy",
-  "browse.collection.order.custom": "Vlastní pořadí"
+  "browse.collection.order.custom": "Vlastní pořadí",
+  "browse.kind.folders": "Složky",
+  "browse.library.no_folders": "V knihovně {library} není nic ke sledování",
+  "browse.folder.loading": "Načítání složky…",
+  "browse.folder.empty": "V této složce není nic ke sledování",
+  "browse.folder.unavailable": "Tato složka není pro tento profil dostupná",
+  "browse.folder.kind": "Složka",
+  "browse.folder.meta": "{items} · Složka",
+  "browse.folder.order": "Nejdřív složky, pak podle názvu"
 }

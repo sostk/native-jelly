@@ -256,11 +256,14 @@ pub(crate) fn layout(r: Rect, name_w: f32, name_h: f32) -> (Rect, Rect) {
 /// `rad`; `rest` is its RESTING rect, which the name is fitted to. The caller has already decided
 /// the row is a collection with no artwork (`thumb` empty) — an unresolved texture with a path
 /// behind it is merely still loading and keeps the ordinary skeleton.
-pub(crate) fn draw(p: Painter, rest: Rect, r: Rect, rad: f32, name: &str) {
+///
+/// `mark` names the kind of container: [`Icon::Collection`] for a collection, [`Icon::Folder`] for
+/// a folder on disk — the same tile, so a Folders listing reads like a Collections one.
+pub(crate) fn draw(p: Painter, rest: Rect, r: Rect, rad: f32, name: &str, mark: Icon) {
     p.rrect_sheened(r, rad, theme::CARD_PLACEHOLDER);
     let fit = fitted(name, &NEUTRAL_NAME, rest, neutral_band(rest));
     let (glyph, column) = layout(r, fit.column, fit.height());
-    icons::draw(p, Icon::Collection, glyph, theme::TEXT_TERTIARY);
+    icons::draw(p, mark, glyph, theme::TEXT_TERTIARY);
     draw_lines(p, &fit, column.cx(), column.y + NAME_CAP_DROP * fit.sz as f32, theme::TEXT_SECONDARY);
 }
 

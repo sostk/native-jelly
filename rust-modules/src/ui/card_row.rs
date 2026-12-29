@@ -1034,8 +1034,8 @@ pub(crate) fn focused_caption(m: &TileFacts<'_>, is_continue: bool) -> Option<st
     if is_continue {
         return cw_caption(m);
     }
-    let s = if m.kind == TileKind::Collection {
-        // A collection is its size, never a year: the members span several, and PMS sends none.
+    let s = if matches!(m.kind, TileKind::Collection | TileKind::Folder) {
+        // A collection or a folder is its size, never a year: what it holds spans several.
         crate::ui::fmt::item_count(m.child_count)
     } else if m.kind == TileKind::Episode && m.ep_index > 0 {
         if m.season_index > 0 {

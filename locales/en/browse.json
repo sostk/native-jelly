@@ -1983,5 +1983,43 @@
   "browse.collection.order.custom": {
     "value": "Custom order",
     "description": "Annotation after the collection page's Items heading: members are in the order the collection's owner set"
+  },
+  "browse.kind.folders": {
+    "value": "Folders",
+    "description": "TYPE menu value and chip: the library listed as its folders on disk, one level at a time"
+  },
+  "browse.library.no_folders": {
+    "value": "Nothing to watch in {library}",
+    "args": {
+      "library": "str"
+    },
+    "description": "Empty Folders listing: the library's top folder holds no sub-folder and no video this app can show"
+  },
+  "browse.folder.loading": {
+    "value": "Loading folder…",
+    "description": "Folder page read-out while its first answer is pending"
+  },
+  "browse.folder.empty": {
+    "value": "Nothing to watch in this folder",
+    "description": "Folder page read-out when the folder holds no sub-folder and no video this app can show"
+  },
+  "browse.folder.unavailable": {
+    "value": "This folder isn’t available to this profile",
+    "description": "Folder page verdict when the server refuses or no longer has the folder"
+  },
+  "browse.folder.kind": {
+    "value": "Folder",
+    "description": "The folder page meta line before its size is known; the kind of page shown"
+  },
+  "browse.folder.meta": {
+    "value": "{items} · Folder",
+    "args": {
+      "items": "str"
+    },
+    "description": "Folder page meta line; items is a localized item count such as “12 items”"
+  },
+  "browse.folder.order": {
+    "value": "Folders first, then by name",
+    "description": "Annotation after the folder page's Items heading: sub-folders are listed before videos, each group alphabetically"
   }
 }

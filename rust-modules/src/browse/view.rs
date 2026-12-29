@@ -332,12 +332,13 @@ impl<'a> ListingView<'a> {
         self.0.data.as_ref().map_or(super::LibraryType::default(), |s| s.library_type)
     }
     /// Title order only, and not for seasons or episodes: their `SortName`s start with numbers, so
-    /// every letter would mean the end of the list. Nor while titles are dropped here: the server's
-    /// place for a letter is a place in its own, longer listing.
+    /// every letter would mean the end of the list. Nor for folders, which list their sub-folders
+    /// before their videos, so a letter has two places in them. Nor while titles are dropped here:
+    /// the server's place for a letter is a place in its own, longer listing.
     pub(crate) fn rail_available(self) -> bool {
-        use super::LibraryType::{Episodes, Seasons};
+        use super::LibraryType::{Episodes, Folders, Seasons};
         self.id().is_some()
-            && !matches!(self.library_type(), Seasons | Episodes)
+            && !matches!(self.library_type(), Seasons | Episodes | Folders)
             && !self.0.data.as_ref().is_some_and(|s| s.thinned)
             && self
                 .sorts()

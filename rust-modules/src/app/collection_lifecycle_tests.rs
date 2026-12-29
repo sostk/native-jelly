@@ -8,7 +8,7 @@ use crate::stores::collection::CollectionCmd;
 
 fn open(store: &mut crate::stores::collection::CollectionStore, rk: &str, tag: i64) {
     store.run(CollectionCmd::Open { target: CollectionTarget { id: crate::catalog::collections::CollectionRef {
-        sid: ServerId::UNSET, rk: rk.into(), sec: 8, tag, name: "Fixture Collection".into() },
+        sid: ServerId::UNSET, rk: rk.into(), sec: 8, tag, name: "Fixture Collection".into(), folder: false },
         want: crate::collection::PAGE_SIZE } });
 }
 

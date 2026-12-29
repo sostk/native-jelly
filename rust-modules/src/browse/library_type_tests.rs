@@ -249,9 +249,9 @@ mod tests {
     #[test]
     fn a_movie_library_lists_its_collections_without_filters() {
         let _guard = nj_base::testlock::serial();
-        assert_eq!(LibraryType::offered(SecKind::Movie), [LibraryType::Primary, LibraryType::Collections]);
+        assert_eq!(LibraryType::offered(SecKind::Movie), [LibraryType::Primary, LibraryType::Collections, LibraryType::Folders]);
         assert_eq!(LibraryType::offered(SecKind::Show),
-            [LibraryType::Primary, LibraryType::Seasons, LibraryType::Episodes, LibraryType::Collections]);
+            [LibraryType::Primary, LibraryType::Seasons, LibraryType::Episodes, LibraryType::Collections, LibraryType::Folders]);
         assert_eq!(LibraryType::Collections.plex_type(SecKind::Movie), Some(18));
         assert_eq!(LibraryType::Collections.plex_type(SecKind::Show), Some(18));
         assert_eq!(LibraryType::Primary.plex_type(SecKind::Movie), None, "films are still asked for untyped");
@@ -278,6 +278,41 @@ mod tests {
         assert_eq!(state.states[0].query_filters(SecKind::Movie),
             vec![("unwatched".into(), "1".into())],
             "the films' Unwatched switch comes back with them");
+    }
+
+    /// **Every kind of library lists its folders, last in the TYPE menu.** A Folders listing is the
+    /// library's top folder as it is on disk: it sends no `type=`, takes neither the Unwatched nor a
+    /// value filter (both stay the section's for when its own type is listed again), asks the page
+    /// read for the folder listing, and offers no letter strip — folders come before videos, so a
+    /// letter has no one place in it.
+    #[test]
+    fn every_kind_of_library_lists_its_folders_without_filters() {
+        let _guard = nj_base::testlock::serial();
+        for kind in SecKind::ALL {
+            assert_eq!(LibraryType::offered(kind).last(), Some(&LibraryType::Folders), "{kind:?}");
+        }
+        assert_eq!(LibraryType::offered(SecKind::Other), [LibraryType::Primary, LibraryType::Collections, LibraryType::Folders]);
+        assert!(!LibraryType::Folders.filters());
+        for kind in SecKind::ALL {
+            assert_eq!(LibraryType::Folders.plex_type(kind), None);
+        }
+
+        let mut state = BrowseState::default();
+        seed_two_source_table_for_owner_test(&mut state);
+        state.set_cur(0);
+        state.set_unwatched(true);
+        state.states[0].dims[FilterDim::Genre].chosen = vec![Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() })];
+        let gen = state.query_gen();
+        assert!(state.set_library_type(LibraryType::Folders));
+        assert_ne!(state.query_gen(), gen);
+        assert!(state.states[0].query_filters(SecKind::Movie).is_empty(), "no type and no filter term");
+        let listing = state.listing_snapshot();
+        assert_eq!(listing.view().library_type(), LibraryType::Folders);
+        assert!(!listing.view().unwatched() && listing.view().genre().is_none());
+        assert!(!listing.view().rail_available(), "folders first: no letter has one place in the listing");
+        assert!(!state.set_pick_by_id(FilterDim::Genre, Some("7")));
+        assert!(state.set_library_type(LibraryType::Primary));
+        assert_eq!(state.states[0].query_filters(SecKind::Movie), vec![("unwatched".into(), "1".into())]);
     }
 
     #[test]
@@ -330,7 +365,7 @@ mod tests {
         let client = crate::catalog::client_for(sid).unwrap();
         let state = SecState { library_type: LibraryType::Episodes, unwatched: true, ..Default::default() };
         let filters = state.query_filters(SecKind::Show);
-        let first = SectionQuery { section_key: 2, sort: "", filters: &filters, start: 0, size: 60, include_meta: true };
+        let first = SectionQuery { section_key: 2, sort: "", filters: &filters, start: 0, size: 60, include_meta: true, folders: false };
         let ListingPage { items, total, sorts, .. } = fetch_listing_page(client, sid, &first, true, None, &[], &|| true);
         assert_eq!(total, 121);
         assert_eq!(items[0].rk, "11", "the unsorted discovery page must never be published");

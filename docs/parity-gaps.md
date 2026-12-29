@@ -876,11 +876,14 @@ player, transport and tracks auditors, and is counted once in the themes above.
   `https://discover.provider.plex.tv/actions/addToWatchlist`.
   *Verified:* CONFIRMED. `rg -ni "watchlist|discover|provider\.plex\.tv"` over rust-modules/src returns zero watchlist hits and zero provider hits; every `discover` hit is LAN server discovery or an unrelated comment — auth.rs:3/25-26/295/297/307/314/375/462 (`Phase::Discovering`, `discover_and_store`), plex/account.rs:1/10/83, plex/session.rs:2/45, browse.rs:29/201, app.rs:354/2299, lib.rs:8. plex/mod.rs:27 confirms `account.rs` is the ONLY non-PMS surface (plex.tv login / server discovery / home-users), and plex/hubs.rs:23-29 `search` goes through `Client::get_json`, i.e. the local PMS host. Severity/effo
 
-- **Folder views remain unavailable** — `minor` / `medium`
-  Libraries offer a Type selector in All: TV libraries list TV Shows, Seasons, Episodes and
-  Collections; movie libraries list Movies and Collections. The query sends `type=2|3|4|18` (a
-  movie library's films stay untyped), reloads the selected type's sort options, and displays
-  episodes as landscape stills. Folder views remain open; they are not an option in this selector.
+- **Folder views remain unavailable** — `minor` / `medium` — **CLOSED 2026-12-25.**
+  Libraries offer a Type selector in All: TV libraries list TV Shows, Seasons, Episodes,
+  Collections and Folders; movie libraries list Movies, Collections and Folders, and mixed
+  libraries All, Collections and Folders. The
+  query sends `type=2|3|4|18` (a movie library's films stay untyped), reloads the selected type's
+  sort options, and displays episodes as landscape stills. Folders lists the library's disk
+  folders one level at a time (`/Items?ParentId=` with `Recursive=false`, sub-folders first, then by
+  name; no filters, name sort only), and OK on a folder opens its own page, so BACK walks up.
   *Where:* `browse::LibraryType`, `screens/library/menu.rs`, and `screens/library/layout.rs`.
 
 - **The grid's watched/progress state goes stale after playback — its per-owner retained listing publication is not refreshed** — `minor` / `small`

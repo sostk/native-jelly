@@ -1,5 +1,6 @@
 //! Collection-page data model: one physically owned state machine, one generation-stamped
-//! mailbox, and one small worker at a time. Resolution, header metadata, and paged children are
+//! mailbox, and one small worker at a time. A folder page ([`CollectionRef::folder`]) is the same
+//! page over a folder's direct children rather than a collection's members. Resolution, header metadata, and paged children are
 //! separate jobs so a tag-only route can publish its resolved ratingKey before later requests
 //! finish. All network work runs off the frame thread; landings are applied by [`CollectionState::pump_with_gate`].
 
@@ -207,7 +208,8 @@ impl CollectionState {
         }
         if !c.header_ready { return Some(Job::Header { rk: c.id.rk.clone() }); }
         if c.more && c.items.len() < c.want {
-            return Some(Job::Children { rk: c.id.rk.clone(), start: c.offset });
+            let (rk, start) = (c.id.rk.clone(), c.offset);
+            return Some(if c.id.folder { Job::Folder { rk, start } } else { Job::Children { rk, start } });
         }
         None
     }
@@ -311,6 +313,9 @@ enum Job {
     Resolve { sec: i64, tag: i64, name: String },
     Header { rk: String },
     Children { rk: String, start: usize },
+    /// A page of a folder's direct children: sub-folders and videos, as the Library's Folders
+    /// listing reads the library's top folder.
+    Folder { rk: String, start: usize },
 }
 
 /// A collection row's header fields, as both the tag resolution and the metadata GET read them.
@@ -393,6 +398,18 @@ fn run_job(client: &'static crate::catalog::Client, sid: ServerId, job: Job) -> 
             }
             Job::Header { rk } => answered(client.collection(&rk))?.metadata.first()
                 .map_or(Landing::Missing, |row| Landing::Header { rk: None, head: Header::of(row) }),
+            // A folder listing is a Jellyfin read; a PMS server (no product path) has none.
+            Job::Folder { rk, start } => match client.jf() {
+                Some(j) => {
+                    let page = answered(j.folder_children(&rk, start as i64, PAGE_SIZE as i64))?;
+                    let got = page.items.len();
+                    let total = page.total_record_count.max(got as i64).max(0) as usize;
+                    // The server sends only what a folder listing shows, so every row is a tile.
+                    let items = page.items.iter().map(|it| crate::catalog_fetch::jf_row::row(it, sid, 0)).collect();
+                    Landing::Page { start, got, items, total }
+                }
+                None => Landing::Missing,
+            },
             Job::Children { rk, start } => match client.jf() {
                 Some(j) => {
                     let page = answered(j.collection_members(&rk, start as i64, PAGE_SIZE as i64))?;
@@ -471,7 +488,7 @@ mod tests {
 
     fn set_target(rk: &str, tag: i64, name: &str) -> CollectionTarget {
         CollectionTarget { id: CollectionRef { sid: ServerId::UNSET, rk: rk.into(), sec: 1, tag,
-            name: name.into() }, want: PAGE_SIZE }
+            name: name.into(), folder: false }, want: PAGE_SIZE }
     }
 
     fn row(kind: &str, thumb: &str, parent: &str, grandparent: &str) -> crate::catalog::Metadata {
@@ -610,6 +627,38 @@ mod tests {
         let c = state.view().current().unwrap();
         assert_eq!((c.id.rk.as_str(), c.title.as_str()), ("50007", "Resolved"));
         assert!(matches!(state.job(), Some(Job::Children { start: 0, .. })), "no second header request");
+    }
+
+    /// **A folder page reads its folder's children, and BACK finds it as it was.** Its header is the
+    /// folder's own row, its pages the folder listing (not a collection's members); a sub-folder's
+    /// page covers it, and once that page is gone the folder is back with what it had read.
+    #[test]
+    fn a_folder_page_reads_its_children_and_is_there_as_it_was_on_back() {
+        let adapter = Arc::new(CollectionAdapter::default());
+        let mut state = CollectionState::default();
+        let parent = CollectionTarget { id: CollectionRef::folder(ServerId::UNSET, "60001", 1, "Animazione"), want: PAGE_SIZE };
+        state.run(&adapter, CollectionCmd::Open { target: parent.clone() });
+        assert!(matches!(state.job(), Some(Job::Header { .. })));
+        adapter.land(state.generation(), Landing::Header { rk: None, head: header("Animazione", 2) });
+        assert!(state.take_landing_for_test(&adapter));
+        assert!(matches!(state.job(), Some(Job::Folder { start: 0, .. })), "a folder lists its children, not members");
+        let rows = vec![PmsMovie { rk: "60002".into(), kind: crate::catalog_fetch::KIND_FOLDER, ..Default::default() },
+            PmsMovie { rk: "b".into(), ..Default::default() }];
+        adapter.land(state.generation(), Landing::Page { start: 0, got: 2, items: rows, total: 2 });
+        assert!(state.take_landing_for_test(&adapter));
+
+        let child = CollectionTarget { id: CollectionRef::folder(ServerId::UNSET, "60002", 1, "Asterix"), want: PAGE_SIZE };
+        state.run(&adapter, CollectionCmd::Open { target: child.clone() });
+        assert_eq!(state.view().current().map(|c| c.id.rk.as_str()), Some("60002"));
+        assert!(!CollectionRef::folder(ServerId::UNSET, "60001", 1, "").same_collection(
+            &CollectionRef::by_rk(ServerId::UNSET, "60001", 1, "")), "a folder is never a collection of the same key");
+
+        // BACK: the sub-folder's page leaves the stack and the folder's comes back on top.
+        state.keep(&adapter, |id| id.same_collection(&parent.id));
+        state.run(&adapter, CollectionCmd::Open { target: parent.clone() });
+        let c = state.view().current().unwrap();
+        assert_eq!((c.id.rk.as_str(), c.items.len(), c.status), ("60001", 2, CollectionStatus::Ready));
+        assert!(state.job().is_none(), "nothing to read again");
     }
 
     #[test]

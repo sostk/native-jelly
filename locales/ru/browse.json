@@ -467,5 +467,13 @@
   "browse.collection.items": "Элементы",
   "browse.collection.order.release": "По дате выхода",
   "browse.collection.order.title": "По алфавиту",
-  "browse.collection.order.custom": "Произвольный порядок"
+  "browse.collection.order.custom": "Произвольный порядок",
+  "browse.kind.folders": "Папки",
+  "browse.library.no_folders": "В библиотеке {library} нечего смотреть",
+  "browse.folder.loading": "Загрузка папки…",
+  "browse.folder.empty": "В этой папке нечего смотреть",
+  "browse.folder.unavailable": "Эта папка недоступна данному профилю",
+  "browse.folder.kind": "Папка",
+  "browse.folder.meta": "{items} · Папка",
+  "browse.folder.order": "Сначала папки, затем по названию"
 }
