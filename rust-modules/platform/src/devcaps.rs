@@ -102,6 +102,16 @@ pub fn set_audio_converter(available: bool) {
     AUDIO_CONVERTER.store(available, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the bundled FFmpeg can also decode DTS (`dca`) and re-encode it to AC-3 for sets that
+/// lack a native DTS decoder (`ff::boot`). Kept separate from [`AUDIO_CONVERTER`] so a build
+/// without `dca` still converts TrueHD/FLAC/ALAC/Vorbis/LPCM.
+static DTS_AUDIO_CONVERTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether the DTS-to-AC-3 converter is usable (`ff::boot`).
+pub fn set_dts_audio_converter(available: bool) {
+    DTS_AUDIO_CONVERTER.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The owner's DTS passthrough setting, restored at boot and written when it changes. Folded into
 /// an attempt's snapshot by [`effective_caps`] only while the set reports a receiver output
 /// ([`sound_output`]).
@@ -254,6 +264,13 @@ pub struct Caps {
     /// ([`set_audio_converter`]). False in `assumed()` and in the table read; [`effective_caps`]
     /// sets it for a play attempt.
     pub audio_converter: bool,
+    /// The bundled converter can decode DTS (`dca`) and turn it into AC-3 on this run for tracks
+    /// the set cannot decode natively ([`set_dts_audio_converter`]). False in `assumed()` and in
+    /// the table read; [`effective_caps`] sets it for a play attempt.
+    pub dts_audio_converter: bool,
+    /// Refusals recorded against the on-TV DTS converter itself (never populated by `gstcool.conf`,
+    /// which only disables the set's native decoder).
+    pub converted_audio_limits: std::collections::BTreeMap<String, u32>,
     /// Which first picture this set's Dolby Vision splitter takes ([`DvFirstPicture`]):
     /// [`DvFirstPicture::AnyIrap`] in [`Caps::assumed`] and in a table read;
     /// [`DvFirstPicture::IdrOnly`] where a [`DV_IDR_ONLY_FAMILIES`] row says so or the
@@ -297,6 +314,8 @@ impl Caps {
             opus_max_channels: 0,
             native_audio_limits: Default::default(),
             audio_converter: false,
+            dts_audio_converter: false,
+            converted_audio_limits: Default::default(),
             dv_first_picture: DvFirstPicture::AnyIrap,
             dts_passthrough: false,
             truehd_passthrough: false,
@@ -328,28 +347,80 @@ impl Caps {
         channels <= i64::from(max)
     }
 
+    /// The DTS-to-AC-3 fallback converter's width bound, under any converter-specific refusal.
+    pub fn converted_dts_max_channels(&self) -> u32 {
+        self.converted_audio_limits
+            .get("dts")
+            .copied()
+            .unwrap_or(CONVERTED_AUDIO_MAX_CHANNELS)
+            .min(CONVERTED_AUDIO_MAX_CHANNELS)
+    }
+
+    fn converted_dts_width_fits(&self, channels: i64) -> bool {
+        channels <= i64::from(self.converted_dts_max_channels())
+    }
+
+    /// Can the app fall back to decoding DTS with bundled FFmpeg and re-encoding to AC-3 on this
+    /// attempt? Requires the `dca` + `ac3` converter, native AC-3 decode, no active DTS receiver
+    /// passthrough, and no total refusal of DTS conversion itself. Notably unaffected by
+    /// `native_audio_limits["dts"] == 0`, which is how `gstcool.conf` disables the TV's own
+    /// native DTS decoder on webOS sets that lack DTS licensing.
+    pub fn converts_dts_fallback(&self) -> bool {
+        self.dts_audio_converter
+            && self.audio_has("ac3")
+            && !self.dts_passthrough
+            && self.converted_audio_limits.get("dts") != Some(&0)
+    }
+
+    /// Should this specific track be decoded and converted to AC-3 on the TV? Always true for
+    /// [`CONVERTED_AUDIO_CODECS`] when [`Self::converts_audio`] holds; for DTS, true only when
+    /// [`Self::converts_dts_fallback`] holds, the TV cannot decode the track natively at
+    /// `channels`, and the converter supports `channels`.
+    pub fn converts_audio_track(&self, codec: &str, channels: i64) -> bool {
+        let id = audio_codec_id(codec);
+        if self.converts_audio(&id) {
+            return self.converted_width_fits(&id, channels);
+        }
+        id == "dts"
+            && self.converts_dts_fallback()
+            && !self.native_audio_supports("dts", channels)
+            && self.converted_dts_width_fits(channels)
+    }
+
+    /// Native-decoder half of [`Self::audio_supports`] (excludes on-TV conversion).
+    fn native_audio_supports(&self, id: &str, channels: i64) -> bool {
+        let channels = fed_audio_channels(id, channels);
+        if !self.audio_has(id) || self.native_audio_limits.get(id)
+            .is_some_and(|&max| channels <= 0 || channels > i64::from(max)) {
+            return false;
+        }
+        match self.audio_channels.get(id) {
+            Some(&limit) => (channels > 0 || id != "dts") && channels <= i64::from(limit),
+            None => id != "dts",
+        }
+    }
+
     /// Local counterpart of the profile's codec-scoped audio.channels limitations.
     pub fn audio_supports(&self, codec: &str, channels: i64) -> bool {
         let id = audio_codec_id(codec);
         if self.converts_audio(&id) {
             return self.converted_width_fits(&id, channels);
         }
-        let channels = fed_audio_channels(&id, channels);
-        if !self.audio_has(&id) || self.native_audio_limits.get(id.as_ref())
-            .is_some_and(|&max| channels <= 0 || channels > i64::from(max)) {
-            return false;
+        if self.native_audio_supports(&id, channels) {
+            return true;
         }
-        match self.audio_channels.get(id.as_ref()) {
-            Some(&limit) => (channels > 0 || id != "dts") && channels <= i64::from(limit),
-            None => id != "dts",
-        }
+        id == "dts" && self.converts_dts_fallback() && self.converted_dts_width_fits(channels)
     }
 
     /// Force Direct Play's audio gate: the pipeline's feed formats ([`DP_AUDIO_CODECS`]), with
     /// no channel ceiling. DTS additionally needs the evidence Auto asks for
-    /// ([`Caps::forced_admits_dts`]). The planner and the forced profile both read this.
+    /// ([`Caps::forced_admits_dts`]) or the on-TV DTS converter ([`Caps::converts_dts_fallback`]).
+    /// The planner and the forced profile both read this.
     pub fn forced_feeds_audio(&self, codec: &str) -> bool {
         let id = audio_codec_id(codec);
+        if id == "dts" && self.converts_dts_fallback() {
+            return true;
+        }
         if self.native_audio_limits.get(id.as_ref()) == Some(&0) {
             return false;
         }
@@ -368,6 +439,13 @@ impl Caps {
         let id = audio_codec_id(codec);
         if self.converts_audio(&id) {
             return self.converted_width_fits(&id, channels);
+        }
+        if id == "dts" && self.converts_dts_fallback() {
+            let fed = fed_audio_channels("dts", channels);
+            let native_ok = self.native_audio_limits.get("dts") != Some(&0)
+                && self.forced_admits_dts()
+                && self.native_audio_limits.get("dts").is_none_or(|&max| fed > 0 && fed <= i64::from(max));
+            return native_ok || self.converted_dts_width_fits(channels);
         }
         let channels = fed_audio_channels(&id, channels);
         self.forced_feeds_audio(&id) && self.native_audio_limits.get(id.as_ref())
@@ -645,6 +723,8 @@ fn parse(s: &str) -> Option<Caps> {
         opus_max_channels,
         native_audio_limits: Default::default(),
         audio_converter: false,
+        dts_audio_converter: false,
+        converted_audio_limits: Default::default(),
         dv_first_picture: DvFirstPicture::AnyIrap,
         dts_passthrough: false,
         truehd_passthrough: false,
@@ -804,6 +884,19 @@ impl Caps {
         next
     }
 
+    /// Narrow an on-TV converter refusal without touching native decoder limits (so a failed
+    /// DTS-to-AC-3 conversion can fall back to the server instead of looping).
+    pub fn without_converter_audio(&self, codec: &str, channels: u32) -> Caps {
+        let mut next = self.clone();
+        let id = audio_codec_id(codec).into_owned();
+        if !id.is_empty() {
+            let max = refusal_ceiling(channels);
+            let slot = next.converted_audio_limits.entry(id).or_insert(max);
+            *slot = (*slot).min(max);
+        }
+        next
+    }
+
     /// This value less the stored `rows` watched on `build`. Pure, monotone and
     /// idempotent: it only ever removes.
     /// DTS for a receiver: its core is sent as IEC 61937 bursts in stereo PCM and decoded by the
@@ -852,6 +945,7 @@ pub fn effective_caps(rows: &[Refusal]) -> std::sync::Arc<Caps> {
         _ => boot.clone(),
     };
     next.audio_converter |= AUDIO_CONVERTER.load(std::sync::atomic::Ordering::Relaxed);
+    next.dts_audio_converter |= DTS_AUDIO_CONVERTER.load(std::sync::atomic::Ordering::Relaxed);
     let dts = DTS_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed);
     let truehd = TRUEHD_PASSTHROUGH.load(std::sync::atomic::Ordering::Relaxed);
     if dts || truehd {
@@ -1678,5 +1772,75 @@ mod tests {
         assert!(on.forced_feeds_audio("truehd"));
         assert!(on.forced_supports_audio("truehd", 8));
         assert!(!Caps::assumed().forced_feeds_audio("truehd"));
+    }
+
+    #[test]
+    fn dts_fallback_converts_only_when_native_is_unavailable_and_passthrough_is_off() {
+        // No DTS row (e.g. webOS 10/11/25 or assumed profile): converts up to 7.1.
+        let no_dts = Caps { audio_converter: true, dts_audio_converter: true, ..Caps::assumed() };
+        assert!(no_dts.converts_dts_fallback());
+        assert!(no_dts.converts_audio_track("dts", 6));
+        assert!(no_dts.converts_audio_track("dca", 8));
+        assert!(no_dts.converts_audio_track("dts", 2));
+        assert!(no_dts.converts_audio_track("dts", 0), "unknown width is the converter's to check");
+        assert!(!no_dts.converts_audio_track("dts", 9), "nothing past 7.1");
+        assert!(no_dts.audio_supports("dts", 6));
+        assert!(no_dts.audio_supports("dca", 8));
+        assert!(!no_dts.audio_supports("dts", 9));
+        assert!(no_dts.forced_feeds_audio("dts"));
+        assert!(no_dts.forced_supports_audio("dca", 8));
+        assert!(!no_dts.converts_audio("dts"), "DTS is fallback-only, not unconditionally converted");
+
+        // gstcool.conf disabling native DTS (native_audio_limits["dts"] = 0) must NOT block conversion.
+        let mut gst_off = parse(REAL).unwrap();
+        apply_audio_restrictions(&mut gst_off, "unmeasured", "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n");
+        gst_off.audio_converter = true;
+        gst_off.dts_audio_converter = true;
+        assert!(!gst_off.audio_has("dts"));
+        assert_eq!(gst_off.native_audio_limits.get("dts"), Some(&0));
+        assert!(gst_off.converts_dts_fallback());
+        assert!(gst_off.converts_audio_track("dts", 6));
+        assert!(gst_off.audio_supports("dca", 8));
+        assert!(gst_off.forced_supports_audio("dts", 6));
+
+        // Native DTS/6 stays native (never converted).
+        let mut native6 = parse(REAL).unwrap();
+        native6.audio_converter = true;
+        native6.dts_audio_converter = true;
+        assert!(!native6.converts_audio_track("dts", 6));
+        assert!(!native6.converts_audio_track("dca", 8), "DTS-HD 7.1 uses native 5.1 core");
+        assert!(!native6.converts_audio_track("dts", 2));
+
+        // Native DTS/2 keeps stereo native and converts surround.
+        let mut native2 = parse(&REAL.replace("\"name\" : \"DTS\",\n      \"channels\" : 6",
+            "\"name\" : \"DTS\",\n      \"channels\" : 2")).unwrap();
+        native2.audio_converter = true;
+        native2.dts_audio_converter = true;
+        assert!(!native2.converts_audio_track("dts", 2));
+        assert!(native2.converts_audio_track("dts", 6));
+        assert!(native2.converts_audio_track("dca", 8));
+        assert!(native2.audio_supports("dts", 6));
+
+        // Receiver passthrough always wins over on-TV conversion.
+        let pt = no_dts.clone().with_dts_passthrough();
+        assert!(!pt.converts_dts_fallback());
+        assert!(!pt.converts_audio_track("dts", 6));
+        assert!(pt.audio_supports("dca", 8), "passthrough stays direct play");
+
+        // Missing AC-3 or missing dca decoder disables DTS fallback without breaking TrueHD.
+        let no_ac3 = Caps { audio: "aac".into(), ..no_dts.clone() };
+        assert!(!no_ac3.converts_dts_fallback());
+        let no_dca = Caps { dts_audio_converter: false, ..no_dts.clone() };
+        assert!(!no_dca.converts_dts_fallback());
+        assert!(no_dca.converts_audio("truehd"));
+
+        // Converter refusal narrows DTS conversion without mutating native limits.
+        let conv_refused = gst_off.without_converter_audio("dts", 0);
+        assert!(!conv_refused.converts_dts_fallback());
+        assert!(!conv_refused.audio_supports("dts", 6));
+        let conv_wide = gst_off.without_converter_audio("dts", 8);
+        assert!(conv_wide.converts_dts_fallback());
+        assert!(!conv_wide.audio_supports("dts", 8));
+        assert!(conv_wide.audio_supports("dts", 2));
     }
 }
