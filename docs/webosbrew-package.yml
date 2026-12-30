@@ -66,7 +66,7 @@ description: |
   * Plays a file directly when the television can decode it; anything else is remuxed or transcoded by your server, which also records where you stopped and what you finished
   * Choose audio and subtitle tracks, including image subtitles, and adjust subtitle timing, size and position; audio and subtitle preferences are saved to your Jellyfin account
   * Audio the television cannot decode, such as TrueHD or FLAC, is converted to Dolby Digital on the television, so your server sends the file unchanged
-  * With an AV receiver or soundbar, DTS and Dolby TrueHD soundtracks can be sent to it unchanged (**Settings → Video & playback → DTS to receiver** and **Dolby TrueHD to receiver**)
+  * With an AV receiver or soundbar, DTS and Dolby TrueHD soundtracks can be sent to it unchanged (**Settings → Video & playback → Audio output**)
   * English, Spanish, Belarusian and Russian, following the television's language
 
   **Scope — please read before installing**
@@ -74,8 +74,8 @@ description: |
   * **Tested on webOS 4 to 26.** Video playback is verified on a real LG C1 (2021, webOS 6.5.3). The app was also run on LG's own firmware for every webOS version from 4 to 26 in the Beanjar emulator: it opens, signs in and browses on all of them, and plays video on webOS 5, 6 and 22 to 26. Playback on webOS 4 and 4.5 could not be checked there. If you try it on a real set, please [report what happened](https://github.com/sostk/native-jelly/issues), whether it worked or not.
   * **Movies and TV shows only.** No music, photos or live TV.
   * **A server reached over plain http receives your password unencrypted.** Native Jelly asks before it connects to one, with a stronger warning for an internet address, and **Settings → Unencrypted connections** lists and revokes what you allowed. Use your server's https address when it has one.
-  * **Optional, rooted webOS 6 TVs only:** Dolby TrueHD and Atmos, DTS:X and full-rate DTS-HD MA need a kernel module that Native Jelly does not include. If you choose **Download and install** under **Settings → Video & playback → Atmos, TrueHD and DTS:X (root)** and confirm, the app downloads it from its GitHub repository, checks it, and installs it as root through the Homebrew Channel, loaded at every start. It runs in the television's kernel and was tested on one LG C1; **Remove** undoes it. Nothing is installed unless you choose it.
-  * **Known issues:** Dolby TrueHD reaches a receiver unconverted only on webOS 6; playback can fail from a server reached over https through a reverse proxy; a re-encode is always H.264; Auto quality away from home has not been tried on a television.
+  * **Optional, rooted TVs with LG's liblxa only:** on those TVs, Dolby TrueHD and Atmos, DTS:X and full-rate DTS-HD MA through liblxa need a kernel module that Native Jelly does not include. If you choose **Install** under **Settings → Video & playback → Audio output → HBR Plugin** and confirm, the app downloads it from its GitHub repository, checks it, and installs it as root through the Homebrew Channel, loaded at every start. It runs in the television's kernel and was tested on one LG C1; a TV whose kernel it was not built for refuses it and keeps nothing. **Do not install** removes it. Nothing is installed unless you choose it.
+  * **Known issues:** Dolby TrueHD reaches a receiver unconverted only over HDMI eARC, with **GStreamer** (tested on webOS 26) or, on a rooted webOS 6 TV, **liblxa + HBR Plugin** chosen under **Audio output**; playback can fail from a server reached over https through a reverse proxy; a re-encode is always H.264; Auto quality away from home has not been tried on a television.
 
   Crash reports and usage analytics are both off until you choose to share them; the [privacy policy](https://github.com/sostk/native-jelly/blob/main/PRIVACY.md) lists exactly what each contains.
 

@@ -403,6 +403,8 @@
   "browse.diagnostics.feed_empty": "佇列為空（無資料）",
   "browse.diagnostics.feed_none": "— 尚未送入資料",
   "browse.diagnostics.fed_rate": "{video} fps · {audio}/s",
+  "browse.diagnostics.video_ahead": "視訊送入領先{time}",
+  "browse.diagnostics.audio_ahead": "音訊送入領先{time}",
   "browse.diagnostics.uncertainty": " · ±{percent}%",
   "browse.library.no_collections": "{library}中沒有合輯",
   "browse.collection.loading": "正在載入合輯…",

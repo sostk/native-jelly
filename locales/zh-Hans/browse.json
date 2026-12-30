@@ -403,6 +403,8 @@
   "browse.diagnostics.feed_empty": "队列为空（无数据）",
   "browse.diagnostics.feed_none": "— 尚未送入数据",
   "browse.diagnostics.fed_rate": "{video} fps · {audio}/s",
+  "browse.diagnostics.video_ahead": "视频送入领先{time}",
+  "browse.diagnostics.audio_ahead": "音频送入领先{time}",
   "browse.diagnostics.uncertainty": " · ±{percent}%",
   "browse.library.no_collections": "{library}中没有合集",
   "browse.collection.loading": "正在加载合集…",

@@ -2,7 +2,7 @@
 name: bind-tv-lib-abi
 description: >
   Bind a new function or struct field from one of the TV's own native libraries —
-  FFmpeg (libavformat / libavcodec / libavutil / libswscale), libcurl, or the C++
+  FFmpeg (libavformat / libavcodec / libavutil / libswscale / libswresample), libcurl, or the C++
   StarfishMediaAPIs / ACB seam. Use when adding a demuxer, encoder, decoder, muxer,
   Starfish or ACB call; when adding a whole new stubbed `.so`; when a link fails with
   "undefined reference to av_*"; or when debugging garbage field values, a suspected

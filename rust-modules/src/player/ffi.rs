@@ -71,6 +71,15 @@ mod sys {
         pub(super) fn acb_unload();
         pub(super) fn acb_pause();
         pub(super) fn acb_resume();
+
+        pub(super) fn nj_bypass_format(pcm: c_int, rate: c_uint, channels: c_uint);
+        pub(super) fn nj_bypass_facts() -> c_uint;
+        pub(super) fn nj_bypass_pipelines() -> c_uint;
+        pub(super) fn nj_bypass_attach() -> c_int;
+        pub(super) fn nj_bypass_push(p: *const u8, size: c_uint, pts: i64) -> c_char;
+        pub(super) fn nj_bypass_tick();
+        pub(super) fn nj_bypass_flush();
+        pub(super) fn nj_bypass_close() -> c_int;
     }
 }
 
@@ -248,5 +257,38 @@ impl nj_platform::tv::sink::VideoSink for StarfishSink {
     #[inline]
     unsafe fn plane_resume(&self, _: &MainThread) {
         sys::acb_resume()
+    }
+    #[inline]
+    unsafe fn audio_bypass_format(&self, _: &MainThread, pcm: bool, rate: u32, channels: u32) {
+        sys::nj_bypass_format(c_int::from(pcm), rate, channels)
+    }
+    fn audio_bypass_facts(&self) -> u32 {
+        // SAFETY: takes no arguments; the C side computes once under pthread_once, on any thread.
+        unsafe { sys::nj_bypass_facts() }
+    }
+    #[inline]
+    fn audio_bypass_pipelines(&self) -> u32 {
+        // SAFETY: reads one counter the gst_pipeline_new interposer increments.
+        unsafe { sys::nj_bypass_pipelines() }
+    }
+    #[inline]
+    unsafe fn audio_bypass_attach(&self, _: &MainThread) -> c_int {
+        sys::nj_bypass_attach()
+    }
+    #[inline]
+    unsafe fn audio_bypass_push(&self, _: &MainThread, p: *const u8, size: c_uint, pts: i64) -> c_char {
+        sys::nj_bypass_push(p, size, pts)
+    }
+    #[inline]
+    unsafe fn audio_bypass_tick(&self, _: &MainThread) {
+        sys::nj_bypass_tick()
+    }
+    #[inline]
+    unsafe fn audio_bypass_flush(&self, _: &MainThread) {
+        sys::nj_bypass_flush()
+    }
+    #[inline]
+    unsafe fn audio_bypass_close(&self, _: &MainThread) -> bool {
+        sys::nj_bypass_close() != 0
     }
 }

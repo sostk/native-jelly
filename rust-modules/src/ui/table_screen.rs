@@ -57,6 +57,8 @@ pub struct Header<'a> {
     pub title: &'a str,
     pub copy: &'a str,
     pub copy_size: std::os::raw::c_int,
+    /// What the focused row or option is, in place of the copy (`with_panel`).
+    pub panel: Option<&'a crate::ui::route_screen::CursorPanel>,
 }
 
 impl<'a> Header<'a> {
@@ -67,7 +69,14 @@ impl<'a> Header<'a> {
             title,
             copy,
             copy_size: theme::size::LABEL,
+            panel: None,
         }
+    }
+
+    /// Show `panel` in place of the copy: the narrative follows the cursor.
+    pub fn with_panel(mut self, panel: Option<&'a crate::ui::route_screen::CursorPanel>) -> Self {
+        self.panel = panel;
+        self
     }
 
     pub fn with_copy_size(mut self, sz: std::os::raw::c_int) -> Self {
@@ -77,7 +86,10 @@ impl<'a> Header<'a> {
 
     /// The one drawing routine, for both loops.
     pub fn paint(&self, p: Painter, measure: &dyn Measure) {
-        self.layout.draw_narrative(p, self.crumb, self.title, self.copy, self.copy_size, measure);
+        match self.panel {
+            Some(panel) => self.layout.draw_narrative_panel(p, self.crumb, self.title, panel, measure),
+            None => self.layout.draw_narrative(p, self.crumb, self.title, self.copy, self.copy_size, measure),
+        }
     }
 }
 

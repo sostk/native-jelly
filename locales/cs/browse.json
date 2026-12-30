@@ -449,6 +449,8 @@
   "browse.diagnostics.feed_empty": "fronta je prázdná (žádná data)",
   "browse.diagnostics.feed_none": "— zatím nic neodesláno",
   "browse.diagnostics.fed_rate": "{video} fps · {audio}/s",
+  "browse.diagnostics.video_ahead": "video posláno o {time} napřed",
+  "browse.diagnostics.audio_ahead": "zvuk poslán o {time} napřed",
   "browse.diagnostics.uncertainty": " · ±{percent} %",
   "browse.library.no_collections": "V knihovně {library} nejsou žádné kolekce",
   "browse.collection.loading": "Načítání kolekce…",

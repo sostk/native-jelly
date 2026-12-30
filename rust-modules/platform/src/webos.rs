@@ -44,6 +44,8 @@ pub mod volume;
 pub mod sound_output;
 pub mod restart; // the app's in-place restart: execve of its own image after a clean shutdown
 pub mod hbr; // root commands through Homebrew Channel's exec service, for HBR audio support
+pub mod audio_libraries; // LG's audio libraries and converter device, for the GStreamer routes' check
+pub mod audio_service; // the audio service's UMI and quality calls, for the audio bypass
 
 const OS_INFO: &str = "/var/run/nyx/os_info.json";
 
@@ -756,6 +758,20 @@ pub mod ls2 {
     /// Register as a plain anonymous client — the one shape the hub accepts from this process
     /// (module doc) — on a private glib context.
     pub fn register() -> Result<Registration, RegisterFail> {
+        register_as(None)
+    }
+
+    /// Register under a service `name` the app's role file allows (`allowedNames`; the role then
+    /// decides what that name may call), on a private glib context. For a service that reads the
+    /// caller's name and cannot take an anonymous one: the audio service's `UMI/register` aborts
+    /// on a nameless sender (`ConnectionManager::_register` throws `std::logic_error`; an LG G6,
+    /// webOS 26 release 11.2.0, 2026-12-14).
+    pub fn register_named(name: &str) -> Result<Registration, RegisterFail> {
+        let name = CString::new(name).map_err(|_| RegisterFail::Setup { stage: "name", detail: String::new(), code: None })?;
+        register_as(Some(&name))
+    }
+
+    fn register_as(name: Option<&CStr>) -> Result<Registration, RegisterFail> {
         let mut error: LSError = unsafe { std::mem::zeroed() };
         unsafe { LSErrorInit(&mut error) };
         let context = unsafe { g_main_context_new() };
@@ -767,7 +783,7 @@ pub mod ls2 {
             });
         }
         let mut handle = std::ptr::null_mut();
-        let registered = unsafe { LSRegister(std::ptr::null(), &mut handle, &mut error) };
+        let registered = unsafe { LSRegister(name.map_or(std::ptr::null(), CStr::as_ptr), &mut handle, &mut error) };
         if !registered || handle.is_null() {
             let code = Some(error.error_code);
             let detail = error_text(&error);

@@ -20,10 +20,12 @@ pub fn is_dp_audio(codec: &str) -> bool {
     super::capabilities::start_caps().audio_has(codec)
 }
 
-/// Codec and channel check for an actual selected track. Codec-only membership is insufficient
+/// Codec, row and channel check for an actual selected track (`dts_hd`: its profile is a DTS-HD
+/// one). Codec-only membership is insufficient
 /// on devices whose DTS decoder stops at 5.1 or whose AAC decoder stops at stereo.
-pub fn is_dp_audio_track(codec: &str, channels: i64) -> bool {
-    super::capabilities::start_caps().audio_supports(codec, channels)
+pub fn is_dp_audio_track(codec: &str, dts_hd: bool, channels: i64) -> bool {
+    let caps = super::capabilities::start_caps();
+    !caps.track_on_server(codec, dts_hd) && caps.audio_supports(codec, channels)
 }
 
 /// Subtitle codecs the client renders itself (`ff.rs` / the track menu): an embedded track whose

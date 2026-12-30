@@ -34,10 +34,11 @@
 # NO RPATH, DELIBERATELY. The obvious way to make our libavformat find our libavcodec is
 # -Wl,-rpath,$ORIGIN, and it does not survive: FFmpeg's configure evals its flags, so `$$ORIGIN`
 # becomes the shell's PID and `\$$ORIGIN` becomes nothing. Both produce a library that silently
-# loads a DIFFERENT libavcodec. Instead ff.rs dlopens the four in dependency order with
-# RTLD_GLOBAL — libavutil, then libavcodec, then libavformat — so each is already in the global
-# scope by SONAME when the next one names it. That is ordinary loader behaviour, it needs no build
-# flag to survive quoting, and unlike an rpath it can be asserted from inside the app.
+# loads a DIFFERENT libavcodec. Instead ff.rs dlopens them in dependency order with
+# RTLD_GLOBAL — libavutil, then libavcodec, then libavformat, then libswscale and libswresample
+# (which need only libavutil) — so each is already in the global scope by SONAME when the next one
+# names it. That is ordinary loader behaviour, it needs no build flag to survive quoting, and
+# unlike an rpath it can be asserted from inside the app.
 #
 # HOST=1 BUILDS THE SAME FFMPEG FOR THIS MAC INSTEAD, and it is the same script on purpose.
 #
@@ -156,6 +157,10 @@ fi
 #              (2026-11-17): TrueHD 7.1 -> AC3 5.1 640k costs ~14 % of one Cortex-A55 core.
 #   encoder/   mpeg1video + mpegts are the DEV capture stream only, dropped by RELEASE=1 along
 #   muxer      with swscale, which nothing else uses.
+#   swresample the audio converter resamples PCM with it, to a rate the TV or receiver
+#              takes (Settings → eARC multichannel rates). Shipped in RELEASE too. It is a LIBRARY, not
+#              a component, so `--disable-everything` (which empties only the component lists)
+#              leaves it alone; `--enable-swresample` states it rather than relying on the default.
 #
 # `--disable-autodetect` is NOT redundant beside `--disable-everything`, which governs the
 # component registry and says nothing about EXTERNAL libraries. Without it configure goes looking
@@ -195,17 +200,17 @@ set -- "$@" \
   --enable-shared --disable-static --enable-pic \
   --extra-cflags='-Dstatic_assert=_Static_assert' \
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
-  --disable-network --disable-swresample \
+  --disable-network --enable-swresample \
   --disable-debug --enable-small \
   --disable-everything \
   --disable-autodetect \
   --enable-zlib \
   --enable-demuxer=matroska,mov,mpegts,h264,hevc \
-  --enable-parser=h264,hevc,aac,ac3,dvdsub,dvbsub,mlp,flac \
+  --enable-parser=h264,hevc,aac,ac3,dvdsub,dvbsub,mlp,flac,dca \
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
   --enable-decoder=pgssub,dvdsub,dvbsub,ass,srt,subrip,text,mov_text,webvtt \
-  --enable-decoder=truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd \
-  --enable-encoder=ac3 \
+  --enable-decoder=truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd,dca \
+  --enable-encoder=ac3,eac3 \
   --enable-protocol=file
 
 if [ "${RELEASE:-}" = "1" ]; then
@@ -465,7 +470,7 @@ mkdir -p "$PREFIX"
 cp -R "$WORK/destdir/plx/." "$PREFIX/"
 # Strip each real ELF, then prove the exact strip transformation against its link receipt.
 if [ -z "$HOST" ]; then
-  for elf in "$SRC"/libavutil/libavutil-plx.so.* "$SRC"/libavcodec/libavcodec-plx.so.* "$SRC"/libavformat/libavformat-plx.so.* "$SRC"/libswscale/libswscale-plx.so.*; do
+  for elf in "$SRC"/libavutil/libavutil-plx.so.* "$SRC"/libavcodec/libavcodec-plx.so.* "$SRC"/libavformat/libavformat-plx.so.* "$SRC"/libswscale/libswscale-plx.so.* "$SRC"/libswresample/libswresample-plx.so.*; do
     case "$elf" in *.link.*) continue ;; esac
     [ -f "$elf" ] && [ ! -L "$elf" ] || continue
     target="$PREFIX/lib/$(basename "$elf")"

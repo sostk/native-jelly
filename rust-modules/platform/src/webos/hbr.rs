@@ -21,6 +21,29 @@ fn parse(reply: &str) -> Result<String, String> {
     Err(format!("Homebrew Channel: {why}"))
 }
 
+/// `getConfiguration`'s `root` (webosbrew/webos-homebrew-channel `services/service.ts`).
+#[cfg_attr(any(feature = "hostsim", feature = "test-support"), allow(dead_code))]
+fn parse_root(reply: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(reply).ok()?.get("root")?.as_bool()
+}
+
+#[cfg(any(feature = "hostsim", test, feature = "test-support"))]
+pub fn rooted() -> Option<bool> {
+    None
+}
+
+/// Whether Homebrew Channel says this TV is rooted, from its own `getConfiguration` on the same
+/// service as `exec`; `None` when it does not answer (not installed, or no bus). Blocking, a few
+/// seconds at most: call it from a worker thread.
+#[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+pub fn rooted() -> Option<bool> {
+    use super::ls2;
+    const CONFIGURATION: &str = "luna://org.webosbrew.hbchannel.service/getConfiguration";
+    let registration = ls2::register().ok()?;
+    let reply = registration.call(CONFIGURATION, "{}", std::time::Duration::from_secs(5)).ok()?;
+    parse_root(&reply)
+}
+
 #[cfg(any(feature = "hostsim", test, feature = "test-support"))]
 pub fn exec(_command: &str) -> Result<String, String> {
     Err("not a television".into())
@@ -50,6 +73,14 @@ mod tests {
     fn a_command_that_failed_still_answers_what_it_printed() {
         let reply = r#"{"returnValue":false,"errorText":"exit 1","stdoutString":"hbr: REFUSED: no module\n"}"#;
         assert_eq!(parse(reply), Ok("hbr: REFUSED: no module\n".into()));
+    }
+
+    #[test]
+    fn homebrew_channel_says_whether_the_tv_is_rooted() {
+        assert_eq!(super::parse_root(r#"{"returnValue":true,"root":true,"telnetDisabled":false}"#), Some(true));
+        assert_eq!(super::parse_root(r#"{"returnValue":true,"root":false}"#), Some(false));
+        assert_eq!(super::parse_root(r#"{"returnValue":false,"errorText":"Denied"}"#), None);
+        assert_eq!(super::parse_root("not json"), None);
     }
 
     #[test]

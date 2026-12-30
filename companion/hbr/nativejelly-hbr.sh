@@ -3,9 +3,11 @@
 #
 #   install APPDIR [KO_SHA256 LOADER_SHA256]
 #                    copy the module, its loader and this script to /var/lib/webosbrew/nativejelly-hbr,
-#                    hook this script into Homebrew Channel's boot scripts, then run `boot`. With the
-#                    two hashes (Native Jelly's download passes them), the root-owned copies must match
-#                    them, or nothing is installed
+#                    run `boot`, and only when it succeeds hook this script into Homebrew Channel's
+#                    boot scripts. With the two hashes (Native Jelly's download passes them), the
+#                    root-owned copies must match them. When either check or `boot` refuses (the
+#                    loader refuses a kernel the module was not built for), `remove` undoes what was
+#                    done and nothing is left installed
 #   boot             load the module (dts_restore_plus's loader checks the kernel first), set its
 #                    HBR parameters, and put its lease node in each Native Jelly sandbox
 #   refresh          put the lease node in each Native Jelly sandbox again (after installing or
@@ -56,8 +58,16 @@ install)
             rm -rf "$D"; echo "hbr: REFUSED: the downloaded module does not match its checksum"; exit 1
         fi
     fi
-    printf '#!/bin/sh\nexec sh %s/nativejelly-hbr.sh boot\n' "$D" > "$HOOK" && chmod 755 "$HOOK" || { echo "hbr: REFUSED: the boot hook could not be written"; exit 1; }
-    exec sh "$D/nativejelly-hbr.sh" boot
+    # Boot first; the hook goes in only once the module loaded, so a refusal leaves nothing behind.
+    out=$(sh "$D/nativejelly-hbr.sh" boot) || {
+        sh "$D/nativejelly-hbr.sh" remove >/dev/null 2>&1
+        echo "$out" | tail -n 1; exit 1
+    }
+    printf '#!/bin/sh\nexec sh %s/nativejelly-hbr.sh boot\n' "$D" > "$HOOK" && chmod 755 "$HOOK" || {
+        sh "$D/nativejelly-hbr.sh" remove >/dev/null 2>&1
+        echo "hbr: REFUSED: the boot hook could not be written"; exit 1
+    }
+    echo "$out"
     ;;
 boot)
     if [ ! -e "$R/sys/module/earc_route" ]; then

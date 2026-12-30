@@ -755,11 +755,12 @@ src/%.o: src/%.c $(wildcard src/*.h) Makefile $(CONFIG_LOCAL_STAMP)
 #
 # Built once into vendor/ffmpeg-prefix (gitignored, derived); ~2 minutes cold, nothing after.
 # RELEASE=1 drops swscale and the mpeg1/mpegts pair, which only the dev capture stream uses.
+# libswresample ships in every build: the audio converter resamples LPCM to a rate the TV or receiver takes with it.
 FFMPEG_PREFIX = vendor/ffmpeg-prefix
 FFMPEG_INC    = $(FFMPEG_PREFIX)/include
 # Staged into pkg/ under their SONAMEs, which is the name ff.rs dlopens by absolute path.
 FFMPEG_SONAMES = libavutil-plx.so.61 libavcodec-plx.so.63 libavformat-plx.so.63 \
-                 $(if $(RELEASE),,libswscale-plx.so.10)
+                 libswresample-plx.so.7 $(if $(RELEASE),,libswscale-plx.so.10)
 FFMPEG_STAGED = $(addprefix pkg/,$(FFMPEG_SONAMES))
 
 # One pinned ASS renderer and font stack on every firmware. Only the plx_ass_* facade
@@ -894,12 +895,19 @@ pkg/nativejelly-storage: LICENSE $(STORAGE_INPUTS) rust-modules/Cargo.toml rust-
 # libplayerAPIs' libpf callback thunk reaches callbackFunctionHook through a preemptible JUMP_SLOT.
 # Export exactly our C interposer from the executable's .dynsym so that relocation binds here; the
 # interposer resolves the firmware implementation with RTLD_NEXT before every Load. Do not widen
-# this to -E/--export-dynamic: no other executable-private symbol is part of the native ABI.
+# this to -E/--export-dynamic: only the interposers exported by name below are part of the native
+# ABI.
 SMP_CALLBACK_HOOK = _ZN17StarfishMediaAPIs20callbackFunctionHookEixPKc
 SMP_INTERPOSER_LDFLAG = -Wl,--export-dynamic-symbol=$(SMP_CALLBACK_HOOK)
 # src/es_swap.c exports ioctl so libkadaptor's ES-renderer writes reach
 # rust-modules/src/player/es_carrier.rs (lossless audio to a receiver).
 SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=ioctl
+# src/audio_bypass.c exports gst_pipeline_new (libpf's call binds here, so the newest pipeline libpf
+# made is Starfish's, whose clock and video segment time the audio bypass) and
+# module_appsrc_push_event (LG's audiosink format event, rewritten while a bypass is attached), for
+# rust-modules/src/player/bypass.rs. Both forward to the library's own definition.
+SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=gst_pipeline_new
+SMP_INTERPOSER_LDFLAG += -Wl,--export-dynamic-symbol=module_appsrc_push_event
 # src/access.c defines libc's access so the 2020 Realtek GPU driver's per-GL-call probes of four
 # /tmp debug-switch files are answered without a syscall (~8.5 us each, 7-8 ms a frame on webOS 5
 # k6lp). The export is what lets libmali's PLT slot bind to it; ci/check-elf.sh asserts it and
@@ -917,11 +925,13 @@ ACCESS_INTERPOSER_LDFLAG = -Wl,--export-dynamic-symbol=access
 # constructors are roots by construction, the Starfish interposer is a root because
 # --export-dynamic-symbol exports it, and everything else the app needs is reached by a relocation
 # (the ffmpeg/curl/ACB/Starfish entry points are dlsym'd out of OTHER libraries, never out of this
-# executable, whose .dynsym defines only _init, _fini and the ioctl, access and Starfish interposers). Nothing here uses
+# executable, whose .dynsym defines only _init, _fini and the ioctl, access, audio bypass and Starfish
+# interposers). Nothing here uses
 # `#[used]`/`link_section`/`__attribute__((constructor))`. If a future feature needs a symbol that
 # only `dlsym(RTLD_DEFAULT, ...)` reaches inside this binary, it must be exported or KEEP()ed
-# explicitly. `ci/check-elf.sh` only asserts that the Starfish interposer is exported (and that
-# Load-with-context is not a loader dependency); it does not assert that nothing else is defined.
+# explicitly. `ci/check-elf.sh` asserts that the Starfish, ioctl, access and audio bypass interposers
+# are exported (and that Load-with-context is not a loader dependency); it does not assert that
+# nothing else is defined.
 GC_SECTIONS_LDFLAG = -Wl,--gc-sections
 pkg/nativejelly: $(OBJS) $(RUST_LIB) $(FFMPEG_STAGED) $(LIBASS_STAGED) $(SENTRY_NATIVE_STAMP) Makefile ci/arm-cc.py ci/check-link-evidence.py
 	$(CC) $(CFLAGS) -Wl,--build-id=sha1 $(GC_SECTIONS_LDFLAG) $(SMP_INTERPOSER_LDFLAG) $(ACCESS_INTERPOSER_LDFLAG) \
@@ -1173,7 +1183,7 @@ deploy: pkg/nativejelly pkg/nativejelly-storage $(FFMPEG_STAGED) $(SENTRY_NATIVE
 	# live .63/.61. Harmless (ff.rs opens by exact name) but it accumulates, and it ships nothing:
 	# the .ipk only ever contains the current set. Removal comes AFTER the copy so there is never
 	# a moment with no FFmpeg on the device.
-	$(SSH) 'cd $(APPDIR) && for f in libav*-plx.so.* libswscale-plx.so.*; do case " $(FFMPEG_SONAMES) " in *" $$f "*) ;; *) rm -f "$$f";; esac; done'
+	$(SSH) 'cd $(APPDIR) && for f in libav*-plx.so.* libswscale-plx.so.* libswresample-plx.so.*; do case " $(FFMPEG_SONAMES) " in *" $$f "*) ;; *) rm -f "$$f";; esac; done'
 
 	$(SCP) pkg/nativejelly tv:$(APPDIR)/nativejelly.new
 	@# The lab session file, under LAB=1 only. Shipped by deploy as well as by the .ipk so the
@@ -1359,6 +1369,7 @@ check:
 CRASHFMT_TEST_BIN := $(or $(TMPDIR),/tmp/)plx-crashfmt-test
 CRASHTRACE_TEST_BIN := $(or $(TMPDIR),/tmp/)plx-crashtrace-test
 PRIVATE_LOG_TEST_BIN := $(or $(TMPDIR),/tmp/)plx-private-log-test
+AUDIO_BYPASS_TEST_BIN := $(or $(TMPDIR),/tmp/)plx-audio-bypass-test
 
 # Catalog completeness is checked by the Rust build; this checks UI text entry points too.
 .PHONY: check-localization
@@ -1584,6 +1595,10 @@ check-python: check-localization
 	@# handler, so `raise()` returned and the `_exit(128+sig)` beneath it ran every time.
 	cc -O1 -Wall -Wextra -Werror -Isrc -o $(CRASHTRACE_TEST_BIN) ci/crashtrace-test.c src/crashtrace.c && $(CRASHTRACE_TEST_BIN)
 	cc -O1 -Wall -Wextra -Werror -Isrc -o $(PRIVATE_LOG_TEST_BIN) ci/private-log-test.c && $(PRIVATE_LOG_TEST_BIN)
+	@# The audio bypass against stand-ins for GStreamer and the eARC control: sound that cannot be put
+	@# out is never held for good, which would stop the demuxer and with it the picture. Linux only: the
+	@# file it compiles reads ALSA's headers.
+	if [ "$$(uname -s)" = Linux ]; then cc -O1 -Wall -Wextra -Werror -Isrc -o $(AUDIO_BYPASS_TEST_BIN) ci/audio-bypass-test.c -ldl -pthread && $(AUDIO_BYPASS_TEST_BIN); fi
 	@# The harness's own host unit tests (tests/test_harness.py, stdlib unittest). THE MOST
 	@# EXPENSIVE STEP IN `check` BY FAR — 661 s of a 1100 s run, measured 2026-10-01 on a cold lane
 	@# at load ~5, and 630 s of that is the `DepGates` class running the whole of
@@ -2014,10 +2029,12 @@ SIM_PRE = mkdir -p $(SIM_DIR); test -n "$(SIM_PMS)" || \
 # names. `APP_FILES` is an explicit list, so none of it can reach an .ipk or a television.
 FFMPEG_HOST_PREFIX = vendor/ffmpeg-prefix-host
 FFMPEG_HOST_INC    = $(FFMPEG_HOST_PREFIX)/include
-FFMPEG_HOST_NAMES  = libavutil-plx.61 libavcodec-plx.63 libavformat-plx.63 libswscale-plx.10
+FFMPEG_HOST_NAMES  = libavutil-plx.61 libavcodec-plx.63 libavformat-plx.63 libswscale-plx.10 \
+                     libswresample-plx.7
 FFMPEG_HOST_STAGED = $(addprefix pkg/,$(addsuffix .dylib,$(FFMPEG_HOST_NAMES)))
 FFMPEG_LINUX_HOST_STAGED = pkg/linux-host/libavutil-plx.so.61 pkg/linux-host/libavcodec-plx.so.63 \
-                           pkg/linux-host/libavformat-plx.so.63 pkg/linux-host/libswscale-plx.so.10
+                           pkg/linux-host/libavformat-plx.so.63 pkg/linux-host/libswscale-plx.so.10 \
+                           pkg/linux-host/libswresample-plx.so.7
 # The host FFmpeg the FFmpeg-backed tests load, on the host they run on (`check-ffmpeg`).
 FFMPEG_CHECK_STAGED = $(if $(filter Darwin,$(shell uname -s)),$(FFMPEG_HOST_STAGED),$(FFMPEG_LINUX_HOST_STAGED))
 LIBASS_HOST_NAME = $(if $(filter Darwin,$(shell uname -s)),libass-plx.0.dylib,libass-plx-host.so.0)

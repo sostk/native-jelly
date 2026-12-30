@@ -9,8 +9,10 @@
 //! `Instant::now`/`SystemTime::now`/`.elapsed()`; `decision.rs` is not scanned by that gate (a
 //! network/adapter effect is allowed to read wall time) but as of this split carries none either.
 //! [`open_recovery`] is the C3 audio-conversion recovery's pure state machine: the session owns
-//! one per request and the pump drives it.
+//! one per request and the pump drives it. [`audio_output`] fits a route's audio to the output it
+//! goes to.
 
+pub(crate) mod audio_output;
 pub(crate) mod open_recovery;
 mod decision;
 mod plan;

@@ -758,7 +758,7 @@ pub(super) fn settle_frames(d: &mut Dispatcher<InnerHost>, rig: &mut SurfaceRig,
 
 /// Walk focus to `elem` with real DOWN presses (a `set_focus` seat sends the page no `FocusMoved`).
 pub(super) fn walk_to(d: &mut Dispatcher<InnerHost>, rig: &mut SurfaceRig, mut ms: u32, elem: u32) -> u32 {
-    for _ in 0..24 {
+    for _ in 0..=24 {
         if d.focus().map(|k| k.elem) == Some(elem) {
             return ms;
         }
@@ -849,4 +849,37 @@ fn a_pop_after_the_list_changed_reseats_on_the_row_the_page_landed_on() {
     assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::Language)),
         "the stale remembered key reseats on the page's landing (next survivor), not row 0");
     assert_eq!(sel_of(&d, id), root_key(RootId::Language));
+}
+
+/// Audio output rests on what the TV can do. While that is being looked at the page has no rows to
+/// focus (it draws a spinner) and BACK leaves; when it finishes the rows appear and take focus.
+#[test]
+fn audio_output_waits_for_the_tv_check_without_rows_and_back_still_leaves() {
+    use nj_platform::devcaps::readiness;
+    let _g = nj_base::testlock::serial();
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            nj_platform::devcaps::readiness::hold_for_test(false);
+        }
+    }
+    let _release = Release;
+
+    readiness::hold_for_test(true);
+    let (mut d, mut rig, id) = consent_opened(SettingsPage::AdvancedAudio);
+    frame(&mut d, &mut rig, 32, vec![]);
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(id)));
+    frame(&mut d, &mut rig, 48, vec![key(Key::Back, tick(48))]);
+    frame(&mut d, &mut rig, 64, vec![]);
+    assert_ne!(d.nav.input_owner(), Some(InputOwner::Entry(id)), "BACK left the page");
+
+    let (mut d, mut rig, id) = consent_opened(SettingsPage::AdvancedAudio);
+    frame(&mut d, &mut rig, 32, vec![]);
+    let waiting = d.focus();
+    readiness::hold_for_test(false);
+    frame(&mut d, &mut rig, 48, vec![]);
+    frame(&mut d, &mut rig, 64, vec![]);
+    let seated = d.focus().expect("the rows took focus");
+    assert_eq!(seated.entry, id);
+    assert_ne!(Some(seated), waiting, "there was no row to focus before");
 }

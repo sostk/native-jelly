@@ -37,22 +37,25 @@ not claim support for every valid RFC 7845 stream.
 - **Records** (`catalog::session::native_audio_refused`): an install-wide public preference of
   at most 16 rows keyed by exact firmware build, codec and channel count. A write on a new build
   drops other builds' rows; an old preference file round-trips unchanged while the list is empty.
+  A row of a format the pipeline has no name for (`devcaps::CONVERTED_AUDIO_CODECS`) is not
+  applied.
 - **Snapshot** (`route::attempt_caps`): each play start derives the boot capabilities less the
   rows in force on this build, once. Local gates, track switches, rebuilds, the ABR worker, the
   Load guards and the Jellyfin DeviceProfile of that attempt all read this one value; the boot
   snapshot never changes.
 - **Recovery** (`route::open_recovery`, `pump::recover_refused_audio`): a pre-picture failure
-  of natively fed audio outside AAC/AC-3/E-AC-3 converts that audio once per request. It runs
+  of a play whose track is outside AAC/AC-3/E-AC-3 converts that audio once per request. It runs
   after a pending HLS→Original rollback and before the Auto HLS contingency. It keeps the carried
   track, subtitle, ceiling and the position the viewer intends (resume or pending seek); the
   viewer's pause survives the reload. Video stays copied unless the route's Dolby Vision
   no-copy rule applies. Never under Force, never after a picture; a refused conversion falls
   through to the ladder.
-- **Evidence**: `type=18 num=200` is recorded at once. Any other number (or `sf_load == 0`)
-  counts one proof only when the server stated audio converted and video copied and that
-  landing's own Load, with no other between, showed the first picture; two proofs apply. A
-  timeout, a source/HTTP failure, a failed conversion and an Opus header the demuxer refused
-  teach nothing (the header case is still converted).
+- **Evidence**: only a Load that declared the track's own format teaches; converted audio, the
+  audio bypass, the DD+ carrier and PCM bursts record nothing. `type=18 num=200` is recorded at
+  once. Any other number (or `sf_load == 0`) counts one proof only when the server stated audio
+  converted and video copied and that landing's own Load, with no other between, showed the first
+  picture; two proofs apply. A timeout, a source/HTTP failure, a failed conversion and an Opus
+  header the demuxer refused teach nothing (the header case is still converted).
 
 ## Remaining before enabling direct play
 

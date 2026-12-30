@@ -15,12 +15,12 @@
 //!
 //! **The rung.** It sits after a pending HLS->Original rollback (whose HLS route the failed open
 //! owes the viewer) and before the cold Auto Original's HLS contingency and the failure read-out
-//! (`player::pump::open_failure_action`). It converts only the audio the pipeline was fed natively,
-//! keeps the chosen track, the subtitle and the request's position (a pending seek included), and
-//! copies the video whenever the route's contract permits (a Dolby Vision `no_video_copy` stays
-//! an encode). It is taken at most once per request, never under Forced Direct Play (the viewer
-//! asked not to convert), never after a picture, and only for audio outside the codecs every set
-//! decodes ([`suspect`]) — converting AAC to AAC rescues nothing.
+//! (`player::pump::open_failure_action`). It converts the route's audio, however the start was
+//! sending it, keeps the chosen track, the subtitle and the request's position (a pending seek
+//! included), and copies the video whenever the route's contract permits (a Dolby Vision
+//! `no_video_copy` stays an encode). It is taken at most once per request, never under Forced
+//! Direct Play (the viewer asked not to convert), never after a picture, and only for audio outside
+//! the codecs every set decodes ([`suspect`]) — converting AAC to AAC rescues nothing.
 //!
 //! **The video rung** (upstream #1065, #1077). A manual pick whose video the pipeline refuses before
 //! its first picture (a 4K H.264 at `num=100`) gets one encode under the 1080p ceiling instead of
@@ -29,7 +29,10 @@
 //! the audio reaches it. A cold Auto Original keeps its HLS contingency. A video facet proves
 //! nothing and is never stored: each play of such a file on a refusing set costs one refused Load.
 //!
-//! **What it teaches** (upstream #1034/#1061, refreshed against `b3d2b66c0`):
+//! **What it teaches** (upstream #1034/#1061, refreshed against `b3d2b66c0`). Only a start whose
+//! Load declared the track's own format teaches anything. Converted audio, the audio bypass, the
+//! DD+ carrier and PCM bursts record nothing, by name or by proof: the pipeline was not given that
+//! format.
 //! * a refusal that NAMES the audio (`type=18 num=200`, or the feed's silent stall,
 //!   [`OpenFailure::Stalled`]) is recorded at once, applied from the next
 //!   play start ([`Record::Named`]); once per request, whichever rung follows, Force and a pending
@@ -64,7 +67,7 @@ pub(crate) enum OpenFailure {
     HeaderUnsupported,
 }
 
-/// The audio the pipeline was fed natively: the Load's declared codec and the carried track's
+/// The audio of the track the route plays: its codec and the carried track's
 /// channel count (`route::stream_achannels`, 0 when unknown).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FedAudio {
@@ -93,7 +96,8 @@ pub(crate) fn suspect(audio: Option<&FedAudio>) -> Option<&FedAudio> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenFacts {
     pub failure: OpenFailure,
-    /// The natively fed audio; `None` when the route fed converted audio or none.
+    /// The route's audio, `None` without one. Whether a refusal says anything about it is the
+    /// Load's to say ([`OpenRecovery::on_load_started`]).
     pub audio: Option<FedAudio>,
     /// This Engine has presented a picture (`player::seen_frame`).
     pub seen_picture: bool,
@@ -178,11 +182,13 @@ pub(crate) struct OpenRecovery {
     state: State,
     /// A named refusal was already handed to the driver for this request.
     named: bool,
+    /// The last Load did not give the pipeline the track's own format: its refusal teaches nothing.
+    other_audio: bool,
 }
 
 impl OpenRecovery {
     /// A request's value before anything happened (`PlaybackSession::IDLE` is a `const`).
-    pub(crate) const NEW: OpenRecovery = OpenRecovery { state: State::Idle, named: false };
+    pub(crate) const NEW: OpenRecovery = OpenRecovery { state: State::Idle, named: false, other_audio: false };
 
     /// The open failed before a picture.
     pub(crate) fn on_failure(&mut self, facts: &OpenFacts) -> Step {
@@ -212,10 +218,10 @@ impl OpenRecovery {
         };
         let (record, ambiguous) = match facts.failure {
             OpenFailure::Refused { num: Some(NAMED_AUDIO_REFUSAL) } | OpenFailure::Stalled => {
-                let first = !std::mem::replace(&mut self.named, true);
+                let first = !self.other_audio && !std::mem::replace(&mut self.named, true);
                 (first.then(|| Record::Named(audio.clone())), false)
             }
-            OpenFailure::Refused { .. } => (None, true),
+            OpenFailure::Refused { .. } => (None, !self.other_audio),
             OpenFailure::HeaderUnsupported => (None, false),
             OpenFailure::TimedOut => return pass(None),
         };
@@ -250,9 +256,12 @@ impl OpenRecovery {
         self.state = State::Spent;
     }
 
-    /// A Load started on this request's route. The landing's own reload is the first; any other
-    /// (a seek reload, a foreground restore) before the first picture drops a pending proof.
-    pub(crate) fn on_load_started(&mut self) {
+    /// A Load started on this request's route; `own_audio` says it gives the pipeline the track's
+    /// own format (not converted, past the pipeline, or none). The landing's own reload is the
+    /// first; any other (a seek reload, a foreground restore) before the first picture drops a
+    /// pending proof.
+    pub(crate) fn on_load_started(&mut self, own_audio: bool) {
+        self.other_audio = !own_audio;
         if let State::Converting { proof, landed: true, loads, .. } = &mut self.state {
             *loads += 1;
             if *loads > 1 {
@@ -315,7 +324,7 @@ mod tests {
         let step = m.on_failure(&failed(failure, opus(2)));
         m.on_landed(lanes);
         for _ in 0..loads {
-            m.on_load_started();
+            m.on_load_started(true);
         }
         (step, m.on_first_picture())
     }
@@ -328,6 +337,17 @@ mod tests {
         assert_eq!(step.action, Action::Convert(FedAudio { codec: "opus".into(), channels: 2 }));
         assert_eq!(proof, None, "a named row needs no proof; it was already recorded");
         assert!(m.spent());
+    }
+
+    #[test]
+    fn a_start_not_given_the_tracks_own_format_teaches_nothing_and_still_converts() {
+        for failure in [NAMED, SHUT, OpenFailure::Stalled] {
+            let mut m = OpenRecovery::default();
+            m.on_load_started(false);
+            let (step, proof) = rescue(&mut m, failure, COPIED_VIDEO, 1);
+            assert_eq!((step.record, proof), (None, None), "{failure:?}");
+            assert!(matches!(step.action, Action::Convert(_)), "{failure:?}");
+        }
     }
 
     #[test]
@@ -354,7 +374,7 @@ mod tests {
 
         let mut m = OpenRecovery::default();
         m.on_failure(&failed(SHUT, opus(2)));
-        m.on_load_started();
+        m.on_load_started(true);
         m.on_landed(COPIED_VIDEO);
         assert_eq!(m.on_first_picture(), None, "a Load before the landing is not the landing's");
     }
@@ -372,7 +392,7 @@ mod tests {
         assert_eq!(m.on_failure(&failed(VIDEO, aac.clone())), PASS, "one per request");
         let mut m = OpenRecovery::default();
         assert_eq!(m.on_failure(&failed(OpenFailure::Refused { num: None }, None)), ENCODE, "no audio at all");
-        m.on_load_started();
+        m.on_load_started(true);
         assert_eq!(m.on_first_picture(), None, "a video facet never proves");
         assert!(m.spent());
     }
@@ -400,7 +420,7 @@ mod tests {
         let mut m = OpenRecovery::default();
         m.on_failure(&failed(SHUT, opus(2)));
         m.on_landed(COPIED_VIDEO);
-        m.on_load_started();
+        m.on_load_started(true);
         assert_eq!(m.on_failure(&failed(SHUT, None)), ENCODE);
         assert_eq!(m.on_failure(&failed(SHUT, None)), PASS);
 
@@ -424,7 +444,7 @@ mod tests {
         assert_eq!(step.record, Some(Record::Named(wide.clone())));
         assert_eq!(step.action, Action::Convert(wide));
         m.on_landed(COPIED_VIDEO);
-        m.on_load_started();
+        m.on_load_started(true);
         assert_eq!(m.on_first_picture(), None, "a named refusal needs no proof");
         assert_eq!(m.on_failure(&failed(OpenFailure::Stalled, opus(6))).action, Action::Pass);
     }
@@ -434,7 +454,7 @@ mod tests {
         let mut m = OpenRecovery::default();
         m.on_failure(&failed(SHUT, opus(2)));
         m.on_landed(COPIED_VIDEO);
-        m.on_load_started();
+        m.on_load_started(true);
         let again = m.on_failure(&failed(SHUT, opus(2)));
         assert_eq!(again, ENCODE, "the conversion's own refusal, video still copied, tries the video");
         assert_eq!(m.on_first_picture(), None, "and its pending proof is gone");

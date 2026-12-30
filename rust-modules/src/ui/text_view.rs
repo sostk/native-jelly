@@ -139,6 +139,10 @@ impl<'a> TextView<'a> {
             vfade_bot: None,
         }
     }
+    /// The text this view lays out.
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
     pub fn bold(mut self) -> Self {
         self.bold = 1;
         self

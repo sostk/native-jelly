@@ -683,18 +683,15 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     }
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_video(), video));
 
-    let mut audio = chain(
-        crate::route::source_acodec(ps),
-        crate::route::stream_acodec(ps),
-        if d.load_a == 0 {
-            nj_platform::i18n::msg::browse_diagnostics_no_audio_payload()
-        } else {
-            d.load_a_str()
-        },
-    );
-    if crate::route::stream_immersive(ps) {
-        audio.push_str(" · Dolby Atmos");
+    // Through the TV's own sound output the Load may name a carrier (liblxa's): the row names what is in it.
+    let past_load = d.load_a != 0
+        && crate::player::audio_output().is_some_and(|(_, route)| nj_platform::devcaps::dts_through_tv_output(route));
+    let mut payload = if past_load { bypass_output() } else { audio_payload(d, bypass_output) };
+    // The Load names Atmos beside its codec (`contents.immersive`).
+    if crate::route::stream_immersive(ps) && d.load_a != 0 {
+        payload.push_str(" Atmos");
     }
+    let mut audio = chain(crate::route::source_audio_name(ps), crate::route::stream_audio_name(ps), &payload);
     // Issue #266: only when the server DEMONSTRABLY applied the DSP — `Unverified`/`Refused`/`Off`
     // say nothing was provably added to this stream, so the row must not claim it.
     let applied = crate::route::applied_audio_enhancements(ps);
@@ -704,7 +701,16 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     if applied.normalize_loudness {
         audio.push_str(" · loudness");
     }
-    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_audio(), audio).fault(d.load_a == 0 && d.load_v != 0));
+    // The way of the sound ends with the route it takes.
+    if crate::player::audio_format().is_some() {
+        audio.push_str(" · ");
+        audio.push_str(crate::appkit::track_menu::audio_output_label(
+            crate::route::source_audio_codec(ps),
+            crate::route::stream_track_dts_hd(ps),
+            crate::player::audio_output(),
+        ));
+    }
+    v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_audio(), audio).fault(no_audio_sent(d)));
 
     // **The frame rate here is a CLAIM, and the row says whose.** `video_fps_milli` is what LG's
     // pipeline announced in its own `sourceInfo` callback, and on this set that is not a
@@ -1464,13 +1470,21 @@ fn fed_rates(d: &crate::player::Diag, prev: (i64, i64, u32), now: u32) -> Option
     ))
 }
 
-/// How far the audio lane trails the video lane, in whole seconds of stream time.
+/// Which lane has been FED further into the stream, and by how much. It shows a lane that has
+/// stopped; it is not how far the sound is out of step with the picture. Each lane is played after a
+/// buffer of its own on one clock, so a steady lead only says how much the two buffers hold, and the
+/// value names feeding so that it is not read as a sync error.
 fn skew(d: &crate::player::Diag) -> String {
     if d.fed_v_pts == 0 && d.fed_a_pts == 0 {
         return "—".to_string();
     }
     let ms = (d.fed_v_pts - d.fed_a_pts) / 1_000_000;
-    nj_platform::i18n::msg::core_seconds(&crate::ui::fmt::signed_decimal(ms as f64 / 1000.0, 1))
+    let lead = nj_platform::i18n::msg::core_seconds(&decimal(ms.abs() as f64 / 1000.0, 1));
+    if ms >= 0 {
+        nj_platform::i18n::msg::browse_diagnostics_video_ahead(&lead)
+    } else {
+        nj_platform::i18n::msg::browse_diagnostics_audio_ahead(&lead)
+    }
 }
 
 /// A lane trailing by more than this is starving rather than merely interleaved. Real containers
@@ -1482,6 +1496,37 @@ fn skew_bad(d: &crate::player::Diag) -> bool {
         && ((d.fed_v_pts - d.fed_a_pts) / 1_000_000).abs() > SKEW_FAULT_MS
 }
 
+/// The Audio row's last stage: what the app sends. Under the audio bypass the Load declares no
+/// audio and the sound goes through the app's own GStreamer pipeline: once the bypass has attached
+/// to the Load's pipeline it reads the format that is sent (`bypass_output`); otherwise, an armed
+/// bypass that has not attached included, what the Load declared to Starfish.
+fn audio_payload(d: &crate::player::Diag, bypass_output: impl FnOnce() -> String) -> String {
+    if d.audio_bypass && d.bypass_attached {
+        bypass_output()
+    } else if d.load_a == 0 {
+        nj_platform::i18n::msg::browse_diagnostics_no_audio_payload().to_string()
+    } else {
+        // Starfish's own name for E-AC-3 is "AC3 PLUS".
+        let declared = if d.load_a_str() == "AC3 PLUS" { "eac3" } else { d.load_a_str() };
+        crate::player::audio_codec_name(declared, "")
+    }
+}
+
+/// What goes out where the Load does not say it (`player::audio_format`), written as on the Info card;
+/// "—" before the format is known.
+fn bypass_output() -> String {
+    match crate::player::audio_format().filter(|f| f.channels > 0 || f.rate > 0) {
+        Some(f) => crate::appkit::track_menu::audio_format_label(&f.codec, f.channels, f.rate),
+        None => "—".to_owned(),
+    }
+}
+
+/// No audio is going anywhere: a picture plays, the Load declares no audio, and no attached audio
+/// bypass sends it either (an armed bypass that never attached sends nothing).
+fn no_audio_sent(d: &crate::player::Diag) -> bool {
+    d.load_a == 0 && d.load_v != 0 && !(d.audio_bypass && d.bypass_attached)
+}
+
 /// The codec's whole journey on one line: **what the file is → what the server sends → what we
 /// declared to Starfish**.
 ///
@@ -1490,7 +1535,8 @@ fn skew_bad(d: &crate::player::Diag) -> bool {
 /// H264` is the payload lying to the decoder, which is this repo's documented silent-audio /
 /// stalled-video bug. `hevc → h264 → H265` is the same mistake the other way. The middle stage is
 /// collapsed when it equals the source, so a direct play reads `h264 → H264` and only a real
-/// server-side transform costs the extra arrow.
+/// server-side transform costs the extra arrow. A payload that repeats the name of the stage before
+/// it, alone or with its format (`DTS:X · 8 ch`), takes that stage's place.
 fn chain(src: String, sent: String, payload: &str) -> String {
     let src = if src.is_empty() {
         "—".to_string()
@@ -1502,7 +1548,10 @@ fn chain(src: String, sent: String, payload: &str) -> String {
     } else {
         sent
     };
-    if src == sent {
+    let named = payload.strip_prefix(sent.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(" · "));
+    if src == sent && named {
+        payload.to_string()
+    } else if src == sent || named {
         format!("{src} → {payload}")
     } else {
         format!("{src} → {sent} → {payload}")
@@ -2572,6 +2621,70 @@ mod tests {
         }
     }
 
+    /// Under the audio bypass the Load declares no audio by design: once the bypass has attached,
+    /// the Audio row says what the app sends instead of a red "no audio". It alone names the route;
+    /// A/V sync, Feed and Queues read as on every other route. An armed bypass that never attached
+    /// sends nothing, and reads as the fault it is, as does a Load with no audio and no bypass.
+    #[test]
+    fn the_audio_bypass_is_not_read_as_missing_audio() {
+        let ps = crate::route::PlaybackSession::IDLE;
+        let diag = |audio_bypass: bool, bypass_attached: bool, load_a: u8| crate::player::Diag {
+            load_v: 1, load_a, audio_bypass, bypass_attached, pushed_any: true, fed_v: 48, fed_a: 62,
+            fed_v_pts: 1_000_000_000, fed_a_pts: 900_000_000, ..Default::default()
+        };
+        let (base, armed, bypass) = (diag(false, false, 0), diag(true, false, 0), diag(true, true, 0));
+        let row = |d: &crate::player::Diag, key: &str| rows(&ps, d, (0, 0, 500), 1_000).into_iter()
+            .find(|f| f.key == key).map(|f| (f.tone, f.val.unwrap_or_default())).unwrap();
+        let audio = nj_platform::i18n::msg::browse_diagnostics_field_audio();
+        let none = nj_platform::i18n::msg::browse_diagnostics_no_audio_payload();
+        assert_eq!(row(&base, audio).0, crate::ui::widgets::Tone::Fault, "a Load with no audio and no bypass");
+        let (t, val) = row(&armed, audio);
+        assert_eq!(t, crate::ui::widgets::Tone::Fault, "armed but never attached: nothing reaches the sink");
+        assert!(val.contains(none), "{val}");
+        let (t, val) = row(&bypass, audio);
+        assert_ne!(t, crate::ui::widgets::Tone::Fault, "the attached bypass sends the sound: not a fault");
+        assert!(!val.contains(none), "{val}");
+        assert_eq!(audio_payload(&bypass, || "DTS · 6 ch · 48 kHz".into()), "DTS · 6 ch · 48 kHz");
+        for (load_a, name) in [(1, "AC-3"), (2, "E-AC-3"), (3, "AAC"), (4, "DTS"), (5, "PCM"), (6, "Opus")] {
+            assert_eq!(audio_payload(&diag(false, false, load_a), || unreachable!()), name);
+        }
+        for key in ["A/V sync", "Feed", "Queues"] {
+            assert_eq!(row(&bypass, key), row(&base, key), "{key} does not depend on the audio route");
+        }
+        assert_eq!(row(&bypass, "A/V sync").1, "video fed 0.1 s ahead");
+    }
+
+    /// The Audio row fits one line in every shipped language, for every route: its name behind the
+    /// longest format that takes it.
+    #[test]
+    fn the_audio_row_fits_one_line_in_every_language() {
+        use crate::appkit::track_menu::{audio_format_label, audio_output_label};
+        // Renamed because `Route::` stands for a page in this layer (ci/check-deps.sh).
+        use nj_platform::devcaps::{AudioRoute as Output, AudioRow};
+        use crate::ui::widgets::{FIELD_VAL_SZ, FIELD_VAL_W};
+        use nj_machine::machine::Measure;
+        let _serial = nj_base::testlock::serial();
+        let bypass = crate::player::Diag { audio_bypass: true, bypass_attached: true, ..Default::default() };
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            for row in AudioRow::ALL {
+                for &route in row.choices() {
+                    let sent = |codec: &str| audio_payload(&bypass, || audio_format_label(codec, 8, 192_000));
+                    let chain = |sent: &str, payload: &str| chain("Dolby TrueHD Atmos".into(), sent.into(), payload);
+                    let way = match route {
+                        Output::GstPassthrough => chain("Dolby TrueHD Atmos", &sent("Dolby TrueHD Atmos")),
+                        Output::GstLpcm => chain("Dolby TrueHD Atmos", &sent("PCM")),
+                        Output::ServerTranscode => chain("E-AC-3", "E-AC-3"),
+                        _ => chain("Dolby TrueHD Atmos", "E-AC-3"),
+                    };
+                    let val = format!("{way} · {}", audio_output_label("truehd", false, Some((row, route))));
+                    let w = nj_base::fontcov::advances::ShippedMeasure.width_str(&val, FIELD_VAL_SZ, false);
+                    assert!(w <= FIELD_VAL_W * crate::ui::fit::HEADROOM, "{}: {val} is {w}px", language.tag());
+                }
+            }
+        }
+    }
+
     /// The panel must sit entirely ABOVE the transport's control row. That is what makes a pointer
     /// click unambiguous — no part of the scrubber or the discs is ever underneath an opaque card —
     /// and it is why the click path needs no close-on-click arm.
@@ -2942,7 +3055,7 @@ mod tests {
             .find(|f| f.key == "A/V sync")
             .expect("A/V sync row");
         let sv = sync.val.as_deref().unwrap_or_default();
-        assert_eq!(sv, "+30.0 s");
+        assert_eq!(sv, "video fed 30.0 s ahead");
         assert_eq!(
             sync.tone,
             crate::ui::widgets::Tone::Fault,
@@ -3114,7 +3227,30 @@ mod tests {
             ..Default::default()
         };
         assert!(!skew_bad(&d), "0.4 s apart is normal interleave");
-        assert_eq!(skew(&d), "+0.4 s");
+        assert_eq!(skew(&d), "video fed 0.4 s ahead");
+    }
+
+    /// The number is how far one lane is FED ahead of the other, not how far the sound is out of
+    /// step with the picture, so the row says which lane and that it is about feeding, on one line
+    /// in every shipped language.
+    #[test]
+    fn the_sync_row_names_the_lane_that_is_fed_ahead() {
+        let _serial = nj_base::testlock::serial();
+        let d = |v: i64, a: i64| crate::player::Diag {
+            fed_v_pts: v * 1_000_000,
+            fed_a_pts: a * 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(skew(&d(10_700, 10_000)), "video fed 0.7 s ahead");
+        assert_eq!(skew(&d(10_000, 11_300)), "audio fed 1.3 s ahead");
+        for language in nj_platform::i18n::SHIPPED {
+            let _guard = nj_platform::i18n::language_on_this_thread_for_test(language);
+            let (video, audio) = (skew(&d(7_200_000, 0)), skew(&d(0, 7_200_000)));
+            assert_ne!(video, audio, "{}", language.tag());
+            for val in [video, audio] {
+                assert_eq!(crate::ui::widgets::value_lines(&val, FIELD_COL_W).len(), 1, "{}: {val} wraps", language.tag());
+            }
+        }
     }
 
     /// Before playback there is nothing to compare — the row must say so rather than print a
@@ -3157,8 +3293,17 @@ mod tests {
             chain("hevc".into(), "h264".into(), "H265"),
             "hevc → h264 → H265"
         );
+        // the audio lane names the Load's codec as the track's: a payload that repeats a name adds no stage
+        assert_eq!(chain("E-AC-3 Atmos".into(), "E-AC-3 Atmos".into(), "E-AC-3 Atmos"), "E-AC-3 Atmos");
+        assert_eq!(chain("DTS:X".into(), "DTS:X".into(), "DTS"), "DTS:X → DTS");
+        assert_eq!(chain("Dolby TrueHD Atmos".into(), "E-AC-3".into(), "E-AC-3"), "Dolby TrueHD Atmos → E-AC-3");
+        assert_eq!(chain("Dolby TrueHD Atmos".into(), "E-AC-3".into(), "AC-3"), "Dolby TrueHD Atmos → E-AC-3 → AC-3");
+        // and so does the bypass's format, for the stage it names and no other
+        assert_eq!(chain("DTS:X".into(), "DTS:X".into(), "DTS:X · 8 ch · 48 kHz"), "DTS:X · 8 ch · 48 kHz");
+        assert_eq!(chain("DTS:X".into(), "DTS:X".into(), "DTS · 6 ch · 48 kHz"), "DTS:X → DTS · 6 ch · 48 kHz");
+        assert_eq!(chain("DTS-HD MA".into(), "DTS-HD MA".into(), "PCM · 8 ch · 48 kHz"), "DTS-HD MA → PCM · 8 ch · 48 kHz");
         // and nothing known yet must not render as blank gaps around arrows
-        assert_eq!(chain(String::new(), String::new(), "—"), "— → —");
+        assert_eq!(chain(String::new(), String::new(), "—"), "—");
     }
 
     /// The Server row's three arms (issue #22's blind spot made visible). A free server is a FACT

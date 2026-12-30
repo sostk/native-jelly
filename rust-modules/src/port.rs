@@ -40,6 +40,10 @@ static PORT: nj_platform::tv::Port = nj_platform::tv::Port {
     refresh_sound_output: nj_platform::webos::sound_output::refresh,
     root_exec: nj_platform::webos::hbr::exec,
     exec_self: nj_platform::webos::restart::exec_self,
+    root_status: nj_platform::webos::hbr::rooted,
+    audio_session: nj_platform::webos::audio_service::open,
+    audio_libraries: nj_platform::webos::audio_libraries::probe,
+    decoder_plugin_lacks_dts: nj_platform::webos::audio_libraries::decoder_plugin_lacks_dts,
     sink: SINK,
 };
 

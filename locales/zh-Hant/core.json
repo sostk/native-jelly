@@ -11,6 +11,7 @@
   "core.season": "第{season}季",
   "core.episode": "第{episode}集",
   "core.episode_ordinal": "第{season}季第{episode}集",
+  "core.list_separator": "、",
   "core.preview_fault": "C 故障備援",
   "core.preview_panic": "Rust panic 備援",
   "core.preview_domains": "已處理播放錯誤的封閉值域：",

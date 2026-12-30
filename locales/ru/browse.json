@@ -449,6 +449,8 @@
   "browse.diagnostics.feed_empty": "очередь пуста (нет данных)",
   "browse.diagnostics.feed_none": "— пока ничего не подано",
   "browse.diagnostics.fed_rate": "{video} к/с · {audio}/с",
+  "browse.diagnostics.video_ahead": "подача видео впереди на {time}",
+  "browse.diagnostics.audio_ahead": "подача звука впереди на {time}",
   "browse.diagnostics.uncertainty": " · ±{percent} %",
   "browse.library.no_collections": "В библиотеке {library} нет коллекций",
   "browse.collection.loading": "Загрузка коллекции…",

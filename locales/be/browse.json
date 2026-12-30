@@ -449,6 +449,8 @@
   "browse.diagnostics.feed_empty": "чарга пустая (няма даных)",
   "browse.diagnostics.feed_none": "— яшчэ нічога не пададзена",
   "browse.diagnostics.fed_rate": "{video} кадр/с · {audio}/с",
+  "browse.diagnostics.video_ahead": "падача відэа наперадзе на {time}",
+  "browse.diagnostics.audio_ahead": "падача аўдыя наперадзе на {time}",
   "browse.diagnostics.uncertainty": " · ±{percent} %",
   "browse.library.no_collections": "У бібліятэцы «{library}» няма калекцый",
   "browse.collection.loading": "Загрузка калекцыі…",

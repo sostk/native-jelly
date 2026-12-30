@@ -220,7 +220,7 @@ pub(crate) fn rows(d: &Detail) -> Vec<ChoiceRow> {
             label,
             server_text: true,
             detail: (!detail.is_empty()).then_some(detail),
-            value: (!crate::catalog::is_dp_audio_track(&s.codec, s.channels))
+            value: (!crate::catalog::is_dp_audio_track(&s.codec, s.is_dts_hd(), s.channels))
                 .then(|| nj_platform::i18n::msg::browse_detail_tracks_converts().to_string()),
             badges,
             checked: choice.audio == Some(s.id),

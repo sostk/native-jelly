@@ -71,11 +71,11 @@ fn a_refused_native_opus_is_converted_keeping_track_position_and_copied_video() 
     assert_eq!(cur_audio_sid(&ps), 3, "the session still carries the viewer's track");
     assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("h264", "aac"));
     assert!(!attempt_caps(&ps).audio_has("opus"), "the attempt no longer offers the refused audio");
-    assert!(!audio_track_direct_plays(&ps, "opus", 2), "nor does a later track switch of this request");
+    assert!(!audio_track_direct_plays(&ps, "opus", false, 2), "nor does a later track switch of this request");
     assert_eq!(*nj_platform::devcaps::caps(), boot, "the boot snapshot is untouched");
 
     assert_eq!(ps.open_recovery.converting(), Some(&audio));
-    note_open_recovery_load(&mut ps);
+    note_open_recovery_load(&mut ps, true);
     assert_eq!(open_recovery_first_picture(&mut ps), Some(Record::Proof(audio)), "video copied, audio converted");
     assert_eq!(open_recovery_first_picture(&mut ps), None, "one proof per request");
 
@@ -98,7 +98,7 @@ fn a_route_that_forbids_a_video_copy_converts_both_and_proves_nothing() {
     assert!(convert_refused_audio(&mut ps, &audio, 0).is_some());
     let body = playback_info_body(&lb.finish());
     assert_eq!(body["AllowVideoStreamCopy"], false, "the contract's no-copy rule survives the rescue");
-    note_open_recovery_load(&mut ps);
+    note_open_recovery_load(&mut ps, true);
     assert_eq!(open_recovery_first_picture(&mut ps), None);
 
     reset_session(&mut ps);
@@ -158,7 +158,7 @@ fn a_direct_play_error_in_the_answer_still_copies_the_video() {
     assert!(convert_refused_audio(&mut ps, &audio, 0).is_some());
     let _ = lb.finish();
     assert_eq!(stream_vcodec(&ps), "hevc", "the server copied the HEVC; the Load must say so");
-    note_open_recovery_load(&mut ps);
+    note_open_recovery_load(&mut ps, true);
     assert_eq!(open_recovery_first_picture(&mut ps), Some(Record::Proof(audio)));
     reset_session(&mut ps);
     install_active_encoder("");
