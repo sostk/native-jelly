@@ -587,9 +587,11 @@ pub fn session_candidates() -> Vec<PathBuf> {
 /// Outside the `nativejelly-` trigger namespace by construction, since it is not in the runtime root
 /// at all — so it cannot suppress the who's-watching picker the way anything in `/tmp` would.
 /// Where the image cache may live (`imgcache`), best first: the session file's search
-/// order, as DIRECTORIES. `/media/developer` under the Developer Mode jail, `/media/internal`
-/// under the production one, the app dir as a theory, and a steerable build's instance root
-/// first of all so two simulators never share (or race) one cache.
+/// order, as DIRECTORIES. `/media/developer` under rooted/older Developer Mode jails,
+/// `/media/developer/temp` under unrooted Developer Mode jails (where `/media/developer` is
+/// `0775 root:root` while `temp` is writable `ext4`), `/media/internal` under the production
+/// jail, the app dir as a theory, and a steerable build's instance root first of all so two
+/// simulators never share (or race) one cache.
 pub fn image_cache_candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if ENV_STEERABLE {
@@ -598,6 +600,7 @@ pub fn image_cache_candidates() -> Vec<PathBuf> {
     let id = app_id();
     v.extend([
         PathBuf::from(format!("/media/developer/{id}-imgcache")),
+        PathBuf::from(format!("/media/developer/temp/{id}-imgcache")),
         PathBuf::from(format!("/media/internal/.{id}-imgcache")),
         in_app_dir("imgcache"),
     ]);
@@ -1054,6 +1057,19 @@ mod tests {
                 "the runtime-dir fallback must not be the ONLY candidate a device install offers"
             );
         }
+    }
+
+    #[test]
+    fn image_cache_candidates_include_devmode_temp_after_media_developer() {
+        let id = super::app_id();
+        let c = super::image_cache_candidates();
+        let dev = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/developer/{id}-imgcache")));
+        let temp = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/developer/temp/{id}-imgcache")));
+        let internal = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/internal/.{id}-imgcache")));
+        let (Some(dev), Some(temp), Some(internal)) = (dev, temp, internal) else {
+            panic!("missing expected image cache candidate in {c:?}");
+        };
+        assert!(dev < temp && temp < internal, "unexpected order: {c:?}");
     }
 
     /// `hostsim-suite-fails-on-polluted-canonical-root`: an un-redirected test must never resolve

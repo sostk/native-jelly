@@ -440,3 +440,42 @@ fn unavailable_storage_is_harmless_and_stats_do_not_initialize_it() {
     assert!(!cache.write_at(0, &poster(0), b"image"));
     assert_eq!(cache.stats().miss, 1);
 }
+
+#[test]
+fn symlink_cache_dir_is_rejected_by_probe_and_clear() {
+    let dir = TestDir::new();
+    let target = dir.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let victim = target.join("victim.img");
+    fs::write(&victim, b"untouched").unwrap();
+    let link = dir.0.join("cache-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let cache = Cache::new(
+        vec![link],
+        Limits {
+            entries: 10,
+            bytes: MAX_BYTES,
+        },
+    );
+    assert!(!cache.write_at(0, &poster(0), b"image"));
+    assert!(cache.read_at(0, &poster(0)).is_none());
+    cache.clear();
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+}
+
+#[test]
+fn created_cache_dir_is_private_mode_0700() {
+    let dir = TestDir::new();
+    let sub = dir.0.join("new-cache");
+    let cache = Cache::new(
+        vec![sub.clone()],
+        Limits {
+            entries: 10,
+            bytes: MAX_BYTES,
+        },
+    );
+    assert!(cache.write_at(0, &poster(0), b"image"));
+    let meta = fs::symlink_metadata(&sub).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.mode() & 0o7777, 0o700);
+}

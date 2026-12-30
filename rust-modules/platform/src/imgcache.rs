@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -507,7 +508,11 @@ impl Cache {
         self.generation.fetch_add(1, Ordering::AcqRel);
         // Sweep all candidates even when this process has never initialized the cache. A
         // previous install may have fallen back to a different writable location.
+        let euid = unsafe { libc::geteuid() };
         for root in &self.candidates {
+            if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.uid() == euid) {
+                continue;
+            }
             let Ok(files) = fs::read_dir(root) else {
                 continue;
             };
@@ -638,8 +643,27 @@ fn cache_name(name: &str) -> bool {
 }
 
 fn probe_dir(path: &Path) -> bool {
-    if fs::create_dir_all(path).is_err() {
-        return false;
+    let euid = unsafe { libc::geteuid() };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.uid() != euid {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if builder.create(path).is_err() {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            if !meta.is_dir() || meta.uid() != euid {
+                return false;
+            }
+        }
+        Err(_) => return false,
     }
     let probe = path.join(".probe");
     let ok = OpenOptions::new()
