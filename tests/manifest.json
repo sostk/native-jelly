@@ -1757,7 +1757,7 @@
           "mode": "rapid",
           "script": "gap=50,200,-10,-10,-10,-10",
           "final_s": 160,
-          "_note": "rapid 10s-back taps at the D-pad auto-repeat cadence - the historical stale-audio-silence repro shape (AUDIO_STALE_AHEAD guard). See the seek_rapid_h264 note for why gap=50 and not 300."
+          "_note": "rapid 10s-back taps at the D-pad auto-repeat cadence - the shape that once left seconds of silence, by feeding audio read before the seek after it. See the seek_rapid_h264 note for why gap=50 and not 300."
         }
       ],
       "expect": {

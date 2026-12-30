@@ -59,6 +59,7 @@ pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, writt
 use nj_base::task::MainThread;
 #[cfg(test)]
 use shared::SubCue;
+pub(crate) use shared::DemuxSeek;
 pub(crate) use shared::HlsAutomaticTransition;
 pub(crate) use shared::HlsClockFenceError;
 /// one rect of an image-subtitle display set — the demuxer builds them, the HUD draws them

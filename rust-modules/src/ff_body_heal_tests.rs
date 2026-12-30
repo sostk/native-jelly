@@ -175,6 +175,7 @@ fn with_sized_source<R>(port: u16, size: i64, f: impl FnOnce(*mut c_void) -> R) 
         bounce: Vec::new(),
         bounce_pos: 0,
         heal: HealBudget::default(),
+        reposition_refused: false,
     };
     let op = &mut state as *mut AvioState as *mut c_void;
     assert_eq!(seek_cb(op, 0, SEEK_SET), 0, "the first open");

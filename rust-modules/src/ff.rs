@@ -2411,6 +2411,9 @@ struct AvioState {
     /// FFmpeg may heal it through `seek_cb`; only an operation that still returns failure may
     /// publish it to the player.
     io_failed: bool,
+    /// The last reposition asked of `seek_cb` ended with the reopen refused. Matroska's seek drops
+    /// that answer, so `av_seek_frame` alone cannot say it.
+    reposition_refused: bool,
     /// Time spent inside successful body reads only. Request setup, PMS JIT production, TTFB and
     /// demux/probe work intentionally stay out of this network-rate clock and remain in the
     /// enclosing segment's total acquisition clock.
@@ -3098,6 +3101,7 @@ extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         if let Some(cs) = hopped_to_tls {
             s.src = Src::Curl(cs);
         }
+        s.reposition_refused = !ok;
         if !ok {
             return -1;
         }
@@ -5036,6 +5040,7 @@ unsafe fn hls_input(
             bounce: Vec::new(),
             bounce_pos: 0,
             heal: HealBudget::default(),
+            reposition_refused: false,
         }),
         avio: std::ptr::null_mut(),
         fmt: std::ptr::null_mut(),
@@ -9452,6 +9457,7 @@ pub(crate) fn demux(
                     bounce: Vec::new(),
                     bounce_pos: 0,
                     heal: HealBudget::default(),
+                    reposition_refused: false,
                 });
                 let buf = av_malloc(65536) as *mut u8;
                 if buf.is_null() {
@@ -9892,13 +9898,15 @@ pub(crate) fn demux(
                 // Restarted (and the lane's grant withdrawn) by every seek and at loop exit.
                 let mut headroom = PreAudioHeadroom::default();
                 let mut adts_clock = AdtsClock::default();
+                // The seek generation this thread reads under, which the lanes take.
+                let mut reading = 0;
                 SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
                 // INNER read loop
                 loop {
                     // Direct-play seek (and the armed resume, which is just a seek published before
-                    // the first read): the pump leaves a target ns in SHARED.seek_to_ns and THIS
+                    // the first read): the pump leaves a target in SHARED.demux_seek and THIS
                     // thread — the only one that ever touches `fmt` — av_seek_frame's between two
-                    // av_read_frame calls. A transcode leaves seek_to_ns=-1 (start.mkv is already
+                    // av_read_frame calls. A transcode leaves none (start.mkv is already
                     // 0-based at &offset) and so skips this.
                     //
                     // It used to be an INTERRUPT instead: the pump shutdown(2)'d the socket to break
@@ -9908,11 +9916,11 @@ pub(crate) fn demux(
                     // so libavformat treats a read error as recoverable, calls seek_cb, and gets a
                     // brand-new connection at the same offset — av_read_frame never returned an
                     // error, the inner loop never broke, and no reopen ever happened. Every
-                    // direct-play seek ran out the stuck-watchdog on PRE-seek packets
-                    // (`rebase: dropping stale kf` at the old position) and escalated to a full
-                    // reload. Seeking here needs no interrupt at all, so nothing can race it.
-                    let seek_ns = SHARED.seek_to_ns.swap(-1, Ordering::Acquire);
-                    if seek_ns >= 0 {
+                    // direct-play seek ran out the stuck-watchdog on PRE-seek packets and
+                    // escalated to a full reload. Seeking here needs no interrupt at all; what this
+                    // thread still pushes before it gets here, the lanes refuse (`aq_take_only`).
+                    let seek = SHARED.demux_seek.lock().unwrap().take();
+                    if let Some(crate::player::DemuxSeek { target_ns: seek_ns, generation }) = seek {
                         // These are content from the old seek epoch until the first new packets land.
                         // Reset both the buffer facts and the transfer-window hysteresis together so
                         // a seek cannot splice old reserve into a new low-rate observation.
@@ -9942,11 +9950,36 @@ pub(crate) fn demux(
                         let ts = av_rescale_q(seek_ns, NS_TB, stream_time_base(vst));
                         // Fence completed renders from the old position before new packets arrive.
                         crate::player::ass_source::seek(ass_generation);
+                        state.reposition_refused = false;
                         let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
+                        let refused = state.reposition_refused;
+                        let failed = sr < 0 || refused;
                         crate::player::log(&format!(
-                            "ff: seek {}s rv={sr}",
-                            seek_ns / 1_000_000_000
+                            "ff: seek {}s rv={sr}{}",
+                            seek_ns / 1_000_000_000,
+                            if refused { " (reopen refused)" } else { "" }
                         ));
+                        // A failed seek to a generation the lanes do not take yet leaves nothing to read
+                        // until the pump asks again or reloads: they refuse what would be read, so they
+                        // would never make this thread wait, and at the end of the file nobody would be
+                        // left to ask. Teardown aborts the lanes before it joins. Under the generation
+                        // they take already (a fresh Load; a repeat of a seek that has landed) it reads on.
+                        if failed && generation != reading {
+                            while SHARED.demux_seek.lock().unwrap().is_none()
+                                && !crate::aq::aq_is_aborted(aq_p)
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            if crate::aq::aq_is_aborted(aq_p) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if !failed {
+                            crate::aq::aq_reads_under(aq_p, generation);
+                            crate::aq::aq_reads_under(aqa_p, generation);
+                            reading = generation;
+                        }
                         headroom.restart(aq_p);
                         SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
                         if let Some(conv) = converter.as_mut() {
