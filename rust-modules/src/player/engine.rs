@@ -1073,8 +1073,16 @@ fn load_audio_codec(
     if is_dts && dts_receiver_ready {
         return Some(("DTS", 4, false));
     }
-    if caps.converts_audio_track(codec, channels) {
+    let effective_caps = if is_dts && caps.dts_passthrough && !dts_receiver_ready {
+        std::borrow::Cow::Owned(caps.without_dts_passthrough())
+    } else {
+        std::borrow::Cow::Borrowed(caps)
+    };
+    if effective_caps.converts_audio_track(codec, channels) {
         return Some(("AC3", 1, true));
+    }
+    if is_dts && caps.dts_passthrough && !dts_receiver_ready && !effective_caps.audio_supports(codec, channels) {
+        return None;
     }
     audio_payload_codec(codec).map(|(name, diagnostic)| (name, diagnostic, false))
 }
@@ -6258,11 +6266,28 @@ mod sink_envelope_tests {
         let mut gst_off = dts_on.clone();
         gst_off.native_audio_limits.insert("dts".into(), 0);
         assert_eq!(load_audio_codec("dts", 6, &gst_off, false), Some(("AC3", 1, true)), "gstcool disabling native DTS must still convert on TV");
+        assert_eq!(
+            load_audio_codec("dts", 6, &gst_off.clone().with_dts_passthrough(), false),
+            Some(("AC3", 1, true)),
+            "mid-start receiver loss falls back to AC-3 conversion"
+        );
+        let mut gst_off_no_conv = gst_off.clone();
+        gst_off_no_conv.dts_audio_converter = false;
+        assert_eq!(
+            load_audio_codec("dts", 6, &gst_off_no_conv.with_dts_passthrough(), false),
+            None,
+            "mid-start receiver loss refuses native DTS when neither native decode nor conversion is available"
+        );
         let mut native6 = dts_on.clone();
         native6.audio = "aac,ac3,eac3,dts".into();
         native6.audio_channels.insert("dts".into(), 6);
         assert_eq!(load_audio_codec("dts", 6, &native6, false), Some(("DTS", 4, false)), "native DTS/6 stays native");
         assert_eq!(load_audio_codec("dca", 8, &native6, false), Some(("DTS", 4, false)), "DTS-HD 7.1 stays native core");
+        assert_eq!(
+            load_audio_codec("dts", 6, &native6.clone().with_dts_passthrough(), false),
+            Some(("DTS", 4, false)),
+            "mid-start receiver loss keeps native DTS/6 when the TV decodes it"
+        );
         let mut native2 = dts_on;
         native2.audio = "aac,ac3,eac3,dts".into();
         native2.audio_channels.insert("dts".into(), 2);

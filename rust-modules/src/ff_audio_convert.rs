@@ -32,6 +32,18 @@ pub(super) const REANCHOR_NS: i64 = 100_000_000;
 /// `av_opt_set`'s `search_flags`: look in the object's children (where `dca`'s `core_only` lives).
 const AV_OPT_SEARCH_CHILDREN: c_int = 1;
 
+/// FFmpeg `dca` decoder option selecting the core stream instead of XLL/XBR/X96 extensions.
+pub(super) const DTS_CORE_ONLY_OPT: &[u8] = b"core_only\0";
+
+/// Consecutive packets rejected before the first decoded frame before giving up on the converter
+/// (e.g. coreless DTS Express / LBR with `core_only=1`), so the demuxer sets
+/// `native_audio_header_refused` and falls back to server transcoding instead of playing silent.
+const MAX_INITIAL_BAD_PACKETS: u32 = 32;
+
+fn initial_bad_packet_limit_reached(encoder_opened: bool, bad_packets: u32) -> bool {
+    !encoder_opened && bad_packets >= MAX_INITIAL_BAD_PACKETS
+}
+
 // FFmpeg's `AV_CH_*` channel bits (libavutil/channel_layout.h), stable across majors.
 const FL: u64 = 1 << 0;
 const FR: u64 = 1 << 1;
@@ -293,13 +305,6 @@ pub(super) fn ac3_bitrate(channels: usize) -> i64 {
     }
 }
 
-/// Should the demuxer convert the selected track? `declared` is the codec the route carries, which
-/// the Load declared as AC-3 (`player::engine::load_audio_codec`).
-pub(super) fn wants_conversion(declared: &str) -> bool {
-    let id = nj_platform::devcaps::audio_codec_id(declared);
-    nj_platform::devcaps::CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
-}
-
 #[inline]
 unsafe fn peek_i32(base: *const c_void, off: usize) -> i32 {
     *((base as *const u8).add(off) as *const i32)
@@ -374,7 +379,7 @@ impl Converter {
             // Decode only the DTS core (skipping costly XLL/XBR/X96 extensions); best-effort.
             let rv = av_opt_set(
                 c.dec as *mut c_void,
-                b"core_only\0".as_ptr() as *const c_char,
+                DTS_CORE_ONLY_OPT.as_ptr() as *const c_char,
                 b"1\0".as_ptr() as *const c_char,
                 AV_OPT_SEARCH_CHILDREN,
             );
@@ -497,14 +502,21 @@ impl Converter {
     }
 
     /// Decode one demuxed packet and append the finished AC-3 frames to `out` as (content time ns,
-    /// bytes). `pts_ns` is the packet's own timestamp. An undecodable packet is skipped; `Err` is
-    /// an unconvertible source or a stream that changed shape mid-play, which the caller treats as
-    /// unfeedable.
+    /// bytes). `pts_ns` is the packet's own timestamp. Occasional undecodable packets are skipped;
+    /// `Err` is an unconvertible source, a persistent run of rejected packets before the first
+    /// decoded frame (such as coreless DTS with `core_only=1`), or a stream that changed shape
+    /// mid-play, which the caller treats as unfeedable.
     pub(super) unsafe fn push(&mut self, pkt: *mut AVPacket, pts_ns: Option<i64>, out: &mut Vec<(i64, Vec<u8>)>) -> Result<(), String> {
         if avcodec_send_packet(self.dec, pkt) < 0 {
-            self.bad_packets += 1;
+            self.bad_packets = self.bad_packets.saturating_add(1);
             if self.bad_packets == 1 {
                 crate::player::log("ff: audio convert: the decoder rejected a packet; skipping");
+            }
+            if initial_bad_packet_limit_reached(self.encoder.is_some(), self.bad_packets) {
+                return Err(format!(
+                    "{} decoder rejected {} consecutive packets before first frame",
+                    self.source_name, self.bad_packets
+                ));
             }
             return Ok(());
         }
@@ -584,6 +596,7 @@ impl Converter {
     /// A seek: forget the decoder's state and the samples in hand; the next packet re-anchors.
     pub(super) unsafe fn reset(&mut self) {
         avcodec_flush_buffers(self.dec);
+        self.bad_packets = 0;
         if let Some(st) = self.encoder.as_mut() {
             st.fifo.reset();
         }

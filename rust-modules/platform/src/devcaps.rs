@@ -281,10 +281,22 @@ pub struct Caps {
     /// ([`Caps::with_dts_passthrough`]). False in `assumed()` and in the table read;
     /// [`effective_caps`] sets it for a play attempt.
     pub dts_passthrough: bool,
+    /// Native DTS state saved by [`Caps::with_dts_passthrough`] so [`Caps::without_dts_passthrough`]
+    /// can restore the TV's real native capability if the receiver disappears before `Load`.
+    #[doc(hidden)]
+    pub native_dts_before_passthrough: Option<NativeDtsSnapshot>,
     /// Dolby TrueHD may go to an external receiver unconverted (MAT bursts, where the player has a
     /// route for them). Its own switch since issue #50: a soundbar can decode TrueHD and not DTS.
     /// False in `assumed()` and in the table read; [`effective_caps`] sets it for a play attempt.
     pub truehd_passthrough: bool,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeDtsSnapshot {
+    in_audio: bool,
+    audio_channels: Option<u32>,
+    native_limit: Option<u32>,
 }
 
 /// The value [`caps`] answers before [`probe`] has run: [`Caps::assumed`].
@@ -318,6 +330,7 @@ impl Caps {
             converted_audio_limits: Default::default(),
             dv_first_picture: DvFirstPicture::AnyIrap,
             dts_passthrough: false,
+            native_dts_before_passthrough: None,
             truehd_passthrough: false,
         }
     }
@@ -727,6 +740,7 @@ fn parse(s: &str) -> Option<Caps> {
         converted_audio_limits: Default::default(),
         dv_first_picture: DvFirstPicture::AnyIrap,
         dts_passthrough: false,
+        native_dts_before_passthrough: None,
         truehd_passthrough: false,
     })
 }
@@ -904,6 +918,13 @@ impl Caps {
     /// stored refusal of the `DTS` declaration no longer apply. Any width is admitted up to
     /// [`DTS_PASSTHROUGH_MAX_CHANNELS`].
     pub fn with_dts_passthrough(mut self) -> Caps {
+        if !self.dts_passthrough {
+            self.native_dts_before_passthrough = Some(NativeDtsSnapshot {
+                in_audio: self.audio_has("dts"),
+                audio_channels: self.audio_channels.get("dts").copied(),
+                native_limit: self.native_audio_limits.get("dts").copied(),
+            });
+        }
         self.dts_passthrough = true;
         self.native_audio_limits.remove("dts");
         self.audio_channels.insert("dts".into(), DTS_PASSTHROUGH_MAX_CHANNELS);
@@ -911,6 +932,30 @@ impl Caps {
             self.audio = if self.audio.is_empty() { "dts".into() } else { format!("{},dts", self.audio) };
         }
         self
+    }
+
+    /// Restore the TV's pre-passthrough native DTS capability when a receiver disconnects between
+    /// capability selection and pipeline start.
+    pub fn without_dts_passthrough(&self) -> Caps {
+        if !self.dts_passthrough {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.dts_passthrough = false;
+        if let Some(snap) = next.native_dts_before_passthrough.take() {
+            if !snap.in_audio {
+                next.audio = next.audio.split(',').filter(|c| !c.is_empty() && *c != "dts").collect::<Vec<_>>().join(",");
+            }
+            match snap.audio_channels {
+                Some(ch) => { next.audio_channels.insert("dts".into(), ch); }
+                None => { next.audio_channels.remove("dts"); }
+            }
+            match snap.native_limit {
+                Some(lim) => { next.native_audio_limits.insert("dts".into(), lim); }
+                None => { next.native_audio_limits.remove("dts"); }
+            }
+        }
+        next
     }
 
     pub fn minus(&self, rows: &[Refusal], build: &str) -> Caps {
@@ -1642,7 +1687,9 @@ mod tests {
         assert_eq!(on.clone().with_dts_passthrough(), on, "idempotent");
         let mut no_dts = Caps::assumed();
         no_dts.audio.clear();
-        assert_eq!(no_dts.with_dts_passthrough().audio, "dts");
+        assert_eq!(no_dts.clone().with_dts_passthrough().audio, "dts");
+        assert_eq!(no_dts.clone().with_dts_passthrough().with_dts_passthrough().without_dts_passthrough(), no_dts);
+        assert_eq!(caps.clone().with_dts_passthrough().without_dts_passthrough(), caps);
         assert!(!Caps::assumed().dts_passthrough, "off unless an attempt turns it on");
         assert!(!Caps::assumed().truehd_passthrough, "off unless an attempt turns it on");
     }

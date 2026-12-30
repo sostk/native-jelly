@@ -222,7 +222,19 @@ impl<'a> Capabilities<'a> {
             .chain(self.converted_channel_limits())
             .collect();
         if dts_fallback {
-            limits.push(("dts", self.device.converted_dts_max_channels()));
+            let conv_max = self.device.converted_dts_max_channels();
+            if self.device.forced_admits_dts() {
+                match self.device.native_audio_limits.get("dts").copied() {
+                    // No hard native exclusion: Forced mode keeps native DTS uncapped.
+                    None => {}
+                    Some(0) => limits.push(("dts", conv_max)),
+                    Some(native_max) => {
+                        limits.push(("dts", devcaps::source_channel_ceiling("dts", native_max).max(conv_max)));
+                    }
+                }
+            } else {
+                limits.push(("dts", conv_max));
+            }
         }
         limits
     }
@@ -544,6 +556,19 @@ mod tests {
         let caps = Capabilities::of(&native6, DvCapability::Unknown);
         assert_eq!(caps.audio_codecs().iter().filter(|&&c| c == "dts").count(), 1);
         assert_eq!(caps.audio_channel_limits(), [("dts", 8)]);
+        assert_eq!(caps.forced_audio_channel_limits(), []);
+
+        let mut native6_conv2 = native6.clone();
+        native6_conv2.native_audio_limits.insert("dts".into(), 6);
+        native6_conv2.converted_audio_limits.insert("dts".into(), 2);
+        let caps = Capabilities::of(&native6_conv2, DvCapability::Unknown);
+        assert_eq!(caps.forced_audio_channel_limits(), [("dts", 8)]);
+
+        let mut native_off_conv2 = native6;
+        native_off_conv2.native_audio_limits.insert("dts".into(), 0);
+        native_off_conv2.converted_audio_limits.insert("dts".into(), 2);
+        let caps = Capabilities::of(&native_off_conv2, DvCapability::Unknown);
+        assert_eq!(caps.forced_audio_channel_limits(), [("dts", 2)]);
 
         let passthrough = no_dts.clone().with_dts_passthrough();
         let caps = Capabilities::of(&passthrough, DvCapability::Unknown);

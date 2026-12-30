@@ -167,6 +167,23 @@ fn bitrates_follow_the_output_width() {
 #[test]
 fn dts_core_only_option_name_is_nul_terminated() {
     assert_eq!(AV_OPT_SEARCH_CHILDREN, 1);
+    assert_eq!(DTS_CORE_ONLY_OPT.last(), Some(&0));
+    assert_eq!(
+        std::ffi::CStr::from_bytes_with_nul(DTS_CORE_ONLY_OPT)
+            .expect("valid CStr")
+            .to_str(),
+        Ok("core_only")
+    );
+}
+
+#[test]
+fn initial_bad_packet_limit_triggers_only_before_first_frame() {
+    assert!(!initial_bad_packet_limit_reached(false, 0));
+    assert!(!initial_bad_packet_limit_reached(false, MAX_INITIAL_BAD_PACKETS - 1));
+    assert!(initial_bad_packet_limit_reached(false, MAX_INITIAL_BAD_PACKETS));
+    assert!(initial_bad_packet_limit_reached(false, MAX_INITIAL_BAD_PACKETS + 10));
+    assert!(!initial_bad_packet_limit_reached(true, MAX_INITIAL_BAD_PACKETS));
+    assert!(!initial_bad_packet_limit_reached(true, u32::MAX));
 }
 
 // ---- through the real bundled FFmpeg (`make check-ffmpeg`) ------------------------------------
