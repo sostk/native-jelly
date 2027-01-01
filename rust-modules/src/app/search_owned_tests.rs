@@ -283,6 +283,15 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
             })] }).collect());
     frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]);
     let field = d.focus().unwrap();
+    // the first card of each shelf, met by walking down and back up
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        frame(&mut d, &mut rig, AppArg::Search, tick(0), script_key(Key::Down, tick(0)));
+        results.push(d.focus().unwrap());
+    }
+    for _ in 0..3 { frame(&mut d, &mut rig, AppArg::Search, tick(0), script_key(Key::Up, tick(0))); }
+    assert_eq!(d.focus(), Some(field));
+    for _ in 0..80 { frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]); }
     let field_y = |d: &Dispatcher<AppHost>, rig: &Bridge| {
         let parts = CxParts { tick: tick(0), press: Default::default(),
             focus: d.input.engine.read(InputOwner::Entry(field.entry)), owner: InputOwner::Entry(field.entry) };
@@ -304,9 +313,32 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
         assert_eq!(placed.clip.y, crate::ui::widgets::TOP_BAR_BOTTOM,
             "scrolling under the tab track must not leave an active page hit above its floor");
     }
+    // The field has left the screen: the first direction enters the page next to the pointer.
+    let rect = |d: &Dispatcher<AppHost>, rig: &Bridge, key: FocusKey<u32>| {
+        let parts = CxParts { tick: tick(79), press: Default::default(), focus: Default::default(),
+            owner: InputOwner::Entry(key.entry) };
+        let cx = parts.cx::<AppHost>(rig.views_with(crate::route::idle_session_for_test()), &rig.measure);
+        d.top_screen().unwrap().place(&key.elem, &cx, At::Drawn).unwrap()
+    };
+    assert!(!crate::ui::focus::shown(&rect(&d, &rig, field), crate::ui::Rect::FULL), "premise: the field is off the screen");
+    assert!(d.input.engine.read(InputOwner::Entry(field.entry)).page_held, "the wheel holds the page");
+    let stops: Vec<_> = results.iter().map(|&key| {
+        let placed = rect(&d, &rig, key);
+        crate::ui::screen::Stop { key, rect: placed.rect, rest_rect: placed.rest_rect, clip: placed.clip,
+            hover: crate::ui::screen::Hover::Focus, activate: crate::ui::screen::Activate::Press }
+    }).collect();
+    let show = stops[1];
+    d.input.hit.fill(stops);
+    d.input.hit.swap();
+    d.input.hit.resolve(Some(field.entry), crate::ui::hit::PointerKind::Move, show.rect.cx(), show.rect.cy(), None);
     frame(&mut d, &mut rig, AppArg::Search, tick(80), script_key(Key::Down, tick(80)));
-    frame(&mut d, &mut rig, AppArg::Search, tick(81), script_key(Key::Up, tick(81)));
-    for i in 82..160 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
+    assert_eq!(d.focus(), Some(show.key), "the card at the pointer, not the first below the field");
+    assert!(!d.input.engine.read(InputOwner::Entry(field.entry)).page_held, "a key takes the page back");
+    for i in 0..4 {
+        if d.focus() == Some(field) { break; }
+        frame(&mut d, &mut rig, AppArg::Search, tick(81 + i), script_key(Key::Up, tick(81 + i)));
+    }
+    for i in 85..160 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
     assert_eq!(d.focus(), Some(field));
     assert!((field_y(&d, &rig) - before).abs() < 0.5, "D-pad focus reveals the field again");
     frame(&mut d, &mut rig, AppArg::Search, tick(160), script_key(Key::Ok, tick(160)));
@@ -1047,4 +1079,64 @@ fn owned_search_ok_on_a_collection_requests_its_collection_page() {
     let (selected, _) = rig.search_selection(&d, entry, ret.focus).unwrap();
     assert!(matches!(selected, crate::search::Item::Collection(c) if c.item.rk == "50007"));
     crate::catalog::reset_servers_for_test();
+}
+
+/// **A shelf that glides under the pointer is the pointer's**, also when the pointer has moved nothing
+/// before: with the shelf's heading at the edge there is no card to hover. The focus slides away with its
+/// card, so it shows itself when the pointer hides, and OK that comes first opens nothing.
+#[test]
+fn a_shelf_that_glided_its_focus_away_shows_it_when_the_pointer_hides() {
+    let _serial = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("owned-search-pan");
+    session.watching("synthetic-pan");
+    crate::catalog::reset_servers_for_test();
+    for ok_first in [false, true] {
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        rig.search_run(crate::stores::search::SearchCmd::SetQuery("pan".into()));
+        rig.stores.search.publish_shelves_for_test(vec![crate::search::Shelf { kind: crate::search::Kind::Movie,
+            items: (0..20).map(|i| crate::search::Item::Media(crate::catalog_fetch::PmsMovie {
+                rk: format!("synthetic-{i}"), title: "Synthetic pan result".into(), ..Default::default() })).collect() }]);
+        frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]);
+        frame(&mut d, &mut rig, AppArg::Search, tick(1), script_key(Key::Down, tick(1)));
+        // every card, met by a walk along the shelf and back
+        let mut cards = vec![d.focus().unwrap()];
+        for _ in 1..20 { frame(&mut d, &mut rig, AppArg::Search, tick(1), script_key(Key::Right, tick(1))); cards.push(d.focus().unwrap()); }
+        for _ in 1..20 { frame(&mut d, &mut rig, AppArg::Search, tick(1), script_key(Key::Left, tick(1))); }
+        for i in 2..120 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
+        assert_eq!(d.focus(), Some(cards[0]));
+        let place = |d: &Dispatcher<AppHost>, rig: &Bridge, key: FocusKey<u32>| {
+            let parts = CxParts { tick: tick(120), press: Default::default(), focus: Default::default(),
+                owner: InputOwner::Entry(key.entry) };
+            let cx = parts.cx::<AppHost>(rig.views_with(crate::route::idle_session_for_test()), &rig.measure);
+            d.top_screen().unwrap().place(&key.elem, &cx, At::Drawn).unwrap()
+        };
+        let (x, y) = (1910.0, place(&d, &rig, cards[0]).rect.y - 30.0);
+        let held = |d: &Dispatcher<AppHost>| d.input.engine.read(InputOwner::Entry(cards[0].entry)).page_held;
+        frame(&mut d, &mut rig, AppArg::Search, tick(120), vec![InputEvent { at: tick(120), source: Source::Sdl,
+            kind: InputKind::Pan { dx: 25.0, x, y: 1000.0 } }]);
+        assert!(!held(&d), "nothing slides there, and the page goes on following its focus");
+        for i in 120..180 {
+            frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![InputEvent { at: tick(i), source: Source::Sdl,
+                kind: InputKind::Pan { dx: 25.0, x, y } }]);
+        }
+        assert_eq!(d.focus(), Some(cards[0]), "a glide leaves the focus on its card");
+        assert!(held(&d));
+        let shows = |d: &Dispatcher<AppHost>, rig: &Bridge, key| crate::ui::focus::shown(&place(d, rig, key), crate::ui::Rect::FULL);
+        assert!(!shows(&d, &rig, cards[0]), "premise: the card has slid off the screen");
+        let stops = cards.iter().map(|&key| {
+            let placed = place(&d, &rig, key);
+            crate::ui::screen::Stop { key, rect: placed.rect, rest_rect: placed.rest_rect, clip: placed.clip,
+                hover: crate::ui::screen::Hover::Focus, activate: crate::ui::screen::Activate::Press }
+        }).collect();
+        d.input.hit.fill(stops);
+        d.input.hit.swap();
+        d.input.hit.resolve(Some(cards[0].entry), crate::ui::hit::PointerKind::Move, x, y, None);
+        let next = if ok_first { script_key(Key::Ok, tick(180)) }
+            else { vec![InputEvent { at: tick(180), source: Source::Sdl, kind: InputKind::PointerHidden }] };
+        frame(&mut d, &mut rig, AppArg::Search, tick(180), next);
+        let now = d.focus().unwrap();
+        assert!(now != cards[0] && shows(&d, &rig, now), "ok first {ok_first}: the focus is on a card that shows");
+        assert!(d.input.arm.is_none(), "ok first {ok_first}: nothing is about to open");
+    }
 }

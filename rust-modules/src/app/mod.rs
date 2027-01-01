@@ -83,7 +83,7 @@ pub(crate) const SDL_TEXTINPUT: u32 = 0x303;
 use crate::ui::consts::{
     classify, is_bound, is_ok, Key, SDLK_DOWN, SDLK_ESCAPE, SDLK_LEFT, SDLK_PAGEDOWN,
     SDLK_PAGEUP, SDLK_RETURN, SDLK_RIGHT, SDLK_UP, WCODE_CH_DOWN_KEY, WCODE_CH_UP_KEY, WCODE_PAUSE,
-    WCODE_PLAY, WCODE_POINTER_HIDDEN, WCODE_STOP,
+    WCODE_PLAY, WCODE_POINTER_HIDDEN, WCODE_POINTER_SHOWN, WCODE_STOP,
 };
 // The window we ASK SDL for. `surface::probe` then reads back what we actually got.
 const SCR_W: c_int = nj_base::surface::LOGICAL_W as c_int;

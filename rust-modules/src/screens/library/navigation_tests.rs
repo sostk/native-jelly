@@ -390,6 +390,7 @@ fn a_listing_under_shelves_is_read_out_in_its_own_place() {
         assert_eq!((overlay.kind, overlay.tiles.map(|tiles| tiles.first.y)), (kind, Some(first)));
         assert!(!page.toolbar_shown(), "there is nothing to order or filter");
         assert_eq!(page.first_group(), page.shelves[0].group, "the focus stays with the shelves");
+        assert_eq!(page.group_at(page.layout.row_reveal(0)), page.shelves[1].group, "also for a page that comes back at the listing");
         let retry = page.place(&RETRY, &cx, At::SpringTarget);
         assert_eq!(retry.is_some(), kind == StatusKind::Failed);
         assert!(retry.is_none_or(|retry| retry.rect.y > first));
@@ -421,6 +422,30 @@ fn try_again_hands_the_focus_to_the_wall_it_brought() {
         if items == 0 { assert_eq!(focus, TYPE); continue; }
         assert_eq!(page.pair.detail.index_of(focus), Some(0));
         assert_eq!(page.scroll_target, scroll, "the page does not move");
+    }
+}
+
+/// A page that comes back to the depth its listing had, while the listing is missing: the focus is on
+/// the shelf above it, and that shelf is on screen.
+#[test]
+fn a_page_restored_to_a_missing_listing_shows_the_shelf_it_focuses() {
+    let _guard = nj_base::testlock::serial();
+    let mut fixture = Fixture::new(1, 12, 2);
+    for fetch in [SecFetch::Loading, SecFetch::Failed] {
+        fixture.publish(0, 0);
+        fixture.listing = fixture.listing.clone().with_fetch(fetch, -1);
+        let mut page = fixture.screen();
+        let mut engine = FocusEngine::new();
+        let depth = page.layout.row_reveal(0);
+        page.initial = true;
+        page.restore_scroll = Some(depth);
+        page.scroll.jump(depth);
+        page.scroll_target = depth;
+        fixture.step(&mut page, &mut engine, ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }));
+        let key = engine.current(OWNER).expect("the page takes the focus");
+        assert!(page.shelves[1].elems.contains(&key.elem));
+        let card = page.place(&key.elem, &fixture.cx(&engine), At::Drawn).unwrap().rest_rect;
+        assert!(card.y >= crate::ui::widgets::TOP_BAR_BOTTOM && card.y + card.h <= SCR_H, "{fetch:?}: {}", card.y);
     }
 }
 

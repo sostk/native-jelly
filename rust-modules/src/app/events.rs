@@ -294,9 +294,9 @@ fn encode_pointer(et: u32, x: i32, y: i32) -> [u8; 128] {
 
 /// Synthesize a Magic-Remote pointer click at authored 1920x1080 coords (the browser
 /// remote's click-on-the-stream): two motion events, then button down+up. The first
-/// motion is a >=120px jitter so the accumulated pointer distance defeats the
-/// D-pad-mode pointer gate (`Pointer::mot_accum < 120` swallows small motions after D-pad use);
-/// the second lands on the target. The LG SDL fork's mouse events carry x@20 / y@24
+/// motion lands 200 px beside the target and the second on it, so that a pointer an arrow key
+/// has put away comes back (`Pointer::moved`) and hovers the target before the click, which
+/// counts either way. The LG SDL fork's mouse events carry x@20 / y@24
 /// (i32) — the only fields the handlers read.
 ///
 /// The browser still sends clicks only: forwarding hover moved app focus on every pass of the

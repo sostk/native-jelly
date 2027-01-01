@@ -80,6 +80,8 @@ pub(crate) struct PlaylistsScreen {
     ground: RouteGround,
     ground_ready: bool,
     scroll: crate::ui::Spring,
+    /// Where the wall comes to rest: the focused card's row, or where a wheel put it.
+    scroll_target: f32,
     /// The cards' focus pop, as every wall's. Presentation, not logical state.
     pops: crate::ui::poster_grid::CardPops,
     wait: crate::ui::widgets::PageWait,
@@ -114,7 +116,7 @@ impl PlaylistsScreen {
             entries: Vec::new(), selected: None, draft: TextBuffer::new(String::new(), 0),
             editing: false, notice: Notice::None, pending: None,
             form: FormTable::new(BAND), built: None, edit_scroll: 0.0, ground: RouteGround::new(), ground_ready: false,
-            scroll: crate::ui::Spring::at(0.0), pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
+            scroll: crate::ui::Spring::at(0.0), scroll_target: 0.0, pops: crate::ui::poster_grid::CardPops::new(), wait: Default::default(), preview: None, keys: browse::GridKeys::default() }
     }
 
     /// An item's element key; [`Self::form_rows`] interned every item before building the rows.
@@ -296,12 +298,18 @@ impl PlaylistsScreen {
     }
 
     /// Land a reply if one arrived; the grid's keys follow whatever it changed.
-    fn poll<H: AppLike>(&mut self, strip_focused: bool, fx: &mut Effects<'_, H>) {
-        self.poll_reply(strip_focused, fx);
+    fn poll<H: AppLike>(&mut self, focus_stays: bool, fx: &mut Effects<'_, H>) {
+        self.poll_reply(focus_stays, fx);
         self.keys.sync(&self.lists, &self.entries);
     }
 
-    fn poll_reply<H: AppLike>(&mut self, strip_focused: bool, fx: &mut Effects<'_, H>) {
+    /// The page is being read again while what it shows stays.
+    fn reads_again(&self) -> bool {
+        self.browsing() && self.len() > 0
+            && matches!(&self.pending, Some(Pending { request: Request::List | Request::Entries { .. }, .. }))
+    }
+
+    fn poll_reply<H: AppLike>(&mut self, focus_stays: bool, fx: &mut Effects<'_, H>) {
         let Some(pending) = &self.pending else { return };
         let result = match pending.receipt.try_recv() {
             Ok(result) => result,
@@ -390,9 +398,9 @@ impl PlaylistsScreen {
             (_, Err(Error::Forbidden)) => self.notice = Notice::Forbidden,
             _ => self.notice = Notice::Failed,
         }
-        // Focus is not taken from the tab strip, nor moved by a page that failed once more: its
+        // Focus is not taken from where it has to stay, nor moved by a page that failed once more: its
         // Try again is where it was.
-        if self.browsing() && (strip_focused || (was_unread && self.unread())) {
+        if self.browsing() && (focus_stays || (was_unread && self.unread())) {
             let rows = self.form_rows();
             self.built = Some(self.page);
             self.form.set_or_open(rows, seat.as_ref());
@@ -590,9 +598,12 @@ impl PlaylistsScreen {
             }
             ScreenEvent::Tick(t) => {
                 let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-                self.poll(focus.is_some_and(|e| e >= crate::ui::dispatch::STRIP_BASE), fx);
+                // An answer lands without a seat while the tab strip has the focus. So does one that comes
+                // behind a page the pointer has scrolled: a seat would take the page back to the focus.
+                let on_strip = focus.is_some_and(|e| e >= crate::ui::dispatch::STRIP_BASE);
+                self.poll(on_strip || (cx.focus.page_held && self.reads_again()), fx);
                 self.wait.tick(self.browsing() && self.len() == 0 && self.pending.is_some(), *t, &mut fx.present());
-                if self.browsing() { self.tick_grid(focus, t.dt(), fx); }
+                if self.browsing() { self.tick_grid(focus, cx.focus.page_held, t.dt(), fx); }
                 else { self.form.table.update(t.dt(), self.layout().sectioned_table().h); }
             }
             ScreenEvent::Activate(key) => self.activate(*key, fx),
@@ -616,10 +627,9 @@ impl PlaylistsScreen {
             }
             ScreenEvent::Input(input) => match &input.kind {
                 InputKind::Wheel { dy } if self.browsing() => {
-                    let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-                    if let Some(target) = self.wheel_destination(focus, *dy) {
-                        fx.seat(FocusTarget::Elem(target));
-                    }
+                    // The next tick holds the target to the page (`card_row::held_target`).
+                    self.scroll_target = crate::ui::card_row::wheel(self.scroll_target, *dy, f32::INFINITY);
+                    fx.invalidate(Provenance::Input);
                 }
                 InputKind::SystemKeyboard(false) if self.editing => {
                     self.editing = false;
@@ -700,6 +710,7 @@ impl<H: AppLike> Screen<H> for PlaylistsScreen {
     }
     fn ground_ready(&self) -> bool { self.ground_ready }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
+    fn glides(&self) -> bool { self.browsing() }
 }
 
 impl LogicalState for PlaylistsScreen {
@@ -875,7 +886,7 @@ mod tests {
             s.page = Page::Entries;
             s.keys.sync(&s.lists, &s.entries);
             s.scroll = crate::ui::Spring::at(900.0);
-            for _ in 0..30 { effects(&mut s, |s, fx| s.tick_grid(Some(elem), 1.0 / 60.0, fx)); }
+            for _ in 0..30 { effects(&mut s, |s, fx| s.tick_grid(Some(elem), false, 1.0 / 60.0, fx)); }
             assert_eq!(s.scroll.pos == 900.0, stays, "{elem}: {}", s.scroll.pos);
         }
     }
@@ -1250,6 +1261,46 @@ mod tests {
         assert!(s.read_out(0).is_none());
         assert!(s.grid_group(browse::RETRY).is_none());
         assert!(s.form.index_of(&Action::Retry).is_none());
+    }
+
+    /// A playlist is read again behind the page after an entry has moved or gone. The answer, or none,
+    /// leaves the page to the pointer that has scrolled it; a page that follows its focus seats it.
+    #[test]
+    fn an_answer_behind_the_page_does_not_take_it_from_the_pointer() {
+        let _lock = nj_base::testlock::serial();
+        for (held, fails) in [(true, false), (true, true), (false, false)] {
+            let mut s = screen();
+            s.entries = (0..40).map(|i| Entry { id: format!("e{i}"), rating_key: format!("{i}"), ..Default::default() }).collect();
+            s.selected = None;
+            install(&mut s, Page::Entries);
+            s.built = Some(Page::Entries);
+            s.keys.sync(&s.lists, &s.entries);
+            let rows = s.form_rows();
+            s.form.set_or_open(rows, Some(&Action::Entry("e0".into())));
+            let reply = effects(&mut s, |s, fx| s.load_entries(fx)).into_iter().find_map(|fx| match fx {
+                Fx::App(AppFx::Playlist { reply, .. }) => Some(reply), _ => None,
+            }).unwrap();
+            let run = |s: &mut PlaylistsScreen, ev: ScreenEvent<InnerHost>| {
+                let cx = Cx {
+                    views: crate::stores::browse::DirectoryView::empty_for_test(),
+                    tick: Default::default(),
+                    measure: &crate::ui::fixture::FixtureMeasure,
+                    press: Default::default(),
+                    focus: nj_machine::machine::FocusRead { current: s.elem(0).map(|elem| s.key(elem)), page_held: held, ..Default::default() },
+                    owner: nj_machine::machine::InputOwner::Entry(EntryId(3)),
+                };
+                effects(s, |s, fx| { s.step(&ev, &cx, fx); })
+            };
+            run(&mut s, ScreenEvent::Input(nj_machine::machine::InputEvent { at: Default::default(),
+                source: nj_machine::machine::Source::Script, kind: InputKind::Wheel { dy: -2.0 } }));
+            let mut entries = s.entries.clone();
+            entries.pop();
+            reply.send(if fails { Err(Error::Failed) } else { Ok(Reply::Entries(entries)) }).unwrap();
+            let out = run(&mut s, ScreenEvent::Tick(nj_machine::machine::Tick { ms: 0, dt_us: 16_667 }));
+            assert!(s.pending.is_none(), "premise: the answer landed");
+            assert_eq!(s.entries.len(), if fails { 40 } else { 39 });
+            assert_eq!(out.iter().any(|fx| matches!(fx, Fx::Seat(_))), !held, "held {held}, fails {fails}");
+        }
     }
 
     #[test]

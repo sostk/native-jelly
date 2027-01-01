@@ -95,8 +95,7 @@ pub(super) fn trailer_key(
         consts::Key::Left { .. } => Some(TrailerKey::Scrub(false)),
         consts::Key::Right { .. } => Some(TrailerKey::Scrub(true)),
         consts::Key::Down | consts::Key::Back => Some(TrailerKey::Collapse),
-        // EXIT ends the process and STOP is the loop's; PointerHidden is a notification, not a
-        // press. None of the three is the trailer's to swallow.
+        // EXIT ends the process and STOP is the loop's: neither is the trailer's to swallow.
         _ => None,
     }
 }

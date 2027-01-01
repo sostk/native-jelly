@@ -345,6 +345,9 @@ pub(crate) enum PlayerReq {
     More(crate::appkit::more_menu::Action),
     /// Apply the Info card's focused action.
     Info(crate::appkit::info_panel::InfoAction),
+    /// A BACK at `at` (ms) hid the controls, and the pointer goes with them
+    /// (`app::input::Pointer::put_away`): the hand that pressed it would bring them straight back.
+    PointerAway { at: u32 },
     /// The panel took a DOWN past its own bottom: drop the HUD's ring onto the tabs row.
     FocusTabs,
     /// Keep the transport alive while a panel is being read (`HUD_MENU_MS`), or hand it the

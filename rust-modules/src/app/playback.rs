@@ -573,6 +573,7 @@ pub(crate) fn player_requests(
     ok_armed: &mut bool,
     press: &mut crate::ui::press::Press,
     repause_at: &mut i64,
+    ptr: &mut Pointer,
 ) {
     use crate::screens::registry::PlayerReq;
     for req in reqs {
@@ -596,6 +597,7 @@ pub(crate) fn player_requests(
                     player.publish();
                 }
             }
+            PlayerReq::PointerAway { at } => ptr.put_away(at, "BACK"),
             PlayerReq::FocusTabs => {
                 if let Some(player) = super::bridge::player_mut(pages) {
                     player.hud.nav.focus = 2;
@@ -1328,10 +1330,8 @@ pub(crate) unsafe fn key_play(
             set_transport_paused(pa, false);
         }
     }
-    if was_off_player && !ptr.dpad_mode {
-        hide_cursor();
-        ptr.dpad_mode = true;
-        ptr.cur_hidden = true;
+    if was_off_player {
+        ptr.put_away(now, "PLAY");
     }
     if let Some(player) = super::bridge::player_mut(pages) {
         player.hud.extend(now, HUD_LINGER_MS);

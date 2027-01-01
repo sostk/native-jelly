@@ -946,6 +946,26 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             (state & 0xff) == 1,
             state & 0x100 != 0,
         ));
+        // The television's word on its pointer, which comes as a key: without a release, and so from
+        // the second time on as a repeat. Nobody pressed anything, so nothing that follows from a key
+        // may follow from it: the key held down stays held, a click on its way is not cancelled, a
+        // panel or the player's controls do not take it.
+        if matches!(wcode, WCODE_POINTER_SHOWN | WCODE_POINTER_HIDDEN) {
+            if (state & 0xff) != 1 {
+                return;
+            }
+            if wcode == WCODE_POINTER_SHOWN {
+                app.ptr.shown(clock::now());
+            } else {
+                app.ptr.hidden();
+                app.inputs.push(nj_machine::machine::InputEvent {
+                    at: nj_machine::machine::Tick { ms: clock::now(), dt_us: 0 },
+                    source: nj_machine::machine::Source::Sdl,
+                    kind: nj_machine::machine::InputKind::PointerHidden,
+                });
+            }
+            return;
+        }
         // **Does the TREE own this key?** (phase 5b, `app/bridge.rs`'s coexistence
         // contract.) Asked once, here, above all three edges — because the dispatcher's
         // press machine wants ALL of them: `Edge::Down` arms, `Edge::Repeat` is the
@@ -996,6 +1016,9 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                 // Jellyfin login, playlists, RootBack) keep deleting while held. Any other key's
                 // repeat has no reader.
                 app.hold.beat(sym, tree_tick.ms);
+                if is_arrow(key) {
+                    app.ptr.put_away(tree_tick.ms, "an arrow key"); // held, it goes on shaking the remote
+                }
                 if super::input::forwards_native_repeat(sym) {
                     app.inputs.push(super::bridge::key_input(sym, wcode, state, 0, tree_tick, nj_machine::machine::Source::Sdl));
                 }
@@ -1102,54 +1125,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // now, so `tree_owns_key` above already took every key on this route and returned —
         // this chain can never see one.
         // ---- and the arms on key IDENTITY, which the routes above have already had
-        // their pick of. Still one `else if` chain, still in this order: four of its
-        // nine tests carry a route term as well as a key one (this first arm, Stop, the
-        // player's LEFT/RIGHT and the Library pager), so the order is behaviour too.
-        //
-        // The plain syms only (`alt: false`) — the alternate D-pad codes reach no arm
-        // that navigates a non-player screen. See `Key::Left`, which carries that
-        // asymmetry between this test and the player's scrub arm below.
-        if !matches!(app.route(), AppArg::Player)
-            && matches!(
-                key,
-                Key::Up
-                    | Key::Down
-                    | Key::Left { alt: false }
-                    | Key::Right { alt: false }
-            )
-        {
-            // Every non-player route reaching this far down the ladder is an OWNED page
-            // (Home/Library/Search included, since the Search cutover), and an owned page's
-            // directions are taken by `tree_owns_key`'s arm well above this chain — this branch
-            // is reached by nothing and does nothing (`key_move_focus`, the function that used
-            // to live here, was itself already an unconditional no-op and is retired). The
-            // condition stays so this arm keeps its PRECEDENCE over `wcode == WCODE_POINTER_HIDDEN`
-            // below for the documented direction+wcode-hidden combination noted there; removing
-            // the branch instead of its body would let that combination fall through to it.
-        } else if wcode == WCODE_POINTER_HIDDEN {
-            // LG pointer auto-hidden: nothing else to do, but a hidden pointer resting at an
-            // edge no longer scrolls the page (`input::EdgeScroll`).
-            app.ptr.edge.stop();
-            //
-            // THE RAW `wcode`, not `Key::PointerHidden`, and this is the one arm in the
-            // ladder that cannot use the classified value. Its precedence here is
-            // ROUTE-DEPENDENT: the nav arm above it is `!Player && <direction>`, so for
-            // an event carrying BOTH a direction sym and this wcode, Home moves focus
-            // (the nav arm wins, being higher) while the player swallows it (the nav arm
-            // is skipped, and this one catches it before the scrub arm below).
-            //
-            // `classify` is a pure function of the pair and cannot express that — it has
-            // one linear order and no route. Ordering it directions-first reproduces
-            // Home and makes the player SEEK on a pointer notification; ordering it
-            // pointer-first reproduces the player and freezes Home's navigation. So the
-            // classifier keeps directions first (Home correct) and the raw test stays
-            // here, at the position that was always the player's answer.
-            //
-            // Whether any real event carries that pair is unrecorded: nothing in the
-            // tree names the sym beside wcode 0x1e4, `remote_token_key` never emits it,
-            // and the simulator cannot produce one — so `tools/keytable.py` is blind to
-            // this by construction. Settling it needs a `key` line off the television.
-        } else if matches!(key, Key::Ok) {
+        // their pick of.
+        if matches!(key, Key::Ok) {
             key_ok(&mut app.player.session,
                 &mut app.adapters.player,
                 app.last_input,
@@ -1209,27 +1186,22 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         }
     } else if et == SDL_MOUSEMOTION {
         app.last_input = clock::now();
-        app.ptr.last_motion = app.last_input;
-        app.ptr.cur_hidden = false;
         let (mx, my) = ptr_xy(&app.ev);
         if app.boot_initial.is_none() {
             app.rec.input(super::recorder::enc_pointer("pointer", mx as i32, my as i32));
         }
-        if app.ptr.prev_mx >= 0.0 {
-            app.ptr.mot_accum += (mx - app.ptr.prev_mx).abs() + (my - app.ptr.prev_my).abs();
+        // What a BACK does with the pointer is the page's to say, and the page gets it only with the
+        // rest of this batch: a movement behind it in the same batch must not bring back what it hides.
+        let back_waits = app.inputs.iter().any(|event| matches!(event.kind, nj_machine::machine::InputKind::Key {
+            key: nj_machine::machine::Key::Back, edge: nj_machine::machine::Edge::Down, .. }));
+        if !app.ptr.moved(mx, my, app.last_input) || back_waits {
+            return;
         }
-        app.ptr.prev_mx = mx;
-        app.ptr.prev_my = my;
         // **The BARE transport's pointer, handed to the page that owns it** (phase 12,
         // PX-PLAYER). This arm used to raise the HUD and move the scrub preview HERE, on the
         // screen's own fields, and then `return` — so the player page never saw a pointer event
         // at all, and the drag preview kept reading a flag whose producer had become unreachable.
         // Both halves are `PlayerScreen`'s now; what is left is the choice of EVENT.
-        //
-        // It stays AHEAD of the D-pad accumulation gate below, deliberately and as it always was:
-        // over full-screen video a mouse nudge is how the transport is found, and 120 px of
-        // accumulated travel is not what that costs. (`ui::hit`'s own dpad gate still suppresses
-        // hover-driven focus underneath, which is the half that rule is actually about.)
         //
         // A button held down makes this a DRAG rather than a move — §7.5, the one pointer kind
         // that drives a control with no hover and no click.
@@ -1244,12 +1216,6 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                 super::bridge::pointer_input(mx, my, at)
             });
             return;
-        }
-        if app.ptr.dpad_mode {
-            if app.ptr.mot_accum < 120.0 {
-                return;
-            }
-            app.ptr.dpad_mode = false;
         }
         // Hover is the tree's on every screen it owns — `ui::route_screen`'s rule 11
         // ("hover parks focus on every screen in the family") is the HIT MAP's job now.
@@ -1285,10 +1251,9 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                 app.rec.input(super::recorder::enc_pointer("click", cx as i32, cy as i32));
             }
         }
-        // The button is DOWN from here until its up, which is the whole of what the pointer
-        // machine now records about it: motion in that window is a DRAG (§7.5) rather than a
-        // move, and the idle-cursor hide below leaves a held pointer alone.
-        app.ptr.button_down = true;
+        // The button is DOWN from here until its up: motion in that window is a DRAG (§7.5) rather
+        // than a move, and the idle-cursor hide below leaves a held pointer alone.
+        app.ptr.pressed(app.last_input);
         // A FRESH click supersedes a press still in flight from the previous one — the
         // pointer's twin of `begin_fresh_press`'s nav-key abort. Without it, clicking a
         // control and then something else inside the ~210 ms commit window let the first
@@ -1384,60 +1349,48 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         app.ptr.button_down = false;
     } else if et == SDL_MOUSEWHEEL {
         app.last_input = clock::now();
-        if app.last_input.wrapping_sub(app.ptr.last_wheel) > 250 {
+        // **The host reads a DIFFERENT offset, and this one is not the LG-fork
+        // shift `decode_key` documents — it is macOS `libSDL2` again being
+        // sdl2-compat forwarding into SDL3.** `SDL_MouseWheelEvent` on real SDL2
+        // (what the television runs) carries a plain `Sint32 y` at +20, which is
+        // what production code always read. Measured 2026-09-02 by dumping the
+        // polled bytes of an injected -40 tick on this host: `+20` came back 0, and
+        // -40.0 arrived instead as the FLOAT `preciseY` field at `+32` — SDL2's own
+        // struct gained that field in 2.0.18 for fractional trackpad scroll, and
+        // sdl2-compat's round trip apparently only forwards it, leaving the legacy
+        // integer field zeroed for both a genuine trackpad tick and anything
+        // `SDL_PushEvent`d in this shape (item 13's `wheel:<dy>` FIFO token hit
+        // this the first time anything synthesized a wheel event at all — nothing
+        // needed one before). `cfg!`, not `#[cfg]`, so both arms keep compiling.
+        let dy = if cfg!(feature = "hostsim") {
+            rd_f32(&app.ev, 32).round() as i32
+        } else {
+            rd_i32(&app.ev, 20)
+        };
+        app.rec.input(super::recorder::enc_pointer("wheel", 0, dy));
+        if dy == 0 {
+            // a fractional trackpad tick that rounded to nothing (hostsim), or a
+            // `wheel:0` token — not a step in either direction
+            return;
+        }
+        let at = nj_machine::machine::Tick { ms: app.last_input, dt_us: 0 };
+        if super::bridge::page_glides(&app.pages) {
+            // Every page that scrolls takes the wheel as what it is, notch by notch.
+            app.inputs.push(nj_machine::machine::InputEvent {
+                at,
+                source: nj_machine::machine::Source::Sdl,
+                kind: nj_machine::machine::InputKind::Wheel { dy: super::input::wheel_rows(dy) },
+            });
+        } else if super::bridge::owns_input(&app.pages)
+            && app.last_input.wrapping_sub(app.ptr.last_wheel) > 250
+        {
+            // On a list or a panel a tick becomes the DIRECTION KEY it stands for
+            // (`bridge::wheel_input`): one tick is one row, so its rate is held down. The hold
+            // pacing (`KeyHold`) is deliberately NOT applied — a wheel gesture's ticks are the
+            // user's own cadence, and a tick is a press, not a repeat.
             app.ptr.last_wheel = app.last_input;
-            // **The host reads a DIFFERENT offset, and this one is not the LG-fork
-            // shift `decode_key` documents — it is macOS `libSDL2` again being
-            // sdl2-compat forwarding into SDL3.** `SDL_MouseWheelEvent` on real SDL2
-            // (what the television runs) carries a plain `Sint32 y` at +20, which is
-            // what production code always read. Measured 2026-09-02 by dumping the
-            // polled bytes of an injected -40 tick on this host: `+20` came back 0, and
-            // -40.0 arrived instead as the FLOAT `preciseY` field at `+32` — SDL2's own
-            // struct gained that field in 2.0.18 for fractional trackpad scroll, and
-            // sdl2-compat's round trip apparently only forwards it, leaving the legacy
-            // integer field zeroed for both a genuine trackpad tick and anything
-            // `SDL_PushEvent`d in this shape (item 13's `wheel:<dy>` FIFO token hit
-            // this the first time anything synthesized a wheel event at all — nothing
-            // needed one before). `cfg!`, not `#[cfg]`, so both arms keep compiling.
-            let dy = if cfg!(feature = "hostsim") {
-                rd_f32(&app.ev, 32).round() as i32
-            } else {
-                rd_i32(&app.ev, 20)
-            };
-            app.rec.input(super::recorder::enc_pointer("wheel", 0, dy));
-            // the wheel scrolls VERTICALLY only, and only on routes with a vertical
-            // flow (it used to drive home's focus behind every other screen)
-            //
-            // Item 13: an owned surface takes the wheel BEFORE the route dispatch below
-            // ever sees it — otherwise a wheel tick over Settings/Privacy/Legal fell
-            // through to whatever route sat behind it (Home's own hero/grid dive, a
-            // Detail scroll, …), which is the same ownership question the key ladder
-            // answers for a fresh press, asked here for the wheel instead. It is the
-            // same `owns_input` the other three arms ask, so the four cannot drift.
-            if dy == 0 {
-                // a fractional trackpad tick that rounded to nothing (hostsim), or a
-                // `wheel:0` token — not a step in either direction
-                return;
-            }
-            if super::bridge::search_owns_input(&app.pages) {
-                app.inputs.push(nj_machine::machine::InputEvent {
-                    at: nj_machine::machine::Tick { ms: app.last_input, dt_us: 0 },
-                    source: nj_machine::machine::Source::Sdl,
-                    kind: nj_machine::machine::InputKind::Wheel { dy: dy as f32 },
-                });
-            } else if super::bridge::owns_input(&app.pages) {
-                // A tick becomes the DIRECTION KEY it stands for (`bridge::wheel_input`),
-                // rather than a `Wheel` the family's tables would each have to interpret:
-                // one tick is one row, which is what `on_updown(±1)` meant. The hold pacing
-                // (`KeyHold`) is deliberately NOT applied — a wheel gesture's ticks are the
-                // user's own cadence, and a tick is a press, not a repeat.
-                app.inputs.extend(super::bridge::wheel_input(
-                    dy,
-                    nj_machine::machine::Tick { ms: app.last_input, dt_us: 0 },
-                ));
-            }
-            // `Route::Search` is deliberately absent here: `search_owns_input()` above
-            // already took every wheel tick on this route and returned.
+            app.inputs.extend(super::bridge::wheel_input(dy, at));
+            app.pages.input.hit.note_notch();
         }
     } else if et == SDL_TEXTINPUT {
         // The television's own keyboard committing text. Route-UNCONDITIONAL, and
@@ -1824,7 +1777,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // the pointer resting at an edge glides the page or the row under it (`input::EdgeScroll`)
         app.ptr.edge.page(app.pages.nav.top_page().map(|page| page.id));
         if !matches!(app.route(), AppArg::Player)
-            && !app.ptr.dpad_mode
+            && !app.ptr.is_away()
             && !app.ptr.button_down
             && super::bridge::page_glides(&app.pages)
         {
@@ -3328,6 +3281,129 @@ mod lifecycle_regression_tests {
             "the resting pointer glides the page up on every frame after the dwell: {wheels:?}");
     }
 
+    /// The television says that it hides or shows its pointer as a key that never comes up: after the
+    /// first time the driver stamps it as a repeat.
+    fn pointer_notice(app: &mut App, wcode: u32, repeat: bool) {
+        let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+        app.ev=if repeat { crate::app::events::encode_key_repeat(0, wcode) }
+            else { crate::app::events::encode_key(0, wcode, true) };
+        event(app,&mut fr,SDL_KEYDOWN);
+    }
+
+    /// **A pointer the television hides stops the glide, through the real loop, and one it shows does
+    /// not.** The page is told that the pointer is gone, however the driver stamps the notice: it is the
+    /// page's to show the focus where it stands.
+    #[test]
+    fn a_pointer_that_hides_at_an_edge_ends_the_glide_through_the_real_loop() {
+        let _serial=nj_base::testlock::serial();
+        for (wcode, repeat) in [(WCODE_POINTER_HIDDEN, false), (WCODE_POINTER_HIDDEN, true), (WCODE_POINTER_SHOWN, false), (WCODE_POINTER_SHOWN, true)] {
+            let hides=wcode == WCODE_POINTER_HIDDEN;
+            let mut app=app();
+            super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+            frame(&mut app,0);
+            let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+            app.ev=[0;128];
+            app.ev[20..24].copy_from_slice(&940i32.to_ne_bytes());
+            app.ev[24..28].copy_from_slice(&1078i32.to_ne_bytes());
+            event(&mut app,&mut fr,SDL_MOUSEMOTION);
+            let glides=|app: &mut App, from: u32| (1..=60u32).filter(|i| {
+                let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+                fr.now=from+i*16;
+                unsafe { playback_tick(app,&mut fr); }
+                app.inputs.drain(..).any(|e| matches!(e.kind, nj_machine::machine::InputKind::Wheel { .. }))
+            }).count();
+            assert!(glides(&mut app,1_000) > 40, "premise: the page glides");
+            pointer_notice(&mut app, wcode, repeat);
+            let told: Vec<_>=app.inputs.iter().map(|e| matches!(e.kind, nj_machine::machine::InputKind::PointerHidden)).collect();
+            assert_eq!(told, vec![true; usize::from(hides)], "the page is told that it hides, and nothing else");
+            assert_eq!(glides(&mut app,2_000) == 0, hides, "{wcode}, repeat {repeat}");
+        }
+    }
+
+    /// A movement to `(x, y)` at `now`: does it reach the page?
+    fn movement_counts(app: &mut App, x: i32, y: i32, now: u32) -> bool {
+        clock::set_replay(now);
+        let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+        app.ev=[0;128];
+        app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
+        app.ev[24..28].copy_from_slice(&y.to_ne_bytes());
+        event(app,&mut fr,SDL_MOUSEMOTION);
+        app.inputs.drain(..).any(|e| matches!(e.kind, nj_machine::machine::InputKind::Pointer { .. }))
+    }
+
+    /// A trembling hand's movements from `now` on, one every 16 ms: does one of them reach the page?
+    fn tremor_counts(app: &mut App, now: u32, ms: u32) -> bool {
+        (0..ms / 16).any(|i| movement_counts(app, 900 + [0, 9, -4, 14][i as usize % 4], 400 + [0, -8, 11][i as usize % 3], now + i * 16))
+    }
+
+    /// **A pointer that an arrow key has put away stays away until the hand really moves it, on a page
+    /// and in the player**, through the real loop. A held arrow goes on putting it away, a click brings
+    /// it back at once, a turn of the wheel scrolls and does not.
+    #[test]
+    fn an_arrow_key_puts_the_pointer_away_on_a_page_and_in_the_player() {
+        let _serial=nj_base::testlock::serial();
+        for (name, page) in [("Home", AppArg::Home), ("the player", AppArg::Player)] {
+            let mut app=app();
+            super::super::bridge::show_page(&mut app.pages, page);
+            frame(&mut app,0);
+            assert!(movement_counts(&mut app, 900, 400, 1_000), "with no key before it, the smallest movement counts");
+            let key=|app: &mut App, ev: [u8; 128], et: u32, now: u32| {
+                clock::set_replay(now);
+                let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+                app.ev=ev;
+                event(app,&mut fr,et);
+                app.inputs.clear();
+            };
+            key(&mut app, crate::app::events::encode_key(SDLK_DOWN, 0, true), SDL_KEYDOWN, 2_000);
+            for t in (2_050..3_000).step_by(50) {
+                key(&mut app, crate::app::events::encode_key_repeat(SDLK_DOWN, 0), SDL_KEYDOWN, t);
+                assert!(!movement_counts(&mut app, 900 + (t as i32 - 2_000) / 2, 400, t + 1), "{name}: held");
+            }
+            key(&mut app, crate::app::events::encode_key(SDLK_DOWN, 0, false), SDL_KEYUP, 3_000);
+            assert!(!tremor_counts(&mut app, 3_000, 5_000), "{name}: a trembling hand");
+            app.ev=[0;128];
+            app.ev[20..24].copy_from_slice(&(-1i32).to_ne_bytes());
+            app.ev[32..36].copy_from_slice(&(-1f32).to_ne_bytes());
+            let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+            event(&mut app,&mut fr,SDL_MOUSEWHEEL);
+            assert!(!app.inputs.is_empty() && app.ptr.is_away(), "{name}: the wheel does what it does");
+            app.inputs.clear();
+            assert!(!movement_counts(&mut app, 900, 400, 9_000));
+            assert!(movement_counts(&mut app, 940, 400, 9_020), "{name}: a real movement");
+
+            key(&mut app, crate::app::events::encode_key(SDLK_DOWN, 0, true), SDL_KEYDOWN, 10_000);
+            key(&mut app, [0;128], SDL_MOUSEBUTTONDOWN, 10_020);
+            key(&mut app, [0;128], SDL_MOUSEBUTTONUP, 10_040);
+            assert!(movement_counts(&mut app, 901, 400, 10_060), "{name}: after a click");
+        }
+    }
+
+    /// **The television's word on its pointer is no key**: it comes while an arrow is held, since the
+    /// arrow is what hides the pointer, and the hold goes on as if nothing had come. It wakes no
+    /// controls and cancels no click either.
+    #[test]
+    fn a_pointer_notice_neither_ends_a_held_key_nor_counts_as_one() {
+        let _serial=nj_base::testlock::serial();
+        for wcode in [WCODE_POINTER_SHOWN, WCODE_POINTER_HIDDEN] {
+            let mut app=app();
+            super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
+            frame(&mut app,0);
+            let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
+            app.ev=crate::app::events::encode_key(SDLK_RIGHT, 0, true);
+            event(&mut app,&mut fr,SDL_KEYDOWN);
+            app.ok_armed=true;
+            app.inputs.clear();
+            let last=app.last_input;
+            pointer_notice(&mut app, wcode, true);
+            assert_eq!((app.down_sym, app.ok_armed, app.last_input), (SDLK_RIGHT, true, last), "{wcode}");
+            assert!(app.hold.holding());
+            app.inputs.clear();
+            app.ev=crate::app::events::encode_key_repeat(SDLK_RIGHT, 0);
+            event(&mut app,&mut fr,SDL_KEYDOWN);
+            assert!(app.inputs.is_empty(), "the held arrow's own repeat is still a repeat");
+        }
+    }
+
     /// **The pointer resting at a side edge sends the row under it a sideways glide, through the
     /// real loop**, frame after frame (`InputKind::Pan`, + at the right edge), at the pointer's place.
     #[test]
@@ -3976,15 +4052,14 @@ mod lifecycle_regression_tests {
                 app.ev[24..28].copy_from_slice(&y.to_ne_bytes());
                 event(&mut app,&mut fr,et);
                 steps.push((app.inputs.iter().map(|e|super::super::bootstrap::effects::input(e).unwrap()).collect::<Vec<_>>(),
-                    app.ptr.button_down,app.ptr.prev_mx.to_bits(),app.ptr.mot_accum.to_bits()));
+                    app.ptr.button_down,app.ptr.is_away(),app.ptr.last_motion));
                 app.inputs.clear();
             }
             app.ev=encode_key(crate::ui::consts::SDLK_DOWN,0,true);
             event(&mut app,&mut fr,SDL_KEYDOWN);
-            assert!(app.ptr.dpad_mode);
-            assert_eq!(app.ptr.mot_accum,0.0);
+            assert!(app.ptr.is_away());
             steps.push((app.inputs.iter().map(|e|super::super::bootstrap::effects::input(e).unwrap()).collect::<Vec<_>>(),
-                app.ptr.button_down,app.ptr.prev_mx.to_bits(),app.ptr.mot_accum.to_bits()));
+                app.ptr.button_down,app.ptr.is_away(),app.ptr.last_motion));
             app.inputs.clear();
             app.ev=[0;128];
             app.ev[24..28].copy_from_slice(&300i32.to_ne_bytes());
@@ -3992,7 +4067,7 @@ mod lifecycle_regression_tests {
                 app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
                 event(&mut app,&mut fr,SDL_MOUSEMOTION);
                 steps.push((app.inputs.iter().map(|e|super::super::bootstrap::effects::input(e).unwrap()).collect::<Vec<_>>(),
-                    app.ptr.button_down,app.ptr.prev_mx.to_bits(),app.ptr.mot_accum.to_bits()));
+                    app.ptr.button_down,app.ptr.is_away(),app.ptr.last_motion));
                 app.inputs.clear();
             }
             observed.push(steps);
@@ -4530,6 +4605,7 @@ mod lifecycle_regression_tests {
             &mut rig.app.ok_armed,
             &mut rig.app.input.press,
             &mut rig.app.repause_at,
+            &mut rig.app.ptr,
         );
         frame(&mut rig.app, 48);
         assert!(super::super::bridge::player(&rig.app.pages).is_none());
@@ -5701,12 +5777,78 @@ mod lifecycle_regression_tests {
         assert!(super::super::bridge::player(&rig.app.pages).unwrap().hud_up(&rig.app.player.session, now),
             "premise: the controls are on screen");
         let first = press(&mut rig.app, now);
-        assert!(first.is_empty(), "the first BACK only hides the controls, asked for {first:?}");
+        assert_eq!(first, vec![crate::screens::registry::PlayerReq::PointerAway { at: now }],
+            "the first BACK only hides the controls, and the pointer with them");
         assert!(!super::super::bridge::player(&rig.app.pages).unwrap().hud_up(&rig.app.player.session, now + 32),
             "…and they are down");
         let second = press(&mut rig.app, now + 500);
         assert!(second.contains(&crate::screens::registry::PlayerReq::Exit),
             "a BACK over bare video leaves, asked for {second:?}");
+    }
+
+    /// **A BACK that hides the controls takes the pointer along**, through the real loop: the hand that
+    /// pressed it trembles, and neither that nor a pointer the television lights again brings the
+    /// controls back. A real movement does, and so does the smallest one where no key hid them.
+    #[test]
+    fn a_back_that_hides_the_controls_puts_the_pointer_away() {
+        use crate::route::BackHidesControls;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_back_that_hides_the_controls_puts_the_pointer_away: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        struct Restore(BackHidesControls, u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::route::restore_back_hides_controls(self.0);
+                crate::player::restore_state_for_test(self.1);
+            }
+        }
+        let _restore = Restore(crate::route::back_hides_controls(),
+            crate::player::swap_state_for_test(crate::player::PlaybackState::Playing));
+        crate::route::restore_back_hides_controls(BackHidesControls::On);
+        rig.request();
+        rig.resolve();
+        rig.accept_start();
+        frame(&mut rig.app, 16);
+        crate::player::swap_state_for_test(crate::player::PlaybackState::Playing);
+
+        // one frame at `now` with these events in its batch, in this order: are the controls up after it?
+        let controls = |app: &mut App, now: u32, events: &[(u32, [u8; 128])]| -> bool {
+            clock::set_replay(now);
+            let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+            fr.now = now;
+            for (et, ev) in events {
+                app.ev = *ev;
+                event(app, &mut fr, *et);
+            }
+            let inputs = std::mem::take(&mut app.inputs);
+            super::super::bridge::frame(&mut app.pages, &mut app.bridge,
+                nj_machine::machine::Tick { ms: now, dt_us: 16_000 }, inputs);
+            super::super::content::content_requests(app, &fr);
+            super::super::bridge::player(&app.pages).expect("still in the player").hud_up(&app.player.session, now)
+        };
+        let at = |x: i32, y: i32| {
+            let mut ev = [0u8; 128];
+            ev[20..24].copy_from_slice(&x.to_ne_bytes());
+            ev[24..28].copy_from_slice(&y.to_ne_bytes());
+            (SDL_MOUSEMOTION, ev)
+        };
+        let key = |wcode: u32, down: bool| (if down { SDL_KEYDOWN } else { SDL_KEYUP }, crate::app::events::encode_key(0, wcode, down));
+        let app = &mut rig.app;
+        assert!(!controls(app, 100_000, &[]), "premise: the bare film");
+        assert!(controls(app, 100_016, &[at(900, 400)]), "the smallest movement brings the controls");
+        // the movement behind the BACK comes in its batch, before the page has heard of the key
+        assert!(!controls(app, 101_000, &[key(crate::ui::consts::WCODE_BACK, true), at(903, 401)]));
+        assert!(!controls(app, 101_016, &[key(crate::ui::consts::WCODE_BACK, false), key(WCODE_POINTER_SHOWN, true), at(899, 402)]));
+        assert!(app.ptr.is_away());
+        for i in 0..300 {
+            assert!(!controls(app, 101_032 + i * 16, &[at(900 + [0, 9, -4, 14][i as usize % 4], 400)]), "the hand trembles, frame {i}");
+        }
+        assert!(!controls(app, 107_000, &[key(WCODE_POINTER_SHOWN, true)]), "the television's pointer alone raises nothing");
+        assert!(!controls(app, 107_016, &[at(900, 400)]));
+        assert!(controls(app, 107_032, &[at(940, 400)]), "a real movement brings the controls");
     }
 }
 

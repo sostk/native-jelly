@@ -313,8 +313,7 @@ upload of that session came from the menu row (`reason=menu`), so both routes be
 device-proven on rented hardware rather than only on the dev set. **486, 487 and 488 were never
 pressed there**, so nothing says whether that remote sends RED, GREEN or YELLOW — which is why the
 trigger stays a list. Full account: `docs/webos10-lab-report.md` §5. That session also delivered
-`wcode` 484 (`PointerHidden`, already swallowed — `docs/remote-keys.md` §2) and `wcode` **485**,
-which appears nowhere in this tree and is unbound.
+`wcode` 484 and 485, the television showing and hiding its pointer (`docs/remote-keys.md` §2).
 
 **The design absorbs every outcome**, which is why none of this blocked the build:
 

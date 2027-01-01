@@ -53,7 +53,6 @@ fn activate(d: &mut Dispatcher<InnerHost>, rig: &mut SurfaceRig, id: EntryId, ke
             d.input.hit.fill(vec![Stop { key: focused, rect: placed.rect, rest_rect: placed.rest_rect,
                 clip: placed.clip, hover: Hover::Focus, activate: Activate::Direct }]);
             d.input.hit.swap();
-            d.input.hit.dpad_mode = false;
             let (x, y) = (placed.rect.cx(), placed.rect.cy());
             frame(d, rig, ms, vec![InputEvent { at: tick(ms), source: Source::Script, kind: InputKind::Pointer { x, y, hit: None } }]);
             frame(d, rig, ms + 16, vec![InputEvent { at: tick(ms + 16), source: Source::Script, kind: InputKind::Click { x, y, hit: None } }]);

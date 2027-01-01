@@ -26,7 +26,7 @@ presented, and hit testing uses the **last presented frame**. That frame has no 
 the HUD is hidden, so the click belongs to the picture and toggles playback. Separate motion lets
 the HUD present before pressing. The host regression reproduces this at both coordinates from
 TV session 8, `(1400,870)` and `(1400,890)`, then resolves both to the real registered scrub stop
-after presentation even while D-pad hover suppression remains armed. The session-8 log did not
+after presentation even while hover suppression remains armed. The session-8 log did not
 record HUD visibility; this is a reproduced mechanism, not proof of that historical run's cause.
 
 ## Device protocol

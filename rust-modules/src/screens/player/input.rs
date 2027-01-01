@@ -214,6 +214,10 @@ pub(crate) struct HudState {
     /// click arm's `hud_vis`); this is the key path's version of that sample, taken once so the two
     /// arms that need it cannot answer the question differently.
     pub(crate) visible_at_press: bool,
+    /// When a BACK last hid the transport (ms), until a key, a click, the wheel or an Up Next offer
+    /// follows it: what brings the transport back meanwhile is only the pointer
+    /// (`PlayerScreen::back_hides_transport`).
+    pub(crate) back_hid: Option<u32>,
     /// The last SEGMENT the control row offered. Sticky: it is never cleared back to None,
     /// so each segment raises the HUD exactly once per playback however often the row
     /// flickers.
@@ -230,6 +234,7 @@ impl HudState {
         until: 0,
         dismissed: false,
         visible_at_press: false,
+        back_hid: None,
         last_offer: None,
         was_standin: false,
     };
@@ -316,6 +321,7 @@ impl HudState {
     pub(crate) fn raise_for_offer(&mut self, now: u32, primary: c_int) {
         self.extend(now, HUD_LINGER_MS);
         self.dismissed = false;
+        self.back_hid = None;
         self.park_for_offer(primary);
     }
 

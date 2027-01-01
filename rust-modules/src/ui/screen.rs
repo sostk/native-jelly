@@ -171,8 +171,19 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     /// **Does the page scroll itself by a wheel?** A page that answers `true` moves its own
     /// scroll on `InputKind::Wheel` (fractional `dy` included, focus staying where it is), so the
     /// application's pointer EDGE GLIDE (`app::input::EdgeScroll`) is offered to it. A page that
-    /// answers `false` is never glided and keeps the pointer's hover at its edges.
+    /// answers `false` is never glided, keeps the pointer's hover at its edges, and gets a notch of the
+    /// wheel as an arrow key. Whether the page then follows its focus again is
+    /// [`FocusRead::page_held`](nj_machine::machine::FocusRead::page_held)'s to say.
     fn glides(&self) -> bool {
+        false
+    }
+    /// Does the focus alone make `elem` act, as on a letter that moves the wall or a season's tab? Then
+    /// the focus never goes there by itself, only when the user moves it there.
+    fn focus_acts(&self, _elem: &H::Elem) -> bool {
+        false
+    }
+    /// Is OK about something else than the focus now, as while a channel's number is typed?
+    fn ok_is_spoken_for(&self) -> bool {
         false
     }
     /// The page's declared `Link`s (§7.3 step 3) — the strip→hero door among them.

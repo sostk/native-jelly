@@ -411,10 +411,10 @@ the TV is signed in as whatever the automation chose.
   should background the app instead, and is unmeasured.
   `tv-session.sh down` still closes through SAM and is unaffected; the remote's EXIT key is now the
   only key that ends the process, unless Settings → *Back on Home* says *Exit the app*.
-- **Clicks need the jitter**, which the app's injection path already applies: a pointer
-  click after D-pad use is swallowed unless enough motion accumulates first. Hover is
-  deliberately *not* forwarded (it used to park focus on a tab pill so the next ENTER
-  opened the library).
+- **A pointer movement after an arrow key does nothing at first** (`docs/ux-scenario.md` §1.3):
+  wait 350 ms, then send two `pm:` tokens at least 32 px apart, less than 300 ms after each
+  other. A `ck:` click counts at once. The browser remote deliberately does *not* forward hover
+  (it used to park focus on a tab pill so the next ENTER opened the library).
 - **Dead ends, so nobody re-tries them:** external input injection cannot reach this app
   (the compositor opens a fixed evdev set at boot; LG's keymanager only reaches the web-app
   layer) — the in-app FIFO is the only path. There is no continuous **LS2 capture-service** API on

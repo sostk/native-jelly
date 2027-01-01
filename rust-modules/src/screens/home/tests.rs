@@ -79,7 +79,19 @@ fn step(
     focus: Option<FocusKey<u32>>,
     event: &ScreenEvent<TestHost>,
 ) -> (Handled, Vec<Stamped<TestHost>>, bool) {
-    let context = cx(view, focus);
+    step_in(s, &cx(view, focus), event)
+}
+
+/// [`step`] on a page the pointer holds (`FocusRead::page_held`), as the dispatcher hands it out.
+fn step_held(s: &mut HomeScreen, view: HubsView<'_>, focus: Option<FocusKey<u32>>, event: &ScreenEvent<TestHost>)
+    -> (Handled, Vec<Stamped<TestHost>>, bool) {
+    let mut context = cx(view, focus);
+    context.focus.page_held = true;
+    step_in(s, &context, event)
+}
+
+fn step_in(s: &mut HomeScreen, context: &Cx<'_, TestHost>, event: &ScreenEvent<TestHost>)
+    -> (Handled, Vec<Stamped<TestHost>>, bool) {
     let mut out = Vec::new();
     let mut present = nj_machine::present::Present::new();
     let handled = {
@@ -88,7 +100,7 @@ fn step(
             nj_machine::machine::MachineId::Instance(InstanceId(9)),
             &mut present,
         );
-        Machine::<TestHost>::step(s, event, &context, &mut fx)
+        Machine::<TestHost>::step(s, event, context, &mut fx)
     };
     (handled, out, present.peek(0))
 }
@@ -470,6 +482,22 @@ fn status_action_geometry_does_not_inherit_the_previous_hero_pop_or_slide() {
     let drawn = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
     assert_eq!((drawn.rect.x, drawn.rect.y, drawn.rect.w, drawn.rect.h),
         (base.x, base.y, base.w, base.h));
+}
+
+/// Under the shelves the hero is not drawn, so a focus the wheel left on its Play is out of sight.
+#[test]
+fn the_heros_buttons_do_not_show_once_the_shelves_cover_it() {
+    let _guard = nj_base::testlock::serial();
+    let mut state = crate::catalog_fetch::PmsState::default();
+    let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
+    crate::catalog_fetch::seed_for_test(&mut state, &adapter, 3, crate::catalog_fetch::HubState::Ready);
+    let snapshot = crate::catalog_fetch::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    for (snap, shows) in [(0.0, true), (1.0, false)] {
+        s.snap.jump(snap);
+        let placed = Focusable::<TestHost>::place(&s, &HERO_PLAY_ELEM, &cx(snapshot.view(), None), At::Drawn).unwrap();
+        assert_eq!(crate::ui::focus::shown(&placed, Rect::FULL), shows, "{snap}");
+    }
 }
 
 #[test]
@@ -2744,16 +2772,19 @@ fn the_edge_glide_moves_home_a_hover_does_not_and_a_click_rests_its_card() {
     let tick = |s: &mut HomeScreen, focus: FocusKey<u32>| {
         for _ in 0..3 { step(s, view, Some(focus), &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })); }
     };
+    let tick_held = |s: &mut HomeScreen, focus: FocusKey<u32>| {
+        for _ in 0..3 { step_held(s, view, Some(focus), &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })); }
+    };
     let input = |kind| ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::Script, kind });
     step(&mut s, view, Some(hero), &input(InputKind::Wheel { dy: -0.05 }));
     assert_eq!(s.snap_target, 1.0, "down from the hero goes to the shelves");
     for _ in 0..60 { step(&mut s, view, Some(hero), &input(InputKind::Wheel { dy: -0.05 })); }
-    tick(&mut s, hero);
+    tick_held(&mut s, hero);
     let glided = s.grid.scroll_target;
     assert!(glided > 100.0, "the shelves glide by the wheel: {glided}");
     let near = card(&s, 6);
-    step(&mut s, view, Some(near), &ScreenEvent::FocusMoved { from: Some(hero), to: near, by: By::Pointer });
-    tick(&mut s, near);
+    step_held(&mut s, view, Some(near), &ScreenEvent::FocusMoved { from: Some(hero), to: near, by: By::Pointer });
+    tick_held(&mut s, near);
     assert_eq!(s.grid.scroll_target, glided, "a hover moves focus, not the page");
     step(&mut s, view, Some(near), &input(InputKind::Click { x: 0.0, y: 0.0, hit: Some(near.elem) }));
     tick(&mut s, near);
@@ -2793,15 +2824,42 @@ fn the_sideways_glide_moves_the_shelf_under_the_pointer_and_a_click_brings_it_ba
     tick(&mut s, first);
     assert_eq!(s.grid.shelves[0].scroll_x(), 500.0, "its focus does not pull it back");
     let hovered = card(&s, 0, 4);
-    step(&mut s, view, Some(hovered), &ScreenEvent::FocusMoved { from: Some(first), to: hovered, by: By::Pointer });
+    step_held(&mut s, view, Some(hovered), &ScreenEvent::FocusMoved { from: Some(first), to: hovered, by: By::Pointer });
     tick(&mut s, hovered);
     assert_eq!(s.grid.shelves[0].scroll_x(), 500.0, "nor does a hover");
-    step(&mut s, view, Some(first), &ScreenEvent::FocusMoved { from: Some(hovered), to: first, by: By::Pointer });
+    step_held(&mut s, view, Some(first), &ScreenEvent::FocusMoved { from: Some(hovered), to: first, by: By::Pointer });
     step(&mut s, view, Some(first), &ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::Script,
         kind: InputKind::Click { x: 0.0, y, hit: Some(first.elem) } }));
     tick(&mut s, first);
     tick(&mut s, first);
     assert!(s.grid.shelves[0].scroll_x() < 1.0, "a click on its first card brings the shelf back: {}", s.grid.shelves[0].scroll_x());
+}
+
+/// **A refresh that takes the focused card away moves nothing on a page the pointer holds**: the
+/// focus goes to a neighbour by itself, and the page and the shelf stay where the pointer put them.
+#[test]
+fn a_removed_focus_moves_no_home_page_the_pointer_holds() {
+    let _guard = nj_base::testlock::serial();
+    let mut state = crate::catalog_fetch::PmsState::default();
+    let adapter = std::sync::Arc::new(crate::catalog_fetch::PmsAdapter::default());
+    crate::catalog_fetch::seed_grid_for_test(&mut state, &adapter, 3, 20);
+    let snapshot = crate::catalog_fetch::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let card = |s: &HomeScreen, col: usize| FocusKey { entry: s.entry, elem: s.rows[0].elems[col] };
+    let (gone, near) = (card(&s, 0), card(&s, 1));
+    let y = s.grid.shelf(0).base_y + CARD_H / 2.0;
+    let input = |kind| ScreenEvent::Input(InputEvent { at: Tick::default(), source: Source::Script, kind });
+    for _ in 0..20 { step_held(&mut s, view, Some(gone), &input(InputKind::Pan { dx: 25.0, x: SCR_W - 10.0, y })); }
+    for _ in 0..800 { step_held(&mut s, view, Some(gone), &input(InputKind::Wheel { dy: 0.05 })); }
+    let stands = |s: &HomeScreen| (s.snap_target, s.grid.scroll_target, s.grid.shelves[0].scroll_x());
+    assert_eq!(stands(&s), (0.0, 0.0, 500.0), "premise: the wheel went up to the hero, the shelf glided");
+    step_held(&mut s, view, Some(near), &ScreenEvent::FocusMoved { from: Some(gone), to: near, by: By::Reconcile });
+    for i in 1..=60 { step_held(&mut s, view, Some(near), &ScreenEvent::Tick(Tick { ms: i * 16, dt_us: 16_667 })); }
+    assert_eq!(stands(&s), (0.0, 0.0, 500.0));
 }
 
 fn move_from(

@@ -20,20 +20,13 @@
 use super::*;
 
 
-/// The Magic Remote POINTER, as one value: which input mode the remote is in, what the
-/// cursor is doing, and the two gestures that outlive a single event (a scrub drag and the
-/// wheel's own debounce).
-///
-/// `dpad_mode`/`cur_hidden`/`mot_accum` are one rule between them and are why this is a
-/// type: the first D-pad press hides the cursor and switches modes, and motion only switches
-/// back once it has accumulated past the gate (see `remote_synth_ptr`, which has to defeat
-/// that gate to click at all).
+/// The Magic Remote POINTER, as one value: whether a key has put it away, what the television's
+/// cursor is doing, and the gestures that outlive a single event (a held button, the wheel's own
+/// debounce, a glide at an edge).
 pub(crate) struct Pointer {
-    pub(crate) dpad_mode: bool,  // D-pad input owns focus; pointer motion below the gate is ignored
+    /// A key has put the pointer away, and the hand has not brought it back.
+    away: Option<Away>,
     pub(crate) cur_hidden: bool, // the LG cursor is hidden right now
-    pub(crate) mot_accum: f32,   // motion accumulated since D-pad mode was entered, in logical px
-    pub(crate) prev_mx: f32,     // last motion's position, for that accumulation (-1 = none yet)
-    pub(crate) prev_my: f32,
     pub(crate) last_motion: u32, // last motion tick — playback hides an idle cursor off this
     /// **A pointer button is DOWN right now** — so this motion is a DRAG (§7.5), and the idle
     /// cursor is not hidden out from under a hand that is holding something.
@@ -45,23 +38,124 @@ pub(crate) struct Pointer {
     /// left here is the pointer-machine FACT the loop still has to know: the button's state, which
     /// decides whether a motion event is dispatched as `InputKind::Pointer` or `InputKind::Drag`.
     pub(crate) button_down: bool,
-    pub(crate) last_wheel: u32,  // last wheel tick, for the wheel's own debounce
+    pub(crate) last_wheel: u32,  // last wheel tick that became a key, for its debounce
     /// The pointer resting in an edge band scrolls the page or the row under it ([`EdgeScroll`]).
     pub(crate) edge: EdgeScroll,
 }
+
+/// How long no movement counts after a key that put the pointer away: the press itself shakes the
+/// remote, and the television lights its pointer again for it. This time, the stroke and the pause
+/// are the ones two other apps came to with real remotes (nuvio-native's `src/ponteiro.c`,
+/// stremio-origin/webos' `src/core/app.c`).
+const AWAY_MS: u32 = 350;
+/// How far the pointer then has to go, in a straight line from where the hand started to move.
+const AWAY_STROKE_PX: f32 = 32.0;
+/// A longer pause than this starts the stroke anew, so a trembling hand never adds up to one.
+const AWAY_PAUSE_MS: u32 = 300;
+
+/// The pointer is away since a key at `at`. See [`Pointer::moved`] for what brings it back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Away {
+    at: u32,
+    /// Where the hand started to move, and when it last did.
+    stroke: Option<((f32, f32), u32)>,
+}
+
 impl Pointer {
-    /// Pointer mode, cursor shown, nothing held or dragging — where the loop starts.
+    /// Cursor shown, nothing held or dragging — where the loop starts.
     pub(crate) const IDLE: Pointer = Pointer {
-        dpad_mode: false,
+        away: None,
         cur_hidden: false,
-        mot_accum: 0.0,
-        prev_mx: -1.0,
-        prev_my: -1.0,
         last_motion: 0,
         button_down: false,
         last_wheel: 0,
         edge: EdgeScroll::IDLE,
     };
+
+    /// **A key at `at` puts the pointer away, and it stays away until the hand really moves it.** The
+    /// television is asked to hide it, a glide at an edge ends, and no movement does anything, on a
+    /// page or in the player, before [`Self::moved`] says so.
+    pub(crate) fn put_away(&mut self, at: u32, key: &str) {
+        if self.away.is_none() || !self.cur_hidden {
+            // SAFETY: the loop's own thread, the one that owns SDL.
+            unsafe { hide_cursor() };
+        }
+        if self.away.is_none() {
+            log(&format!("pointer: put away by {key}"));
+        }
+        self.away = Some(Away { at, stroke: None });
+        self.cur_hidden = true;
+        self.edge.stop();
+    }
+
+    pub(crate) fn is_away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// The pointer moved to `(x, y)`: does it count? Always, unless a key has put it away: then only
+    /// a stroke of [`AWAY_STROKE_PX`] that begins [`AWAY_MS`] after the key or later brings it back.
+    pub(crate) fn moved(&mut self, x: f32, y: f32, now: u32) -> bool {
+        self.last_motion = now;
+        self.cur_hidden = false;
+        let Some(away) = &mut self.away else { return true };
+        if now.wrapping_sub(away.at) < AWAY_MS {
+            return false;
+        }
+        let from = match away.stroke {
+            Some((from, last)) if now.wrapping_sub(last) <= AWAY_PAUSE_MS => from,
+            _ => (x, y),
+        };
+        away.stroke = Some((from, now));
+        let (dx, dy) = (x - from.0, y - from.1);
+        if dx * dx + dy * dy < AWAY_STROKE_PX * AWAY_STROKE_PX {
+            return false;
+        }
+        self.back(now, "a movement");
+        true
+    }
+
+    /// The pointer's button went down: nobody does that by trembling, so the pointer is back at once.
+    pub(crate) fn pressed(&mut self, now: u32) {
+        self.button_down = true;
+        self.back(now, "a click");
+    }
+
+    fn back(&mut self, now: u32, by: &str) {
+        if let Some(away) = self.away.take() {
+            log(&format!("pointer: brought back by {by}, {} ms after the key", now.wrapping_sub(away.at)));
+        }
+    }
+
+    /// The television shows the pointer. Within [`AWAY_MS`] of the key that put it away that is the
+    /// tremor of the press, and it is hidden again. Later it stays: some televisions send no movement
+    /// while they hide it, and there it could never come back.
+    pub(crate) fn shown(&mut self, now: u32) {
+        if self.away.is_some_and(|away| now.wrapping_sub(away.at) < AWAY_MS) {
+            // SAFETY: as in `put_away`.
+            unsafe { hide_cursor() };
+            return;
+        }
+        self.cur_hidden = false;
+        self.last_motion = now; // idle from now on
+    }
+
+    /// The television hid the pointer: resting at an edge it no longer scrolls the page.
+    pub(crate) fn hidden(&mut self) {
+        self.cur_hidden = true;
+        self.edge.stop();
+    }
+}
+
+/// How far one notch of the wheel moves a page, px. LG's own web toolkit moves 1.5 px for each unit of
+/// a notch and at most a fifth of the view (Enact `ui/useScroll`,
+/// `scrollWheelMultiplierForDeltaPixel`, `scrollWheelPageMultiplierForMaxPixel`): 180 px for the
+/// usual 120 units, under the 216 px of this screen.
+const WHEEL_NOTCH_PX: f32 = 180.0;
+
+/// A wheel event in the unit of `InputKind::Wheel`: a page's rows. One event is one notch: what `dy`
+/// counts in differs from driver to driver, and only its sign means the same on all of them.
+pub(crate) fn wheel_rows(dy: i32) -> f32 {
+    dy.signum() as f32 * WHEEL_NOTCH_PX / crate::ui::card_row::ROW_PITCH_FIXED
 }
 
 /// How far from the top or bottom of the screen the pointer scrolls the page ([`EdgeScroll`]).
@@ -70,12 +164,14 @@ impl Pointer {
 pub(crate) const EDGE_BAND: f32 = 80.0;
 /// How far from the left or right edge the pointer glides the row under it ([`EdgeScroll::pan`]).
 pub(crate) const EDGE_SIDE_BAND: f32 = 120.0;
+/// How far the pointer has to travel on a page that came under it at rest before it glides that page.
+const EDGE_TRAVEL_PX: f32 = 120.0;
 /// How long the pointer rests in an edge band before the page starts to move.
 pub(crate) const EDGE_DWELL_MS: u32 = 150;
 /// How long the glide takes to come up to its speed once it starts.
 pub(crate) const EDGE_RAMP_MS: u32 = 350;
 /// The glide's speed with the pointer at the very edge, in the page's own rows a second (the unit
-/// of `InputKind::Wheel`'s `dy`: the Library scales it by its grid pitch).
+/// of `InputKind::Wheel`'s `dy`, `card_row::wheel`).
 pub(crate) const EDGE_ROWS_PER_S: f32 = 2.6;
 /// The sideways glide's speed with the pointer at the very left or right edge, px a second (about
 /// three and a half posters).
@@ -87,7 +183,7 @@ const EDGE_MIN_SHARE: f32 = 0.35;
 /// LG's own lists (and Glasshouse's home rows): continuously, not a row at a time.
 ///
 /// The pointer scrolls a page by its edges and nothing else: a hover moves focus but never the
-/// page (`Screen::glides` pages: Home, Detail, the Library and Search), a click brings the page to what
+/// page (`Screen::glides` pages), a click brings the page to what
 /// it clicked, and keys move by whole rows. So a pointer that comes to rest in an edge band glides
 /// the page, over cards or not: after [`EDGE_DWELL_MS`] every frame hands the page a fractional
 /// `InputKind::Wheel` (+ up, - down, the wheel's sign), easing in over [`EDGE_RAMP_MS`] to a speed
@@ -113,7 +209,7 @@ pub(crate) struct EdgeScroll {
     waits: bool,
     /// Where the pointer was when that page came, or where it was first seen after that.
     from: Option<(f32, f32)>,
-    /// The pointer's last position, `None` once it is hidden (LG's auto-hide or a D-pad press).
+    /// The pointer's last position, `None` once the television hid it or a key put it away.
     at: Option<(f32, f32)>,
     /// The glide under way: its direction (+1 up, -1 down) and when the pointer came to the band.
     glide: Option<(i32, u32)>,
@@ -166,7 +262,7 @@ impl EdgeScroll {
             // a pointer in the hand is never quite still
             let (from_x, from_y) = *self.from.get_or_insert((x, y));
             let (dx, dy) = (x - from_x, y - from_y);
-            if Self::at_an_edge((x, y)) && (dx * dx + dy * dy).sqrt() < crate::ui::hit::DPAD_TRAVEL_PX {
+            if Self::at_an_edge((x, y)) && (dx * dx + dy * dy).sqrt() < EDGE_TRAVEL_PX {
                 return false;
             }
             self.waits = false;
@@ -186,7 +282,7 @@ impl EdgeScroll {
         }
     }
 
-    /// The pointer is gone (hidden, or the D-pad took over): no glide until it moves again.
+    /// The pointer is gone (hidden, or put away by a key): no glide until it moves again.
     pub(crate) fn stop(&mut self) {
         *self = EdgeScroll { page: self.page, waits: self.waits, from: self.from, ..Self::IDLE };
     }
@@ -1084,10 +1180,9 @@ pub(crate) fn on_auto_repeat(sym: c_uint, ok_armed: bool, press: &mut crate::ui:
 /// What EVERY fresh press does before the ladder sees it: remember the sym as physically down,
 /// un-dismiss the HUD, abort an armed click that a non-OK key slid off, and — the LG pointer
 /// convention, global to every screen including the onboarding ones the ladder dispatches first —
-/// let the first D-pad press dismiss the Magic-Remote cursor and put input in D-pad mode. Pointer
-/// motion brings it back.
+/// let an arrow key put the Magic Remote's pointer away ([`Pointer::put_away`]).
 ///
-/// The cursor gate takes the plain syms only (`alt: false`), which is exactly the set the four
+/// The arrows here are the plain syms only (`alt: false`), which is exactly the set the four
 /// spelled-out `sym ==` comparisons here took. Whether the alternate D-pad codes BELONG in it is an
 /// open behavioural question — the Chapters strip accepts them and does not hide the cursor — and
 /// naming the identity did not settle it.
@@ -1111,7 +1206,7 @@ pub(crate) fn on_auto_repeat(sym: c_uint, ok_armed: bool, press: &mut crate::ui:
 /// Three things stay UNCONDITIONAL and each for its own reason. `down_sym` is bookkeeping
 /// about the physical key, not a side effect: without it a held unsupported key's auto-repeats
 /// would each arrive as a fresh press (`state & 0x100 != 0 && sym == app.down_sym` in the
-/// caller). The D-pad cursor gate is already narrower than `is_bound` — it takes the four plain
+/// caller). Putting the pointer away is already narrower than `is_bound` — it takes the four plain
 /// direction syms and nothing else — so it needs no second guard. And the caller's `last_input`
 /// stamp is a local read only by arms that run in the same iteration, so an unbound press cannot
 /// carry it anywhere.
@@ -1129,28 +1224,21 @@ pub(crate) unsafe fn begin_fresh_press(
 ) {
     *down_sym = sym;
     note_global_press(ps, sym, wcode, now, hud, ok_armed, press);
-    if matches!(
-        key,
-        Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false }
-    ) {
-        if !ptr.dpad_mode || !ptr.cur_hidden {
-            hide_cursor();
-        }
-        ptr.dpad_mode = true;
-        ptr.cur_hidden = true;
-        ptr.mot_accum = 0.0;
-        ptr.edge.stop();
+    if is_arrow(key) {
+        ptr.put_away(now, "an arrow key");
     }
+}
+
+/// The keys that put the pointer away wherever they are pressed.
+pub(crate) fn is_arrow(key: Key) -> bool {
+    matches!(key, Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false })
 }
 
 /// **The two GLOBAL effects of a fresh press, and the guard that decides whether they happen** —
 /// the half of [`begin_fresh_press`] that LG checklist item 40 is about, and its only caller.
 ///
-/// Split out for one blunt reason: `begin_fresh_press` calls `hide_cursor`, which names a
-/// webOS-only SDL symbol, so a host test that reaches it fails at `ld` rather than at an assertion
-/// (the boundary the testing section of `docs/agent-reference.md` describes — the crate links today only
-/// because nothing reachable from a test calls it and the linker dead-strips it). This half touches
-/// no SDL at all, so the invariant is gradeable by `make check` instead of only by a television.
+/// Split out so that the invariant can be graded by itself, without the pointer and the held key of
+/// the rest of the press.
 pub(crate) fn note_global_press(
     ps: &crate::route::PlaybackSession,
     sym: c_uint,
@@ -1824,6 +1912,85 @@ pub(crate) fn delete_all_local_data_and_sign_out(pages: &mut crate::ui::dispatch
 }
 
 #[cfg(test)]
+mod pointer_tests {
+    use super::{Pointer, AWAY_MS, AWAY_PAUSE_MS, AWAY_STROKE_PX};
+
+    /// The pointer that a key has put away at 1000 ms, last seen at (900, 500).
+    fn away() -> Pointer {
+        let mut p = Pointer::IDLE;
+        assert!(p.moved(900.0, 500.0, 900), "with no key before it, the smallest movement counts");
+        p.put_away(1_000, "a test");
+        p
+    }
+
+    /// The first ms at which one of `path`'s movements, 20 ms apart from `t0`, counts.
+    fn counts_at(p: &mut Pointer, t0: u32, path: impl Iterator<Item = (f32, f32)>) -> Option<u32> {
+        path.zip(0..).find(|&((x, y), i)| p.moved(x, y, t0 + i * 20)).map(|(_, i)| t0 + i * 20)
+    }
+
+    /// A hand that trembles around one place for ten seconds, 10 px to each side, goes far in sum and
+    /// nowhere in a straight line.
+    #[test]
+    fn a_trembling_hand_never_brings_the_pointer_back() {
+        let mut p = away();
+        let tremor = (0..500).map(|i| (890.0 + (i * 13 % 21) as f32, 490.0 + (i * 8 % 21) as f32));
+        assert_eq!(counts_at(&mut p, 1_000, tremor), None);
+        assert!(p.is_away());
+    }
+
+    #[test]
+    fn a_stroke_counts_once_the_key_has_been_let_go_and_from_where_it_then_starts() {
+        // 10 px every 20 ms: far enough long before the time is up
+        let mut p = away();
+        let at = counts_at(&mut p, 1_020, (0..100).map(|i| (900.0 + 10.0 * i as f32, 500.0))).unwrap();
+        assert!((1_000 + AWAY_MS..1_000 + AWAY_MS + 100).contains(&at), "{at}");
+        assert!(p.moved(901.0, 500.0, at + 20), "and from then on every movement does");
+
+        let mut p = away();
+        assert!(!p.moved(900.0, 500.0, 2_000) && !p.moved(900.0 + AWAY_STROKE_PX - 1.0, 500.0, 2_020));
+        assert!(p.moved(900.0, 500.0 + AWAY_STROKE_PX, 2_040), "from the start, not from the last place");
+    }
+
+    /// A slow drift is a movement of the hand while it goes on, and none when it rests in between.
+    #[test]
+    fn a_pause_starts_the_stroke_anew() {
+        let drift = |every: u32| {
+            let mut p = away();
+            (0..60).any(|i| p.moved(900.0 + 3.0 * i as f32, 500.0, 2_000 + i * every))
+        };
+        assert!(drift(AWAY_PAUSE_MS));
+        assert!(!drift(AWAY_PAUSE_MS + 1));
+    }
+
+    #[test]
+    fn each_key_counts_its_time_anew_and_a_click_counts_at_once() {
+        let mut p = away();
+        p.moved(900.0, 500.0, 1_400);
+        p.put_away(1_500, "a test");
+        assert!(!p.moved(990.0, 500.0, 1_500 + AWAY_MS - 1), "the second key's time");
+        assert!(!p.moved(990.0, 500.0, 1_500 + AWAY_MS), "and the stroke starts after it");
+        p.pressed(1_900);
+        assert!(!p.is_away() && p.moved(990.0, 500.0, 1_901));
+    }
+
+    /// The television lights its pointer by itself. Right after the key it is hidden again; later it
+    /// stays, for the hand to bring back, and is idle from then on.
+    #[test]
+    fn a_pointer_the_television_shows_is_hidden_again_only_right_after_the_key() {
+        let mut p = away();
+        p.shown(1_000 + AWAY_MS - 1);
+        assert!(p.cur_hidden && p.is_away());
+        p.shown(1_000 + AWAY_MS);
+        assert_eq!((p.cur_hidden, p.is_away(), p.last_motion), (false, true, 1_000 + AWAY_MS));
+        p.hidden();
+        assert!(p.cur_hidden);
+        let mut p = Pointer::IDLE;
+        p.shown(100);
+        assert!(!p.cur_hidden && p.moved(1.0, 1.0, 120), "no key: nothing to hide it for");
+    }
+}
+
+#[cfg(test)]
 mod edge_scroll_tests {
     use super::{EdgeScroll, EDGE_BAND, EDGE_DWELL_MS, EDGE_RAMP_MS, EDGE_SIDE_BAND};
     use crate::ui::consts::SCR_H;
@@ -1849,7 +2016,7 @@ mod edge_scroll_tests {
             }
             e.page(page(1));
             assert!(run(&mut e, false, 7000, 1000).is_empty(), "the page that was gone back to");
-            e.moved(222.0 + crate::ui::hit::DPAD_TRAVEL_PX, 60.0, false);
+            e.moved(222.0 + super::EDGE_TRAVEL_PX, 60.0, false);
             assert!(!run(&mut e, false, 9000, 1000).is_empty(), "it has travelled");
         }
         let mut e = EdgeScroll::IDLE;
@@ -1918,7 +2085,7 @@ mod edge_scroll_tests {
         assert!(run(&mut e, true, 0, 2000).is_empty());
         assert!(!e.moved(960.0, 41.0, true), "no glide, so the move is hover");
         e.stop();
-        assert!(run(&mut e, false, 0, 2000).is_empty(), "a pointer LG hid, or the D-pad took over, is gone");
+        assert!(run(&mut e, false, 0, 2000).is_empty(), "a pointer that LG hid, or a key put away, is gone");
         let mut fresh = EdgeScroll::IDLE;
         assert!(run(&mut fresh, false, 0, 2000).is_empty(), "no pointer yet");
     }
@@ -1975,6 +2142,20 @@ mod edge_scroll_tests {
         e.moved(SCR_W - 10.0, 540.0, false);
         assert!(!e.moved(SCR_W - 12.0, 540.0, false), "a sideways glide never holds the pointer's hover");
         assert!((0..100).filter_map(|i| e.pan(true, i * 16)).next().is_none(), "nor runs over a bar button");
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{wheel_rows, WHEEL_NOTCH_PX};
+
+    /// An event moves a page by one notch, + up, whatever unit its driver counts in.
+    #[test]
+    fn an_event_is_one_notch_whatever_it_counts_in() {
+        for (dy, px) in [(1, WHEEL_NOTCH_PX), (-1, -WHEEL_NOTCH_PX), (-120, -WHEEL_NOTCH_PX), (0, 0.0)] {
+            let moved = crate::ui::card_row::wheel(1000.0, wheel_rows(dy), 10_000.0);
+            assert!((1000.0 - moved - px).abs() < 0.01, "{dy}: {moved}");
+        }
     }
 }
 

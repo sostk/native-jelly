@@ -302,7 +302,6 @@ fn composed_owner_pointer_seats_and_validates_answer_press_identity_without_comm
             d.input.hit.fill(vec![Stop { key: focused, rect: placed.rect, rest_rect: placed.rest_rect,
                 clip: placed.clip, hover: Hover::Focus, activate: Activate::Press }]);
             d.input.hit.swap();
-            d.input.hit.dpad_mode = false;
             frame(&mut d, &mut rig, ms, vec![InputEvent { at: tick(ms), source: Source::Script,
                 kind: InputKind::Pointer { x: placed.rect.cx(), y: placed.rect.cy(), hit: None } }]);
             assert_eq!(d.focus(), Some(focused));

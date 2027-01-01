@@ -8,8 +8,10 @@
 //! The pointer policies live on the STOP (`hover`, `activate`); the gates live here. There are
 //! two, and **only the first of them is wired to the product today**:
 //!
-//! * `dpad_mode` suppresses hover until the pointer has travelled `DPAD_TRAVEL_PX` since the last
-//!   D-pad press. Live: `Dispatcher`'s ingest calls [`HitMap::note_dpad`] on every direction key.
+//! * `notched` suppresses hover after a notch of the wheel has moved the focus on a list, until the
+//!   pointer has travelled `NOTCH_TRAVEL_PX`: the pointer still rests on the row it was on. Live: the
+//!   loop calls [`HitMap::note_notch`]. (An arrow key is not the hit map's: it puts the pointer away,
+//!   and the loop then sends no movement at all, `app::input::Pointer`.)
 //! * `suppressed` is the fading-surface gate — below an alpha threshold a surface should answer
 //!   no hover and no click at all. **The mechanism exists and nothing sets it**: outside this
 //!   module's own unit test, `suppressed` is written nowhere, because no container feeds a
@@ -30,7 +32,7 @@ use super::screen::{Activate, Hover, Stop};
 
 /// How far the pointer must travel after a D-pad press before hover parks focus again, and after
 /// another page came under it at an edge before it glides that page (`app::input::EdgeScroll`).
-pub const DPAD_TRAVEL_PX: f32 = 120.0;
+pub const NOTCH_TRAVEL_PX: f32 = 120.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PointerKind {
@@ -65,9 +67,9 @@ fn covers<K>(stop: &Stop<K>, x: f32, y: f32) -> bool {
 pub struct HitMap<K> {
     front: Vec<Stop<K>>,
     back: Vec<Stop<K>>,
-    /// The D-pad was used since the pointer last moved far enough: hover is suppressed.
-    pub dpad_mode: bool,
-    dpad_at: (f32, f32),
+    /// The wheel moved the focus since the pointer last moved far enough: hover is suppressed.
+    pub notched: bool,
+    notched_at: (f32, f32),
     last: (f32, f32),
     /// A fading surface below the threshold: no hover, no click. **Nothing outside this module's
     /// tests sets this yet** — see the module doc; it is honoured by [`Self::resolve`] but never
@@ -86,8 +88,8 @@ impl<K: Copy + Eq> HitMap<K> {
         Self {
             front: Vec::new(),
             back: Vec::new(),
-            dpad_mode: false,
-            dpad_at: (0.0, 0.0),
+            notched: false,
+            notched_at: (0.0, 0.0),
             last: (0.0, 0.0),
             suppressed: false,
         }
@@ -114,20 +116,38 @@ impl<K: Copy + Eq> HitMap<K> {
         self.front.iter().rev().find(|s| covers(s, x, y))
     }
 
-    /// A D-pad press: hover is suppressed until the pointer travels.
-    pub fn note_dpad(&mut self) {
-        self.dpad_mode = true;
-        self.dpad_at = self.last;
+    /// `owner`'s focusable stops that show on screen, the nearest to where the pointer last was first;
+    /// a stop that shows whole comes before every one that is cut off.
+    pub fn nearest_to_pointer(&self, owner: EntryId) -> Vec<FocusKey<K>> {
+        let (x, y) = self.last;
+        let mut near: Vec<_> = self.front.iter()
+            .filter(|s| s.key.entry == owner && s.hover != Hover::Ignore)
+            .filter_map(|s| {
+                let seen = s.rect.intersect(s.clip).intersect(crate::ui::Rect::FULL);
+                if seen.w <= 0.0 || seen.h <= 0.0 { return None; }
+                let cut = seen.w < s.rect.w - 1.0 || seen.h < s.rect.h - 1.0;
+                let (dx, dy) = (x - x.clamp(seen.x, seen.x + seen.w), y - y.clamp(seen.y, seen.y + seen.h));
+                Some((cut, dx * dx + dy * dy, s.key))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        near.into_iter().map(|(_, _, key)| key).collect()
+    }
+
+    /// A notch of the wheel moved the focus: hover is suppressed until the pointer travels.
+    pub fn note_notch(&mut self) {
+        self.notched = true;
+        self.notched_at = self.last;
     }
 
     /// Resolve only the current input owner's stops. Covered entries may still be drawn, but
     /// neither their controls nor a stale presented map may impersonate the active surface.
     pub fn resolve(&mut self, owner: Option<EntryId>, kind: PointerKind, x: f32, y: f32, focused: Option<FocusKey<K>>) -> Resolution<K> {
         self.last = (x, y);
-        if self.dpad_mode {
-            let (dx, dy) = (x - self.dpad_at.0, y - self.dpad_at.1);
-            if (dx * dx + dy * dy).sqrt() >= DPAD_TRAVEL_PX {
-                self.dpad_mode = false;
+        if self.notched {
+            let (dx, dy) = (x - self.notched_at.0, y - self.notched_at.1);
+            if (dx * dx + dy * dy).sqrt() >= NOTCH_TRAVEL_PX {
+                self.notched = false;
             }
         }
         let hit = self.front.iter().rev()
@@ -143,7 +163,7 @@ impl<K: Copy + Eq> HitMap<K> {
         }
         match kind {
             PointerKind::Move => {
-                if self.dpad_mode {
+                if self.notched {
                     return r;
                 }
                 if let Some(s) = hit {
@@ -234,6 +254,22 @@ mod tests {
             hover: Hover::Focus,
             activate: Activate::Press,
         }
+    }
+
+    /// The stops a direction may enter a page by: whole ones before cut ones, the nearest to the pointer
+    /// first, and none that is off screen, clipped away or another entry's.
+    #[test]
+    fn the_nearest_whole_stop_to_the_pointer_comes_first() {
+        let mut m = HitMap::new();
+        let page = Rect::new(0.0, 100.0, 1920.0, 980.0);
+        let mut other = stop(5, Rect::new(500.0, 500.0, 100.0, 100.0), page);
+        other.key.entry = EntryId(2);
+        m.fill(vec![stop(1, Rect::new(100.0, 40.0, 100.0, 100.0), page), stop(2, Rect::new(100.0, 300.0, 100.0, 100.0), page),
+            stop(3, Rect::new(600.0, 300.0, 100.0, 100.0), page), stop(4, Rect::new(100.0, 1200.0, 100.0, 100.0), page), other]);
+        m.swap();
+        m.resolve(Some(EntryId(1)), PointerKind::Move, 590.0, 350.0, None);
+        let near: Vec<u32> = m.nearest_to_pointer(EntryId(1)).into_iter().map(|key| key.elem).collect();
+        assert_eq!(near, [3, 2, 1]);
     }
 
     /// §7.6: a stop under a clip is hit only in its visible part.
@@ -335,18 +371,18 @@ mod tests {
         assert_eq!(m.top_at(20.0, 20.0).map(|s| s.key.elem), Some(1));
     }
 
-    /// `dpad_mode`: after a D-pad press, hover parks nothing until the pointer travels 120 px.
+    /// `notched`: after a notch on a list, hover parks nothing until the pointer travels 120 px.
     #[test]
-    fn hover_is_suppressed_after_a_dpad_press_until_the_pointer_travels() {
+    fn hover_is_suppressed_after_a_notch_until_the_pointer_travels() {
         let mut m = HitMap::new();
         m.fill(vec![stop(1, Rect::new(0.0, 0.0, 1000.0, 1000.0), Rect::FULL)]);
         m.swap();
         m.resolve(Some(EntryId(1)), PointerKind::Move, 500.0, 500.0, None);
-        m.note_dpad();
+        m.note_notch();
         assert_eq!(m.resolve(Some(EntryId(1)), PointerKind::Move, 510.0, 500.0, None).focus, None);
         assert_eq!(m.resolve(Some(EntryId(1)), PointerKind::Move, 600.0, 500.0, None).focus, None, "100 px: not yet");
         assert_eq!(m.resolve(Some(EntryId(1)), PointerKind::Move, 630.0, 500.0, None).focus.map(|k| k.elem), Some(1), "130 px: hover is back");
-        assert!(!m.dpad_mode);
+        assert!(!m.notched);
     }
 
     /// The fly-away guard: `Hover::OnlyIfFocused` parks focus only on the already-focused stop;

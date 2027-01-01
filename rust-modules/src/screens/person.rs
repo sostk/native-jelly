@@ -479,6 +479,8 @@ pub(crate) struct PersonScreen {
     // ---- render cache: animation (never hashed; a spring position is not logical state) ----
     shelves: [CardRow; NSHELF],
     scroll: ScrollColumn,
+    /// Where the page comes to rest: the focused block's place, or where a wheel put it.
+    scroll_target: f32,
     amb: PageGround,
     amb_seeded: bool,
     /// Skeleton spinner clock, in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
@@ -559,6 +561,7 @@ impl PersonScreen {
             cards: CardKeys::new(FIRST_CARD_ELEM),
             shelves: [CardRow::new(); NSHELF],
             scroll: ScrollColumn::new(HEADER_TOP, TOP_MARGIN),
+            scroll_target: 0.0,
             amb: PageGround::new(),
             amb_seeded: false,
             spin_ms: 0.0,
@@ -764,12 +767,13 @@ impl PersonScreen {
         Rect::new(MARGIN_X, HEADER_TOP, 0.0, self.header.exp_h.max(1.0))
     }
 
-    /// The actual drawn/clickable header band. `place` and the hit-map stop both return this exact
-    /// rectangle; the Favourite pill overlaps it but is registered later and therefore wins z.
+    /// The actual drawn/clickable header band, where the page has scrolled it. `place` and the hit-map
+    /// stop both return this exact rectangle; the Favourite pill overlaps it but is registered later
+    /// and therefore wins z.
     fn header_rect(&self) -> Rect {
         Rect::new(
             MARGIN_X,
-            HEADER_TOP,
+            HEADER_TOP - self.scroll.scroll.pos,
             SCR_W - 2.0 * MARGIN_X,
             self.header.exp_h.max(1.0),
         )
@@ -933,7 +937,11 @@ impl PersonScreen {
 
         let live = self.live_flow(p, cur);
         let settled = self.settled_flow(p, cur);
-        let want = scroll_target(&self.scroll, &live, &settled);
+        let want = if cx.focus.page_held {
+            let max = (content_h(&self.scroll, &settled) - SCR_H).max(0.0);
+            card_row::held_target(self.scroll_target, self.scroll.scroll.pos, max)
+        } else { scroll_target(&self.scroll, &live, &settled) };
+        self.scroll_target = want;
         self.scroll.scroll.step(want, K_SCROLL, dt);
 
         let settling =
@@ -946,6 +954,13 @@ impl PersonScreen {
             fx.note(PresentEvent::Motion);
         }
         self.bio_lift.step(self.bio_marked(cur), dt);
+    }
+
+    /// A key's move or a click on `elem` brings its shelf back from a sideways glide.
+    fn unfree_shelf<H: ContentLike + PersonLike>(&mut self, elem: u32, cx: &Cx<'_, H>) {
+        if let Some(Located::Shelf(kind, _)) = self.person(cx).and_then(|p| self.locate(p, elem)) {
+            self.shelves[kind].unfree();
+        }
     }
 
     /// OK on the header: opens the biography panel when the bio is truncated. Mirrors
@@ -1476,6 +1491,7 @@ impl<H: ContentLike + PersonLike> Machine<H> for PersonScreen {
                 {
                     self.header_marked = true;
                 }
+                if !cx.focus.page_held { self.unfree_shelf(to.elem, cx); }
                 fx.invalidate(Provenance::Input);
                 Handled::Yes
             }
@@ -1519,9 +1535,39 @@ impl<H: ContentLike + PersonLike> Machine<H> for PersonScreen {
                 Handled::No
             }
             ScreenEvent::Input(InputEvent {
+                kind: InputKind::Click { hit, .. },
+                ..
+            }) => {
+                if let Some(elem) = hit { self.unfree_shelf(*elem, cx); }
+                Handled::No
+            }
+            ScreenEvent::Input(InputEvent {
                 kind: InputKind::Pointer { .. },
                 ..
             }) => {
+                Handled::No
+            }
+            // The next tick holds the target to the page (`card_row::held_target`).
+            ScreenEvent::Input(InputEvent { kind: InputKind::Wheel { dy }, .. }) => {
+                self.scroll_target = card_row::wheel(self.scroll_target, *dy, f32::INFINITY);
+                fx.invalidate(Provenance::Input);
+                Handled::Yes
+            }
+            // The pointer's sideways glide moves the shelf under it, left where it put it until a key
+            // moves along it or a click lands on one of its cards.
+            ScreenEvent::Input(InputEvent { kind: InputKind::Pan { dx, y, .. }, .. }) => {
+                if let Some(p) = self.person(cx).filter(|_| dx.is_finite()) {
+                    let (kinds, n) = present(p);
+                    let flow = self.live_flow(p, cx.focus.current.map(|key| key.elem));
+                    let under = (0..n).find(|&i| {
+                        let top = self.scroll.child_top(&flow, i + 1) - self.scroll.scroll.pos;
+                        *y >= top && *y < top + flow.height(i + 1)
+                    });
+                    if let Some(kind) = under.map(|i| kinds[i]) {
+                        fx.invalidate(Provenance::Input);
+                        return self.shelves[kind].glide(*dx, p.shelf(kind).len(), &SHELF_STYLE);
+                    }
+                }
                 Handled::No
             }
             ScreenEvent::StoreChanged(ord, _) if *ord == crate::stores::StoreId::Person.ord() => {
@@ -1563,6 +1609,7 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
 
         self.record_stops(f, person, cur);
     }
+    fn glides(&self) -> bool { true }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
     }
@@ -2113,6 +2160,102 @@ mod tests {
             if id == "5d77682aeb5d26001f1de4b0")));
         assert_eq!(s.favourite.known(), Some(true));
         assert_eq!(s.favourite_label(), nj_platform::i18n::msg::jellyfin_favourites_remove_c());
+        store.run(PersonCmd::Reset);
+    }
+
+    /// A page the pointer holds stays where the wheel put it, inside its content; one it does not hold
+    /// follows its focus.
+    #[test]
+    fn the_wheel_moves_the_page_until_a_key_takes_it_back() {
+        let _serial = nj_base::testlock::serial();
+        let (mut store, mut s) = seed(12, 12);
+        let measure = FixtureMeasure;
+        let header = nj_machine::machine::FocusKey { entry: EntryId(0), elem: HEADER_ELEM };
+        let run = |s: &mut PersonScreen, ev: ScreenEvent<PersonHost>, held: bool| {
+            let mut context = cx(&measure, store.view());
+            context.focus.current = Some(header);
+            context.focus.page_held = held;
+            let mut present = nj_machine::present::Present::new();
+            let mut out = Vec::new();
+            let mut fx = Effects::new(&mut out, nj_machine::machine::MachineId::Instance(nj_machine::machine::InstanceId(0)),
+                &mut present);
+            Machine::<PersonHost>::step(s, &ev, &context, &mut fx);
+        };
+        let wheel = |dy| ScreenEvent::Input(InputEvent { at: Tick::default(),
+            source: nj_machine::machine::Source::Script, kind: InputKind::Wheel { dy } });
+        let frame = || ScreenEvent::Tick(Tick { ms: 0, dt_us: 16_667 });
+        run(&mut s, wheel(-0.4), true);
+        for _ in 0..180 { run(&mut s, frame(), true); }
+        let rolled = s.scroll.scroll.pos;
+        assert!((rolled - 0.4 * card_row::ROW_PITCH_FIXED).abs() < 1.0, "the page stays where the wheel put it: {rolled}");
+        run(&mut s, wheel(-500.0), true);
+        run(&mut s, frame(), true);
+        assert!(s.scroll_target > rolled && s.scroll_target < 5.0 * SCR_H, "and ends with its content: {}", s.scroll_target);
+        run(&mut s, frame(), false);
+        assert_eq!(s.scroll_target, 0.0, "a page that is let go follows its focus");
+        store.run(PersonCmd::Reset);
+    }
+
+    /// A refresh that takes the focused card away leaves the shelf the pointer glided where it is.
+    #[test]
+    fn a_removed_focus_moves_no_person_shelf_the_pointer_holds() {
+        let _serial = nj_base::testlock::serial();
+        let (mut store, mut s) = seed(12, 0);
+        let measure = FixtureMeasure;
+        let (gone, near) = (focus_of(&s, &store, 0, 0), focus_of(&s, &store, 0, 1));
+        s.shelves[0].glide(500.0, 12, &SHELF_STYLE);
+        let run = |s: &mut PersonScreen, ev: ScreenEvent<PersonHost>| {
+            let mut context = cx(&measure, store.view());
+            context.focus.current = Some(near);
+            context.focus.page_held = true;
+            let mut present = nj_machine::present::Present::new();
+            let mut out = Vec::new();
+            let mut fx = Effects::new(&mut out, nj_machine::machine::MachineId::Instance(nj_machine::machine::InstanceId(0)),
+                &mut present);
+            Machine::<PersonHost>::step(s, &ev, &context, &mut fx);
+        };
+        run(&mut s, ScreenEvent::FocusMoved { from: Some(gone), to: near, by: By::Reconcile });
+        for _ in 0..60 { run(&mut s, ScreenEvent::Tick(Tick { ms: 0, dt_us: 16_667 })); }
+        assert_eq!(s.shelves[0].scroll_x(), 500.0);
+        store.run(PersonCmd::Reset);
+    }
+
+    /// **The header is where the page has scrolled it.** A person with both shelves has a page longer than
+    /// the screen: at its end the first shelf's heading stands where the header was, and a click there
+    /// opened the biography.
+    #[test]
+    fn a_header_the_wheel_has_scrolled_takes_no_click_where_it_was() {
+        use crate::ui::hit::{HitMap, PointerKind};
+        let _serial = nj_base::testlock::serial();
+        let (mut store, mut s) = seed(12, 12);
+        let measure = FixtureMeasure;
+        s.remeasure_header(store.view().current().unwrap(), &measure);
+        let clicked = |s: &PersonScreen, y: f32| {
+            let context = cx(&measure, store.view());
+            let mut frame = DrawFrame::new(&context, crate::ui::Painter::root());
+            s.record_stops(&mut frame, store.view().current().unwrap(), None);
+            let mut hit = HitMap::new();
+            hit.fill(frame.into_stops());
+            hit.swap();
+            hit.resolve(Some(s.entry), PointerKind::Click, MARGIN_X + 1.0, y, None).hit.map(|key| key.elem)
+        };
+        let was = Rect::new(MARGIN_X, HEADER_TOP, 1.0, s.header.exp_h);
+        assert_eq!(clicked(&s, was.cy()), Some(HEADER_ELEM));
+        let wheel = InputEvent { at: Tick::default(), source: nj_machine::machine::Source::Script, kind: InputKind::Wheel { dy: -500.0 } };
+        for ev in [ScreenEvent::Input(wheel), ScreenEvent::Tick(Tick { ms: 0, dt_us: 16_667 })] {
+            let mut context = cx(&measure, store.view());
+            context.focus.page_held = true;
+            let (mut present, mut out) = (nj_machine::present::Present::new(), Vec::new());
+            Machine::<PersonHost>::step(&mut s, &ev, &context, &mut Effects::new(&mut out,
+                nj_machine::machine::MachineId::Instance(nj_machine::machine::InstanceId(0)), &mut present));
+        }
+        let end = s.scroll_target;
+        s.scroll.scroll.jump(end);
+        let heading = s.shelf_row_y(store.view().current().unwrap(), 0) - 10.0;
+        assert!(was.contains(MARGIN_X, heading) && heading > was.y + was.h - end, "premise: below the header, where it was");
+        assert_eq!(clicked(&s, heading), None);
+        s.scroll.scroll.jump(was.h * 0.5);
+        assert_eq!(clicked(&s, was.y + was.h * 0.5 - 2.0), Some(HEADER_ELEM), "what still shows of it is still the header");
         store.run(PersonCmd::Reset);
     }
 

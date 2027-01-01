@@ -381,6 +381,8 @@ fn rail_eligibility_and_last_producer_hold_over_a_long_shelf() {
     let cx = fixture.cx(Some(grid));
     page.pair.master.advance(&cx, Some(0), true, 0.05);
     let rail = page.key(page.pair.master.elems[0]);
+    assert!(Screen::<HostFixture>::focus_acts(&page, &rail.elem), "the focus alone moves the wall there");
+    assert!(![grid.elem, shelf.elem, SORT].iter().any(|elem| Screen::<HostFixture>::focus_acts(&page, elem)));
     let placed = page.place(&rail.elem, &cx, At::Drawn).unwrap();
     assert!(placed.clip.h > 0.0);
     let mut draw = DrawFrame::new(&cx, crate::ui::Painter::root());
@@ -944,6 +946,28 @@ fn shelf_horizontal_viewport_and_engine_item_survive_body_eviction() {
     let after = restored.place(&key.elem, &fixture.cx(Some(key)), At::Drawn).unwrap().rest_rect;
     assert_eq!([before.x, before.y, before.w, before.h], [after.x, after.y, after.w, after.h]);
     assert_eq!(restored.focused_item(engine.current(OWNER), &fixture.cx(Some(key))).unwrap().rk, "movie.inprogress.1-3");
+}
+
+/// A refresh that takes the focused card away leaves the shelf the pointer glided where it is.
+#[test]
+fn a_removed_focus_moves_no_library_shelf_the_pointer_holds() {
+    let _guard = nj_base::testlock::serial();
+    let session = crate::catalog::session::TempSession::new("library-shelf-held");
+    session.watching("u-library-shelf-held");
+    let fixture = Fixture::shelves(&["movie.inprogress.1"], 12);
+    let mut page = fixture.screen();
+    page.shelves[0].motion.glide(700.0, 12, &RowStyle::HOME);
+    let (gone, near) = (page.key(page.shelves[0].elems[0]), page.key(page.shelves[0].elems[1]));
+    let mut context = fixture.cx(Some(near));
+    context.focus.page_held = true;
+    let run = |page: &mut LibraryScreen, ev| {
+        let mut output = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        page.step(&ev, &context, &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present));
+    };
+    run(&mut page, ScreenEvent::FocusMoved { from: Some(gone), to: near, by: By::Reconcile });
+    for _ in 0..60 { run(&mut page, ScreenEvent::Tick(Tick { ms: 0, dt_us: 16_667 })); }
+    assert_eq!(page.shelves[0].motion.scroll_x(), 700.0);
 }
 
 #[test]

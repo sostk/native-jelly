@@ -387,10 +387,18 @@ impl CardRow {
     /// its `n` cells, and leave it there: the scroll stops following the focused cell until
     /// [`unfree`](Self::unfree). Moved directly, frame by frame, so a steady glide is a steady
     /// motion (a spring stepped toward each frame's target would trail it).
-    pub(crate) fn glide(&mut self, dx: f32, n: usize, sty: &RowStyle) {
-        self.scroll_x.jump((self.scroll_x.pos + dx).clamp(0.0, Self::max_scroll(n, sty)));
+    ///
+    /// The page's answer to the event: `Handled::Yes` when the row moved, which gives the page to the
+    /// pointer (`FocusRead::page_held`). The glide is sent on every frame that the pointer rests at a side
+    /// edge, and most of what it rests beside does not slide.
+    pub(crate) fn glide(&mut self, dx: f32, n: usize, sty: &RowStyle) -> nj_machine::machine::Handled {
+        use nj_machine::machine::Handled;
+        let to = (self.scroll_x.pos + dx).clamp(0.0, Self::max_scroll(n, sty));
+        if to == self.scroll_x.pos { return Handled::No; }
+        self.scroll_x.jump(to);
         self.hold_rate = 0.0;
         self.free = true;
+        Handled::Yes
     }
     /// The row follows its focused cell again (a key's move along it, a click on one of its cards).
     pub(crate) fn unfree(&mut self) {
@@ -544,6 +552,22 @@ pub(crate) fn tile_rect(i: usize, origin: f32, pitch: f32, scroll: f32, row_y: f
 /// unchanged (no pinning).
 pub(crate) fn reveal(cur: f32, lo: f32, hi: f32, max: f32) -> f32 {
     cur.clamp(lo.min(hi), hi).clamp(0.0, max)
+}
+
+/// **Where a wheel takes a page's scroll target** (`InputKind::Wheel`): `dy` rows of
+/// [`ROW_PITCH_FIXED`], + up, inside `[0, max]`. The unit is the same on every page, whatever the pitch
+/// of its own rows. A page that already rests past `max` stays there on the way down.
+pub(crate) fn wheel(target: f32, dy: f32, max: f32) -> f32 {
+    if !dy.is_finite() { return target; }
+    let to = target - dy * ROW_PITCH_FIXED;
+    if dy > 0.0 { to.max(0.0) } else { to.min(max.max(target)) }
+}
+
+/// The scroll target of a page the pointer holds (`FocusRead::page_held`), where it was put, on a
+/// page that computes its target every frame: held to `[0, max]`, and never pulled back from `at`,
+/// where the page is.
+pub(crate) fn held_target(target: f32, at: f32, max: f32) -> f32 {
+    target.min(max.max(at)).max(0.0)
 }
 
 /// The minimal scroll-into-view rule for uniform-slot strips (home shelves, detail
@@ -1689,6 +1713,11 @@ mod tests {
         let mut row = CardRow::new();
         for _ in 0..60 { row.update(24, Some(0), sty, dt); }
         assert_eq!(row.scroll_x(), 0.0, "premise: the first cell needs no scroll");
+        assert_eq!(row.glide(-20.0, 24, sty), nj_machine::machine::Handled::No, "there is nothing before the first cell");
+        for _ in 0..240 { row.update(24, Some(12), sty, dt); }
+        assert!(row.scroll_x() > 0.0, "and the row goes on following its focus");
+        for _ in 0..240 { row.update(24, Some(0), sty, dt); }
+        row.restore_scroll(0.0, 24, sty);
         for _ in 0..30 { row.glide(20.0, 24, sty); }
         assert_eq!(row.scroll_x(), 600.0, "the glide moves the row by what it is handed");
         for _ in 0..120 { row.update(24, Some(0), sty, dt); }
@@ -1696,7 +1725,8 @@ mod tests {
         row.unfree();
         for _ in 0..240 { row.update(24, Some(0), sty, dt); }
         assert!(row.scroll_x() < 1.0, "released, it brings its focused cell back: {}", row.scroll_x());
-        row.glide(1.0e6, 24, sty);
+        assert_eq!(row.glide(1.0e6, 24, sty), nj_machine::machine::Handled::Yes);
+        assert_eq!(row.glide(1.0e6, 24, sty), nj_machine::machine::Handled::No, "a row at its end moves no more");
         let end = row.scroll_x();
         assert!(end > 600.0 && end < 1.0e6, "never past the row's end: {end}");
         row.glide(-1.0e6, 24, sty);

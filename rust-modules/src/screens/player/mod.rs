@@ -683,6 +683,12 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
             }
             ScreenEvent::Input(input) => {
                 let ps = H::session(cx);
+                match &input.kind {
+                    InputKind::Key { key, sym, wcode, edge: Edge::Down, .. }
+                        if consts::classify_input(*key, *sym, *wcode) != consts::Key::Back => self.hud.back_hid = None,
+                    InputKind::Click { .. } => self.hud.back_hid = None,
+                    _ => {}
+                }
                 if let InputKind::Key { key, sym, wcode, edge, .. } = &input.kind {
                     if let Some(handled) = self.channel_key(ps, consts::classify_input(*key, *sym, *wcode), *sym,
                         *edge, input.at.ms, fx) {
@@ -713,8 +719,8 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                     InputKind::Drag { x, .. } => self.handle_drag(*x, input.at.ms),
                     // Pointer MOTION over the bare transport raises it and clears a hand
                     // dismissal, which is how a Magic Remote user finds the HUD over full-screen
-                    // video. `app/run.rs`'s own motion arm did this and then RETURNED, so the page
-                    // never saw a pointer event at all.
+                    // video. The loop sends none while a key has the pointer away
+                    // (`app::input::Pointer`).
                     InputKind::Pointer { .. } => {
                         self.drop_transport_tap();
                         self.seek_burst.reset();
@@ -1077,7 +1083,7 @@ impl PlayerScreen {
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
                     if matches!(key, Key::Back) && self.back_hides_transport(ps, now) {
-                        self.hide_on_back(fx);
+                        self.hide_on_back(now, fx);
                     } else {
                         Self::ask(fx, PlayerReq::Exit);
                     }
@@ -1114,21 +1120,27 @@ impl PlayerScreen {
     /// Does this BACK hide the transport rather than leave? Only with the option On, only if the
     /// transport was on screen when the key went down (`visible_at_press`, sampled before the
     /// press cleared any dismissal), and only if a dismissal would actually take it down now.
+    ///
+    /// Not a second time within the transport's own linger when only the pointer has brought it back
+    /// since (`HudState::back_hid`): two BACKs in a row leave, whatever the hand on the remote does.
     fn back_hides_transport(&self, ps: &crate::route::PlaybackSession, now: u32) -> bool {
         crate::route::back_hides_controls() == crate::route::BackHidesControls::On
             && self.hud.visible_at_press
+            && !self.hud.back_hid.is_some_and(|at| now.wrapping_sub(at) < input::HUD_LINGER_MS)
             && !input::hud_visible(ps, now, 0, false, true)
     }
 
     /// BACK's hide: a pending seek that is not a reveal and not still held lands now rather than
     /// leaving with the transport; then the transport goes down. A reveal (at the current position)
-    /// or a preview whose key is still held is abandoned with it.
-    fn hide_on_back<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+    /// or a preview whose key is still held is abandoned with it. The pointer goes too.
+    fn hide_on_back<H: AppLike>(&mut self, now: u32, fx: &mut Effects<'_, H>) {
         if self.scrub.commit_at != 0 && self.scrub.ns >= 0 && !self.scrub.reveal && !self.scrub.hold {
             nj_base::eventlog::log(&format!("scrub: tap commit on hide {}s", self.scrub.ns / 1_000_000_000));
             self.commit_scrub(fx);
         }
         self.dismiss_transport();
+        self.hud.back_hid = Some(now);
+        Self::ask(fx, PlayerReq::PointerAway { at: now });
     }
 
     /// **The one spelling of "take the transport down and drop the gesture"** — BACK (with the
@@ -2673,7 +2685,7 @@ mod scrub_ownership_tests {
         assert!(page.hud_up(ps, 1_000));
         let (handled, reqs) = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes);
-        assert!(reqs.is_empty(), "On: the first BACK asks for nothing, got {reqs:?}");
+        assert_eq!(reqs, vec![PlayerReq::PointerAway { at: 1_000 }], "On: the first BACK only puts the pointer away");
         assert!(!page.hud_up(ps, 1_000), "…and the transport is down");
         // The next BACK arrives the way the loop delivers every bound key: `note_fresh_press`
         // samples what was on screen (nothing) and clears the dismissal, then the screen sees it.
@@ -2697,7 +2709,56 @@ mod scrub_ownership_tests {
         let reqs = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000).1;
         let hidden = !page.hud_up(ps, 1_000);
         crate::player::restore_state_for_test(was);
-        assert!(reqs.is_empty() && hidden, "BACK over a seek's spinner hides the transport, asked for {reqs:?}");
+        assert!(!reqs.contains(&PlayerReq::Exit) && hidden, "BACK over a seek's spinner hides the transport, asked for {reqs:?}");
+    }
+
+    /// **Two BACKs in a row leave**, when all that brought the controls back in between is the pointer:
+    /// a hand that trembles must not be able to keep a viewer in the player. A key, a click or an Up
+    /// Next offer in between, or more time than the controls linger, and BACK hides them again.
+    #[test]
+    fn a_second_back_leaves_when_only_the_pointer_brought_the_controls_back() {
+        use crate::route::BackHidesControls;
+        let _g = nj_base::testlock::serial();
+        let _f = Fixture::new(false);
+        struct Restore(BackHidesControls);
+        impl Drop for Restore { fn drop(&mut self) { crate::route::restore_back_hides_controls(self.0); } }
+        let _restore = Restore(crate::route::back_hides_controls());
+        crate::route::restore_back_hides_controls(BackHidesControls::On);
+        let cx = cx();
+        let ps = TestHost::session(&cx);
+        // a press as the loop delivers it: what was on screen is sampled first
+        let press = |page: &mut PlayerScreen, sym: u32, wcode: u32, ms: u32| {
+            page.hud.note_fresh_press(ps, ms, false);
+            key_w(page, sym, wcode, Edge::Down, ms).1
+        };
+        let point = |page: &mut PlayerScreen, ms: u32| {
+            pointer(page, InputKind::Pointer { x: 900.0, y: 400.0, hit: None }, ms);
+            assert!(page.hud_up(ps, ms), "premise: the pointer brings the controls");
+        };
+        let linger = input::HUD_LINGER_MS;
+        type Between = fn(&mut PlayerScreen, u32);
+        let nothing: Between = |_, _| {};
+        for (what, between, second_at, leaves) in [
+            ("the pointer alone", nothing, 1_500, true),
+            ("the pointer alone, at the end of the linger", nothing, 1_000 + linger - 1, true),
+            ("more time than the linger", nothing, 1_000 + linger, false),
+            ("an arrow key", |page, ms| { key(page, consts::SDLK_DOWN, Edge::Down, ms); }, 1_500, false),
+            ("a number key", |page, ms| { key(page, u32::from(b'5'), Edge::Down, ms); }, 1_500, false),
+            ("a notch of the wheel", |page, ms| { pointer(page, InputKind::Key { key: nj_machine::machine::Key::Down, sym: 0, wcode: 0,
+                edge: Edge::Down, at_edge: false, held_ms: 0 }, ms); }, 1_500, false),
+            ("a click on the picture", |page, ms| { pointer(page, InputKind::Click { x: 900.0, y: 400.0, hit: None }, ms); }, 1_500, false),
+            ("an Up Next offer", |page, ms| page.hud.raise_for_offer(ms, 0), 1_500, false),
+        ] {
+            let mut page = page_on_the_bar();
+            page.hud.until = 60_000;
+            assert!(!press(&mut page, 0, WCODE_BACK, 1_000).contains(&PlayerReq::Exit), "{what}: the first BACK hides");
+            key_w(&mut page, 0, WCODE_BACK, Edge::Up, 1_100);
+            between(&mut page, 1_300);
+            point(&mut page, second_at - 1);
+            let asked = press(&mut page, 0, WCODE_BACK, second_at);
+            assert_eq!(asked.contains(&PlayerReq::Exit), leaves, "{what}: {asked:?}");
+            assert_eq!(page.hud_up(ps, second_at), leaves, "{what}: a BACK that does not leave has hidden them");
+        }
     }
 
     /// **A BACK that hides the controls keeps the seek the viewer already chose.** A released
@@ -3523,7 +3584,7 @@ mod scrub_ownership_tests {
             page.record_stops(&mut f, false);
             map.fill(f.into_stops());
             map.swap();
-            map.note_dpad();
+            map.note_notch();
 
             // All four ck events enter before another frame can paint. Motion reveals the HUD
             // state, but click still resolves against the LAST presented frame's empty hit map.
@@ -3536,15 +3597,15 @@ mod scrub_ownership_tests {
             assert!(!page.scrub.drag);
 
             // A separate pm token lets a frame present the HUD before pd/ck. Register precisely
-            // the stops the production draw uses, then keep D-pad hover suppression armed at the
+            // the stops the production draw uses, then keep the wheel's hover suppression armed at the
             // SAME point: even with zero pointer travel, a click on a drawn control must work.
             let mut f = DrawFrame::new(&cx, crate::ui::Painter::root());
             page.record_stops(&mut f, true);
             map.fill(f.into_stops());
             map.swap();
-            map.note_dpad();
+            map.note_notch();
             let hit = map.resolve(Some(ENTRY), PointerKind::Click, 1400.0, y, None);
-            assert!(map.dpad_mode, "the hover gate remains armed");
+            assert!(map.notched, "the hover gate remains armed");
             assert_eq!(hit.hit.map(|key| key.elem), Some(player_hud::ELEM_SCRUB));
             let (_, reqs) = pointer(&mut page,
                 InputKind::Click { x: 1400.0, y, hit: hit.hit.map(|key| key.elem) }, 1_040);

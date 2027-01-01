@@ -184,9 +184,12 @@ pub const WCODE_STOP: c_uint = 413;
 pub const WCODE_PAUSE_ALT: c_uint = 415;
 pub const WCODE_PLAY_ALT_A: c_uint = 19;
 pub const WCODE_PLAY_ALT_B: c_uint = 402;
-/// The Magic Remote reporting that its on-screen pointer AUTO-HID. The ladder's arm for it has an
-/// empty body — the press is swallowed there rather than reaching the arms below it.
-pub const WCODE_POINTER_HIDDEN: c_uint = 0x1e4;
+/// The television shows the Magic Remote's pointer, and hides it: by its own rules, or because the
+/// app asked (`app::boot::hide_cursor`). LG's `SDL_webOS.h` names them `CURSOR_SHOW` and
+/// `CURSOR_HIDE`. They come as a key, but nobody pressed one: the loop takes both before anything
+/// that answers a key sees them, and [`classify`] does not know them.
+pub const WCODE_POINTER_SHOWN: c_uint = 484;
+pub const WCODE_POINTER_HIDDEN: c_uint = 485;
 /// webOS BACK. This Magic Remote sends 482 (0x1E2); 461 is kept for other remotes. Named here
 /// because [`is_back`] calls itself the ONE BACK predicate, so the code it matches lives with it
 /// rather than being re-inlined by whoever needs to synthesize a press.
@@ -292,8 +295,6 @@ pub enum Key {
     /// unless the viewer chose that in Settings (`screens::root_back`); a key labelled EXIT carries
     /// no such ambiguity.
     Exit,
-    /// The Magic Remote reporting that its pointer auto-hid ([`WCODE_POINTER_HIDDEN`]).
-    PointerHidden,
     Other,
 }
 
@@ -307,7 +308,7 @@ pub enum Key {
 /// spelling instead and Home's navigation stops answering it. Only a press whose `sym` names none
 /// of the four plain direction syms can come back `alt: true`.
 ///
-/// After the directions the order is the ladder's own — pointer, OK, PAUSE, PLAY, STOP, BACK. The
+/// After the directions the order is the ladder's own — OK, PAUSE, PLAY, STOP, BACK. The
 /// two alternate D-pad codes are resolved up here beside the plain ones rather than down where the
 /// scrub arm tests them, so a pair carrying one of those AND a transport code resolves as the
 /// direction rather than as the transport key. Both fields describe ONE press — `app.rs`'s
@@ -327,9 +328,6 @@ pub fn classify(sym: c_uint, wcode: c_uint) -> Key {
     }
     if sym == WCODE_FASTFORWARD || wcode == WCODE_FASTFORWARD {
         return Key::Right { alt: true };
-    }
-    if wcode == WCODE_POINTER_HIDDEN {
-        return Key::PointerHidden;
     }
     if is_ok(sym) {
         return Key::Ok;
@@ -404,7 +402,7 @@ mod canonical_input_tests {
     fn other_preserves_physical_transport_and_scrub_codes() {
         for (sym, wcode) in [(0, WCODE_PLAY), (0, WCODE_PAUSE), (0, WCODE_PLAYPAUSE),
             (0, WCODE_STOP), (0, WCODE_REWIND), (0, WCODE_FASTFORWARD), (0, WCODE_EXIT),
-            (0, WCODE_POINTER_HIDDEN), (0, 0)] {
+            (0, 0)] {
             assert_eq!(classify_input(Canonical::Other, sym, wcode), classify(sym, wcode));
         }
     }
@@ -585,7 +583,6 @@ mod tests {
             (0, WCODE_EXIT),
             (0, WCODE_REWIND),
             (0, WCODE_FASTFORWARD),
-            (0, WCODE_POINTER_HIDDEN),
         ] {
             assert!(is_bound(sym, wcode), "sym={sym} wcode={wcode} names a Key");
         }
@@ -607,6 +604,8 @@ mod tests {
         for (sym, wcode, what) in [
             (0, 269, "HOME"),
             (0, 270, "AC_BACK — not the remote's BACK, which is 482"),
+            (0, WCODE_POINTER_SHOWN, "the television showing its pointer"),
+            (0, WCODE_POINTER_HIDDEN, "the television hiding its pointer"),
             (0, 412, "the retired 412"),
             (0, 417, "the retired 417"),
             (0, 0, "nothing at all"),
@@ -667,7 +666,7 @@ mod tests {
 
     #[test]
     fn every_spelling_lands_on_its_own_key() {
-        let cases: [(c_uint, c_uint, Key); 27] = [
+        let cases: [(c_uint, c_uint, Key); 26] = [
             (SDLK_UP, 0, Key::Up),
             (SDLK_DOWN, 0, Key::Down),
             (SDLK_LEFT, 0, Key::Left { alt: false }),
@@ -697,7 +696,6 @@ mod tests {
             (0, WCODE_PLAY_ALT_B, Key::Play),
             (WCODE_STOP, 0, Key::Stop),
             (0, WCODE_STOP, Key::Stop),
-            (0, WCODE_POINTER_HIDDEN, Key::PointerHidden),
             (0, 0, Key::Other),
         ];
         for (sym, wcode, want) in cases {
@@ -760,7 +758,7 @@ mod tests {
     /// field alone — whatever else rides in `wcode`.
     #[test]
     fn the_vertical_syms_ignore_the_wcode_field() {
-        for wcode in [0, WCODE_PAUSE, WCODE_BACK, WCODE_POINTER_HIDDEN] {
+        for wcode in [0, WCODE_PAUSE, WCODE_BACK] {
             assert_eq!(classify(SDLK_UP, wcode), Key::Up, "wcode={wcode}");
             assert_eq!(classify(SDLK_DOWN, wcode), Key::Down, "wcode={wcode}");
         }

@@ -58,6 +58,11 @@ pub struct FocusEngine<K> {
     empty_snapshot: Arc<[(GroupId, K)]>,
     /// The engine's last-resort fallback (group policy → first) fired: logged once.
     fell_back: bool,
+    /// The entries whose page the pointer holds ([`FocusRead::page_held`]). Not hashed: what it
+    /// decides is each page's scroll, which is.
+    ///
+    /// [`FocusRead::page_held`]: nj_machine::machine::FocusRead::page_held
+    page_held: Vec<EntryId>,
 }
 
 impl<K: Copy + Eq + Hash> Default for FocusEngine<K> {
@@ -74,7 +79,19 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
             read_snapshots: Vec::new(),
             empty_snapshot: Arc::from([]),
             fell_back: false,
+            page_held: Vec::new(),
         }
+    }
+
+    /// The pointer moved `entry`'s page or the focus on it (`held`), or something else took the page
+    /// back.
+    pub(crate) fn hold_page(&mut self, entry: EntryId, held: bool) {
+        self.page_held.retain(|e| *e != entry);
+        if held { self.page_held.push(entry); }
+    }
+
+    pub(crate) fn page_held(&self, entry: EntryId) -> bool {
+        self.page_held.contains(&entry)
     }
 
     /// The current focus of a scope.
@@ -90,6 +107,7 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
                 InputOwner::Entry(entry) => self.remembered_snapshot(entry),
                 _ => self.empty_snapshot.clone(),
             },
+            page_held: matches!(owner, InputOwner::Entry(entry) if self.page_held(entry)),
         }
     }
 
@@ -179,6 +197,7 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
             .retain(|(o, k, _)| !(k.entry == entry || *o == InputOwner::Entry(entry)));
         self.remembered.retain(|((e, _), _)| *e != entry);
         self.read_snapshots.retain(|(e, _)| *e != entry);
+        self.hold_page(entry, false);
     }
 
     /// Seat focus on entering a screen (§3.4 `Enter`): a fresh enter lands by the target — an
@@ -377,6 +396,21 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
                 self.set(owner, key, Some(dest.id), By::Dir)
             }
         }
+    }
+
+    /// Whether the focus, on the page or on the top bar over it, is on something that does not show.
+    pub(crate) fn out_of_sight<H: Host<Elem = K>>(&self, owner: InputOwner, f: &dyn Focusable<H>, cx: &Cx<'_, H>) -> bool {
+        let screen = Rect::new(0.0, 0.0, crate::ui::consts::SCR_W, crate::ui::consts::SCR_H);
+        self.current(owner).is_some_and(|key| !f.place(&key.elem, cx, At::Drawn).is_some_and(|placed| shown(&placed, screen)))
+    }
+
+    /// Where the focus enters a page that was rolled away from it: the first of `near` that is the
+    /// page's own (not the top bar's). `None` while the focus still shows, or with no such stop.
+    pub(crate) fn enter_shown<H: Host<Elem = K>>(&self, owner: InputOwner, f: &dyn Focusable<H>, near: &[FocusKey<K>],
+        cx: &Cx<'_, H>) -> Option<(FocusKey<K>, GroupId)> {
+        if !self.out_of_sight(owner, f, cx) { return None; }
+        let own = |key: &FocusKey<K>| f.group_of(&key.elem, cx).filter(|g| *g != crate::ui::containers::tabs::STRIP);
+        near.iter().find_map(|key| own(key).map(|group| (*key, group)))
     }
 
     /// **Where [`Self::move_dir`] WOULD land, without moving.** The same resolution on a scratch
