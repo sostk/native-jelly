@@ -20,10 +20,8 @@ enum ResourceCall {
         sid: ServerId,
         rk: String,
         part: String,
-        resume_ms: i64,
     },
     Episode(String),
-    Describe(ServerId, String),
     Start(i64),
 }
 
@@ -34,27 +32,23 @@ struct Resources {
 }
 
 impl playback::PlaybackResources for Resources {
-    fn request_movie(
+    fn request_item(
         &mut self,
         _: &mut crate::route::PlaybackSession,
         _: &mut crate::stores::metadata::MetadataStore,
-        item: &crate::catalog_fetch::PmsMovie,
+        item: crate::metadata::PlayItem,
         _: i64,
     ) -> bool {
         self.calls.push(ResourceCall::Movie {
             sid: item.sid,
-            rk: item.rk.clone(),
-            part: item.part.clone(),
-            resume_ms: item.resume_ms,
+            rk: item.rk,
+            part: item.part,
         });
         self.accept_request
     }
     fn request_episode(&mut self, _: &mut crate::route::PlaybackSession, _: &mut crate::stores::metadata::MetadataStore, rk: &str, _: i64) -> bool {
         self.calls.push(ResourceCall::Episode(rk.into()));
         self.accept_request
-    }
-    fn describe_movie(&mut self, _: &mut crate::stores::metadata::MetadataStore, sid: ServerId, rk: &str) {
-        self.calls.push(ResourceCall::Describe(sid, rk.into()));
     }
     fn prepare_start(
         &mut self,
@@ -171,13 +165,9 @@ fn chain(host: AppArg, episode: bool, accept_request: bool, accept_start: bool) 
             sid: SID,
             rk: row.rk.clone(),
             part: row.part.clone(),
-            resume_ms: 30_000,
         }]
     };
     if accept_request {
-        if !episode {
-            expected.push(ResourceCall::Describe(SID, row.rk.clone()));
-        }
         expected.push(ResourceCall::Start(0)); // real PlayFromStart policy drops the captured resume
     }
     assert_eq!(resources.calls, expected);

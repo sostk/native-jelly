@@ -15,6 +15,7 @@
 //! (§11's test-module homes). `repeat_gate_tests` came the same way and is gone with the gate it
 //! graded: every held key is paced by the loop, by hold time (`ui::hold`).
 
+use crate::appkit::player_hud::HudTab;
 use std::os::raw::c_int;
 
 /// Is the transport HUD on screen? Its timer is live, OR playback is paused, OR the pipeline is
@@ -165,7 +166,7 @@ impl Scrub {
 pub(crate) struct HudNav {
     pub(crate) focus: i32, // 0 = scrubber, 1 = right buttons (Subtitles/Audio/More), 2 = bottom tabs
     pub(crate) btn: i32,   // 0 = Subtitles, 1 = Audio, 2 = More, 3 = Previous, 4 = Next
-    pub(crate) tab: i32,   // 0 = Info, 1 = Chapters (within the tabs row)
+    pub(crate) tab: HudTab, // which pill of the tabs row
 }
 impl HudNav {
     /// Focus parked on the scrubber, both indexed rows on their first item — where a fresh
@@ -173,7 +174,7 @@ impl HudNav {
     pub(crate) const HOME: HudNav = HudNav {
         focus: 0,
         btn: 0,
-        tab: 0,
+        tab: HudTab::Info,
     };
 }
 /// Everything the player remembers ABOUT the transport HUD between frames: its auto-hide deadline,
@@ -642,13 +643,13 @@ mod hud_visibility_tests {
                 nav: HudNav {
                     focus: 2,
                     btn: 0,
-                    tab: 1,
+                    tab: HudTab::Chapters,
                 },
                 ..HudState::IDLE
             };
             hud.raise_for_offer(now, crate::appkit::up_next::PRIMARY_BTN);
             assert!(hud.visible(&ps, now, false), "the offer is still shown");
-            assert_eq!((hud.nav.focus, hud.nav.tab), (2, 1), "their spot is theirs");
+            assert_eq!((hud.nav.focus, hud.nav.tab), (2, HudTab::Chapters), "their spot is theirs");
             assert!(
                 !crate::appkit::up_next::countdown_may_run(true, hud.nav.focus == 1, hud.nav.btn),
                 "engaging the transport is not consent to be pulled into the next episode"

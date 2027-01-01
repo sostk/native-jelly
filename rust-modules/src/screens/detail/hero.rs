@@ -24,7 +24,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 
-use crate::metadata::{Detail, Episode, Extra};
+use crate::metadata::{Detail, Episode, PlayItem};
 use crate::ui::label::HAlign;
 use nj_machine::machine::{GroupId, Measure};
 use crate::ui::text_view::TextView;
@@ -421,11 +421,10 @@ pub(crate) fn compact_verb(ctl: HeroCtl, name_show: bool, starred: bool) -> Opti
     })
 }
 
-/// The Trailer disc's play fields — extra identity and HUD title, always from start.
+/// What the Trailer disc plays, always from start.
 /// `None` when the loaded item has no playable trailer (no button, no-op activate).
-pub(crate) fn trailer_play(d: &Detail) -> Option<(&Extra, &str)> {
-    let extra = d.trailer().filter(|e| e.playable())?;
-    Some((extra, extra.hud_title(d.title.as_str())))
+pub(crate) fn trailer_play(d: &Detail) -> Option<PlayItem> {
+    d.trailer().filter(|e| e.playable()).map(|extra| PlayItem::extra(d, extra))
 }
 
 /// The Play pill's label — the word the press will actually perform.
@@ -2054,8 +2053,8 @@ mod tests {
         assert_eq!(index_of(without, HeroCtl::Trailer), None);
     }
 
-    fn trailer_extra(rk: &str, part: &str, title: &str) -> Extra {
-        Extra {
+    fn trailer_extra(rk: &str, part: &str, title: &str) -> crate::metadata::Extra {
+        crate::metadata::Extra {
             rk: rk.into(),
             part: part.into(),
             title: title.into(),
@@ -2079,11 +2078,7 @@ mod tests {
             extras: vec![extra.clone()],
             ..Default::default()
         };
-        let (got, title) = trailer_play(&movie).unwrap();
-        assert_eq!(got.rk, "9");
-        assert_eq!(got.part, "/library/parts/trailer");
-        assert_eq!(title, "Official Trailer");
-        assert_ne!(got.part, movie.part);
+        assert_eq!(trailer_play(&movie), Some(PlayItem::extra(&movie, &extra)));
 
         let show = Detail {
             is_show: true,
@@ -2093,14 +2088,10 @@ mod tests {
                 part: "/library/parts/ep".into(),
                 ..Default::default()
             }),
-            extras: vec![extra],
+            extras: vec![extra.clone()],
             ..Default::default()
         };
-        let (got, title) = trailer_play(&show).unwrap();
-        assert_eq!(got.rk, "9");
-        assert_eq!(got.part, "/library/parts/trailer");
-        assert_eq!(title, "Official Trailer");
-        assert_ne!(got.rk, show.on_deck.as_ref().unwrap().rk);
+        assert_eq!(trailer_play(&show), Some(PlayItem::extra(&show, &extra)));
         assert!(trailer_play(&Detail::default()).is_none());
         assert!(
             trailer_play(&Detail {
@@ -2118,12 +2109,6 @@ mod tests {
             .is_none(),
             "an rk without part is not playable"
         );
-        let untitled = Detail {
-            title: "Parent".into(),
-            extras: vec![trailer_extra("9", "/p", "")],
-            ..Default::default()
-        };
-        assert_eq!(trailer_play(&untitled).unwrap().1, "Parent");
     }
 
     #[test]

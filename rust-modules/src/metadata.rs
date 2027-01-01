@@ -4,6 +4,17 @@
 //! title that is open. Idiomatic Rust (String/Vec), like the browse catalog (pms.rs) — the fixed C
 //! buffers from the C port are gone.
 use std::os::raw::c_int;
+mod now_playing;
+pub(crate) use now_playing::{NowPlaying, PlayItem, What};
+mod on_air;
+pub(crate) use on_air::{follow_channel, Programme};
+mod playing_season;
+pub(crate) use playing_season::{follow_season, SeasonNeed};
+#[cfg(test)]
+pub(crate) use playing_season::season_for_test;
+use now_playing::{ask_for, sync_now_playing};
+#[cfg(test)]
+use now_playing::set_now_playing;
 pub(crate) mod record;
 pub(crate) mod sub_layout;
 pub(crate) mod subtitle_download;
@@ -37,6 +48,21 @@ impl<'a> MetadataView<'a> {
     }
     pub(crate) fn now_playing(&self) -> Option<&'a NowPlaying> {
         self.state.now.as_ref()
+    }
+    /// The item the player was asked for last, which `now_playing` describes.
+    pub(crate) fn asked(&self) -> Option<&'a PlayItem> {
+        self.state.asked.as_deref()
+    }
+    /// The season of the episode that plays: its episodes that the server has a file for, in its order.
+    /// Empty for anything else, and until it is known.
+    pub(crate) fn playing_season(&self) -> &'a [Episode] {
+        self.state.season.episodes()
+    }
+    /// The current item where it is what plays: the item itself, the show of the episode, the title of
+    /// the extra. A page of another title can lie under the player, and that one says nothing about it.
+    pub(crate) fn current_playing(&self) -> Option<&'a Detail> {
+        let Some(item) = &self.state.asked else { return self.current() };
+        self.current().filter(|d| d.describes(item.sid, &item.rk))
     }
     pub(crate) fn playing(&self) -> Option<&'a PlayingItem> {
         self.state.playing.as_ref()
@@ -86,7 +112,7 @@ impl<'a> MetadataView<'a> {
         if self.playing_markers().iter().any(|m| m.kind == MarkerKind::Credits) {
             return None;
         }
-        let dur_ms = head.dur_ns / 1_000_000;
+        let dur_ms = head.dur_ns? / 1_000_000;
         let pos_ms = head.pos_ns / 1_000_000;
         tail_marker(pos_ms, dur_ms)
     }
@@ -100,7 +126,7 @@ impl<'a> MetadataView<'a> {
 
 /// The playhead facts [`MetadataView::active_marker`] and [`MetadataView::synthesized_tail_marker`]
 /// window the skip-segment and Up Next offers against. The data layer does not read the player: the
-/// caller samples `player::is_playing(ps)`, `player::playpos_ns()` and `player::duration_ns()` once
+/// caller samples `player::is_playing(ps)`, `player::playpos_ns()` and `player::length()` once
 /// per frame (the HUD's `slot`) and passes them in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Playhead {
@@ -109,8 +135,8 @@ pub(crate) struct Playhead {
     pub(crate) playing: bool,
     /// The playback position, nanoseconds (`player::playpos_ns`).
     pub(crate) pos_ns: i64,
-    /// The media duration, nanoseconds (`player::duration_ns`).
-    pub(crate) dur_ns: i64,
+    /// The media duration, nanoseconds, where there is a known one (`player::length`).
+    pub(crate) dur_ns: Option<i64>,
 }
 
 /// One Metadata owner's main-thread-only logical state (`docs/stores-as-machines.md`). Production
@@ -121,7 +147,13 @@ pub(crate) struct MetadataState {
     /// One for each title that is open, the one asked for last at the end. A page is here as long
     /// as the navigation has it ([`keep_pages`]), so Back finds it as it was left.
     pages: Vec<Page>,
+    /// The leaf the player was asked for last ([`ask_for`]). `now` is about this one.
+    asked: Option<std::sync::Arc<PlayItem>>,
     now: Option<NowPlaying>,
+    /// What is on air on that leaf, when it is a channel.
+    follow: on_air::Follow,
+    /// The season of that leaf, when it is an episode.
+    season: playing_season::PlayingSeason,
     playing: Option<PlayingItem>,
     /// Segments the user has already skipped in THIS playback — see the retired `SKIPPED` static's
     /// doc.
@@ -232,6 +264,8 @@ pub(crate) struct MetadataAdapter {
     alt_results: std::sync::Mutex<Vec<AltResult>>,
     season_gen: std::sync::atomic::AtomicU32,
     season_results: std::sync::Mutex<Vec<SeasonResult>>,
+    on_air_gen: std::sync::atomic::AtomicU32,
+    on_air: std::sync::Mutex<Option<on_air::Read>>,
     tracker: std::sync::Mutex<record::Tracker>,
     /// TEST ONLY: the detail fetches [`request_detail`] admitted, parked here instead of on a
     /// worker thread — see [`MetadataAdapter::run_held_detail_fetches_for_test`].
@@ -250,6 +284,8 @@ impl Default for MetadataAdapter {
             alt_results: std::sync::Mutex::new(Vec::new()),
             season_gen: std::sync::atomic::AtomicU32::new(0),
             season_results: std::sync::Mutex::new(Vec::new()),
+            on_air_gen: std::sync::atomic::AtomicU32::new(0),
+            on_air: std::sync::Mutex::new(None),
             tracker: std::sync::Mutex::new(record::Tracker::new(false)),
             #[cfg(test)]
             held_detail: std::sync::Mutex::new(Vec::new()),
@@ -988,6 +1024,9 @@ pub(crate) struct Episode {
     pub(crate) rating: String,
     pub(crate) vcodec: String, // Media[0].videoCodec (for the direct-play/transcode decision)
     pub(crate) acodec: String, // Media[0].audioCodec
+    /// The server lists it without having a file for it (`catalog::Metadata::missing`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) missing: bool,
 }
 
 /// One slot per [`Spot`] section id. Section 6 is extras, 7 the collection shelf. Do not shrink
@@ -1039,78 +1078,9 @@ impl Extra {
                 1 => msg::browse_detail_trailer(),
                 5 => msg::browse_extra_behind_the_scenes(),
                 6 => msg::browse_extra_scene(),
-                _ => ExtraContext::Extra.label(),
+                _ => msg::browse_extra_extra(),
             },
         }
-    }
-
-    /// HUD / PlayIntent title: the extra's own name, or the parent item's if PMS sent none.
-    pub(crate) fn hud_title<'a>(&'a self, parent: &'a str) -> &'a str {
-        if self.title.is_empty() {
-            parent
-        } else {
-            &self.title
-        }
-    }
-}
-
-/// **What an extra's playback request carries as its context**, typed so the comparison and the
-/// words cannot be the same string. [`ExtraContext::key`] is the stable value a request carries
-/// and [`crate::route::request_play`] compares — it omits `continuous` for both kinds, so EOS
-/// cannot Up-Next into a sibling extra — and it is never drawn; [`ExtraContext::label`] is what the
-/// HUD prints in its place ([`context_label`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtraContext {
-    Trailer,
-    /// Any non-trailer extra.
-    Extra,
-}
-
-impl ExtraContext {
-    /// The comparison key. Deliberately not a word, so no display text can be mistaken for it.
-    pub(crate) const fn key(self) -> &'static str {
-        match self {
-            Self::Trailer => "plx:context/trailer",
-            Self::Extra => "plx:context/extra",
-        }
-    }
-
-    pub(crate) fn of(ctx: &str) -> Option<Self> {
-        [Self::Trailer, Self::Extra].into_iter().find(|kind| kind.key() == ctx)
-    }
-
-    /// The HUD's word for this kind, in the UI language.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Trailer => nj_platform::i18n::msg::browse_detail_trailer(),
-            Self::Extra => nj_platform::i18n::msg::browse_extra_extra(),
-        }
-    }
-}
-
-/// The trailer's request context: see [`ExtraContext::key`].
-pub(crate) const TRAILER_CONTEXT: &str = ExtraContext::Trailer.key();
-/// Non-trailer extras. Same queue rule as a trailer: omit `continuous` so EOS cannot Up-Next.
-pub(crate) const EXTRA_CONTEXT: &str = ExtraContext::Extra.key();
-
-pub(crate) fn context_omits_queue_continuous(ctx: &str) -> bool {
-    ExtraContext::of(ctx).is_some()
-}
-
-/// The HUD context line for a request context: an extra's kind in the UI language, and any other
-/// context unchanged — a feature's context line is already display text.
-pub(crate) fn context_label(ctx: &str) -> &str {
-    match ExtraContext::of(ctx) {
-        Some(kind) => kind.label(),
-        None => ctx,
-    }
-}
-
-pub(crate) fn extra_play_context(extra: &Extra) -> &'static str {
-    if extra.is_trailer() {
-        TRAILER_CONTEXT
-    } else {
-        EXTRA_CONTEXT
     }
 }
 
@@ -2048,7 +2018,7 @@ pub(crate) fn install_for_test(state: &mut MetadataState, d: Option<Detail>) {
 ///   bar until a refetch, which reads as the row having done nothing.
 ///
 /// `resume_ms` is cleared with the flag for the same reason `pms::set_watched` clears it: the
-/// still's own resolver (`ui::detail::ep_state`) reads progress ahead of the watched mark, so an
+/// still's own resolver (`appkit::episode_state`) reads progress ahead of the watched mark, so an
 /// episode keeping its old `viewOffset` would still draw its resume bar and no check.
 ///
 /// Every open page is asked, the covered ones too: a title can be the item of one and a tile of
@@ -2132,7 +2102,10 @@ fn clear(state: &mut MetadataState, adapter: &MetadataAdapter) {
 /// targeting the retired `Arc` can land into this state.
 fn reset(state: &mut MetadataState, adapter: &MetadataAdapter) {
     clear(state, adapter);
+    state.asked = None;
     state.now = None;
+    state.follow = Default::default();
+    state.season = Default::default();
     state.playing = None;
     state.skipped.clear();
 }
@@ -2163,117 +2136,6 @@ pub(crate) fn set_current_for_test(state: &mut MetadataState, d: Option<Detail>)
 pub(crate) fn set_playing_markers_for_test(state: &mut MetadataState, markers: Vec<Marker>) {
     nj_base::testlock::assert_held("the playing store (set_playing_markers_for_test)");
     state.playing = Some(PlayingItem { markers, ..PlayingItem::with_subs(Vec::new()) });
-}
-
-/// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
-/// `current()` (which stays on the detail page's show/movie), this always describes the playing
-/// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
-/// movie title + landscape art. Set by the play paths — `sync_now_playing()` after a leaf load, or
-/// explicitly by show-page episode play (where `current()` is still the show).
-#[derive(Clone, Debug)]
-pub(crate) struct NowPlaying {
-    /// Whether the "Go to X" target (`detail_rk`) is a show rather than a movie, and whether the
-    /// info card should title itself from `ep_title` rather than `title`. True for a real episode
-    /// AND for a show's trailer/extra — a show trailer still labels "Go to Show" and titles itself
-    /// from the extra's own name. **Not** "does this leaf carry a real episode address" — see
-    /// [`Self::is_real_episode`] for that, which is a strictly narrower question.
-    pub(crate) is_episode: bool,
-    /// True only for a genuine episode leaf, where `season`/`index` are a real address. False for
-    /// a movie AND for every extra (a trailer's `season`/`index` are placeholder zeros, never a
-    /// real address) — including a show's trailer, where [`Self::is_episode`] is true but this is
-    /// not. Gates the player HUD's `S# · E#` kicker line: filtering on `is_episode` there rendered
-    /// `S0 · E0` under a show trailer, since a show trailer has no episode address to print.
-    pub(crate) is_real_episode: bool,
-    pub(crate) title: String, // big title: show title (episode) or movie title
-    pub(crate) ep_title: String, // episode name (episode only)
-    pub(crate) season: i64,
-    pub(crate) index: i64,
-    pub(crate) summary: String,
-    pub(crate) year: i64,
-    pub(crate) dur_ms: i64,
-    pub(crate) rating: String,
-    pub(crate) thumb: String, // 16:9 still (episode) / landscape art (movie)
-    pub(crate) detail_rk: String, // "Go to Show"/"Go to Movie" target
-}
-fn set_now_playing(state: &mut MetadataState, np: Option<NowPlaying>) {
-    state.now = np;
-}
-/// Refresh `now_playing` from the item `(sid, rk)` that just landed — call after a leaf `load_detail` (Continue-Watching /
-/// off-catalog play, where `current()` becomes the played leaf). A show/season load leaves it None.
-fn sync_now_playing(state: &mut MetadataState, sid: crate::catalog::ServerId, rk: &str) {
-    let landed = state.page(sid, rk).and_then(|page| page.detail.as_ref());
-    let np = landed.and_then(|d| match d.kind.as_str() {
-        "episode" => Some(NowPlaying {
-            is_episode: true,
-            is_real_episode: true,
-            title: d.show_title.clone(),
-            ep_title: d.title.clone(),
-            season: d.season,
-            index: d.index,
-            summary: d.summary.clone(),
-            year: d.year,
-            dur_ms: d.dur_ms,
-            rating: d.rating.clone(),
-            thumb: d.thumb.clone(),
-            detail_rk: d.show_rk.clone(),
-        }),
-        "movie" => Some(NowPlaying {
-            is_episode: false,
-            is_real_episode: false,
-            title: d.title.clone(),
-            ep_title: String::new(),
-            season: 0,
-            index: 0,
-            summary: d.summary.clone(),
-            year: d.year,
-            dur_ms: d.dur_ms,
-            rating: d.rating.clone(),
-            thumb: if !d.art.is_empty() {
-                d.art.clone()
-            } else {
-                d.thumb.clone()
-            },
-            detail_rk: d.rk.clone(),
-        }),
-        _ => None, // show / season → not a playing leaf
-    });
-    state.now = np;
-}
-
-/// Info-card descriptor for a trailer extra: parent identity (Go to Movie/Show, art, summary)
-/// with the extra's own duration and title. `None` when `current()` is not that extra's parent.
-/// Call only after `request_play` accepted the session, so a refused play cannot wipe a leftover
-/// episode descriptor.
-pub(crate) fn trailer_now_playing(
-    state: &MetadataState,
-    sid: crate::catalog::ServerId,
-    extra_rk: &str,
-) -> Option<NowPlaying> {
-    let d = current(state)?;
-    let extra = d
-        .extras
-        .iter()
-        .find(|e| crate::catalog::same_item((d.sid, e.rk.as_str()), (sid, extra_rk)))?;
-    Some(NowPlaying {
-        is_episode: d.is_show,
-        // An extra is never a real episode leaf, whatever kind its parent is — `season`/`index`
-        // below are placeholder zeros, not an address, so the HUD kicker must not read them.
-        is_real_episode: false,
-        title: d.title.clone(),
-        ep_title: extra.hud_title(&d.title).to_string(),
-        season: 0,
-        index: 0,
-        summary: d.summary.clone(),
-        year: d.year,
-        dur_ms: extra.dur_ms,
-        rating: d.rating.clone(),
-        thumb: if !d.art.is_empty() {
-            d.art.clone()
-        } else {
-            d.thumb.clone()
-        },
-        detail_rk: d.rk.clone(),
-    })
 }
 
 // ---- fetches (all via the typed crate::catalog client; serde DTOs, no Value scraping) ----
@@ -2770,29 +2632,14 @@ pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: 
     })
 }
 
-/// Retire BOTH descriptions of the item that was playing, together.
+/// Retire the track/marker/chapter store at a new play REQUEST ([`ask_for`]), beside the same
+/// retirement of `UP_NEXT`.
 ///
-/// They have to move as one. `NOW` feeds the HUD caption and Info card; `PLAYING` feeds the track
-/// menu and — since markers landed here — the skip/Up Next controls. Clearing only `NOW` (which is
-/// what each play path used to do by hand) leaves the FINISHED episode's markers live for the whole
-/// resolve + pre-roll of the next one, and a `final` credits marker is deliberately open-ended to
-/// `i64::MAX`, so a stale one matches any playhead: the new episode would offer to skip its own
-/// credits seconds after starting. Nothing fires today, but only by incidental ordering — this
-/// makes it a contract instead.
-fn retire_playing(state: &mut MetadataState) {
-    set_now_playing(state, None);
-    retire_playing_item(state);
-}
-
-/// Retire ONLY the track/marker/chapter store, leaving the `NowPlaying` caption alone — what a NEW
-/// play REQUEST does at its start ([`crate::route::request_play`]), beside the same retirement of
-/// `UP_NEXT`.
-///
-/// The caption cannot be retired there because `detail::play_episode_at` sets it just BEFORE
-/// requesting the play. The store must be, though: it is the PREVIOUS leaf's for the whole resolve
-/// window (0.5-3 s, longer through a `/decision` handshake) and the HUD is up for all of it. With
-/// chapters in here that became user-reachable — the transport advertised a Chapters tab whose OK
-/// seeked the NEW episode to some other item's offset.
+/// It is the PREVIOUS leaf's for the whole resolve window (0.5-3 s, longer through a `/decision`
+/// handshake) and the HUD is up for all of it. A `final` credits marker is deliberately open-ended to
+/// `i64::MAX`, so a stale one matches any playhead: the new episode would offer to skip its own credits
+/// seconds after starting. With chapters in here the transport advertised a Chapters tab whose OK seeked
+/// the NEW episode to some other item's offset.
 fn retire_playing_item(state: &mut MetadataState) {
     state.playing = None;
     state.skipped.clear();
@@ -3195,6 +3042,7 @@ fn convert_episode(x: &crate::catalog::Metadata) -> Episode {
         rating: x.content_rating.clone(),
         vcodec: media0.map(|m| m.video_codec.clone()).unwrap_or_default(),
         acodec: media0.map(|m| m.audio_codec.clone()).unwrap_or_default(),
+        missing: x.missing,
     }
 }
 
@@ -4032,6 +3880,7 @@ pub(crate) fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAd
             load_season_now(state, i);
             true
         }
+        #[cfg(test)]
         MetadataCmd::SetNowPlaying(np) => {
             set_now_playing(state, np);
             true
@@ -4049,16 +3898,19 @@ pub(crate) fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAd
             install_playing(state, p);
             true
         }
+        MetadataCmd::LeaveEpisode(at) => {
+            playing_season::leave(state, at);
+            true
+        }
         MetadataCmd::MarkSkipped(m) => {
             mark_skipped(state, m);
             true
         }
-        MetadataCmd::RetirePlaying => {
-            retire_playing(state);
-            true
-        }
-        MetadataCmd::RetirePlayingItem => {
-            retire_playing_item(state);
+        MetadataCmd::AskFor(item) => {
+            let out = |page: &Page| page.gen != page.rows_done;
+            if ask_for(state, &item) && !state.page(item.sid, &item.rk).is_some_and(out) {
+                run(state, adapter, MetadataCmd::RequestPlaying { sid: item.sid, rk: item.rk.clone() });
+            }
             true
         }
         #[cfg(test)]
@@ -5541,80 +5393,6 @@ mod trailer_tests {
         assert_eq!(extra_key_tail("/library/metadata/9"), "9");
         assert_eq!(extra_key_tail("9"), "9");
         assert_eq!(extra_key_tail(""), "");
-    }
-
-    #[test]
-    fn hud_title_falls_back_to_the_parent() {
-        let named = Extra {
-            title: "Official Trailer".into(),
-            ..Default::default()
-        };
-        assert_eq!(named.hud_title("Movie"), "Official Trailer");
-        let untitled = Extra {
-            title: String::new(),
-            ..Default::default()
-        };
-        assert_eq!(untitled.hud_title("Movie"), "Movie");
-    }
-
-    #[test]
-    fn trailer_now_playing_keeps_the_parent_and_the_extra_duration() {
-        let _g = nj_base::testlock::serial();
-        let mut state = MetadataState::default();
-        set_current_for_test(&mut state, Some(Detail {
-            sid: crate::catalog::ServerId::UNSET,
-            rk: "movie".into(),
-            kind: "movie".into(),
-            title: "Movie".into(),
-            summary: "Blurb".into(),
-            year: 2024,
-            art: "/art".into(),
-            extras: vec![Extra {
-                rk: "9".into(),
-                title: "Official Trailer".into(),
-                dur_ms: 120_000,
-                bitrate: 2500,
-                part: "/p".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        let np = trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "9").unwrap();
-        assert!(!np.is_episode);
-        assert!(!np.is_real_episode, "an extra is never a real episode leaf");
-        assert_eq!(np.title, "Movie");
-        assert_eq!(np.ep_title, "Official Trailer");
-        assert_eq!(np.dur_ms, 120_000);
-        assert_eq!(np.detail_rk, "movie");
-        assert_eq!(np.thumb, "/art");
-        assert!(trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "other").is_none());
-        set_current_for_test(&mut state, Some(Detail {
-            sid: crate::catalog::ServerId::UNSET,
-            rk: "show".into(),
-            kind: "show".into(),
-            is_show: true,
-            title: "Show".into(),
-            extras: vec![Extra {
-                rk: "9".into(),
-                title: String::new(),
-                dur_ms: 90_000,
-                part: "/p".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        let show = trailer_now_playing(&state, crate::catalog::ServerId::UNSET, "9").unwrap();
-        assert!(show.is_episode, "a show parent labels Go to Show");
-        assert!(
-            !show.is_real_episode,
-            "a show trailer is not an episode — the HUD must not print an S0 · E0 kicker for it \
-             (`is_episode` alone said the opposite of what the player HUD needed here)"
-        );
-        assert_eq!(show.title, "Show");
-        assert_eq!(show.ep_title, "Show");
-        assert_eq!(show.dur_ms, 90_000);
-        assert_eq!(show.detail_rk, "show");
-        set_current_for_test(&mut state, None);
     }
 }
 

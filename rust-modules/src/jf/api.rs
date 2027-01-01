@@ -689,6 +689,14 @@ impl<'a> Jf<'a> {
         Some(m)
     }
 
+    /// The programme on air on channel `rk`, which the server adds to the channel's own item: `Some(None)`
+    /// where its guide has nothing on, `None` for a failed read.
+    pub fn on_air(&self, rk: &str) -> Option<Option<Box<BaseItemDto>>> {
+        let guid = ids::guid_of_key(rk)?; // a key that is not known here is not worth a library sweep
+        let channel: BaseItemDto = self.get(&Q::new(format!("/Items/{guid}")).s("userId", &self.user_id()?).build())?;
+        Some(channel.current_program)
+    }
+
     pub fn extras(&self, rk: &str) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;

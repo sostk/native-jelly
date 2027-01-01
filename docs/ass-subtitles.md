@@ -110,7 +110,7 @@ The subtitle clock interpolates between the pipeline's sparse position callbacks
 original coded video dimensions are passed separately to libass. The output canvas fits the
 picture's display aspect, including `sourceInfo`'s pixel aspect ratio, and is offset inside the
 video window to account for pillarboxing or letterboxing. Authored subtitles are not moved when
-the transport HUD appears.
+the transport HUD, or a panel over it, appears.
 
 The device fixture generator requires FFmpeg/ffprobe and MKVToolNix (`mkvmerge`). It verifies
 subtitle packet counts, timestamps and mux interleaving before publishing a video.

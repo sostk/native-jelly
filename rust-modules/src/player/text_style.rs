@@ -85,9 +85,12 @@ impl TextStyle {
         super::sub_font::em(self.font)
     }
 }
-/// The lift while the transport is up: a placement below `Low` clears it where `Low` does.
-pub(crate) fn position_lift_over_hud(position: SubtitlePosition) -> f32 {
-    position_lift(position).max(0.0)
+/// How far a caption placed at `position` rises while something is open at the bottom of the screen that
+/// leaves the captions the part above `ceiling`: as far as over the transport ([`SUB_CEIL_Y`]), where a
+/// placement below `Low` stands where `Low` does, and further only where that is still below `ceiling`.
+pub(crate) fn lift_over(position: SubtitlePosition, ceiling: f32) -> f32 {
+    let placed = position_lift(position);
+    (HUD_LIFT + placed.max(0.0) - placed).max(SUB_BASE_Y - placed - ceiling)
 }
 
 #[cfg(test)]
@@ -127,11 +130,14 @@ mod position_tests {
         assert!(top >= picture_bottom, "{top} is inside the picture ({picture_bottom})");
     }
 
+    /// Over the transport every placement rises as it always did, `Lowest` to where `Low` stands. A panel that
+    /// reaches higher moves only the placements that would still be behind it.
     #[test]
-    fn the_transport_lifts_lowest_as_high_as_low() {
-        assert_eq!(
-            position_lift_over_hud(SubtitlePosition::Lowest),
-            position_lift_over_hud(SubtitlePosition::Low)
-        );
+    fn a_caption_rises_over_the_transport_and_over_a_higher_panel() {
+        use SubtitlePosition::{High, Low, Lowest, Middle};
+        let stands = |position, ceiling| SUB_BASE_Y - position_lift(position) - lift_over(position, ceiling);
+        let over = |ceiling| [Lowest, Low, Middle, High].map(|position| stands(position, ceiling));
+        assert_eq!(over(SUB_CEIL_Y), [780.0, 780.0, 620.0, 460.0]);
+        assert_eq!(over(650.0), [650.0, 650.0, 620.0, 460.0]);
     }
 }

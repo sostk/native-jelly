@@ -877,9 +877,8 @@ stop now publishes `Idle` (`route::finish_engine_teardown`, called from both `te
 `begin_route_start` mints the replay its owner from there.
 
 A **counter**, not a lifted latch: `auto_tried` also guards the `autoplay`+`playidx` arm, which
-does a `request_play_movie` + `load_detail_now`, so an unconditionally re-armable latch would
-re-fetch a catalog item on every player exit and loop a real playback forever. An absent trigger is
-0, which leaves every other boot byte-identical, and `replay_budget` (host-tested) is what turns
+plays a catalog item, so an unconditionally re-armable latch would ask for it again on every player
+exit and loop a real playback forever. An absent trigger is 0, which leaves every other boot byte-identical, and `replay_budget` (host-tested) is what turns
 the file's contents into that number.
 
 The `replayed` assertion wants **three** things, because each is worthless alone: the `replay:`

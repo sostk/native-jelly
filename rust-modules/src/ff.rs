@@ -153,11 +153,11 @@ pub(crate) fn open_duration_ns(container_us: i64, runtime_ns: i64) -> Option<i64
     }
 }
 
-/// Publish what [`open_duration_ns`] decides into `SHARED.duration_ns`; the demux thread's one
+/// Publish what [`open_duration_ns`] decides into `SHARED.length`; the demux thread's one
 /// writer of the progressive total. Returns what it published.
 pub(crate) fn publish_open_duration(container_us: i64, runtime_ns: i64) -> Option<i64> {
     let ns = open_duration_ns(container_us, runtime_ns)?;
-    SHARED.duration_ns.store(ns, Ordering::Relaxed);
+    SHARED.length.measured(ns);
     Some(ns)
 }
 
@@ -5004,7 +5004,7 @@ unsafe fn log_hls_video_change(fmt: *mut AVFormatContext) {
             (*cp).color_trc,
             (*cp).color_primaries,
             (*cp).color_space,
-            SHARED.duration_ns.load(Ordering::Relaxed)
+            SHARED.length.load()
         ));
         return;
     }
@@ -5660,7 +5660,7 @@ struct HlsCursor {
     /// A candidate cursor opened during a quality transaction reads a freshly created encoder
     /// session, whose playlist lists only the segments PMS has produced so far — so its
     /// `total_duration()` is a fraction of the film's. Publishing that clobbers
-    /// `SHARED.duration_ns`, and on a reject nothing ever restores it: the remaining-playback
+    /// `SHARED.length`, and on a reject nothing ever restores it: the remaining-playback
     /// estimate, the HUD's total and the scrobble all inherit the truncated number for the rest
     /// of the playback. The candidate is promoted to publishing at the moment it is committed.
     publishes_duration: bool,
@@ -5791,7 +5791,7 @@ fn hls_cursor_next(
         )
         .map_err(|_| HlsExit::Failed("HLS playlist duration overflow"))?;
         if cursor.publishes_duration {
-            SHARED.duration_ns.store(total_ns, Ordering::Relaxed);
+            SHARED.length.measured(total_ns);
         }
         let mut refresh = cursor.tracker.apply(&media).map_err(|e| {
             crate::player::log(&format!("hls: refresh rejected: {e}"));
@@ -6266,13 +6266,13 @@ fn abr_why_code(reason: Option<crate::abr::DecisionReason>) -> u8 {
 
 /// Content still to play, from the one published duration and position. Feeds the utility model's
 /// benefit scaling: a visible mode switch has to earn back its cost out of what is LEFT, which is
-/// why "twenty seconds remaining" needs no special case anywhere below.
+/// why "twenty seconds remaining" needs no special case anywhere below. Of a broadcast everything is.
 fn remaining_playback_ms() -> i64 {
-    let duration = SHARED.duration_ns.load(Ordering::Relaxed);
-    if duration <= 0 {
-        return 0;
+    match SHARED.length.load() {
+        crate::player::Length::Known(ns) => (ns - SHARED.playpos_ns.load(Ordering::Relaxed).max(0)).max(0) / 1_000_000,
+        crate::player::Length::Unknown => 0,
+        crate::player::Length::Endless => i64::MAX,
     }
-    (duration - SHARED.playpos_ns.load(Ordering::Relaxed).max(0)).max(0) / 1_000_000
 }
 
 fn publish_hls_abr_action(
@@ -9750,7 +9750,7 @@ pub(crate) fn demux(
                     (*vcp).color_trc,
                     (*vcp).color_primaries,
                     (*vcp).color_space,
-                    SHARED.duration_ns.load(Ordering::Relaxed)
+                    SHARED.length.load()
                 ));
 
                 // Client-rendered subtitles (direct-play only): enumerate subtitle streams in FILE

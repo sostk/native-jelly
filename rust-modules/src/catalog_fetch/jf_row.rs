@@ -229,7 +229,7 @@ mod tests {
         let m = row(&it, ServerId::from_raw(2), 0);
         assert_eq!(m.kind, KIND_CHANNEL);
         assert_eq!(m.part, convert::live_part(&it.id));
-        assert!(convert::is_live_part(&m.part) && convert::media_source_id(&m.part).is_none(), "{}", m.part);
+        assert!(convert::media_source_id(&m.part).is_none(), "{}", m.part);
         assert_eq!(m.title, "NJ Test One");
         assert_eq!(m.summary, "Test Card Hour");
         assert!(!m.thumb.is_empty(), "the channel's logo is its card");

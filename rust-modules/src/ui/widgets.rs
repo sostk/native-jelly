@@ -733,7 +733,7 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
             //
             // Never both marks. **In progress WINS over watched**, because PMS keeps a resume point
             // on a finished-then-restarted item, so the wire says both — and being part-way through
-            // a re-watch is what the viewer is actually doing (`detail::ep_state` resolves the same
+            // a re-watch is what the viewer is actually doing (`appkit::episode_state` resolves the same
             // three states for a still, and its table is the authority for all of them).
             if let Some(m) = m {
                 if poster_mark(&m) == PosterMark::Watched {
@@ -808,7 +808,7 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
 }
 
 /// Which state mark a poster wears — the pure half of [`card`]'s corner, split out for exactly the
-/// reason `detail::ep_state` is: the CHOICE is the behaviour, while drawing it needs a GL context no
+/// reason `appkit::episode_state` is: the CHOICE is the behaviour, while drawing it needs a GL context no
 /// host test has. Source-admission tests additionally exercise `card` with the host GL stubs.
 ///
 /// | state | mark | drawn by |
@@ -825,7 +825,7 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
 ///
 /// The three states are the app's ONE watch-state vocabulary, not the poster's alone: the detail
 /// hero's watch controls ([`crate::ui::detail`]'s `hero_watch_state`) and the tile context menu's
-/// state rows ([`row_watch_state`], and `detail::ep_watch_state` for one episode of a loaded season)
+/// state rows ([`row_watch_state`], and `appkit::episode_state` for one episode of a loaded season)
 /// all resolve into this same enum, so "what state is this item in" has one answer and one set of
 /// names wherever it is asked.
 ///
@@ -1166,7 +1166,7 @@ pub(crate) const DISC_ICON_RATIO: f32 = 0.54;
 /// scale that no block spacing may use, which is worse than an honest constant with a home.
 pub(crate) const CTRL_GAP: f32 = 20.0;
 
-/// A media card shared by the episode picker and the chapters strip so they resolve + animate
+/// A media card of a still, so that the Up Next tile and the rows of stills resolve + animate
 /// identically: the thumbnail (at `res`, or a dark placeholder), a focus scale-pop about the centre +
 /// the focus treatment (soft drop-shadow + top sheen) when `focused` (the caller owns the `scale`
 /// spring).

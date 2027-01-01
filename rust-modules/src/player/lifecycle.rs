@@ -235,15 +235,6 @@ impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
         )
     }
 
-    /// Where a parked session stands; `None` when none is parked.
-    pub(crate) fn parked_at(&self) -> Option<i64> {
-        match self.state {
-            ForegroundState::Suspended { saved_ns, .. } => Some(saved_ns),
-            ForegroundState::Prepared { resume_ns, .. } => Some(resume_ns),
-            _ => None,
-        }
-    }
-
     /// `ClockPending` belongs to an already-loaded player. If a later real exit has removed that
     /// route, its retry must not intercept Play for the next item.
     pub(crate) fn discard_started_state(&mut self) {

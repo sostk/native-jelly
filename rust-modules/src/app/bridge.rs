@@ -1148,6 +1148,16 @@ impl Bridge {
         self.stores.metadata.pump_season_with_gate(&self.stores.landgate)
     }
 
+    /// The programme on air on the channel that plays — `app/run.rs`, while the player is open.
+    pub(crate) fn follow_channel(&mut self) -> bool {
+        self.stores.metadata.follow_channel(&self.stores.landgate, nj_base::wallclock::unix_s())
+    }
+
+    /// The season of the episode that plays — `app/run.rs`, while the player is open.
+    pub(crate) fn follow_season(&mut self, need: crate::metadata::SeasonNeed) -> bool {
+        self.stores.metadata.follow_season(&self.stores.landgate, need)
+    }
+
     /// The `MetadataStore`'s cross-source alt-sources resolve, scoped by this owner's retained
     /// Browse directory — `app/run.rs`'s route-unconditional pump.
     pub(crate) fn metadata_pump_alt_sources(&mut self) -> bool {
@@ -1550,6 +1560,13 @@ impl Bridge {
             AppFx::LiveGuide { sid, reply } => {
                 nj_base::task::spawn_small("live-guide", move || {
                     let _ = reply.send(crate::jf::livetv::guide(sid));
+                    nj_machine::idle::invalidate();
+                });
+            }
+            AppFx::LiveLineup { sid, reply } => {
+                nj_base::task::spawn_small("live-lineup", move || {
+                    let on_air = crate::catalog::client_for(sid).and_then(|c| c.jf()?.lineup_on_air());
+                    let _ = reply.send(on_air);
                     nj_machine::idle::invalidate();
                 });
             }
@@ -2024,7 +2041,8 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         let infolast = matches!(surface.map(|s| s.panel()), Some(Panel::Info(p)) if p.at_last());
         let menu = is(|k| matches!(k, OverlayKind::Tracks { .. }));
         let info = is(|k| matches!(k, OverlayKind::Info));
-        let chap = is(|k| matches!(k, OverlayKind::Chapters));
+        // the card strip: chapters, a channel's lineup or an episode's season
+        let chap = is(|k| matches!(k, OverlayKind::Chapters | OverlayKind::Channels | OverlayKind::Episodes));
         let more = is(|k| matches!(k, OverlayKind::More { .. }));
         let _ = write!(
             out,
@@ -2277,6 +2295,15 @@ pub(crate) fn player_hud_policy(d: &Dispatcher<AppHost>) -> HudPolicy {
     } else {
         HudPolicy::Normal
     }
+}
+
+/// The top of what stands over the transport's middle ([`OverlayKind::top`](crate::screens::player::overlay::OverlayKind::top)),
+/// for the captions, which stay clear of it. Every phase but `Hidden` counts: they rise once, before the panel
+/// has faded in, and come down once, after it has gone.
+pub(crate) fn player_panel_top(d: &Dispatcher<AppHost>) -> Option<f32> {
+    d.nav.modals.surfaces.iter().filter(|s| s.phase != Phase::Hidden)
+        .filter_map(|s| match &s.entry.arg { AppArg::PlayerOverlay(p) => p.kind.top(), _ => None })
+        .reduce(f32::min)
 }
 
 /// Should the player's diagnostics ("Stats for nerds") panel draw this frame?

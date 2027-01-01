@@ -1,7 +1,7 @@
 //! The player transport HUD. Composed from retui widgets (Spinner / TransportButton / TabPill /
 //! ProgressBar-style scrubber) drawn through a `Painter`, reading the live playback state via
-//! crate::player (TX + playpos_ns/duration_ns) and the route HUD strings via
-//! route::title_cptr/ctxline_cptr. The video-overlay subtitle draws below stay on the raw text/tex
+//! crate::player (TX + playpos_ns/length) and what plays via
+//! `metadata::NowPlaying` ([`title_block`]). The video-overlay subtitle draws below stay on the raw text/tex
 //! primitives (they composite directly over the video plane, outside the transport HUD).
 #![allow(dead_code)]
 mod seek_jump;
@@ -14,6 +14,8 @@ use crate::ui::widgets::{
     ControlGround, Spinner, StatusKind, StatusOverlay, TabPill, TransportButton,
 };
 use crate::catalog::session::PlayerTitle;
+use crate::metadata::{NowPlaying, What};
+use crate::player::Length;
 use crate::ui::hero_logo::LogoRung;
 use crate::ui::{Env, Painter, Rect, View};
 use std::ffi::CString;
@@ -61,13 +63,13 @@ fn fmt_time(ns: i64, neg: bool) -> String {
 }
 
 /// **When the title will end** (issue #109), as UTC seconds: `now_ms` plus what is left at the
-/// playhead the bar shows. 0 when there is nothing honest to say — no duration (Live TV, a probe
-/// that has not answered), a playhead at or past the end, or a wall clock that never ran. The sum
-/// stands still while playback runs (the remaining time shrinks as the clock advances) and moves
-/// while paused, which is the web client's behaviour too. Added in milliseconds and rounded down
-/// once: rounding the clock and the remainder separately makes the sum alternate by a second.
-fn ends_at_unix_s(now_ms: i64, dur_ns: i64, pos_ns: i64) -> i64 {
-    if now_ms <= 0 || dur_ns <= 0 || pos_ns >= dur_ns {
+/// playhead the bar shows. 0 when there is nothing honest to say — no known length, a playhead at or
+/// past the end, or a wall clock that never ran. The sum stands still while playback runs (the
+/// remaining time shrinks as the clock advances) and moves while paused, which is the web client's
+/// behaviour too. Added in milliseconds and rounded down once: rounding the clock and the remainder separately makes the sum alternate by a second.
+fn ends_at_unix_s(now_ms: i64, length: Length, pos_ns: i64) -> i64 {
+    let Length::Known(dur_ns) = length else { return 0 };
+    if now_ms <= 0 || pos_ns >= dur_ns {
         return 0;
     }
     (now_ms + (dur_ns - pos_ns.max(0)) / 1_000_000) / 1000
@@ -129,9 +131,13 @@ impl ClockWarm {
             crate::player::TX.scrub_ns.load(Relaxed),
             crate::player::playpos_ns(),
         );
-        let dur = crate::player::duration_ns();
-        self.queue(pos, dur);
-        self.queue_ends(ends_at_unix_s(nj_base::wallclock::unix_ms(), dur, pos));
+        let length = crate::player::length_for(ps);
+        match length {
+            Length::Known(dur) => self.queue(pos, dur),
+            Length::Unknown => self.queue(pos, 0),
+            Length::Endless => {} // a label stands in for the clocks
+        }
+        self.queue_ends(ends_at_unix_s(nj_base::wallclock::unix_ms(), length, pos));
     }
 
     /// Queue the "ends at" label for `end_s` ([`ends_at_unix_s`]; 0 for none), formatted again only
@@ -202,20 +208,20 @@ fn wrap(s: &str, max: usize) -> Vec<String> {
 ///
 /// Subtitle download notices use the HUD's ordinary text layout. Media captions
 /// themselves are rendered by the shared libass worker (or the image decoder).
-pub(crate) fn draw_subtitles(hud_up: bool, suppressed: bool) {
+pub(crate) fn draw_subtitles(ceiling: Option<f32>, suppressed: bool) {
     let cue = crate::player::sidecar::active(0, suppressed);
     let text = match cue {
         Some(t) if !t.trim().is_empty() => t,
         _ => return,
     };
-    draw_subtitle_message(&text, hud_up);
+    draw_subtitle_message(&text, ceiling);
 }
 
 /// Caption placement for a download or native-renderer failure message. Text size and
 /// vertical placement follow the viewer's Settings > Playback picks (`route::subtitle_size`,
 /// `route::subtitle_position`) — native ASS/SSA keeps its authored style instead
 /// (`docs/ass-subtitles.md`).
-pub(crate) fn draw_subtitle_message(text: &str, hud_up: bool) {
+pub(crate) fn draw_subtitle_message(text: &str, ceiling: Option<f32>) {
     let scale = subtitle_size_scale(crate::route::subtitle_size());
     let max_chars = ((42.0 / scale).round() as usize).max(20);
     let mut lines: Vec<String> = Vec::new();
@@ -238,14 +244,11 @@ pub(crate) fn draw_subtitle_message(text: &str, hud_up: bool) {
     let lh = CAPTION_LINE_PITCH * scale;
     let n = lines.len() as f32;
     let cx = SCR_W * 0.5;
-    // sit near the bottom normally; lift above the scrubber/tabs while the HUD is up; the viewer's
+    // sit near the bottom normally; lift clear of what is open there (`ceiling`); the viewer's
     // Position pick lifts it further still, same direction, on top of that
     let position = crate::route::subtitle_position();
-    let baseline = if hud_up {
-        SUB_CEIL_Y - crate::player::text_style::position_lift_over_hud(position)
-    } else {
-        SUB_BASE_Y - subtitle_position_lift(position)
-    };
+    let lift = ceiling.map_or(0.0, |ceiling| crate::player::text_style::lift_over(position, ceiling));
+    let baseline = SUB_BASE_Y - subtitle_position_lift(position) - lift;
     let block_top = baseline - n * lh;
     let ink = subtitle_ink(); // white unless the viewer picked a dimmer tone (track menu)
     let outline = theme::scrim_black(0.85);
@@ -291,11 +294,18 @@ fn subtitle_position_lift(position: crate::catalog::session::SubtitlePosition) -
 }
 
 /// Subtitle baseline: where the caption block sits with the transport DOWN, and the ceiling it
-/// lifts to with the transport UP (clear of the scrubber, buttons and tabs). Both paths share
-/// them: text lifts by moving its baseline, images lift by however much they overhang the
-/// ceiling — otherwise a bottom-positioned PGS cue sits behind the scrim while the user seeks.
+/// lifts to with the transport UP (clear of the scrubber, buttons and tabs; [`caption_ceiling`] has
+/// the one over a panel). Both paths share them: text lifts by moving its baseline, images lift by
+/// however much they overhang the ceiling — otherwise a bottom-positioned PGS cue sits behind the
+/// scrim while the user seeks.
 const SUB_BASE_Y: f32 = crate::player::text_style::SUB_BASE_Y;
 const SUB_CEIL_Y: f32 = crate::player::text_style::SUB_CEIL_Y;
+
+/// What the captions leave free while the transport is up: everything below this. `panel` is the top of the
+/// panel that stands over the transport's middle, which can reach higher than the transport does.
+pub(crate) fn caption_ceiling(panel: Option<f32>) -> f32 {
+    panel.map_or(SUB_CEIL_Y, |top| SUB_CEIL_Y.min(top - theme::space::SM))
+}
 
 /// The most caption lines [`draw_subtitle_message`] ever stacks (the rest of a longer cue is
 /// dropped), and the reason the Timing capsule's y is fixed rather than following the caption
@@ -330,9 +340,9 @@ fn sub_screen_rect(r: (i32, i32, i32, i32), cw: i32, ch: i32) -> Rect {
     )
 }
 
-/// How far UP to shift the rects of a display set that overhang the transport, so they clear it.
-/// Nothing moves while the HUD is down, and the shift never exceeds the overhanging group's own
-/// top, so a set too tall to lift is clamped rather than pushed off the top of the screen.
+/// How far UP to shift the rects of a display set that overhang `ceiling`, so they clear what is open
+/// below it. The shift never exceeds the overhanging group's own top, so a set too tall to lift is
+/// clamped rather than pushed off the top of the screen.
 ///
 /// The lift is measured over the OVERHANGING rects only, and (per [`overhangs`]) applies only to
 /// them. Measuring the whole set breaks the case multi-rect adds: a set carrying a sign at
@@ -340,36 +350,33 @@ fn sub_screen_rect(r: (i32, i32, i32, i32), cw: i32, ch: i32) -> Rect {
 /// while leaving the dialogue still behind the scrim. Measuring the group and moving it as ONE
 /// unit is also why this is not a per-rect lift: two-line dialogue is two rects with different
 /// overhangs, and lifting each by its own would collapse them onto each other.
-fn hud_lift<I: Iterator<Item = Rect>>(rects: I, hud_up: bool) -> f32 {
-    if !hud_up {
-        return 0.0;
-    }
+fn hud_lift<I: Iterator<Item = Rect>>(rects: I, ceiling: f32) -> f32 {
     let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-    for r in rects.filter(|r| overhangs(*r)) {
+    for r in rects.filter(|r| overhangs(*r, ceiling)) {
         top = top.min(r.y);
         bottom = bottom.max(r.y + r.h);
     }
     if top > bottom {
         return 0.0; // nothing overhangs
     }
-    (bottom - SUB_CEIL_Y).max(0.0).min(top.max(0.0))
+    (bottom - ceiling).max(0.0).min(top.max(0.0))
 }
 
-/// Does this rect reach below the transport ceiling? Only such rects take the lift.
-fn overhangs(r: Rect) -> bool {
-    r.y + r.h > SUB_CEIL_Y
+/// Does this rect reach below the ceiling? Only such rects take the lift.
+fn overhangs(r: Rect, ceiling: f32) -> bool {
+    r.y + r.h > ceiling
 }
 
 /// Client-rendered IMAGE subtitles (PGS/VobSub): composite the active decoded display set over
 /// the video, scaled from the subtitle stream's own authoring canvas into the video rect
-/// (`sub_screen_rect`) and lifted clear of the transport when `hud_up` (`hud_lift`). EVERY rect
+/// (`sub_screen_rect`) and lifted clear of what is open below `ceiling` (`hud_lift`). EVERY rect
 /// of the set is drawn — two-line dialogue and sign-plus-dialogue are authored as separate rects.
 /// Caches one GL texture per rect and re-uploads only when the active cue changes (every few
 /// seconds); the cached rects are the unlifted screen rects, so the lift can follow the HUD
 /// frame by frame without re-uploading. Main-thread only (GL). This is the image counterpart to
 /// draw_subtitles — a selected track is either text or image, so at most one of the two draws a
 /// cue at a time.
-pub(crate) fn draw_subtitle_bitmap(cache: &mut SubtitleBitmaps, hud_up: bool) {
+pub(crate) fn draw_subtitle_bitmap(cache: &mut SubtitleBitmaps, ceiling: Option<f32>) {
     let set = &mut cache.set;
     let sel = crate::player::desired_sub_idx();
     if sel < 0 {
@@ -415,13 +422,14 @@ pub(crate) fn draw_subtitle_bitmap(cache: &mut SubtitleBitmaps, hud_up: bool) {
                 cache.key = k;
                 cache.sel = sel;
             }
-            let lift = hud_lift(set.iter().map(|(_, r)| *r), hud_up);
+            let ceiling = ceiling.unwrap_or(f32::MAX); // nothing open: nothing overhangs
+            let lift = hud_lift(set.iter().map(|(_, r)| *r), ceiling);
             // the tone TINTS a bitmap: the image shader multiplies by it, so a PGS cue keeps its
             // authored colours and outline and only gives up light (white is the identity)
             let tint = subtitle_ink();
             let p = Painter::root();
             for (tex, r) in set.iter() {
-                let dy = if overhangs(*r) { lift } else { 0.0 };
+                let dy = if overhangs(*r, ceiling) { lift } else { 0.0 };
                 p.tex(*tex, Rect::new(r.x, r.y - dy, r.w, r.h), 0.0, tint);
             }
         }
@@ -911,7 +919,7 @@ pub(crate) fn slot(ps: &crate::route::PlaybackSession, meta: crate::metadata::Me
     let head = crate::metadata::Playhead {
         playing: crate::player::is_playing(ps),
         pos_ns: crate::player::playpos_ns(),
-        dur_ns: crate::player::duration_ns(),
+        dur_ns: if let Length::Known(ns) = crate::player::length() { Some(ns) } else { None },
     };
     // Server marker first; the synthesized tail only exists where credits DETECTION does not
     // (a Plex Pass server feature) — see `metadata::synthesized_tail_marker` — and only to feed
@@ -1383,7 +1391,7 @@ pub(crate) const ELEM_SCRUB: u32 = 0;
 /// `+ 0..items()` for whatever occupies the row — the discs, the Skip pill, or both Up Next
 /// buttons, each at its own rect ([`ControlSlot::item_rect`]).
 pub(crate) const ELEM_ROW_BASE: u32 = 10;
-/// `+ 0..=1` — Info, then Chapters when the item has any.
+/// `+ 0..tabs().len()` — the pills under the transport, by their place in [`tabs`].
 pub(crate) const ELEM_TAB_BASE: u32 = 20;
 /// `+ 0..actions().len()` — the failure read-out's row, one element per
 /// [`crate::player::FailureAction`] in [`FailureReadout::actions`] order: the only controls a
@@ -1421,22 +1429,59 @@ const fn tab_row_cy() -> f32 {
     (SB_Y + SCR_H) * 0.5
 }
 
-/// One bottom tab's rect, matching the left-to-right layout [`draw_hud`] lays the pills out with.
-pub(crate) fn tab_hit_rect(idx: i32, has_chapters: bool, measure: &dyn nj_machine::machine::Measure) -> Option<Rect> {
-    let tabs: &[&str] = if has_chapters { &[nj_platform::i18n::msg::widgets_player_info(), nj_platform::i18n::msg::widgets_player_chapters()] } else { &[nj_platform::i18n::msg::widgets_player_info()] };
-    let label = *tabs.get(idx as usize)?;
-    let ph = BTN_S;
-    let py = tab_row_cy() - ph * 0.5;
-    let mut px = SB_X;
-    for (i, l) in tabs.iter().enumerate() {
-        let pw = TabPill::width_measured(l, theme::size::BODY, measure);
-        if i as i32 == idx {
-            return Some(Rect::new(px, py, pw, ph));
+/// A pill of the row under the transport: what it opens. The cursor holds one of these and not a place in
+/// the row, because the row changes under it: chapters and a season are known only once they have been read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HudTab {
+    /// The Info card.
+    Info,
+    /// The chapters of what plays.
+    Chapters,
+    /// The lineup, while a Live TV channel plays and there is another to tune.
+    Channels,
+    /// The season, while an episode plays that is not alone in it.
+    Episodes,
+}
+
+impl HudTab {
+    fn label(self) -> &'static str {
+        use nj_platform::i18n::msg;
+        match self {
+            HudTab::Info => msg::widgets_player_info(),
+            HudTab::Chapters => msg::widgets_player_chapters(),
+            HudTab::Channels => msg::jellyfin_livetv_channels(),
+            HudTab::Episodes => msg::widgets_player_episodes(),
         }
-        px += pw + 16.0;
     }
-    let _ = label;
-    None
+}
+
+/// The pills of the row under the transport, left to right. The one answer to what is in it: the draw, the
+/// pointer's stops and the keys all go by it.
+pub(crate) fn tabs(ps: &crate::route::PlaybackSession, meta: crate::metadata::MetadataView<'_>) -> Vec<HudTab> {
+    use crate::appkit::{channels_panel, chapters_panel, episodes_panel};
+    [
+        (HudTab::Info, true),
+        (HudTab::Channels, channels_panel::count(ps) > 1),
+        (HudTab::Episodes, episodes_panel::count(meta) > 1),
+        (HudTab::Chapters, chapters_panel::has_chapters(meta)),
+    ].into_iter().filter_map(|(tab, there)| there.then_some(tab)).collect()
+}
+
+/// The pill of `tabs` that the cursor `tab` stands on: its own, or *Info* while that one is not in the row,
+/// as while the title that plays is being asked for again.
+pub(crate) fn tab_under(tab: HudTab, tabs: &[HudTab]) -> HudTab {
+    if tabs.contains(&tab) { tab } else { HudTab::Info }
+}
+
+/// The rects of `tabs`' pills, as [`draw_hud`] lays them out.
+pub(crate) fn tab_rects(tabs: &[HudTab], measure: &dyn nj_machine::machine::Measure) -> Vec<Rect> {
+    let mut x = SB_X;
+    tabs.iter().map(|tab| {
+        let w = TabPill::width_measured(tab.label(), theme::size::BODY, measure);
+        let rect = Rect::new(x, tab_row_cy() - BTN_S * 0.5, w, BTN_S);
+        x += w + 16.0;
+        rect
+    }).collect()
 }
 
 /// Is the failure read-out's row ON SCREEN — a failure owns the frame. The row always holds at
@@ -1568,8 +1613,8 @@ fn draw_clock(
 
 /// An open Info/Chapters panel owns input; its retained HUD tab indicates mode only.
 /// Returning to the transport restores its actionable tab focus without losing that cursor.
-fn hud_tab_state(transport: bool, focus: i32, tab: i32, index: i32) -> (bool, bool) {
-    let current = tab == index;
+fn hud_tab_state(transport: bool, focus: i32, tab: HudTab, pill: HudTab) -> (bool, bool) {
+    let current = tab == pill;
     (transport && focus == 2 && current, !transport && current)
 }
 
@@ -1658,8 +1703,8 @@ fn draw_top_scrim(p: Painter, bottom: f32) {
 /// item has none), and the caller keeps the text title.
 fn draw_title_art(p: Painter, ps: &crate::route::PlaybackSession) -> bool {
     let Some(rung) = art_rung(crate::player::title_art::title()) else { return false };
-    let (sid, rk) = (crate::route::cur_sid(ps), crate::route::cur_rk(ps));
-    let Some((tex, sw, sh)) = crate::ui::tex::logo_src(sid.raw(), &rk) else { return false };
+    let (sid, rk) = crate::route::asked_for(ps);
+    let Some((tex, sw, sh)) = crate::ui::tex::logo_src(sid.raw(), rk) else { return false };
     let (w, h) = crate::ui::hero_logo::fit(rung, sw, sh, ART_MAX_W);
     draw_top_scrim(p, ART_TOP + h);
     p.tex(tex, Rect::new(SB_X, ART_TOP, w, h), 0.0, theme::TEXT_PRIMARY);
@@ -1667,15 +1712,48 @@ fn draw_title_art(p: Painter, ps: &crate::route::PlaybackSession) -> bool {
 }
 
 /// The line over a transport's display title. Non-owning `*const c_char`, the `Label` rule
-/// (`ui/CLAUDE.md`): keep the `CString` (or the session's fixed buffer) alive across the draw.
+/// (`ui/CLAUDE.md`): keep the `CString` alive across the draw.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kicker {
     /// an episode's own address and name ("S1, E1 · Pilot"): primary ink, bold — it IS the
     /// episode's title, with the show's name as the display title under it
     Episode(*const std::os::raw::c_char),
-    /// a context label (`metadata::context_label`: an extra's kind, a movie's route ctxline):
-    /// secondary ink, regular — it only says what the display title is
+    /// an extra's kind, a film's year, rating and length, Live TV: secondary ink, regular — it only says
+    /// what the display title is
     Context(*const std::os::raw::c_char),
+}
+
+/// The transport's title block for what plays: the line over the title, and the title. What is not known
+/// is left out, a film of which nothing is known has no line, and text that cannot be drawn is none.
+pub(crate) fn title_block(now: &NowPlaying) -> (CString, CString) {
+    use crate::ui::fmt;
+    use nj_platform::i18n::msg;
+    let (line, title) = match &now.what {
+        What::Film => (film_line(now), &now.title),
+        // `fmt::episode_kicker` outright: the Up Next caption reads the same words.
+        What::Episode { name, season, index } =>
+            (fmt::episode_kicker(*season, *index, name), if now.title.is_empty() { name } else { &now.title }),
+        What::Extra { name, trailer: true, .. } => (msg::browse_detail_trailer().to_owned(), name),
+        What::Extra { name, .. } => (msg::browse_extra_extra().to_owned(), name),
+        What::Channel { on_air } => {
+            let live = msg::widgets_player_live_tv();
+            (on_air.as_ref().map_or_else(|| live.to_owned(), |on_air| format!("{live} \u{b7} {}", on_air.name)), &now.title)
+        }
+    };
+    (CString::new(line).unwrap_or_default(), CString::new(title.as_str()).unwrap_or_default())
+}
+
+/// "2019 · PG-13 · 2h 15m", and "NR" for a film without a rating.
+fn film_line(film: &NowPlaying) -> String {
+    let known = [
+        (film.year > 0).then(|| film.year.to_string()),
+        (!film.rating.is_empty()).then(|| film.rating.clone()),
+        (film.dur_ms > 0).then(|| crate::ui::fmt::dur_short(film.dur_ms)),
+    ];
+    if known.iter().all(Option::is_none) { return String::new(); }
+    let [year, rating, length] = known;
+    let rating = rating.unwrap_or_else(|| "NR".to_owned());
+    [year, Some(rating), length].into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ")
 }
 
 /// The trailer title block: it has no player control row to reserve space for.
@@ -1790,15 +1868,14 @@ pub(crate) enum Knob {
 pub(crate) struct Playbar {
     /// the DISPLAYED playhead (a seek target, a scrub preview or the published position)
     pub(crate) pos_ns: i64,
-    pub(crate) dur_ns: i64,
+    /// Without an end ([`Length::Endless`], a Live TV channel) there is nothing to seek either: the bar
+    /// stands full at the live edge and the clocks give way to a LIVE label.
+    pub(crate) length: Length,
     pub(crate) knob: Knob,
     /// the state read-out beside the elapsed clock, from [`transport_mark`]
     pub(crate) mark: TransportMark,
     /// drives the inline spinner's rotation
     pub(crate) now: u32,
-    /// A Live TV channel ([`crate::route::is_live`]): no duration and nothing to seek, so the bar
-    /// stands full at the live edge and the clocks give way to a LIVE label.
-    pub(crate) live_edge: bool,
     /// When the title ends, UTC seconds ([`ends_at_unix_s`]); 0 draws no label. The detail page's
     /// trailer transport leaves it 0: a trailer's end is not what the viewer is asking about.
     pub(crate) ends_at_s: i64,
@@ -1836,18 +1913,14 @@ impl Playbar {
         // Gated on `busy`, not on `loading()`: with `loading()` the transport lit the same spinner
         // the centred read-out was already showing, for the whole of every load AND every seek.
         let paused = crate::player::TX.paused.load(Relaxed);
+        let length = crate::player::length_for(ps);
         Self {
             pos_ns: dispos,
-            dur_ns: crate::player::duration_ns(),
+            length,
             knob,
             mark: transport_mark(paused, busy, scrub >= 0, dispos, livepos, since_play_ms),
             now,
-            live_edge: crate::route::is_live(ps),
-            ends_at_s: if crate::route::is_live(ps) {
-                0
-            } else {
-                ends_at_unix_s(nj_base::wallclock::unix_ms(), crate::player::duration_ns(), dispos)
-            },
+            ends_at_s: ends_at_unix_s(nj_base::wallclock::unix_ms(), length, dispos),
         }
     }
 }
@@ -1864,14 +1937,11 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     let sy = SB_Y;
     let sh = SB_H;
     let dispos = bar.pos_ns;
-    let dur = bar.dur_ns;
     let now = bar.now;
-    let frac = if bar.live_edge {
-        1.0
-    } else if dur > 0 {
-        (dispos as f64 / dur as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let frac = match bar.length {
+        Length::Endless => 1.0,
+        Length::Known(dur) => (dispos as f64 / dur as f64).clamp(0.0, 1.0),
+        Length::Unknown => 0.0,
     };
     p.rect(Rect::new(sx, sy, sw, sh), sh * 0.5, track, track, 0.0);
     let fw = (sw as f64 * frac) as f32;
@@ -1921,7 +1991,7 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     // elapsed under the playhead (':' centered on the knob, clamped to the bar); remaining at the
     // right — hidden once the moving elapsed label would overlap it (near the end of the movie).
     let ty = sy + 30.0;
-    let (el_l, el_r) = if bar.live_edge {
+    let (el_l, el_r) = if bar.length == Length::Endless {
         // A live stream's position is only how long this tuner has been open, and it has no
         // remaining time: the label says where the playhead is instead.
         let label = nj_platform::i18n::msg::widgets_player_live();
@@ -1942,7 +2012,11 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
             measure,
         )
     };
-    let rem = fmt_time(dur - dispos, true);
+    let left = match bar.length {
+        Length::Known(dur) => Some(dur - dispos),
+        Length::Unknown | Length::Endless => None,
+    };
+    let rem = fmt_time(left.unwrap_or(0), true);
     // MEASURE the label, never estimate it. `chars * CAPTION * 0.52` was an Arial-calibrated
     // constant guarding a real behaviour — the remaining clock hides before the moving elapsed
     // clock can reach it — and it only ever worked because it over-estimated: under Arial it
@@ -1958,7 +2032,7 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
         .collect();
     let rem_w = measure.width_str(&rem_tmpl, theme::size::CAPTION, true);
     let rem_l = sx + sw - rem_w;
-    let rem_shown = !bar.live_edge && el_r + 20.0 < rem_l;
+    let rem_shown = left.is_some() && el_r + 20.0 < rem_l;
     if rem_shown {
         if let Ok(cs) = CString::new(rem.as_str()) {
             p.text(cs.as_ptr(), sx + sw, ty, theme::size::CAPTION, dim, 2, 0);
@@ -1966,7 +2040,7 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     }
     // "Ends at 21:45" under the remaining clock, level with the bottom tabs (issue #109): on the
     // clocks' own row the moving elapsed clock would reach it long before the end.
-    if bar.ends_at_s > 0 && !bar.live_edge {
+    if bar.ends_at_s > 0 {
         if let Ok(cs) = CString::new(ends_at_text(bar.ends_at_s)) {
             let y = nj_gfx::text::text_vcenter_y(theme::size::CAPTION, 0, tab_row_cy());
             p.text(cs.as_ptr(), sx + sw, y, theme::size::CAPTION, dim, 2, 0);
@@ -2057,7 +2131,7 @@ pub(crate) fn draw_hud(
     busy: Busy,
     focus: i32,
     btn: i32,
-    tab: i32,
+    tab: HudTab,
     now: u32,
     transport: bool,
     measure: &dyn nj_machine::machine::Measure,
@@ -2099,38 +2173,14 @@ pub(crate) fn draw_hud(
             if !art { draw_top_scrim(p, 0.0); }
             super::wall_clock::draw_on_scrim(p);
         }
-        // title block under the playbar: for an episode, "S1, E1 · Episode Name" (white) sits above the
-        // SHOW title; for a movie (or any extra, trailers included), the route ctxline over the movie
-        // title. (Apple-TV layout.) Gated on `is_real_episode`, not `is_episode` — a show's trailer
-        // has `is_episode == true` (it still labels "Go to Show" elsewhere) but no real S#/E# address,
-        // so it takes this same "Trailer" ctxline + title treatment a movie trailer already gets,
-        // instead of a fabricated `S0 · E0` kicker.
-        if let Some(n) = meta.now_playing().filter(|n| n.is_real_episode) {
-            // `fmt::episode_kicker` outright — this line was a byte-identical hand-spelling of it, which
-            // is the drift that formatter exists to prevent (the pre-roll ctx line and the Up Next
-            // caption already read it, and the whole point is that all three say the same thing).
-            let kicker = CString::new(crate::ui::fmt::episode_kicker(
-                n.season,
-                n.index,
-                &n.ep_title,
-            ))
-            .unwrap_or_default();
-            // `if let Ok`, not `.unwrap_or_default()`: before this function was factored out, an
-            // interior-NUL title (the one CString::new can fail on) simply drew nothing — the
-            // refactor was supposed to be visual-no-op, and an `unwrap_or_default()` here draws an
-            // EMPTY title line instead of skipping it, which is a real (if rare) behavior change.
-            if let Ok(title) = CString::new(n.title.clone()) {
-                draw_player_title(p, Kicker::Episode(kicker.as_ptr()), title.as_ptr(),
-                    right, measure, paused, &row.title_clock, art);
-            }
+        // title block under the playbar (Apple-TV layout)
+        let (line, title) = meta.now_playing().map(title_block).unwrap_or_default();
+        let kicker = if meta.now_playing().is_some_and(|n| matches!(n.what, What::Episode { .. })) {
+            Kicker::Episode(line.as_ptr())
         } else {
-            draw_player_title(
-                p,
-                Kicker::Context(crate::route::ctxline_cptr(ps)),
-                crate::route::title_cptr(ps),
-                right, measure, paused, &row.title_clock, art,
-            );
-        }
+            Kicker::Context(line.as_ptr())
+        };
+        draw_player_title(p, kicker, title.as_ptr(), right, measure, paused, &row.title_clock, art);
 
         // The right control row, from the slot the CALLER resolved — so what is drawn and what a
         // keypress activates are the same value, not two derivations of it.
@@ -2161,27 +2211,20 @@ pub(crate) fn draw_hud(
         let bar=Playbar::live(ps,busy,focus,row.since_play_ms(now),now);
         draw_playbar(p,bar,measure);
         let scrub=crate::player::TX.scrub_ns.load(Relaxed);
-        if scrub>=0 {
-            preview.draw(ps,scrub,bar.dur_ns,now,Rect::new(SB_X,SB_Y,sb_w(),SB_H),BTN_Y-theme::size::TITLE as f32);
+        if let (true, Length::Known(dur)) = (scrub >= 0, bar.length) {
+            preview.draw(ps,scrub,dur,now,Rect::new(SB_X,SB_Y,sb_w(),SB_H),BTN_Y-theme::size::TITLE as f32);
         } else {preview.release();}
     } // end `if transport`
 
-    // bottom tabs as pills — Chapters only appears when the item actually has chapters
-    let tabs: &[&str] = if crate::appkit::chapters_panel::has_chapters(meta) {
-        &[nj_platform::i18n::msg::widgets_player_info(), nj_platform::i18n::msg::widgets_player_chapters()]
-    } else {
-        &[nj_platform::i18n::msg::widgets_player_info()]
-    };
+    // bottom tabs as pills — Info, and whatever else there is to open
     // tabs match the transport control buttons' height (BTN_S), centred vertically between the
     // play bar (scrubber, at SB_Y) and the bottom edge of the screen
-    let ph = BTN_S; // = 64, same as the Subtitles/Audio buttons
-    let py = tab_row_cy() - ph * 0.5;
-    let mut px = SB_X;
-    for (i, label) in tabs.iter().enumerate() {
-        let (focused, selected) = hud_tab_state(transport, focus, tab, i as i32);
-        let pw = TabPill::width_measured(label, theme::size::BODY, measure);
-        if let Ok(cs) = CString::new(*label) {
-            TabPill::new(cs.as_ptr(), theme::size::BODY, Rect::new(px, py, pw, ph))
+    let tabs = tabs(ps, meta);
+    let tab = tab_under(tab, &tabs);
+    for (&pill, rect) in tabs.iter().zip(tab_rects(&tabs, measure)) {
+        let (focused, selected) = hud_tab_state(transport, focus, tab, pill);
+        if let Ok(cs) = CString::new(pill.label()) {
+            TabPill::new(cs.as_ptr(), theme::size::BODY, rect)
                 .focused(focused)
                 .selected(selected)
                 // Same row band, same ramp, same ground as the transport discs — everything the
@@ -2189,7 +2232,6 @@ pub(crate) fn draw_hud(
                 .ground(ControlGround::Unkeyed)
                 .draw(&e, p);
         }
-        px += pw + 16.0;
     }
 }
 
@@ -2197,8 +2239,8 @@ pub(crate) fn draw_hud(
 /// ([`crate::ui::consts::SAFE`]). Private geometry, so the rects are built where they are drawn
 /// rather than restated in the module that grades them.
 ///
-/// The bottom tab row is measured at its widest — `Info` + `Chapters`, the pair an item with
-/// chapters draws — because a pill's width is the label's and the audit has to grade the widest
+/// The bottom tab row is measured at its widest — `Info`, `Episodes` and `Chapters`, which an episode
+/// with chapters draws — because a pill's width is the label's and the audit has to grade the widest
 /// state a screen can be in, not the one a screenshot happened to catch. That measurement needs a
 /// font, which the host suite cannot link, so it is bounded by the row's OWN height instead: what
 /// the audit is about here is the row's left edge and its BOTTOM, and both are font-independent.
@@ -2233,15 +2275,16 @@ mod tests {
 
     #[test]
     fn chapter_panel_retains_selection_without_borrowing_hud_focus() {
-        assert_eq!(super::hud_tab_state(false, 2, 1, 1), (false, true));
-        assert_eq!(super::hud_tab_state(false, 2, 1, 0), (false, false));
-        assert_eq!(super::hud_tab_state(true, 2, 1, 1), (true, false));
-        assert_eq!(super::hud_tab_state(true, 0, 1, 1), (false, false));
+        assert_eq!(super::hud_tab_state(false, 2, HudTab::Chapters, HudTab::Chapters), (false, true));
+        assert_eq!(super::hud_tab_state(false, 2, HudTab::Chapters, HudTab::Info), (false, false));
+        assert_eq!(super::hud_tab_state(true, 2, HudTab::Chapters, HudTab::Chapters), (true, false));
+        assert_eq!(super::hud_tab_state(true, 0, HudTab::Chapters, HudTab::Chapters), (false, false));
         // The same ownership rule covers Info, without conflating it with Chapters.
-        assert_eq!(super::hud_tab_state(false, 2, 0, 0), (false, true));
+        assert_eq!(super::hud_tab_state(false, 2, HudTab::Info, HudTab::Info), (false, true));
     }
 
     use super::*;
+    use crate::player::text_style::CAPTION_FACE;
 
     /// Issue #109: the bar says when the title will END, as a time of day. 35 minutes left at
     /// 20:10 ends at 20:45.
@@ -2250,7 +2293,7 @@ mod tests {
         let _g = nj_base::testlock::serial();
         const NOW: i64 = 1_700_000_000 - 1_700_000_000 % 86_400 + 20 * 3600 + 10 * 60;
         let min = 35 * 60 * 1_000_000_000;
-        assert_eq!(ends_at_unix_s(NOW * 1000, 120 * 60 * 1_000_000_000, 85 * 60 * 1_000_000_000), NOW + 35 * 60);
+        assert_eq!(ends_at_unix_s(NOW * 1000, Length::Known(120 * 60 * 1_000_000_000), 85 * 60 * 1_000_000_000), NOW + 35 * 60);
         // The words around `fmt::time_of_day`, whose own tests hold the zone and the midnight wrap.
         let end = NOW + min / 1_000_000_000;
         let read = crate::ui::fmt::time_of_day(end, crate::ui::fmt::local_offset_s(end));
@@ -2261,23 +2304,25 @@ mod tests {
     /// end have no end time to state: the label is absent, never "Ends at <now>".
     #[test]
     fn there_is_no_end_time_without_a_duration_or_remaining_time() {
-        assert_eq!(ends_at_unix_s(1_000, 0, 0), 0);
-        assert_eq!(ends_at_unix_s(1_000, -1, 0), 0);
-        assert_eq!(ends_at_unix_s(1_000, 60_000_000_000, 60_000_000_000), 0);
-        assert_eq!(ends_at_unix_s(1_000, 60_000_000_000, 90_000_000_000), 0);
-        assert_eq!(ends_at_unix_s(0, 60_000_000_000, 0), 0, "a clock that never ran is not a time");
+        let minute = Length::Known(60_000_000_000);
+        assert_eq!(ends_at_unix_s(1_000, Length::Unknown, 0), 0);
+        assert_eq!(ends_at_unix_s(1_000, Length::Endless, 0), 0);
+        assert_eq!(ends_at_unix_s(1_000, minute, 60_000_000_000), 0);
+        assert_eq!(ends_at_unix_s(1_000, minute, 90_000_000_000), 0);
+        assert_eq!(ends_at_unix_s(0, minute, 0), 0, "a clock that never ran is not a time");
     }
 
-    /// The strings a playbar draws at `pos_min` of a 120-minute item.
-    fn playbar_runs(pos_min: i64, live_edge: bool, ends_at_s: i64) -> Vec<crate::ui::draw_census::TextRun> {
+    const TWO_HOURS: Length = Length::Known(120 * 60_000_000_000);
+
+    /// The strings a playbar draws at `pos_min` of an item this long.
+    fn playbar_runs(pos_min: i64, length: Length, ends_at_s: i64) -> Vec<crate::ui::draw_census::TextRun> {
         const MIN_NS: i64 = 60_000_000_000;
         let bar = Playbar {
             pos_ns: pos_min * MIN_NS,
-            dur_ns: 120 * MIN_NS,
+            length,
             knob: Knob::Tick,
             mark: TransportMark::None,
             now: 0,
-            live_edge,
             ends_at_s,
         };
         crate::ui::draw_census::capture_runs(|| {
@@ -2292,7 +2337,7 @@ mod tests {
         let _g = nj_base::testlock::serial();
         let end = 1_700_000_000;
         let labels = [0, 60, 90, 102, 114, 119].map(|pos_min| {
-            let runs = playbar_runs(pos_min, false, end);
+            let runs = playbar_runs(pos_min, TWO_HOURS, end);
             let label = runs.into_iter().find(|r| r.text == ends_at_text(end));
             label.unwrap_or_else(|| panic!("no end time at minute {pos_min}"))
         });
@@ -2305,11 +2350,20 @@ mod tests {
     #[test]
     fn a_live_stream_and_an_unknown_duration_draw_no_end_time() {
         let _g = nj_base::testlock::serial();
-        let end = 1_700_000_000;
-        for (live_edge, ends_at_s) in [(true, end), (false, 0)] {
-            let runs = playbar_runs(60, live_edge, ends_at_s);
-            assert!(!runs.iter().any(|r| r.text == ends_at_text(end)), "{runs:?}");
+        let now_ms = 1_700_000_000_000;
+        for length in [Length::Endless, Length::Unknown] {
+            let runs = playbar_runs(60, length, ends_at_unix_s(now_ms, length, 0));
+            assert!(!runs.iter().any(|r| r.at.y > SB_Y + 30.0 + theme::size::CAPTION as f32), "{length:?}: {runs:?}");
         }
+    }
+
+    /// A title still loading has a place and no length yet: nothing is said about what remains,
+    /// rather than "-0:00".
+    #[test]
+    fn a_length_not_known_yet_draws_no_remaining_time() {
+        let _g = nj_base::testlock::serial();
+        let texts: Vec<String> = playbar_runs(3, Length::Unknown, 0).into_iter().map(|r| r.text).collect();
+        assert_eq!(texts, ["3:00"]);
     }
 
     /// An end that falls just past a minute boundary reads the same minute all through playback,
@@ -2321,7 +2375,7 @@ mod tests {
         const DUR_NS: i64 = 7_200_000_000_000;
         const POS_NS: i64 = DUR_NS - 100_300_000_000;
         const NOW_MS: i64 = 1_700_000_040_000 - 100_300 + 500;
-        let end = |t_ms: i64| ends_at_unix_s(NOW_MS + t_ms, DUR_NS, POS_NS + t_ms * 1_000_000);
+        let end = |t_ms: i64| ends_at_unix_s(NOW_MS + t_ms, Length::Known(DUR_NS), POS_NS + t_ms * 1_000_000);
         for t_ms in (0..2_000).step_by(100) {
             assert_eq!(end(t_ms), end(0), "after {t_ms} ms");
         }
@@ -2761,30 +2815,47 @@ mod tests {
     #[test]
     fn image_sub_lifts_only_over_the_transport() {
         let dialogue = Rect::new(300.0, 900.0, 1320.0, 135.0); // bottom 1035, overhangs
-                                                               // transport down: nothing moves, ever
-        assert_eq!(hud_lift([dialogue].into_iter(), false), 0.0);
         // transport up: a bottom-anchored cue rises exactly its overhang, landing ON the ceiling
-        let lift = hud_lift([dialogue].into_iter(), true);
+        let lift = hud_lift([dialogue].into_iter(), SUB_CEIL_Y);
+        assert_eq!(hud_lift([dialogue].into_iter(), f32::MAX), 0.0, "nothing is open");
         assert!(
             close(1035.0 - lift, SUB_CEIL_Y),
             "lifted bottom should sit at the ceiling"
         );
         // a sign at the top of frame already clears it and must stay put
         let sign = Rect::new(100.0, 100.0, 200.0, 100.0);
-        assert_eq!(hud_lift([sign].into_iter(), true), 0.0);
-        assert!(!overhangs(sign) && overhangs(dialogue));
+        assert_eq!(hud_lift([sign].into_iter(), SUB_CEIL_Y), 0.0);
+        assert!(!overhangs(sign, SUB_CEIL_Y) && overhangs(dialogue, SUB_CEIL_Y));
         // a set too tall to lift is clamped instead of being pushed off the top of the screen
         assert_eq!(
-            hud_lift([Rect::new(0.0, 0.0, 1920.0, SCR_H)].into_iter(), true),
+            hud_lift([Rect::new(0.0, 0.0, 1920.0, SCR_H)].into_iter(), SUB_CEIL_Y),
             0.0
         );
         assert_eq!(
             hud_lift(
                 [Rect::new(0.0, 50.0, 1920.0, SCR_H - 50.0)].into_iter(),
-                true
+                SUB_CEIL_Y
             ),
             50.0
         );
+    }
+
+    /// Over a card strip and the Info card, which reach higher than the transport, a caption stands clear of the
+    /// panel, whichever way it is drawn. The strip counts with the pop of its focused card.
+    #[test]
+    fn captions_stand_clear_of_a_panel_that_reaches_higher_than_the_transport() {
+        assert_eq!(caption_ceiling(None), SUB_CEIL_Y);
+        assert_eq!(caption_ceiling(Some(SUB_CEIL_Y + 100.0)), SUB_CEIL_Y, "a panel lower than the transport changes nothing");
+        for top in [crate::appkit::card_strip::top(), crate::appkit::info_panel::top()] {
+            let ceiling = caption_ceiling(Some(top));
+            assert!(ceiling < top && ceiling < SUB_CEIL_Y, "the panel at {top}");
+            let runs = crate::ui::draw_census::capture_runs(|| crate::ui::record_walk(|| draw_subtitle_message("One\nTwo", Some(ceiling))));
+            let last = runs.iter().map(|run| run.at.y).fold(0.0, f32::max);
+            assert!(!runs.is_empty() && last + CAPTION_FACE <= top, "a message at {last} under the top at {top}");
+            let cue = Rect::new(300.0, 700.0, 1320.0, 70.0); // clear of the transport, and behind the panel
+            assert_eq!(hud_lift([cue].into_iter(), SUB_CEIL_Y), 0.0);
+            assert!(close(cue.y + cue.h - hud_lift([cue].into_iter(), ceiling), ceiling));
+        }
     }
 
     /// The multi-rect case the lift has to get right, and the reason it is measured over the
@@ -2795,7 +2866,7 @@ mod tests {
     fn image_sub_lift_spans_only_the_rects_that_overhang() {
         let sign = Rect::new(100.0, 100.0, 200.0, 100.0);
         let dialogue = Rect::new(300.0, 900.0, 1320.0, 135.0);
-        let lift = hud_lift([sign, dialogue].into_iter(), true);
+        let lift = hud_lift([sign, dialogue].into_iter(), SUB_CEIL_Y);
         assert!(
             close(lift, 1035.0 - SUB_CEIL_Y),
             "the sign's top must not clamp the lift"
@@ -2804,17 +2875,17 @@ mod tests {
             close(dialogue.y + dialogue.h - lift, SUB_CEIL_Y),
             "dialogue clears the transport"
         );
-        assert!(!overhangs(sign), "and the sign is not shifted at all");
+        assert!(!overhangs(sign, SUB_CEIL_Y), "and the sign is not shifted at all");
 
         // two-line dialogue: different overhangs, ONE shift, so the gap between them survives
         let l1 = Rect::new(300.0, 900.0, 1320.0, 50.0); // bottom 950
         let l2 = Rect::new(300.0, 960.0, 1320.0, 50.0); // bottom 1010
-        let two = hud_lift([l1, l2].into_iter(), true);
+        let two = hud_lift([l1, l2].into_iter(), SUB_CEIL_Y);
         assert!(
             close(two, 1010.0 - SUB_CEIL_Y),
             "measured over the group, not per rect"
         );
-        assert!(overhangs(l1) && overhangs(l2), "both take the same shift");
+        assert!(overhangs(l1, SUB_CEIL_Y) && overhangs(l2, SUB_CEIL_Y), "both take the same shift");
         assert!(
             close((l2.y - two) - (l1.y + l1.h - two), 10.0),
             "their 10px gap is preserved"

@@ -226,14 +226,18 @@ pub const WCODE_STOP_CD: c_uint = 260;
 pub const WCODE_PLAYPAUSE: c_uint = 261;
 /// evdev 174 `KEY_EXIT` -> 505. LG's checklist item 38 wants the app terminated on this press.
 pub const WCODE_EXIT: c_uint = 505;
-/// **The channel rocker, and since 2026-08-23 the ONLY spelling of it** — evdev 402/403
-/// `KEY_CHANNELUP`/`KEY_CHANNELDOWN` -> **300/301** in the television's own table. The digits
+/// **The channel rocker** — evdev 402/403 `KEY_CHANNELUP`/`KEY_CHANNELDOWN` -> **300/301** in the
+/// television's own table; other remotes send [`WCODE_CH_UP_ALT`]/[`WCODE_CH_DOWN_ALT`]. The digits
 /// 33/34 used to sit beside these in [`page_dir`], described as the rocker and hedged as "almost
 /// certainly NOT"; the note where they were deleted, a few dozen lines up, is why. The `_KEY`
 /// suffix is evdev's (`KEY_CHANNELUP`) and is kept precisely so these names stay distinct from the
 /// retired pair.
 pub const WCODE_CH_UP_KEY: c_uint = 300;
 pub const WCODE_CH_DOWN_KEY: c_uint = 301;
+/// The rocker of the 2026 Magic Remote (MR26GA on webOS 11.2): evdev 293/294 -> **480/481** in the
+/// same table, measured from the remote.
+pub const WCODE_CH_UP_ALT: c_uint = 480;
+pub const WCODE_CH_DOWN_ALT: c_uint = 481;
 
 /// OK/confirm press — RETURN, keypad ENTER, or the remote's SELECT. The ONE OK predicate
 /// (app.rs + the login/profiles screens all route through it).
@@ -426,10 +430,10 @@ mod canonical_input_tests {
 /// [`is_bound`] is the predicate that answers that question.
 #[inline]
 pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
-    if sym == SDLK_PAGEUP || wcode == WCODE_CH_UP_KEY {
+    if sym == SDLK_PAGEUP || wcode == WCODE_CH_UP_KEY || wcode == WCODE_CH_UP_ALT {
         return Some(-1);
     }
-    if sym == SDLK_PAGEDOWN || wcode == WCODE_CH_DOWN_KEY {
+    if sym == SDLK_PAGEDOWN || wcode == WCODE_CH_DOWN_KEY || wcode == WCODE_CH_DOWN_ALT {
         return Some(1);
     }
     None
@@ -530,6 +534,9 @@ mod tests {
         assert_eq!(page_dir(SDLK_PAGEDOWN, 0), Some(1));
         assert_eq!(page_dir(0, WCODE_CH_UP_KEY), Some(-1)); // evdev 402/403, the real rocker
         assert_eq!(page_dir(0, WCODE_CH_DOWN_KEY), Some(1));
+        assert_eq!(page_dir(0, 480), Some(-1)); // evdev 293/294, the MR26GA's rocker
+        assert_eq!(page_dir(0, 481), Some(1));
+        assert!(is_bound(0, 480) && is_bound(0, 481));
         assert_eq!(page_dir(SDLK_UP, 0), None, "the D-pad is not the pager");
         assert_eq!(page_dir(0, WCODE_FASTFORWARD), None);
     }

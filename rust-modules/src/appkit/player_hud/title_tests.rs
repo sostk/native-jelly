@@ -114,3 +114,30 @@ fn the_logo_sizes_step_up_without_stretching_the_picture() {
         }
     }
 }
+
+/// What stands over the title says what that title is; what is not known is left out rather than made up.
+#[test]
+fn the_title_block_of_each_kind() {
+    use crate::metadata::NowPlaying;
+    let block = |now: NowPlaying| {
+        let (line, title) = title_block(&now);
+        (line.into_string().unwrap(), title.into_string().unwrap())
+    };
+    let of = |what: What| NowPlaying { what, title: "Title".into(), ..Default::default() };
+    let film = |year, rating: &str, minutes: i64| NowPlaying { year, rating: rating.into(), dur_ms: minutes * 60_000, ..of(What::Film) };
+    let named = |name: &str| name.to_owned();
+    for (now, line, title) in [
+        (film(2019, "PG-13", 135), "2019 \u{b7} PG-13 \u{b7} 2h 15m", "Title"),
+        (film(2019, "", 45), "2019 \u{b7} NR \u{b7} 45m", "Title"),
+        (film(0, "PG", 0), "PG", "Title"),
+        (film(0, "", 0), "", "Title"),
+        (of(What::Episode { name: named("Pilot"), season: 1, index: 2 }), "S1, E2 \u{b7} Pilot", "Title"),
+        (NowPlaying { title: named(""), ..of(What::Episode { name: named("Pilot"), season: 1, index: 2 }) }, "S1, E2 \u{b7} Pilot", "Pilot"),
+        (of(What::Extra { name: named("First Look"), trailer: true, of_show: false }), "Trailer", "First Look"),
+        (of(What::Extra { name: named("First Look"), trailer: false, of_show: true }), "Extra", "First Look"),
+        (of(What::Channel { on_air: None }), "Live TV", "Title"),
+        (of(What::Channel { on_air: Some(crate::metadata::Programme { name: named("Test Card Hour"), ..Default::default() }) }), "Live TV \u{b7} Test Card Hour", "Title"),
+    ] {
+        assert_eq!(block(now.clone()), (line.to_owned(), title.to_owned()), "{now:?}");
+    }
+}

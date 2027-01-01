@@ -16,6 +16,7 @@
 
 use crate::ui::icons::Icon;
 use crate::appkit::player_hud::{Knob, Playbar, TransportMark};
+use crate::player::Length;
 use crate::ui::widgets::KeyHint;
 use crate::ui::{consts, theme, Painter};
 use std::ffi::CString;
@@ -37,7 +38,7 @@ pub(super) fn transport_title<'a>(film_title: &'a str, extra_title: &'a str) -> 
     // own word and the server's "Trailer" count as saying nothing new.
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("trailer")
-        || trimmed.to_lowercase() == crate::metadata::ExtraContext::Trailer.label().to_lowercase()
+        || trimmed.to_lowercase() == nj_platform::i18n::msg::browse_detail_trailer().to_lowercase()
     {
         film_title
     } else {
@@ -245,14 +246,12 @@ impl Transport {
     /// A fresh LEFT/RIGHT: the Skip interval hop, same as the player HUD's `key_scrub_fresh`'s `Jump` arm.
     /// There is no `Reveal`-only first press here (unlike the HUD, which a LEFT/RIGHT can arrive
     /// at hidden): full-trailer mode's transport is already up the instant it is entered
-    /// ([`reveal`](Self::reveal) fires on promotion), so every press is a real gesture. `dur_ns`
-    /// is `player::duration_ns()`, `live_ns` is `player::playpos_ns()` — passed in rather than
+    /// ([`reveal`](Self::reveal) fires on promotion), so every press is a real gesture. `length`
+    /// is `player::length()`, `live_ns` is `player::playpos_ns()` — passed in rather than
     /// read here so this stays a pure function of state the caller already has, like the rest of
     /// this type.
-    pub(super) fn scrub_fresh(&mut self, fwd: bool, now: u32, dur_ns: i64, live_ns: i64) {
-        if dur_ns <= 0 {
-            return;
-        }
+    pub(super) fn scrub_fresh(&mut self, fwd: bool, now: u32, length: Length, live_ns: i64) {
+        let Length::Known(dur_ns) = length else { return };
         if self.scrub_dir == 0 {
             self.scrub_t = now;
             self.scrub_hold_since = now;
@@ -276,7 +275,8 @@ impl Transport {
     /// `key_scrub_repeat`. The loop delivers a hold's steps faster the longer it is held
     /// (`ui::hold`); `held_ms` is the step's hold time, kept as when the key went down.
     /// A step that finds no gesture in progress (its scrub has already committed) does nothing.
-    pub(super) fn scrub_repeat(&mut self, now: u32, held_ms: u32, dur_ns: i64) {
+    pub(super) fn scrub_repeat(&mut self, now: u32, held_ms: u32, length: Length) {
+        let Length::Known(dur_ns) = length else { return };
         if self.scrub_dir == 0 {
             return;
         }
@@ -437,14 +437,13 @@ impl Transport {
             p,
             Playbar {
                 pos_ns: if self.scrubbing() { self.scrub_ns } else { live_ns },
-                dur_ns: crate::player::duration_ns(),
+                length: crate::player::length(),
                 // The trailer's playbar is not FOCUSABLE and a pointer cannot drag it — the tick
                 // knob everywhere else on this transport is a read-out — but LEFT/RIGHT do move
                 // it now, same as the player HUD's own scrubber.
                 knob: Knob::Tick,
                 mark: self.mark(paused, live_ns),
                 now: self.now_ms,
-                live_edge: false,
                 ends_at_s: 0,
             },
             measure,
@@ -566,7 +565,7 @@ mod tests {
     fn a_fresh_press_hops_the_default_step_and_commits_once_it_settles() {
         let _g = nj_base::testlock::serial();
         let mut t = Transport::IDLE;
-        let dur = 120_000_000_000i64;
+        let dur = Length::Known(120_000_000_000);
         let live = 30_000_000_000i64;
         let settle = crate::appkit::player_hud::TAP_COMMIT_MS;
 
@@ -587,7 +586,7 @@ mod tests {
         use crate::catalog::session::SkipInterval;
         let _g = nj_base::testlock::serial();
         const S: i64 = 1_000_000_000;
-        let (dur, live) = (200 * S, 100 * S);
+        let (dur, live) = (Length::Known(200 * S), 100 * S);
         for interval in SkipInterval::LADDER {
             let _i = crate::appkit::player_hud::SkipIntervalGuard::set(interval);
             let mut t = Transport::IDLE;
@@ -606,7 +605,7 @@ mod tests {
     #[test]
     fn a_held_trailer_scrub_commits_the_settle_time_after_its_last_step() {
         let settle = crate::appkit::player_hud::TAP_COMMIT_MS;
-        let dur = 600_000_000_000i64;
+        let dur = Length::Known(600_000_000_000);
         let mut t = Transport::IDLE;
         t.scrub_fresh(true, 0, dur, 100_000_000_000);
         let after_hop = t.scrub_ns;
@@ -637,7 +636,7 @@ mod tests {
     fn the_transport_does_not_auto_hide_while_a_hold_scrub_is_in_progress() {
         let mut t = Transport::IDLE;
         t.reveal();
-        let dur = 600_000_000_000i64;
+        let dur = Length::Known(600_000_000_000);
         let live = 100_000_000_000i64;
         let mut now = 0u32;
         t.scrub_fresh(true, now, dur, live);

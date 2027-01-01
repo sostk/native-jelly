@@ -21,6 +21,26 @@ pub(crate) use crate::player::lifecycle::{
 #[cfg(all(test, feature = "hostsim"))]
 pub(crate) use crate::player::lifecycle::ForegroundState;
 
+/// [`drive_foreground`] for the playback that leaving the app parked. A channel ended there, and is asked for
+/// again, as Try again does; `on_page` is false when the player was left before it could come back.
+pub(super) fn restore_parked(
+    lifecycle: &mut ForegroundLifecycle,
+    ps: &mut crate::route::PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    on_page: bool,
+    input: ForegroundInput,
+    actuator: &mut PlayerForegroundActuator<'_>,
+) -> ForegroundActivation {
+    if !crate::route::is_live(ps) || !lifecycle.replace_with_new_playback() {
+        return drive_foreground(lifecycle, ps, input, actuator);
+    }
+    if on_page && crate::route::retry_current_play(ps, meta, 0, None) {
+        ForegroundActivation::Launched
+    } else {
+        ForegroundActivation::Handled
+    }
+}
+
 pub(crate) struct PlayerForegroundActuator<'a> {
     /// The native session slot — phase 9's replacement for the `&MainThread` this held, and the
     /// same value every other player call in the loop is threaded (`player::adapter`).

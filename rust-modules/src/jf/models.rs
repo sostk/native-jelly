@@ -226,8 +226,6 @@ pub struct MediaSourceInfo {
     /// The opened live stream this source is read from (Live TV): set once `AutoOpenLiveStream`
     /// has opened a tuner, and named again by the stream URL and by `POST /LiveStreams/Close`.
     pub live_stream_id: Option<String>,
-    /// A channel: no length, no runtime, never ends.
-    pub is_infinite_stream: bool,
 }
 
 /// One item of any type. `Type` is the discriminator: `Movie | Series | Season | Episode |
@@ -282,6 +280,8 @@ pub struct BaseItemDto {
     pub series_name: Option<String>,
     pub season_id: Option<String>,
     pub season_name: Option<String>,
+    /// `FileSystem | Remote | Virtual | Offline`; an episode without a file is `Virtual`.
+    pub location_type: Option<String>,
     pub child_count: Option<i64>,
     pub recursive_item_count: Option<i64>,
     pub status: Option<String>,

@@ -53,6 +53,7 @@
   "widgets.status.failed": "播放失败",
   "widgets.player.info": "信息",
   "widgets.player.chapters": "章节",
+  "widgets.player.episodes": "剧集",
   "widgets.card.new_episode": "新剧集",
   "widgets.card.show_new_episode": "{show} · 新剧集",
   "widgets.card.season_episode": "第{season}季 • 第{episode}集",

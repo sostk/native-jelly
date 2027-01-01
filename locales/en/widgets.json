@@ -227,6 +227,10 @@
     "value": "Chapters",
     "description": "Bottom navigation tab in the player."
   },
+  "widgets.player.episodes": {
+    "value": "Episodes",
+    "description": "Bottom navigation tab in the player while an episode plays; it opens a row with the episodes of the season."
+  },
   "widgets.card.new_episode": {
     "value": "New episode",
     "description": "Secondary caption beneath a focused media card."

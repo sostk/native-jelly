@@ -737,15 +737,15 @@ fn pipeline_rows(ps: &crate::route::PlaybackSession, d: &crate::player::Diag, pr
     );
     v.push(Field::new(
         nj_platform::i18n::msg::browse_diagnostics_field_timeline(),
-        format!(
-            "{} / {}",
-            crate::ui::fmt::clock(d.pos_ns / 1_000_000),
-            if d.dur_ns > 0 {
-                crate::ui::fmt::clock(d.dur_ns / 1_000_000)
-            } else {
-                "?".into()
-            },
-        ),
+        {
+            let at = crate::ui::fmt::clock(d.pos_ns / 1_000_000);
+            match d.length {
+                crate::player::Length::Known(ns) => format!("{at} / {}", crate::ui::fmt::clock(ns / 1_000_000)),
+                crate::player::Length::Unknown => format!("{at} / ?"),
+                // the clock is the broadcast's, or the age of its stream
+                crate::player::Length::Endless => nj_platform::i18n::msg::widgets_player_live().to_owned(),
+            }
+        },
     ));
     v.push(Field::new(nj_platform::i18n::msg::browse_diagnostics_field_av_sync(), skew(d)).fault(skew_bad(d)));
 
@@ -839,7 +839,7 @@ fn fps_milli_str(fps_milli: i64) -> String {
 }
 
 fn connection_line(ps: &crate::route::PlaybackSession) -> String {
-    let sid = crate::route::cur_sid(ps);
+    let (sid, _) = crate::route::asked_for(ps);
     let Some(client) = crate::catalog::client_for(sid) else {
         return nj_platform::i18n::msg::browse_diagnostics_standalone().to_string();
     };
@@ -2295,7 +2295,7 @@ mod tests {
             video_w: 3_840,
             video_h: 2_160,
             pos_ns: 3_600_000_000_000,
-            dur_ns: 7_200_000_000_000,
+            length: crate::player::Length::Known(7_200_000_000_000),
             fed_v_pts: 10_400_000_000,
             fed_a_pts: 10_000_000_000,
             abr_kbps: 20_000,

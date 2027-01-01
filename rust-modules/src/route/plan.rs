@@ -751,6 +751,7 @@ pub(crate) struct UpNext {
     pub(crate) vcodec: String,
     pub(crate) acodec: String,
     pub(crate) show_title: String, // grandparentTitle
+    pub(crate) show_rk: String,    // grandparentRatingKey
     pub(crate) ep_title: String,
     pub(crate) season: i64,
     pub(crate) index: i64,
@@ -759,6 +760,42 @@ pub(crate) struct UpNext {
     pub(crate) resume_ms: i64,
 }
 
+
+impl UpNext {
+    /// Episode `rk` of the season that plays, chosen by the viewer.
+    pub(crate) fn of_season(meta: crate::metadata::MetadataView<'_>, rk: &str) -> Option<UpNext> {
+        let ep = meta.playing_season().iter().find(|ep| ep.rk == rk)?.clone();
+        let show = meta.now_playing()?;
+        Some(UpNext {
+            rk: ep.rk,
+            part: ep.part,
+            vcodec: ep.vcodec,
+            acodec: ep.acodec,
+            show_title: show.title.clone(),
+            show_rk: show.page.clone().unwrap_or_default(),
+            ep_title: ep.title,
+            season: ep.season,
+            index: ep.index,
+            thumb: ep.thumb,
+            dur_ms: ep.dur_ms,
+            resume_ms: ep.resume_ms,
+        })
+    }
+
+    /// The episode as the player is asked for it.
+    pub(super) fn into_item(self, sid: ServerId) -> crate::metadata::PlayItem {
+        use crate::metadata::{NowPlaying, PlayItem, What};
+        let now = NowPlaying {
+            what: What::Episode { name: self.ep_title, season: self.season, index: self.index },
+            title: self.show_title,
+            thumb: self.thumb,
+            dur_ms: self.dur_ms,
+            page: (!self.show_rk.is_empty()).then_some(self.show_rk),
+            ..Default::default()
+        };
+        PlayItem::new(sid, &self.rk, &self.part, (&self.vcodec, &self.acodec), now)
+    }
+}
 
 /// Build the Up Next descriptor from a queue row. Episodes only: `continuous=1` on a movie
 /// returns just the movie itself (verified live — total count 1), and "up next" is a show idea.
@@ -774,6 +811,7 @@ pub(super) fn up_next_of(r: &crate::catalog::QueueRow) -> Option<UpNext> {
         vcodec: r.vcodec.clone(),
         acodec: r.acodec.clone(),
         show_title: r.show_title.clone(),
+        show_rk: r.show_rk.clone(),
         ep_title: r.title.clone(),
         season: r.season,
         index: r.index,
@@ -835,7 +873,9 @@ pub(crate) struct ResolveEnv {
     /// `PlayingItem` instead would measure every path, and is named as the follow-up in this
     /// unit's PR: that store is `metadata.rs`'s, not this lane's.
     pub src_kbps: i64,
-    /// Trailer sessions omit `continuous=1` so EOS cannot Up-Next into a sibling extra.
+    /// A Live TV channel plays ([`super::is_live`]).
+    pub live: bool,
+    /// An extra omits `continuous=1`, so EOS cannot Up-Next into a sibling extra.
     pub omit_queue_continuous: bool,
     /// A shuffle's episode keys, when this play is one of them: the queue takes its Previous and
     /// Up Next from this order instead of the series'.
@@ -1333,8 +1373,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     // local gates have no codecs or container to judge: offer direct play wherever the user's
     // policy allows it, and the server decides from the DeviceProfile, which states what the panel
     // decodes. The answer's own codecs then describe the Load (`build_stream`'s direct arm).
-    let live = crate::jf::convert::is_live_part(part);
-    let direct_candidate = if live {
+    let direct_candidate = if env.live {
         allowed.direct_play
     } else {
         allowed.direct_play && video_dp && streamable && !part.is_empty()
@@ -1369,7 +1408,7 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         start_ticks: encoder_start_secs(env) * 10_000_000,
         ceiling,
         direct_play: direct_candidate || forced,
-        live,
+        live: env.live,
         direct_unproven: !direct_candidate && !forced && direct_play_unproven(&Unproven {
             allowed: allowed.direct_play
                 && quality_policy(playback_quality, true, env.src_kbps, src_w, src_h).direct_play,
@@ -1419,16 +1458,16 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
     // no container duration to read, and a direct play whose header lacks one is no better off.
     plan.runtime_ns = n.runtime_ns;
     if forced && !direct {
-        let _ = client.transcode_stop(&session);
+        let _ = client.release(&session);
         plan.verdict = Some(PlayVerdict::Forced(ForcedFailure::Unauthorized));
         return plan;
     }
     // A Live TV channel previews through whatever the server answered: a channel off an iptv
     // playlist is HLS the panel cannot direct-play, and the conversion is what makes it watchable.
     // Its stop ends that conversion and the tuner (`decision::release_preview`).
-    if env.preview && !live && !crate::player::preview::accepts_direct_play(direct, !part.is_empty(), false) {
+    if env.preview && !env.live && !crate::player::preview::accepts_direct_play(direct, !part.is_empty(), false) {
         crate::player::log("preview: refused — not a direct play");
-        let _ = client.transcode_stop(&session);
+        let _ = client.release(&session);
         return plan;
     }
     if direct {

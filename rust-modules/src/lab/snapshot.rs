@@ -156,7 +156,7 @@ impl From<&crate::player::Diag> for Player {
             video_w: d.video_w,
             video_h: d.video_h,
             pos_ns: d.pos_ns,
-            dur_ns: d.dur_ns,
+            dur_ns: if let crate::player::Length::Known(ns) = d.length { ns } else { 0 },
             frames: d.frames,
             seen_frame: d.seen_frame,
             fed_v: d.fed_v,

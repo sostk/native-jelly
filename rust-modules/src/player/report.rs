@@ -692,7 +692,7 @@ fn failed_line(kind: &str, started: bool, http_status: i32, elapsed_ms: i64) -> 
 
 /// **A real teardown.** Called from the one place playback actually ends — never from a seek, a
 /// rung change or a suspend, each of which destroys an engine and keeps the playback.
-pub(crate) fn ended(ps: &crate::route::PlaybackSession, position_ns: i64, duration_ns: i64) {
+pub(crate) fn ended(ps: &crate::route::PlaybackSession, position_ns: i64, length: super::Length) {
     if SAW_END.swap(true, Relaxed) || SAW_FAIL.load(Relaxed) {
         clear_error_trace();
         return; // already terminal
@@ -714,7 +714,7 @@ pub(crate) fn ended(ps: &crate::route::PlaybackSession, position_ns: i64, durati
     emit(DiagEvent::PlaybackEnded {
         playback_id: id,
         mode: mode(ps),
-        watched: watched_class(position_ns, duration_ns),
+        watched: watched_class(position_ns, length),
     });
     clear_error_trace();
 }
@@ -893,8 +893,9 @@ pub(crate) fn startup_class(ms: i64) -> &'static str {
 /// How much of it was watched, as the four answers anyone asks of a completion rate. Not a
 /// percentage: a percentage plus a duration bucket is a duration, which is the fingerprint the
 /// buckets exist to avoid.
-pub(crate) fn watched_class(position_ns: i64, duration_ns: i64) -> &'static str {
-    if duration_ns <= 0 || position_ns < 0 {
+pub(crate) fn watched_class(position_ns: i64, length: super::Length) -> &'static str {
+    let super::Length::Known(duration_ns) = length else { return "unknown" };
+    if position_ns < 0 {
         return "unknown";
     }
     match (position_ns as f64) / (duration_ns as f64) {
@@ -1606,21 +1607,24 @@ mod tests {
                 "{h} leaked its height"
             );
         }
-        assert!(!watched_class(3_600_000_000_000, 7_200_000_000_000).contains(char::is_numeric));
+        assert!(!watched_class(3_600_000_000_000, crate::player::Length::Known(7_200_000_000_000)).contains(char::is_numeric));
     }
 
     /// The completion classes, including the two ends that are the point of the measure.
     #[test]
     fn the_watched_classes_separate_a_bounce_from_a_finish() {
         let hour = 3_600_000_000_000i64;
-        assert_eq!(watched_class(0, hour), "abandoned");
-        assert_eq!(watched_class(hour / 100, hour), "abandoned");
-        assert_eq!(watched_class(hour / 4, hour), "some");
-        assert_eq!(watched_class(hour * 3 / 4, hour), "most");
-        assert_eq!(watched_class(hour, hour), "finished");
+        use crate::player::Length;
+        let an_hour = Length::Known(hour);
+        assert_eq!(watched_class(0, an_hour), "abandoned");
+        assert_eq!(watched_class(hour / 100, an_hour), "abandoned");
+        assert_eq!(watched_class(hour / 4, an_hour), "some");
+        assert_eq!(watched_class(hour * 3 / 4, an_hour), "most");
+        assert_eq!(watched_class(hour, an_hour), "finished");
         // A live stream, or metadata that never arrived — not a completion of anything.
-        assert_eq!(watched_class(hour, 0), "unknown");
-        assert_eq!(watched_class(-1, hour), "unknown");
+        assert_eq!(watched_class(hour, Length::Endless), "unknown");
+        assert_eq!(watched_class(hour, Length::Unknown), "unknown");
+        assert_eq!(watched_class(-1, an_hour), "unknown");
     }
 
     /// The startup boundaries are where the EXPERIENCE changes rather than round numbers, and a

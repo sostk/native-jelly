@@ -12,7 +12,7 @@
 //! run on the main thread too and deliberately do not take one: they only publish to `SHARED`.
 use super::shared::{HlsPlayCompletion, HlsPrimeKind, Stage};
 use super::SeekMode;
-use super::{log, sink, threads, ACB_OK, PTYPE, SHARED, TX};
+use super::{log, sink, threads, Length, ACB_OK, PTYPE, SHARED, TX};
 use crate::aq::{AuNode, AuQueue};
 use nj_net::stream::HttpStream;
 use nj_base::task::MainThread;
@@ -2048,10 +2048,13 @@ fn install_synthetic_playurl(
 /// Arm the demuxer to open+seek to `target_ns` on the NEXT Load, displaying honest content
 /// time. disp_base=0 and (via start_bufferfeed) rebase_pending=true, so feed_stream rebases
 /// the landed keyframe K to fed-pts 0 and the presented position reads as num+K = content
-/// time. Call BEFORE start_bufferfeed (resume) or via reload_at (mid-play seek).
+/// time. Call BEFORE start_bufferfeed (resume) or via reload_at (mid-play seek). A channel only keeps
+/// its clock: its stream goes on where the broadcast is, and nothing in it can be sought.
 pub(crate) fn arm_seek(target_ns: i64) {
     let t = target_ns.max(0);
-    SHARED.seek_to_ns.store(t, Ordering::Release);
+    if SHARED.length.load() != Length::Endless {
+        SHARED.seek_to_ns.store(t, Ordering::Release);
+    }
     SHARED.disp_base.store(0, Ordering::Relaxed);
     SHARED.playpos_ns.store(t, Ordering::Relaxed); // instant HUD feedback until frames land
 }
@@ -2073,9 +2076,15 @@ pub(crate) fn arm_offset_rebase(offset_ns: i64) {
 /// for the FIRST open (resume, or reload_at), or a conversion started at an offset
 /// ([`arm_offset_rebase`], taken here once), rebases it to fed-pts 0 so the pipeline sees a 0-based
 /// timeline identical to fresh play. Plain fresh play does not (its first keyframe is already ~0).
+///
+/// A channel always does. It is joined wherever its broadcast is: Jellyfin serves a live stream from its
+/// newest bytes once it has been open for ten seconds, for another viewer too, and hands a tuner's own
+/// timestamps on. So its first keyframe can carry any time, and one past the feed-ahead budget was
+/// never fed.
 fn first_keyframe_rebase() -> (bool, bool) {
     let anchor = SHARED.offset_rebase.swap(false, Ordering::Relaxed);
-    (SHARED.seek_to_ns.load(Ordering::Relaxed) >= 0 || anchor, anchor)
+    let joined = SHARED.length.load() == Length::Endless;
+    (SHARED.seek_to_ns.load(Ordering::Relaxed) >= 0 || anchor || joined, anchor)
 }
 
 /// Resume/seek AT the first Load. A direct-play item seeks the demuxer (av_seek via arm_seek).
@@ -2093,6 +2102,7 @@ pub(crate) enum ResumeOutcome {
 
 pub(crate) fn resume_at(ps: &mut crate::route::PlaybackSession, resume_ns: i64) -> ResumeOutcome {
     if resume_ns <= 0 {
+        SHARED.playpos_ns.store(0, Ordering::Relaxed); // from the start, wherever a parked session stood
         return ResumeOutcome::Prepared;
     }
     if crate::route::url(ps).is_empty() {
@@ -2271,26 +2281,36 @@ pub(crate) fn stop_bufferfeed(ps: &mut crate::route::PlaybackSession, pa: &mut s
     teardown(ps, pa, false);
 }
 
-/// Report the end of a playback whose Engine is already gone: the session's telemetry, and the stop
-/// at `pos_ns` that makes the server keep the position and close the session. The item's duration
-/// outlives the Engine (`Shared::reset_session_for_reload`). `presented`: a picture is known to have
-/// been on screen. Without that knowledge the stop goes out only when the start of the session it
-/// names (a new encoder is a new session) was reported
-/// ([`TimelineReport::presented`](crate::catalog::TimelineReport::presented)).
-pub(crate) fn report_stop_without_engine(ps: &mut crate::route::PlaybackSession, pos_ns: i64, presented: bool) {
-    let dur = SHARED.duration_ns.load(Ordering::Relaxed);
-    crate::player::report::ended(ps, pos_ns, dur);
+/// What the server is told at the end of the playback the route holds: its item, `pos_ns` and the
+/// length, both in ms. `None` while the length is not known: the playback was never opened far enough
+/// to have a position to save, or a real stop has ended it already. A channel has no length, and is
+/// reported without.
+fn final_report(ps: &crate::route::PlaybackSession, pos_ns: i64) -> Option<(String, i64, i64)> {
+    let dur = match SHARED.length.load() {
+        Length::Unknown => return None,
+        Length::Known(ns) => ns,
+        Length::Endless => 0,
+    };
     let rk = crate::route::cur_rk(ps);
-    let final_report = (!rk.is_empty() && dur > 0).then(|| (rk, pos_ns / 1_000_000, dur / 1_000_000));
-    crate::route::scrobble_stop(ps, final_report, None, presented);
+    (!rk.is_empty()).then(|| (rk, pos_ns / 1_000_000, dur / 1_000_000))
+}
+
+/// Where a stop now would leave the title, in ms, and whether the server will count it as watched: what a list
+/// says of it until the server is asked. `None` where the stop has nothing to tell.
+pub(crate) fn leaves_at(ps: &crate::route::PlaybackSession) -> Option<(i64, bool)> {
+    let shown = ps.presented || SHARED.seen_frame.load(Ordering::Relaxed);
+    let (_, at_ms, dur_ms) = final_report(ps, SHARED.playpos_ns.load(Ordering::Relaxed)).filter(|_| shown)?;
+    Some((at_ms, ps.finished || crate::route::past_watched_threshold(at_ms, dur_ms)))
 }
 
 /// Suspend for an app-switch: tear the pipeline down (webOS reclaims the video plane while we're
 /// backgrounded) but PRESERVE the playback session — keep the URL + transcode session, and
 /// don't scrobble "stopped". This makes the foreground restore a clean same-item reload
 /// (resume_at + start_bufferfeed), the known-good path, instead of resurrecting a stopped session.
-pub(crate) fn suspend_bufferfeed(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter) {
+/// `at_ns` is where that restore is to start, which is also where the playback stands until then.
+pub(crate) fn suspend_bufferfeed(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, at_ns: i64) {
     teardown(ps, pa, true);
+    SHARED.playpos_ns.store(at_ns, Ordering::Relaxed);
 }
 
 /// Release the failed video pipeline while preserving the error readout and retry position.
@@ -2304,9 +2324,9 @@ pub(super) fn release_failed_engine(ps: &mut crate::route::PlaybackSession, pa: 
         return false;
     }
     let cause = super::live_runtime_failure(ps);
-    crate::route::note_engine_failure(ps, cause, super::intended_pos_ns(ps));
     log("player: releasing the failed pipeline under the error readout");
-    teardown(ps, pa, true);
+    teardown(ps, pa, true); // before the failure is noted: a seek still in flight says where the viewer is
+    crate::route::note_engine_failure(ps, cause, super::playpos_ns());
     true
 }
 
@@ -2330,6 +2350,12 @@ pub(crate) fn suspend_bufferfeed_if_attempt(
 /// The teardown body. `for_reload` = this is a direct-play seek reload (reload_at), NOT a real
 /// stop: preserve the playback session so start_bufferfeed can restart the SAME item — skip
 /// the "stopped" timeline scrobble, the server transcode stop, and the URL clear.
+///
+/// **A playback has one end, a real stop, whatever became of its Engine before.** The Engine can be
+/// gone already: released after a failure, parked by an app switch, or refused at a reload. What the
+/// end reports is the playback's, so it outlives the Engine: the length
+/// (`Shared::reset_session_for_reload`), where the viewer was, and whether a picture was shown
+/// (`PlaybackSession::presented`).
 fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, for_reload: bool) {
     // Lossless audio: release the earc_route lease and stop swapping as soon as playback ends, so the
     // HBR hooks never outlive the title (a reload re-arms them in start_bufferfeed).
@@ -2343,12 +2369,13 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     // returning here used to leak the candidate forever while the reducer remained Failed.
     if !pa.is_live() {
         if !for_reload {
-            let failed = crate::route::take_engine_failure(ps).is_some();
-            if failed {
-                report_stop_without_engine(ps, crate::route::unpresented_resume_ns(ps), true);
-            } else {
-                crate::route::scrobble_stop(ps, None, None, false);
+            let (pos_ns, presented) = (SHARED.playpos_ns.load(Ordering::Relaxed), std::mem::take(&mut ps.presented));
+            let report = final_report(ps, pos_ns);
+            if report.is_some() {
+                crate::player::report::ended(ps, pos_ns, SHARED.length.load());
             }
+            crate::route::scrobble_stop(ps, report, None, presented);
+            crate::route::clear_engine_failure(ps);
             crate::route::begin_engine_teardown(false);
             crate::route::drop_original_recovery(ps);
             crate::route::clear_url(ps);
@@ -2397,25 +2424,17 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
         crate::player::report::ended(
             ps,
             SHARED.playpos_ns.load(Ordering::Relaxed),
-            SHARED.duration_ns.load(Ordering::Relaxed),
+            SHARED.length.load(),
         );
     }
-    // Read before teardown clears it with the session, like the position below.
-    let presented = SHARED.seen_frame.load(Ordering::Relaxed);
+    // Read before teardown clears them with the session. A reload keeps both for the end.
+    let presented = std::mem::take(&mut ps.presented) || SHARED.seen_frame.load(Ordering::Relaxed);
+    let kept_at_ns = super::intended_pos_ns(ps);
     let final_report = if for_reload {
+        ps.presented = presented;
         None
     } else {
-        let rk = crate::route::cur_rk(ps);
-        let dur = SHARED.duration_ns.load(Ordering::Relaxed);
-        if !rk.is_empty() && dur > 0 {
-            Some((
-                rk,
-                SHARED.playpos_ns.load(Ordering::Relaxed) / 1_000_000,
-                dur / 1_000_000,
-            ))
-        } else {
-            None
-        }
+        final_report(ps, SHARED.playpos_ns.load(Ordering::Relaxed))
     };
 
     // 1. unblock every thread (abort queues, close the demux socket)
@@ -2538,6 +2557,7 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     // a new file.
     if for_reload {
         SHARED.reset_session_for_reload();
+        SHARED.playpos_ns.store(kept_at_ns, Ordering::Relaxed); // the next Load, or the end, takes it from here
         TX.reset_for_reload();
     } else {
         SHARED.reset_session();
@@ -3581,6 +3601,12 @@ fn feed_audio_lane(mt: &MainThread, eng: &mut Engine) {
         let n = eng.pending_audio.as_ref().unwrap().0;
         let (es, _key, pts, len, data) = unsafe { crate::aq::au_fields(n) };
         let mut fp = pts + shift;
+        if fp < 0 && SHARED.length.load() == Length::Endless {
+            // A channel is joined in the middle of a group of pictures. The sound before its first
+            // keyframe has no picture to go with, and at 0 it would push all the sound after it back.
+            eng.pending_audio = None;
+            continue;
+        }
         let first_pts = SHARED.first_audio_pts.load(Ordering::Acquire);
         let opens = first_pts != i64::MIN && pts == first_pts;
         let lead_in = audio_lead_in(fp, opens, eng.audio_start_fp);
@@ -5321,6 +5347,15 @@ mod offset_reload_tests {
     /// Reload a conversion at [`OFFSET_NS`] whose first keyframe carries `first_key_ns`, feed one
     /// tick, and answer the position the last fed AU reads as (`playpos`'s formula).
     fn reload_and_feed(first_key_ns: i64) -> i64 {
+        start_and_feed(first_key_ns, || arm_offset_rebase(OFFSET_NS))
+    }
+
+    /// Start an Engine as `arm` prepares it.
+    fn start_and_feed(first_key_ns: i64, arm: impl FnOnce()) -> i64 {
+        start_and_feed_with(first_key_ns, arm, feed_both_lanes)
+    }
+
+    fn start_and_feed_with(first_key_ns: i64, arm: impl FnOnce(), feed: impl FnOnce(&MainThread, &mut Engine)) -> i64 {
         // Process-global state this test writes, put back panic or not: the feed and the prime move
         // the clock, and a later test reading it would fail for this one.
         struct Restore {
@@ -5336,6 +5371,7 @@ mod offset_reload_tests {
                 SHARED.disp_base.store(self.disp_base, Ordering::Relaxed);
                 SHARED.playpos_ns.store(self.playpos, Ordering::Relaxed);
                 SHARED.offset_rebase.store(false, Ordering::Relaxed);
+                SHARED.length.store(Length::Unknown);
                 SHARED.reset_hls_clock_for_test();
                 crate::player::ffi_host::force_clocksink_for_test(false);
             }
@@ -5350,12 +5386,13 @@ mod offset_reload_tests {
         SHARED.reset_hls_clock_for_test();
         let mt = unsafe { nj_base::task::MainThread::assume() };
 
-        // What `reload_transcode_start` leaves behind: the reset's presented position, no seek armed,
-        // and the conversion's offset armed.
+        // What a start finds: the reset's presented position and no seek armed. `reload_transcode_start`
+        // arms the conversion's offset beside it.
         SHARED.pres_fed.store(0, Ordering::Relaxed);
         SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
         SHARED.pts_shift.store(0, Ordering::Relaxed);
-        arm_offset_rebase(OFFSET_NS);
+        SHARED.disp_base.store(0, Ordering::Relaxed);
+        arm();
         let mut eng = super::prime_livelock_tests::engine_after_reload();
         // As `start_bufferfeed` builds the Engine for this Load, and as the pump's loadCompleted arm
         // then primes it (`pump::prime_before_play`: a rebase primes before Play).
@@ -5368,7 +5405,7 @@ mod offset_reload_tests {
         for i in 0..AUS {
             crate::aq::aq_push(qv, au.as_ptr(), au.len() as c_int, first_key_ns + i * STEP_NS, c_int::from(i == 0), 1);
         }
-        feed_both_lanes(&mt, &mut eng);
+        feed(&mt, &mut eng);
 
         assert!(eng.max_fed_video_pts > 0, "nothing was fed: the reload sat on its first keyframe");
         eng.max_fed_video_pts - SHARED.pts_shift.load(Ordering::Relaxed) + SHARED.disp_base.load(Ordering::Relaxed)
@@ -5394,6 +5431,42 @@ mod offset_reload_tests {
         let shown = reload_and_feed(0);
         let last = OFFSET_NS + (AUS - 1) * STEP_NS;
         assert!((shown - last).abs() < 5_000_000, "position reads {last}, got {shown}");
+    }
+
+    /// **A channel is joined where its broadcast is.** Jellyfin serves a live stream that has been open
+    /// for more than ten seconds from its newest bytes, and hands a tuner's own timestamps on: the
+    /// first keyframe is as far in as the stream is old, or anywhere within the broadcast's 26 hours. A
+    /// start that took it for "about 0" never fed it. Another viewer of the channel is enough for that.
+    #[test]
+    fn a_channel_joined_in_the_middle_of_its_stream_is_fed() {
+        let _serial = nj_base::testlock::serial();
+        for first_key in [300_000_000_000, 95_443_000_000_000] {
+            let shown = start_and_feed(first_key, || SHARED.length.store(Length::Endless));
+            let last = first_key + (AUS - 1) * STEP_NS;
+            assert!((shown - last).abs() < 5_000_000, "the clock is the stream's own, {last}, got {shown}");
+        }
+    }
+
+    /// Joined in the middle of a group of pictures, a channel sends sound before its first keyframe. It
+    /// has no picture to go with, and moved to the start it would put all the sound after it out of step.
+    #[test]
+    fn the_sound_before_a_channels_first_keyframe_is_not_fed() {
+        const FIRST_KEY_NS: i64 = 300_000_000_000;
+        const SOUND_NS: i64 = 32_000_000;
+        let _serial = nj_base::testlock::serial();
+        let mut heard = 0;
+        start_and_feed_with(FIRST_KEY_NS, || SHARED.length.store(Length::Endless), |mt, eng| {
+            let qa = &mut **eng.aq_audio.as_mut().unwrap() as *mut crate::aq::AuQueue;
+            let au = [0u8; 64];
+            for i in -50..10 {
+                crate::aq::aq_push(qa, au.as_ptr(), au.len() as c_int, FIRST_KEY_NS + i * SOUND_NS, 1, 2);
+            }
+            let before = ATOT.load(Ordering::Relaxed);
+            feed_both_lanes(mt, eng);
+            heard = ATOT.load(Ordering::Relaxed) - before;
+            assert_eq!(eng.max_fed_audio_pts, 9 * SOUND_NS);
+        });
+        assert_eq!(heard, 10, "from the keyframe on");
     }
 }
 

@@ -33,6 +33,7 @@
 
 use crate::app::App;
 use crate::app::run::Frame;
+use crate::metadata::PlayItem;
 use crate::screens::registry::AppArg;
 use crate::screens::registry::HomeCmd;
 use nj_machine::machine::{Key, Tick};
@@ -892,17 +893,7 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
                     snapshot.view().hub(hub).and_then(|h| h.items.get(col))
                 });
                 if let Some(pmm) = pmm {
-                    let requested = crate::route::request_play_movie(&mut app.player.session, app.bridge.metadata_mut(), pmm, &crate::app::playback::movie_ctx(pmm), 0);
-                    if requested {
-                        // ASYNC (phase 11): nothing here reads `metadata::current()` — the play
-                        // plan came from the catalog row itself. The detail is wanted only so the
-                        // player's Info card has a descriptor, and the landing's own
-                        // `install_landed_detail` calls the same `sync_now_playing` the blocking
-                        // load did. So there is nothing to wait for, and no reason to spend two
-                        // PMS round trips of the SDL thread on the frame that starts a playback.
-                        app.bridge.metadata_mut().run(crate::stores::metadata::MetadataCmd::RequestPlaying { sid: pmm.sid, rk: pmm.rk.to_string() });
-                    }
-                    requested
+                    crate::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), PlayItem::card(pmm), 0, None)
                 } else {
                     false
                 }
@@ -1202,15 +1193,12 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     let leaf = app.bridge.metadata_view().current()
         .filter(|d| crate::catalog::same_item((d.sid, &d.rk), (sid, &rk)))
         .map(|d| {
-            if !d.part.is_empty() {
-                (d.part.clone(), d.vcodec.clone(), d.acodec.clone(), d.title.clone(), d.resume_ms, d.dur_ms)
-            } else if let Some(ep) = d.episodes.first() {
-                (ep.part.clone(), ep.vcodec.clone(), ep.acodec.clone(), d.title.clone(), ep.resume_ms, ep.dur_ms)
-            } else {
-                (String::new(), String::new(), String::new(), d.title.clone(), 0, 0)
+            match d.episodes.first().filter(|_| d.part.is_empty()) {
+                Some(ep) => (PlayItem::episode(d, ep), ep.resume_ms, ep.dur_ms),
+                None => (PlayItem::page(d), d.resume_ms, d.dur_ms),
             }
         });
-    let Some((part, vc, ac, title, resume_ms, dur_ms)) = leaf else {
+    let Some((item, resume_ms, dur_ms)) = leaf else {
         // nothing published for this item yet. Give up when the request itself has settled with
         // something else in place (a failed fetch keeps the previous item), or on the ceiling.
         let settled = app.bridge.metadata_view().detail_request_status(sid, &rk) == Some(false);
@@ -1227,7 +1215,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
         return;
     };
     app.scenarios.play_await = None;
-    if part.is_empty() {
+    if item.part.is_empty() {
         #[cfg(feature = "devtriggers")]
         nj_base::eventlog::log(&format!("nativejelly-play: rk={rk} server={} — nothing playable on it", sid.raw()));
         return;
@@ -1235,7 +1223,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     #[cfg(feature = "devtriggers")]
     nj_base::eventlog::log(&format!("nativejelly-play: rk={rk} server={} start", sid.raw()));
     let resume = crate::metadata::resume_ns(resume_ms, dur_ms);
-    if crate::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), sid, &rk, &part, &vc, &ac, &title, "", resume) {
+    if crate::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), item, resume, None) {
         crate::app::playback::start_playback(&mut app.player.session,
             &mut app.adapters.player,
             resume,
@@ -1251,7 +1239,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
 fn autoseek_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.seek_tried
         && matches!(app.route(), AppArg::Player)
-        && crate::app::playback::dur() > 0
+        && matches!(crate::player::length(), crate::player::Length::Known(_))
         && fr.now.wrapping_sub(app.t0) > 12000
     {
         app.scenarios.seek_tried = true;
@@ -1300,7 +1288,7 @@ fn qualityswitch_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.quality_tried {
         const QUALITY_SWITCH_OBSERVE_MS: u32 = 12_000;
         let playing = matches!(app.route(), AppArg::Player)
-            && crate::app::playback::dur() > 0
+            && matches!(crate::player::length(), crate::player::Length::Known(_))
             && crate::player::is_playing(&app.player.session);
         if !playing {
             app.scenarios.quality_playing_since = None;
@@ -1387,11 +1375,11 @@ fn menu_arm(app: &mut App, fr: &mut Frame) {
         }
         if nj_base::devtrig::flag("info") {
             crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, crate::screens::player::overlay::OverlayKind::Info);
-            pin_headless_hud(app, fr.now, Some(0));
+            pin_headless_hud(app, fr.now, Some(crate::appkit::player_hud::HudTab::Info));
         }
         if nj_base::devtrig::flag("chapters") {
             crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, crate::screens::player::overlay::OverlayKind::Chapters);
-            pin_headless_hud(app, fr.now, Some(1));
+            pin_headless_hud(app, fr.now, Some(crate::appkit::player_hud::HudTab::Chapters));
         }
     }
 }

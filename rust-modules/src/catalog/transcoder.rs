@@ -142,6 +142,12 @@ impl Client {
         self.jf().is_some_and(|j| j.transcode_stop(session))
     }
 
+    /// End what `session` holds on the server when nothing was reported of it: a plan that was refused or never
+    /// played, a preview, a start without a picture (`jf::playback::Jf::release`).
+    pub fn release(&self, session: &str) -> bool {
+        self.jf().is_some_and(|j| j.release(session))
+    }
+
     /// The throughput-test payload Auto quality times (`/Playback/BitrateTest`).
     pub fn bitrate_test_url(&self, bytes: usize) -> Option<StreamUrl> {
         self.jf().map(|j| j.bitrate_test_url(bytes))

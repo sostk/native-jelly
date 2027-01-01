@@ -49,6 +49,7 @@ use std::convert::Infallible;
 use std::os::raw::c_int;
 
 use crate::catalog_fetch::PmsMovie;
+use crate::metadata::{PlayItem, What};
 use crate::screens::registry::tile_facts;
 use crate::screens::registry::{AppFx, AppLike, ItemMenuArg, ItemMenuKind, ItemMenuReq};
 use crate::ui::consts::*;
@@ -85,13 +86,7 @@ pub(crate) enum Action {
     /// play this leaf ignoring its resume point
     PlayFromStart(String),
     /// play the item's already-loaded trailer extra — never the parent, never a PMS fetch
-    PlayTrailer {
-        rk: String,
-        part: String,
-        vcodec: String,
-        acodec: String,
-        title: String,
-    },
+    PlayTrailer(PlayItem),
     /// hide this item from the Continue Watching deck — the server-side
     /// `removeFromContinueWatching`. **Keeps the resume point**: it is a hide, not a reset, so
     /// playing the item again picks up where it left off (see
@@ -128,7 +123,7 @@ impl Action {
             | Action::PlayFromStart(rk)
             | Action::RemoveFromDeck(rk)
             | Action::AddToPlaylist(rk) => rk,
-            Action::PlayTrailer { rk, .. } => rk,
+            Action::PlayTrailer(trailer) => &trailer.rk,
         }
     }
 
@@ -141,22 +136,16 @@ impl Action {
             Action::MarkUnwatched(_) => 4,
             Action::PlayFromStart(_) => 5,
             Action::RemoveFromDeck(_) => 6,
-            Action::PlayTrailer { .. } => 7,
+            Action::PlayTrailer(_) => 7,
             Action::AddToPlaylist(_) => 8,
         };
         c.u32(tag).str(self.rk());
         if let Action::GoToShow(_, season) = self {
             c.u32(*season as u32);
         }
-        if let Action::PlayTrailer {
-            part,
-            vcodec,
-            acodec,
-            title,
-            ..
-        } = self
-        {
-            c.str(part).str(vcodec).str(acodec).str(title);
+        if let Action::PlayTrailer(PlayItem { part, vcodec, acodec, now, .. }) = self {
+            let name = if let What::Extra { name, .. } = &now.what { name.as_str() } else { "" };
+            c.str(part).str(vcodec).str(acodec).str(name);
         }
     }
 }
@@ -237,7 +226,7 @@ fn build(m: &PmsMovie, from_deck: bool) -> ItemForm {
     build_with(m, from_deck, None, false)
 }
 
-fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>, jellyfin: bool) -> ItemForm {
+fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<PlayItem>, jellyfin: bool) -> ItemForm {
     let leaf = m.kind == 0 || m.kind == 3;
     let mut sec = FormSection::new(""); // no header: the card behind the panel IS the title
 
@@ -288,7 +277,6 @@ fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::E
         crate::ui::widgets::row_watch_state(&tile_facts::of(m)),
         leaf,
         trailer.filter(|_| m.kind == 0 || m.kind == 1),
-        &m.title,
     );
 
     if leaf && jellyfin { sec = playlist_row(sec, &m.rk); }
@@ -340,10 +328,8 @@ fn state_rows(
     rk: &str,
     mark: PosterMark,
     leaf: bool,
-    trailer: Option<&crate::metadata::Extra>,
-    parent_title: &str,
+    trailer: Option<PlayItem>,
 ) -> FormSection<ItemRow, Action, Infallible> {
-    let playable = trailer.filter(|e| e.playable());
     sec.item_if(
         mark != PosterMark::Watched,
         ItemRow::MarkWatched,
@@ -370,21 +356,10 @@ fn state_rows(
         Row::new(crate::ui::widgets::play_from_start_verb()).licon(Icon::PlayStart),
     )
     .item_if(
-        playable.is_some(),
+        trailer.is_some(),
         ItemRow::PlayTrailer,
         RowKind::Button,
-        playable.map_or_else(
-            || Action::PlayTrailer {
-                rk: String::new(), part: String::new(), vcodec: String::new(), acodec: String::new(), title: String::new(),
-            },
-            |extra| Action::PlayTrailer {
-                rk: extra.rk.clone(),
-                part: extra.part.clone(),
-                vcodec: extra.vcodec.clone(),
-                acodec: extra.acodec.clone(),
-                title: extra.hud_title(parent_title).to_string(),
-            },
-        ),
+        Action::PlayTrailer(trailer.unwrap_or_default()),
         Row::new(crate::ui::widgets::play_trailer_verb()).licon(Icon::Trailer),
     )
 }
@@ -398,13 +373,13 @@ fn state_rows(
 /// showing — its still, title, full summary and air date are all right there. A row that navigates
 /// away from a page to show less of what that page already shows is not an action.
 ///
-/// `mark` is exact here — `detail::focused_episode` resolves it through the same `ep_state` that
+/// `mark` is exact here — `detail::focused_episode` resolves it through the same `appkit::episode_state` that
 /// draws the still's own state line, so the tile and the menu opened on it cannot describe one
 /// episode two ways — and with no nav group there is no separator either ([`build`]'s rule: the
 /// divider only exists when there is a group above it). An episode is a LEAF, so all three states are
 /// reachable and a part-watched one gets the pair, exactly as a shelf card does.
 fn build_episode(rk: &str, mark: PosterMark, jellyfin: bool) -> ItemForm {
-    let sec = state_rows(FormSection::new(""), rk, mark, true, None, "");
+    let sec = state_rows(FormSection::new(""), rk, mark, true, None);
     Form::new().section(if jellyfin { playlist_row(sec, rk) } else { sec })
 }
 
@@ -421,7 +396,7 @@ fn playlist_row(sec: FormSection<ItemRow, Action, Infallible>, rk: &str) -> Form
 /// from its beginning is what the first episode's own tile does, exactly and visibly. So
 /// `leaf: false` — the same flag [`build`] passes for a show, for the same reason.
 fn build_season(rk: &str, mark: PosterMark) -> ItemForm {
-    Form::new().section(state_rows(FormSection::new(""), rk, mark, false, None, ""))
+    Form::new().section(state_rows(FormSection::new(""), rk, mark, false, None))
 }
 
 /// Beside the card, never over it: to its RIGHT by default, flipped to its LEFT when that would run
@@ -472,7 +447,7 @@ fn cached_trailer(
     sid: crate::catalog::ServerId,
     m: &PmsMovie,
     meta: crate::metadata::MetadataView<'_>,
-) -> Option<crate::metadata::Extra> {
+) -> Option<PlayItem> {
     if m.kind != 0 && m.kind != 1 {
         return None;
     }
@@ -480,7 +455,7 @@ fn cached_trailer(
     if !crate::catalog::same_item((d.sid, d.rk.as_str()), (sid, m.rk.as_str())) {
         return None;
     }
-    d.trailer().cloned().filter(|e| e.playable())
+    d.trailer().filter(|e| e.playable()).map(|extra| PlayItem::extra(d, extra))
 }
 
 impl ItemMenuScreen {
@@ -505,7 +480,7 @@ impl ItemMenuScreen {
         let form = match &self.arg.kind {
             ItemMenuKind::Card { row, from_deck } => {
                 let trailer = cached_trailer(self.arg.sid, row, meta);
-                build_with(row, *from_deck, trailer.as_ref(), jellyfin)
+                build_with(row, *from_deck, trailer, jellyfin)
             }
             ItemMenuKind::Episode { mark } => build_episode(&self.arg.rk, *mark, jellyfin),
             ItemMenuKind::Season { mark } => build_season(&self.arg.rk, *mark),
@@ -824,7 +799,7 @@ mod tests {
     fn build(m: &PmsMovie, from_deck: bool) -> Built {
         built(super::build(m, from_deck))
     }
-    fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>) -> Built {
+    fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<PlayItem>) -> Built {
         built(super::build_with(m, from_deck, trailer, false))
     }
     fn build_episode(rk: &str, mark: PosterMark) -> Built {
@@ -1652,19 +1627,21 @@ mod tests {
         with_cx(|cx| <ItemMenuScreen as Machine<HostFixture>>::step(s, &ev, cx, &mut fx))
     }
 
-    fn extra() -> crate::metadata::Extra {
-        crate::metadata::Extra {
+    /// The page of the film `item(0, …)` is, with its trailer.
+    fn page_with_trailer() -> crate::metadata::Detail {
+        let trailer = crate::metadata::Extra {
             rk: "99".into(),
             part: "/library/parts/trailer".into(),
-            vcodec: "h264".into(),
-            acodec: "aac".into(),
             title: "Official Trailer".into(),
             subtype: "trailer".into(),
-            extra_type: 1,
-            dur_ms: 120_000,
-            bitrate: 2_500,
-            thumb: String::new(),
-        }
+            ..Default::default()
+        };
+        crate::metadata::Detail { rk: "42".into(), kind: "movie".into(), extras: vec![trailer], ..Default::default() }
+    }
+
+    fn trailer() -> PlayItem {
+        let d = page_with_trailer();
+        PlayItem::extra(&d, &d.extras[0])
     }
 
     #[test]
@@ -1679,30 +1656,22 @@ mod tests {
 
     #[test]
     fn a_movie_menu_with_a_trailer_offers_play_trailer_for_the_extra() {
-        let extra = extra();
-        let movie = item(0, PosterMark::None);
-        let menu = build_with(&movie, false, Some(&extra));
+        let menu = build_with(&item(0, PosterMark::None), false, Some(trailer()));
         assert!(labels(&menu).contains(&"Play Trailer".to_string()));
-        match menu.action(ItemRow::PlayTrailer) {
-            Action::PlayTrailer { rk, part, .. } => {
-                assert_eq!(rk, "99");
-                assert_eq!(part, "/library/parts/trailer");
-                assert_ne!(rk.as_str(), movie.rk.as_str());
-            }
-            other => panic!("expected PlayTrailer, got {other:?}"),
-        }
+        let action = menu.action(ItemRow::PlayTrailer);
+        assert_eq!((action.clone(), action.rk()), (Action::PlayTrailer(trailer()), "99"));
     }
 
     #[test]
     fn a_show_menu_with_a_trailer_offers_play_trailer() {
-        let menu = build_with(&item(1, PosterMark::None), false, Some(&extra()));
+        let menu = build_with(&item(1, PosterMark::None), false, Some(trailer()));
         assert!(labels(&menu).contains(&"Play Trailer".to_string()));
     }
 
     #[test]
     fn episode_and_season_menus_never_offer_play_trailer() {
         for kind in [2, 3] {
-            let menu = build_with(&item(kind, PosterMark::None), false, Some(&extra()));
+            let menu = build_with(&item(kind, PosterMark::None), false, Some(trailer()));
             assert!(
                 !labels(&menu).contains(&"Play Trailer".to_string()),
                 "kind {kind}"
@@ -1720,15 +1689,9 @@ mod tests {
             "no loaded Detail → no row"
         );
 
-        crate::metadata::set_current_for_test(test_store().state_mut(), Some(crate::metadata::Detail {
-            sid: crate::catalog::ServerId::UNSET,
-            rk: "42".into(),
-            kind: "movie".into(),
-            extras: vec![extra()],
-            ..Default::default()
-        }));
-        let hit = cached_trailer(crate::catalog::ServerId::UNSET, &item(0, PosterMark::None), test_store().view()).unwrap();
-        assert_eq!(hit.rk, "99");
+        crate::metadata::set_current_for_test(test_store().state_mut(), Some(page_with_trailer()));
+        let hit = cached_trailer(crate::catalog::ServerId::UNSET, &item(0, PosterMark::None), test_store().view());
+        assert_eq!(hit, Some(trailer()));
 
         let mut other = item(0, PosterMark::None);
         other.rk = "other".into();
@@ -1739,49 +1702,13 @@ mod tests {
         crate::metadata::set_current_for_test(test_store().state_mut(), None);
     }
 
-    #[test]
-    fn play_trailer_falls_back_to_the_card_title() {
-        let mut extra = extra();
-        extra.title.clear();
-        let mut movie = item(0, PosterMark::None);
-        movie.title = "The Movie".into();
-        let menu = build_with(&movie, false, Some(&extra));
-        match menu.action(ItemRow::PlayTrailer) {
-            Action::PlayTrailer { title, rk, part, .. } => {
-                assert_eq!(title, "The Movie");
-                assert_eq!(rk, "99");
-                assert_eq!(part, "/library/parts/trailer");
-            }
-            other => panic!("expected PlayTrailer, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn play_trailer_action_carries_the_extra_identity() {
-        let act = Action::PlayTrailer {
-            rk: "9".into(),
-            part: "/p".into(),
-            vcodec: "h264".into(),
-            acodec: "aac".into(),
-            title: "T".into(),
-        };
-        assert_eq!(act.rk(), "9");
-        match act {
-            Action::PlayTrailer { part, title, .. } => {
-                assert_eq!(part, "/p");
-                assert_eq!(title, "T");
-            }
-            _ => unreachable!(),
-        }
-    }
-
     /// **Every action row of every item menu fits its panel, in every shipped language.** The
     /// panel grows to its content ([`panel_at`] clamps `measured_width` between [`MENU_MIN_W`] and
     /// [`MENU_MAX_W`]), so what this guards is the CEILING: no verb may be longer than the widest
     /// panel the screen will ever draw. Built through the real [`build_with`], [`build_episode`]
     /// and [`build_season`] over every item kind, watch state, Continue Watching and trailer
     /// combination, in the same compact table `build_rows` seats, measured with the device's
-    /// whole-pixel advances. No row carries server text; the parent title only rides an action.
+    /// whole-pixel advances. No row carries server text.
     #[test]
     fn every_action_row_fits_the_widest_panel_in_every_language() {
         use nj_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
@@ -1790,7 +1717,6 @@ mod tests {
         let widest = MENU_MAX_W;
         let measure = nj_base::fontcov::advances::ShippedMeasure;
         let marks = [PosterMark::None, PosterMark::InProgress, PosterMark::Watched];
-        let trailer = crate::metadata::Extra { rk: "9".into(), part: "/p".into(), ..Default::default() };
         // A row captures its text when it is BUILT, so the menus are rebuilt inside each language.
         let all_menus = || {
             let mut menus: Vec<(String, Built)> = Vec::new();
@@ -1799,7 +1725,7 @@ mod tests {
                 for mark in marks {
                     for from_deck in [false, true] {
                         for with_trailer in [false, true] {
-                            let t = with_trailer.then_some(&trailer);
+                            let t = with_trailer.then(trailer);
                             menus.push((format!("card kind={kind} {mark:?} deck={from_deck} trailer={with_trailer}"),
                                 build_with(&item(kind, mark), from_deck, t)));
                         }

@@ -1428,10 +1428,9 @@ pub(crate) unsafe fn construct(
     // playback may be started AGAIN (LG App Self Checklist #46, "replay after completion").
     //
     // A COUNTER re-arming `auto_tried`, rather than the latch being lifted: `auto_tried` also
-    // guards the `autoplay`+`playidx` arm below, which does a `request_play_movie` +
-    // `load_detail_now`, so an unconditionally re-armable latch would re-fetch a catalog item
-    // on every player exit and loop a real playback forever. Bounded and opt-in instead — an
-    // absent file is 0, which leaves every existing boot byte-identical, and every pipeline
+    // guards the `autoplay`+`playidx` arm below, which plays a catalog item, so an
+    // unconditionally re-armable latch would ask for it again on every player exit and loop a
+    // real playback forever. Bounded and opt-in instead — an absent file is 0, which leaves every existing boot byte-identical, and every pipeline
     // case but the one that asks for a replay is untouched.
     //
     // Why the app needs this at all: the synthetic tier boots with NO Plex session, so after a

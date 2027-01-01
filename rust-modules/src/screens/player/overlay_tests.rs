@@ -45,11 +45,13 @@ impl Host for TestHost {
 
 impl crate::screens::registry::PlayerLike for TestHost {
     fn session<'a>(_cx: &Cx<'a, Self>) -> &'a crate::route::PlaybackSession {
-        crate::route::idle_session_for_test()
+        TEST_SESSION.get().unwrap_or_else(crate::route::idle_session_for_test)
     }
 }
 
 thread_local! {
+    /// What [`TestHost`] publishes as the playback session, where a test needs a channel.
+    static TEST_SESSION: std::cell::Cell<Option<&'static crate::route::PlaybackSession>> = const { std::cell::Cell::new(None) };
     // TEST ONLY: see `screens::detail::tests`'s `TEST_METADATA` for why this lives here rather
     // than being threaded as a parameter.
     static TEST_METADATA: std::cell::UnsafeCell<crate::stores::metadata::MetadataStore> =
@@ -164,7 +166,9 @@ fn press_commit(page: &mut PlayerOverlayScreen, id: u32) -> (Handled, Vec<Player
 }
 
 /// The three panels a viewer reads WHILE the film runs. `More` is deliberately not here.
-const MODAL: [(OverlayKind, &str); 3] = [
+const MODAL: [(OverlayKind, &str); 5] = [
+    (OverlayKind::Episodes, "Episodes"),
+    (OverlayKind::Channels, "Channels"),
     (OverlayKind::Tracks { tab: 0 }, "Menu (tracks)"),
     (OverlayKind::Info, "Info"),
     (OverlayKind::Chapters, "Chapters"),
@@ -418,14 +422,21 @@ fn a_click_no_longer_scans_pixels_or_dismisses_inside_step() {
     }
 }
 
+/// The Info card over a film with a page of its own.
+fn info_of_a_film(ps: &crate::route::PlaybackSession) -> PlayerOverlayScreen {
+    let mut meta = crate::stores::metadata::MetadataStore::default();
+    meta.run(crate::stores::metadata::MetadataCmd::SetNowPlaying(Some(crate::metadata::NowPlaying {
+        page: Some("film".into()), ..Default::default()
+    })));
+    PlayerOverlayScreen::new(ps, meta.view(), ENTRY, OverlayKind::Info)
+}
+
 /// **(D2 repro)** `groups()` publishes the ACTIVE panel's real row count. On 2790f47a this
-/// answered one `Free` region of `len: 1` no matter what — `Info` always has exactly two action
-/// buttons regardless of what is playing, so this needs no external data to be a clean assertion
-/// either way, and it is the exact case the package brief names.
+/// answered one `Free` region of `len: 1` no matter what — `Info` has two action buttons for a film.
 #[test]
 fn groups_publishes_the_active_panels_real_row_count() {
     let ps = crate::route::PlaybackSession::IDLE;
-    let page = PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Info);
+    let page = info_of_a_film(&ps);
     let mut groups = Vec::new();
     Focusable::<TestHost>::groups(&page, &cx(), &mut groups);
     assert_eq!(groups.len(), 1, "one focus group for the action column");
@@ -440,7 +451,7 @@ fn groups_publishes_the_active_panels_real_row_count() {
 #[test]
 fn place_answers_each_rows_own_rect_not_one_full_screen_stop() {
     let ps = crate::route::PlaybackSession::IDLE;
-    let page = PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Info);
+    let page = info_of_a_film(&ps);
     let first: Placed = Focusable::<TestHost>::place(&page, &0u32, &cx(), At::Drawn).expect("row 0 places");
     let second: Placed = Focusable::<TestHost>::place(&page, &1u32, &cx(), At::Drawn).expect("row 1 places");
     assert_ne!(
@@ -466,7 +477,7 @@ fn place_answers_each_rows_own_rect_not_one_full_screen_stop() {
 #[test]
 fn focus_moved_writes_the_new_cursor_into_the_open_panel() {
     let ps = crate::route::PlaybackSession::IDLE;
-    let mut page = PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::Info);
+    let mut page = info_of_a_film(&ps);
     assert_eq!(page.sel(), 0);
     let (_, reqs, _) = deliver(
         &mut page,
@@ -1008,6 +1019,8 @@ fn the_player_panels_dim_through_the_container_from_the_playing_items_corners() 
         (OverlayKind::More { quality: false }, DIM_SHEET),
         (OverlayKind::Info, 0.0),
         (OverlayKind::Chapters, 0.0),
+        (OverlayKind::Channels, 0.0),
+        (OverlayKind::Episodes, 0.0),
     ] {
         let page = PlayerOverlayScreen::new(&ps, store.view(), ENTRY, kind);
         let scrim = Screen::<TestHost>::scrim(&page);
@@ -1090,15 +1103,21 @@ fn every_panel_row_the_dpad_reaches_is_clickable_with_the_pointer() {
     use crate::ui::screen::DrawFrame;
     let _g = nj_base::testlock::serial();
     let ps = crate::route::PlaybackSession::IDLE;
+    crate::metadata::season_for_test(test_store(), &["1", "2"], "1");
     for kind in [
         OverlayKind::Tracks { tab: 0 },
         OverlayKind::Tracks { tab: 1 },
         OverlayKind::Info,
         OverlayKind::Chapters,
+        OverlayKind::Channels,
+        OverlayKind::Episodes,
         OverlayKind::More { quality: false },
         OverlayKind::More { quality: true },
     ] {
-        let page = PlayerOverlayScreen::new(&ps, crate::stores::metadata::MetadataStore::default().view(), ENTRY, kind);
+        TEST_SESSION.set((kind == OverlayKind::Channels).then(|| {
+            &*Box::leak(Box::new(crate::route::live_session_for_test(&[("10", "1"), ("20", "2")], "10")))
+        }));
+        let page = PlayerOverlayScreen::new(TEST_SESSION.get().unwrap_or(&ps), crate::stores::metadata::MetadataStore::default().view(), ENTRY, kind);
         let cx = cx();
         let mut f = DrawFrame::new(&cx, crate::ui::Painter::root());
         page.record_stops(&mut f);
@@ -1124,7 +1143,7 @@ fn every_panel_row_the_dpad_reaches_is_clickable_with_the_pointer() {
                 }
             }
         }
-        if matches!(kind, OverlayKind::Info | OverlayKind::More { .. }) {
+        if matches!(kind, OverlayKind::Info | OverlayKind::Channels | OverlayKind::Episodes | OverlayKind::More { .. }) {
             assert!(!rows.is_empty(), "{kind:?} always has rows to press");
         }
         let gaps = pointer_gaps(&mut map, ENTRY, &rows);
@@ -1142,6 +1161,8 @@ fn every_kind_is_listed_once() {
         OverlayKind::Tracks { .. }
         | OverlayKind::Info
         | OverlayKind::Chapters
+        | OverlayKind::Channels
+        | OverlayKind::Episodes
         | OverlayKind::More { .. }
         | OverlayKind::Timing => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };
@@ -1149,4 +1170,104 @@ fn every_kind_is_listed_once() {
     slots.sort_unstable();
     assert_eq!(slots, (0..OverlayKind::ALL.len() as u8).collect::<Vec<_>>());
     assert!(OverlayKind::ALL.into_iter().all(listed));
+}
+
+/// Publish a session playing channel `playing` of a three-channel lineup, and open the Channels strip
+/// over it.
+fn channels_strip(playing: &str) -> (PlayerOverlayScreen, &'static crate::route::PlaybackSession) {
+    let ps = Box::leak(Box::new(crate::route::live_session_for_test(&[("10", "1"), ("20", "2"), ("30", "3")], playing)));
+    TEST_SESSION.set(Some(ps));
+    (PlayerOverlayScreen::new(ps, test_store().view(), ENTRY, OverlayKind::Channels), ps)
+}
+
+fn tunes(reqs: &[PlayerReq]) -> Vec<&PlayerReq> {
+    reqs.iter().filter(|r| matches!(r, PlayerReq::Tune { .. } | PlayerReq::TuneTo { .. })).collect()
+}
+
+#[test]
+fn the_channel_strip_opens_on_the_playing_channel_and_the_keys_walk_it() {
+    let (mut page, ..) = channels_strip("20");
+    assert_eq!(page.sel(), 1);
+    let step = |dir| <PlayerOverlayScreen as Focusable<TestHost>>::neighbour(&page, FocusKey { entry: ENTRY, elem: 1 }, dir, &cx());
+    assert!(matches!(step(crate::ui::screen::Dir::Left), crate::ui::screen::Step::Move(k) if k.elem == 0));
+    assert!(matches!(step(crate::ui::screen::Dir::Right), crate::ui::screen::Step::Move(k) if k.elem == 2));
+
+    deliver(&mut page, ScreenEvent::FocusMoved { from: None, to: FocusKey { entry: ENTRY, elem: 2 }, by: By::Dir });
+    let (_, reqs, dismissed) = press_commit(&mut page, 0);
+    assert!(dismissed);
+    assert_eq!(tunes(&reqs), vec![&PlayerReq::TuneTo { rk: "30".into() }], "the request a typed number makes");
+}
+
+#[test]
+fn ok_on_the_playing_channel_or_back_closes_the_strip_and_tunes_nothing() {
+    let (mut page, ..) = channels_strip("20");
+    let (_, reqs, dismissed) = press_commit(&mut page, 0);
+    assert!(dismissed && tunes(&reqs).is_empty(), "{reqs:?}");
+
+    let (mut page, ..) = channels_strip("20");
+    let (_, reqs, dismissed) = press(&mut page, 0, WCODE_BACK, Edge::Down);
+    assert!(dismissed && tunes(&reqs).is_empty(), "{reqs:?}");
+    assert_eq!(reqs, vec![PlayerReq::ExtendHud(super::input::HUD_LINGER_MS)], "as BACK closes the chapters");
+}
+
+#[test]
+fn a_click_on_a_channel_card_tunes_it() {
+    let (mut page, ..) = channels_strip("20");
+    let (_, reqs, dismissed) = activate(&mut page, 0);
+    assert!(dismissed);
+    assert_eq!(tunes(&reqs), vec![&PlayerReq::TuneTo { rk: "10".into() }]);
+}
+
+/// A lineup read longer ago than the Live TV page lets its guide grow is read again, once.
+#[test]
+fn an_old_lineup_is_read_once_when_the_strip_opens() {
+    let (mut page, ..) = channels_strip("20");
+    let mut reads = |ms| {
+        let mut out = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        page.step(&ScreenEvent::Tick(Tick { ms, dt_us: 16_000 }), &cx(),
+            &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
+        out.into_iter().filter(|e| matches!(e.fx, Fx::App(AppFx::LiveLineup { .. }))).count()
+    };
+    let due = crate::jf::livetv::REFRESH_MS;
+    assert_eq!(reads(due), 1);
+    assert_eq!(reads(due + 16), 0);
+}
+
+/// The Episodes strip over the second of three episodes of a season.
+fn episodes_strip() -> PlayerOverlayScreen {
+    crate::metadata::season_for_test(test_store(), &["1", "2", "3"], "2");
+    PlayerOverlayScreen::new(crate::route::idle_session_for_test(), test_store().view(), ENTRY, OverlayKind::Episodes)
+}
+
+fn starts(reqs: &[PlayerReq]) -> Vec<&str> {
+    reqs.iter().filter_map(|r| match r { PlayerReq::PlayEpisode { rk } => Some(rk.as_str()), _ => None }).collect()
+}
+
+/// The strip opens on the episode that plays. OK on another card, or a click on it, starts that episode; OK on
+/// the playing one and BACK only close the strip.
+#[test]
+fn the_episode_strip_opens_on_the_playing_one_and_starts_another() {
+    let _g = nj_base::testlock::serial();
+    let mut page = episodes_strip();
+    assert_eq!(page.sel(), 1);
+    let step = |dir| <PlayerOverlayScreen as Focusable<TestHost>>::neighbour(&page, FocusKey { entry: ENTRY, elem: 1 }, dir, &cx());
+    assert!(matches!(step(crate::ui::screen::Dir::Left), crate::ui::screen::Step::Move(k) if k.elem == 0));
+    assert!(matches!(step(crate::ui::screen::Dir::Right), crate::ui::screen::Step::Move(k) if k.elem == 2));
+
+    let moved = ScreenEvent::FocusMoved { from: None, to: FocusKey { entry: ENTRY, elem: 2 }, by: By::Dir };
+    deliver(&mut page, moved);
+    let (_, reqs, dismissed) = press_commit(&mut page, 0);
+    assert!(dismissed);
+    assert_eq!(starts(&reqs), ["3"]);
+
+    let (_, reqs, dismissed) = activate(&mut episodes_strip(), 0);
+    assert!(dismissed);
+    assert_eq!(starts(&reqs), ["1"], "a click");
+
+    let linger = PlayerReq::ExtendHud(super::input::HUD_LINGER_MS);
+    let (_, reqs, dismissed) = press_commit(&mut episodes_strip(), 0);
+    assert!(dismissed && reqs == [linger.clone()], "OK on the playing one: {reqs:?}");
+    let (_, reqs, dismissed) = press(&mut episodes_strip(), 0, WCODE_BACK, Edge::Down);
+    assert!(dismissed && reqs == [linger], "BACK: {reqs:?}");
 }

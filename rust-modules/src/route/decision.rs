@@ -2,15 +2,14 @@
 //! [`PlayerControl`], PMS/native I/O, and the encoder/scrobble/timeline machinery — everything
 //! [`super::plan`] is not. `PlaybackSession` is the main-thread projection used to build URLs/payloads;
 //! [`PLAYER_CONTROL`] is the synchronized authority for route ownership and route-changing
-//! intents. The player engine reads the URL/session through the accessors here; appkit::player_hud
-//! reads the HUD strings through title_cptr()/ctxline_cptr(). This file is exempt from the
+//! intents. The player engine reads the URL/session through the accessors here; what plays is
+//! described by `metadata::NowPlaying`. This file is exempt from the
 //! `wall` gate that `plan.rs` must pass — a network/adapter effect is allowed to read wall time —
 //! but as of this split it still contains none: the one wall-clock field this module owned
 //! (`PlaybackSession::auto_last_switch`) is now a frame-tick millisecond stamp, not an `Instant`.
 
 use crate::catalog::ServerId;
-use crate::catalog_fetch::PmsMovie;
-use std::os::raw::c_char;
+use crate::metadata::{PlayItem, What};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use super::plan::*;
@@ -24,20 +23,14 @@ use super::plan::*;
 /// picker starts a NEW resolve instead.  Keep the original request here, before the worker runs:
 /// even a plan that returns no URL must remain retryable, and a numeric Part id alone cannot
 /// reconstruct the source key PMS expects.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PlaybackRequest {
-    sid: ServerId,
-    rk: String,
-    part: String,
-    vcodec: String,
-    acodec: String,
-    title: String,
-    ctx: String,
+    item: std::sync::Arc<PlayItem>,
     /// Background hero preview. No PlayQueue, no timeline, no scrobble, resume at 0, and the
     /// caller must not push the player route.
     preview: bool,
-    /// The audio/subtitle the viewer chose on the Detail page before pressing Play
-    /// ([`request_play_with`]); `None` for every other way into playback.
+    /// The audio/subtitle the viewer chose on the Detail page before pressing Play; `None` for every
+    /// other way into playback.
     tracks: Option<crate::metadata::TrackChoice>,
     /// The shuffle this item plays in ([`request_play_shuffled`]), carried to every queue
     /// neighbour started from it, and to a retry. `None` plays in the series' order.
@@ -64,8 +57,8 @@ struct RetryContext {
 /// 9 collected them into `static mut SESSION` and then deleted that too, so the value now has one
 /// owner and the borrow checker — rather than a `MAIN THREAD ONLY` comment — is what says a second
 /// writer cannot exist. The SHAPE was the original hazard rather than any one field:
-/// [`apply_plan`] installed all of them but the two HUD buffers, [`request_play`] owned those
-/// two and the five the outgoing item leaves behind, and a dozen small functions each poked one or
+/// [`apply_plan`] installed most of them, [`request_play`] owned the five the outgoing item leaves
+/// behind, and a dozen small functions each poked one or
 /// two more on the side — so "what a session IS" was written down nowhere and no writer could be
 /// read against the whole. The failure that shape produced is still documented at the line that
 /// fixed it, in [`build_stream`] — the part id was published by the CALLER after the resolve
@@ -76,9 +69,8 @@ struct RetryContext {
 /// Route ownership and worker/main route transitions are deliberately not fields here: the
 /// synchronized [`PLAYER_CONTROL`] is their authority. [`ResolveEnv`] exists for the other
 /// direction: the resolve worker is handed owned copies and reads none of this. The accessors that
-/// lend rather than copy — [`play_verdict`], [`up_next`] and [`with_queue`], plus the raw pointers
-/// [`title_cptr`]/[`ctxline_cptr`] hand to `draw_text` — now borrow from the caller's `&`, so the
-/// "valid until the next main-thread write" caveat those docs carried is enforced rather than
+/// lend rather than copy — [`play_verdict`], [`up_next`] and [`with_queue`] — now borrow from the
+/// caller's `&`, so the "valid until the next main-thread write" caveat those docs carried is enforced rather than
 /// asserted: a frame's draw cannot hold one across [`apply_plan`] or [`request_play`], because
 /// those take `&mut`.
 
@@ -94,9 +86,9 @@ pub(crate) enum StartRefusal {
 /// The feature and its choices survive the clips. Frame publications share the immutable data.
 #[derive(Clone)]
 pub(crate) struct Cinema {
-    pub(crate) movie: std::sync::Arc<PmsMovie>,
+    pub(crate) movie: std::sync::Arc<PlayItem>,
     pub(crate) tracks: Option<crate::metadata::TrackChoice>,
-    pub(crate) clips: std::sync::Arc<[PmsMovie]>,
+    pub(crate) clips: std::sync::Arc<[PlayItem]>,
     pub(crate) index: usize,
 }
 
@@ -119,6 +111,10 @@ pub(crate) struct PlaybackSession {
     /// 12.0: 89 % stays unwatched, 91 % is played) and long credits start before that, so a stop below
     /// [`past_watched_threshold`] then marks it played explicitly. Read and cleared by [`scrobble_stop`].
     pub(crate) finished: bool,
+    /// An Engine of this playback that is gone had a picture on the screen. Its stop is reported then,
+    /// and otherwise only if its start was ([`crate::catalog::TimelineReport::presented`]). Written and
+    /// taken by `player::engine::teardown`.
+    pub(crate) presented: bool,
     /// Error retained after releasing a terminal Engine; retired by a new request or stop.
     engine_failure: Option<crate::player::RuntimeFailure>,
     /// Read-only publication of Player.repair for the HUD. Never authorizes a resource effect.
@@ -370,14 +366,6 @@ pub(crate) struct PlaybackSession {
     /// `false` on every transcode and remux; see where it is set for why that is deliberate rather
     /// than an omission.
     stream_immersive: bool,
-    /// HUD strings as fixed NUL-terminated C buffers, so title_cptr()/ctxline_cptr() hand
-    /// draw_text (extern "C", *const c_char) a pointer that stays valid for the whole frame.
-    ///
-    /// The pair a landing does NOT install: [`request_play`] writes them synchronously, at the
-    /// press, so the HUD has a title for the whole resolve — which is why [`apply_plan`]'s single
-    /// assignment carries them across rather than overwriting them.
-    title: [c_char; 128],
-    ctxline: [c_char; 96],
     /// The next episode of the item now playing, or None (a movie, the last episode, or a queue
     /// that failed). Installed by [`apply_plan`]; [`request_play`] retires it the moment a new item
     /// resolves. Read through [`up_next`], which lends a `&'static`.
@@ -406,6 +394,8 @@ pub(crate) struct PlaybackSession {
     /// have to be carried by a dozen functions that have no other use for it — which is how the
     /// second clock read this replaces got there in the first place.
     now_ms: u32,
+    /// The [`now_ms`](Self::now_ms) at which `queue` was installed or its programmes read again.
+    queue_read_ms: u32,
     /// This session is a hero preview. Skips watch-state writes and must not be repaired onto
     /// the player route.
     preview: bool,
@@ -448,7 +438,7 @@ pub(super) enum EnhancementOutcome {
 
 impl PlaybackSession {
     /// Nothing playing: what the module holds before the first play, and the value the static is
-    /// born as. Every String empty, every id 0 or `UNSET`, both HUD buffers NUL.
+    /// born as. Every String empty, every id 0 or `UNSET`.
     pub(crate) const IDLE: PlaybackSession = PlaybackSession {
         cinema: None,
         sleep: super::SleepTimer::OFF,
@@ -456,6 +446,7 @@ impl PlaybackSession {
         jail_load_blocked: false,
         native_start_refused: None,
         finished: false,
+        presented: false,
         engine_failure: None,
         repair_status: nj_platform::tv::sandbox::State::Idle,
         request: None,
@@ -501,11 +492,10 @@ impl PlaybackSession {
         src_dv_decision: crate::metadata::DvDecision::NONE,
         src_fps: 0.0,
         stream_immersive: false,
-        title: [0; 128],
-        ctxline: [0; 96],
         up_next: None,
         queue: SharedQueue::EMPTY,
         now_ms: 0,
+        queue_read_ms: 0,
         preview: false,
         resolved_as_preview: false,
         attempt_caps: None,
@@ -554,6 +544,7 @@ impl PlaybackSession {
             jail_load_blocked,
             native_start_refused,
             finished,
+            presented,
             engine_failure,
             repair_status,
             request,
@@ -599,10 +590,9 @@ impl PlaybackSession {
             src_dv_decision,
             src_fps,
             stream_immersive,
-            title,
-            ctxline,
             up_next,
             now_ms,
+            queue_read_ms,
             queue,
             preview: _,
             resolved_as_preview,
@@ -616,6 +606,7 @@ impl PlaybackSession {
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             finished: *finished,
+            presented: *presented,
             engine_failure: *engine_failure,
             repair_status: *repair_status,
             request: request.clone(),
@@ -661,10 +652,9 @@ impl PlaybackSession {
             src_dv_decision: *src_dv_decision,
             src_fps: *src_fps,
             stream_immersive: *stream_immersive,
-            title: *title,
-            ctxline: *ctxline,
             up_next: up_next.clone(),
             now_ms: *now_ms,
+            queue_read_ms: *queue_read_ms,
             queue: queue.clone(),
             // A screen copy is not the live preview. The loop reads the real session.
             preview: false,
@@ -716,7 +706,7 @@ fn reset_session(ps: &mut PlaybackSession) {
     *ps = PlaybackSession::IDLE;
 }
 
-// ---- accessors: the player reads the URL/session; the HUD reads the title/ctxline ----
+// ---- accessors: the player reads the URL/session ----
 // Their signatures and meanings are the module's whole public surface — `app.rs`, `player/` and
 // `ui/` call them heavily — so collecting the state behind them changed the BODIES only.
 pub(crate) fn url(ps: &PlaybackSession) -> String {
@@ -4437,9 +4427,9 @@ pub(crate) fn engine_failure(ps: &PlaybackSession) -> Option<crate::player::Runt
     ps.engine_failure
 }
 
-/// A real stop consumes the retained failure once, even if teardown is asked again.
-pub(crate) fn take_engine_failure(ps: &mut PlaybackSession) -> Option<crate::player::RuntimeFailure> {
-    ps.engine_failure.take()
+/// The playback that failed is over: a real stop ends its read-out too.
+pub(crate) fn clear_engine_failure(ps: &mut PlaybackSession) {
+    ps.engine_failure = None;
 }
 
 /// Keep the failed playback's cause and exact retry position after its native Engine is gone.
@@ -4589,6 +4579,12 @@ pub(crate) fn cur_rk(ps: &PlaybackSession) -> String {
 /// "whatever is playing now", which is the very race capturing the id was meant to end.
 pub(crate) fn cur_sid(ps: &PlaybackSession) -> ServerId {
     ps.cur_sid
+}
+/// The server and the key of what plays, from the moment it is asked for: what its description
+/// (`metadata::NowPlaying`) is about. [`cur_sid`] and [`cur_rk`] name it only once its plan has landed, and
+/// the item before it until then.
+pub(crate) fn asked_for(ps: &PlaybackSession) -> (ServerId, &str) {
+    ps.request.as_ref().map_or((ps.cur_sid, &ps.cur_rk), |r| (r.item.sid, &r.item.rk))
 }
 /// Test-only: install the playing item's server directly, returning the previous value to restore.
 ///
@@ -5018,13 +5014,6 @@ pub(crate) fn source_decodable(ps: &PlaybackSession) -> bool {
 pub(crate) fn source_acodec(ps: &PlaybackSession) -> String {
     ps.src_acodec.clone()
 }
-/// pointers into the module-owned HUD buffers (valid for the whole frame draw_text uses them)
-pub(crate) fn title_cptr(ps: &PlaybackSession) -> *const c_char {
-    ps.title.as_ptr()
-}
-pub(crate) fn ctxline_cptr(ps: &PlaybackSession) -> *const c_char {
-    ps.ctxline.as_ptr()
-}
 struct ScrobbleWork {
     client: Option<&'static crate::catalog::Client>,
     final_report: Option<(String, i64, i64)>,
@@ -5045,7 +5034,7 @@ struct ScrobbleWork {
 
 /// Is `ms` into an item `dur_ms` long at or past the point where Jellyfin marks it played from a
 /// stop? False for an unknown duration. Past it, a second mark would only count a second play.
-fn past_watched_threshold(ms: i64, dur_ms: i64) -> bool {
+pub(crate) fn past_watched_threshold(ms: i64, dur_ms: i64) -> bool {
     dur_ms > 0 && ms.saturating_mul(100) >= dur_ms.saturating_mul(90)
 }
 
@@ -5098,7 +5087,7 @@ impl ScrobbleWork {
         if !self.transcode_session.is_empty() {
             let ok = self
                 .client
-                .is_some_and(|c| c.transcode_stop(&self.transcode_session));
+                .is_some_and(|c| c.release(&self.transcode_session));
             nj_base::eventlog::log(&format!("transcode stopped ok={}", ok as i32));
         }
     }
@@ -5151,10 +5140,6 @@ pub(crate) fn scrobble_stop(
     // transcode session both live there, and by the time a stop runs the user may well have walked
     // back to a different source's Home.
     let client = cur_client(ps);
-    // Serialise against a previous stop still in flight: these carry a position for a specific
-    // item, and letting two race would let an older one land last. Normally free — the measured
-    // baseline for a finished worker is 0 ms.
-    drain_scrobble();
     let timeline_stop =
         (final_report.is_some() || report_th.is_some()).then(|| TIMELINE_STOP_FENCE.announce());
     let work = std::sync::Arc::new(std::sync::Mutex::new(Some(ScrobbleWork {
@@ -5172,117 +5157,77 @@ pub(crate) fn scrobble_stop(
         mark_played,
     })));
     let worker = work.clone();
-    let join_generation = SCROBBLE_JOIN.reserve();
+    // These carry a position for a specific item, so the stops run one after another: a stop still
+    // in flight is waited for by the next one's worker, never by this thread.
+    let turn = SCROBBLE_JOIN.reserve();
     let h = nj_base::task::spawn_small_keeping("scrobble", move || {
-        let work = { worker.lock().unwrap_or_else(|e| e.into_inner()).take() };
-        if let Some(work) = work {
-            work.run();
-        }
+        SCROBBLE_JOIN.in_turn(turn, || {
+            let work = { worker.lock().unwrap_or_else(|e| e.into_inner()).take() };
+            if let Some(work) = work {
+                work.run();
+            }
+        });
     });
-    if let Some(handle) = h {
-        SCROBBLE_JOIN.install(join_generation, handle);
-    } else {
+    if h.is_none() {
         // Thread refusal is extraordinarily rare, but dropping the old reporter handle and
         // opening the stop fence would recreate the exact new-before-old race. Pay the old
         // synchronous cost on this failure path and preserve ordering.
         let _block = nj_base::task::allow_blocking(
             const { &nj_base::task::BlockingLabel::new("scrobble stop (worker thread refused)") },
         );
-        let work = { work.lock().unwrap_or_else(|e| e.into_inner()).take() };
-        if let Some(work) = work {
-            work.run();
-        }
-        SCROBBLE_JOIN.complete_spawn_refusal(join_generation);
+        SCROBBLE_JOIN.in_turn(turn, || {
+            let work = { work.lock().unwrap_or_else(|e| e.into_inner()).take() };
+            if let Some(work) = work {
+                work.run();
+            }
+        });
     }
 }
 
-struct ScrobbleJoinState {
-    generation: u64,
-    completed: u64,
-    spawn_pending: bool,
-    joining: bool,
-    handle: Option<(u64, std::thread::JoinHandle<()>)>,
-}
-
+/// The turns of the [`scrobble_stop`] workers: each runs when every stop before it is done, and
+/// [`drain_scrobble`] waits for all of them.
 struct ScrobbleJoin {
-    state: std::sync::Mutex<ScrobbleJoinState>,
+    /// Turns reserved, and turns done.
+    state: std::sync::Mutex<(u64, u64)>,
     changed: std::sync::Condvar,
 }
 
 impl ScrobbleJoin {
     const fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new(ScrobbleJoinState {
-                generation: 0,
-                completed: 0,
-                spawn_pending: false,
-                joining: false,
-                handle: None,
-            }),
-            changed: std::sync::Condvar::new(),
-        }
+        Self { state: std::sync::Mutex::new((0, 0)), changed: std::sync::Condvar::new() }
     }
 
-    /// Publish unfinished work before spawning it. A concurrent drain then waits for handle
-    /// installation (or synchronous refusal completion) instead of seeing a false idle window.
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next turn, taken before its worker is spawned, so that a drain sees it from here on.
     fn reserve(&self) -> u64 {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert_eq!(state.completed, state.generation);
-        debug_assert!(!state.spawn_pending && !state.joining && state.handle.is_none());
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .expect("scrobble generation exhausted");
-        state.spawn_pending = true;
-        state.generation
+        let mut state = self.lock();
+        state.0 += 1;
+        state.0
     }
 
-    fn install(&self, generation: u64, handle: std::thread::JoinHandle<()>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert_eq!(state.generation, generation);
-        debug_assert!(state.spawn_pending && state.handle.is_none());
-        state.handle = Some((generation, handle));
-        state.spawn_pending = false;
-        self.changed.notify_all();
-    }
-
-    fn complete_spawn_refusal(&self, generation: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert_eq!(state.generation, generation);
-        state.completed = state.completed.max(generation);
-        state.spawn_pending = false;
-        self.changed.notify_all();
+    /// Run `work` once the turns before `turn` are done. The turn is done however `work` ends.
+    fn in_turn(&self, turn: u64, work: impl FnOnce()) {
+        struct Done<'a>(&'a ScrobbleJoin, u64);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.lock().1 = self.1;
+                self.0.changed.notify_all();
+            }
+        }
+        drop(self.changed.wait_while(self.lock(), |(_, done)| *done + 1 < turn).unwrap_or_else(|e| e.into_inner()));
+        let _done = Done(self, turn);
+        work();
     }
 
     fn drain(&self) {
-        loop {
-            let (generation, handle) = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if state.completed >= state.generation {
-                        return;
-                    }
-                    if !state.spawn_pending && !state.joining {
-                        if let Some((generation, handle)) = state.handle.take() {
-                            state.joining = true;
-                            break (generation, handle);
-                        }
-                    }
-                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            nj_base::task::join("scrobble", handle);
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.completed = state.completed.max(generation);
-            state.joining = false;
-            self.changed.notify_all();
-            // Another generation may have been reserved as soon as this one completed.
-        }
+        drop(self.changed.wait_while(self.lock(), |(reserved, done)| done < reserved).unwrap_or_else(|e| e.into_inner()));
     }
 }
 
-/// The final scrobble still in flight, with a shared completion barrier so every concurrent
-/// drainer waits even after one of them has taken ownership of the JoinHandle.
+/// The stops still in flight.
 static SCROBBLE_JOIN: ScrobbleJoin = ScrobbleJoin::new();
 
 /// One ordered network-effect lane for progress publication. The route lease is revalidated only
@@ -5386,10 +5331,10 @@ impl Drop for TimelineStopCompletion {
 
 /// Wait for pending [`scrobble_stop`] work to finish its ordered timeline/transcode attempts.
 ///
-/// Production uses this before another stop, before Retry starts a replacement encoder, and at
+/// Production uses this before Retry starts a replacement encoder, on the resolve worker, and at
 /// `nj_run` exit. The exit wait matters because the process is about to die and a detached worker
-/// dies with it; the other waits preserve ordering without putting routine BACK teardown on the
-/// SDL thread.
+/// dies with it. The SDL thread does not call it while the app runs: a server slow to answer would
+/// freeze the app there.
 pub(crate) fn drain_scrobble() {
     SCROBBLE_JOIN.drain();
 }
@@ -5515,8 +5460,6 @@ pub(crate) fn transcode_seek(ps: &mut PlaybackSession, offset_secs: i64) -> Opti
     }
     Some(url)
 }
-
-use nj_base::cbuf::set as set_c; // shared fixed-C-buffer write (the session's HUD title/ctxline)
 
 // ---- the QUALITY ceiling: what the USER has asked this playback to come in under -------------
 
@@ -6294,6 +6237,7 @@ impl ResolveEnv {
             quality: quality(),
             direct_play_mode: direct_play_mode(),
             src_kbps: resolve_src_kbps(meta.current(), sid, rk),
+            live: false,
             omit_queue_continuous: false,
             queue_order: None,
             preview: false,
@@ -6404,7 +6348,7 @@ fn retire_plan_resources(resources: AbandonedPlanResources) {
     let worker_ids = resources.identities.clone();
     if !nj_base::task::spawn_small("resolve-abandoned-stop", move || {
         for identity in worker_ids {
-            let _ = client.transcode_stop(&identity);
+            let _ = client.release(&identity);
         }
     }) {
         // Thread creation failure is rarer than cancellation and must not turn into a permanent
@@ -6413,7 +6357,7 @@ fn retire_plan_resources(resources: AbandonedPlanResources) {
             const { &nj_base::task::BlockingLabel::new("abandoned plan stop (worker thread refused)") },
         );
         for identity in resources.identities {
-            let _ = client.transcode_stop(&identity);
+            let _ = client.release(&identity);
         }
     }
 }
@@ -6443,10 +6387,10 @@ pub(crate) fn play_pending() -> bool {
     PLAY_BUSY.load(Ordering::SeqCst)
 }
 
-/// This session plays a Live TV channel ([`crate::jf::convert::is_live_part`]): an endless stream
-/// with no duration, always at its live edge, which nothing can seek.
+/// This session plays a Live TV channel: an endless stream with no duration, always at its live edge,
+/// which nothing can seek. What was asked for says so ([`PlayItem::is_live`]), and nothing else does.
 pub(crate) fn is_live(ps: &PlaybackSession) -> bool {
-    ps.request.as_ref().is_some_and(|r| crate::jf::convert::is_live_part(&r.part))
+    ps.request.as_ref().is_some_and(|r| r.item.is_live())
 }
 
 /// This session is a hero preview. The route backstop must not steal it onto the player.
@@ -6497,135 +6441,69 @@ pub(crate) fn surface_sid() -> ServerId {
     crate::catalog::current_server()
 }
 
-/// MAIN THREAD, NON-BLOCKING. On acceptance, publishes the HUD strings immediately, supersedes an
-/// in-flight resolve and spawns a worker; the caller flips the route this same frame. While a
-/// PMS/native route transition owns the reducer, returns `false` without mutating request/session
-/// state, and the caller must leave the current route alone.
+/// MAIN THREAD, NON-BLOCKING. On acceptance, describes the item for the transport and the Info card
+/// immediately, supersedes an in-flight resolve and spawns a worker; the caller flips the route this same
+/// frame, and `app.rs` starts the engine when the plan lands ([`pump_play`]). An item without a part, and
+/// a request while a PMS/native route transition owns the reducer, returns `false` without mutating
+/// request/session state, and the caller must leave the current route alone.
 ///
-/// `sid` is the server the ITEM came from, which the caller knows and this function must not guess:
+/// The item names the server it came from, which the caller knows and this function must not guess:
 /// with more than one source on Home, the item being started and the server currently being browsed
-/// routinely differ, and every id in the playback protocol below (`rk`, the Part, the streams, the
+/// routinely differ, and every id in the playback protocol below (the item, the Part, the streams, the
 /// PlayQueue, the resume point) belongs to the former.
+///
+/// `tracks` starts on the audio/subtitle the viewer chose before pressing Play — the Detail page's track
+/// chooser (`metadata::TrackChoice`). An unset half follows the automatic pick. A chosen audio track the
+/// television cannot decode is CONVERTED, not swapped for a sibling (`ResolveEnv::audio_explicit`).
 pub(crate) fn request_play(
     ps: &mut PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
-    sid: ServerId,
-    rk: &str,
-    part: &str,
-    vcodec: &str,
-    acodec: &str,
-    title: &str,
-    ctx: &str,
-    resume_ns: i64,
-) -> bool {
-    request_play_with(ps, meta, sid, rk, part, vcodec, acodec, title, ctx, resume_ns, None)
-}
-
-/// [`request_play`] starting on the audio/subtitle the viewer chose before pressing Play — the
-/// Detail page's track chooser (`metadata::TrackChoice`). An unset half follows the automatic pick.
-/// A chosen audio track the television cannot decode is CONVERTED, not swapped for a sibling
-/// (`ResolveEnv::audio_explicit`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn request_play_with(
-    ps: &mut PlaybackSession,
-    meta: &mut crate::stores::metadata::MetadataStore,
-    sid: ServerId,
-    rk: &str,
-    part: &str,
-    vcodec: &str,
-    acodec: &str,
-    title: &str,
-    ctx: &str,
+    item: PlayItem,
     resume_ns: i64,
     tracks: Option<crate::metadata::TrackChoice>,
 ) -> bool {
-    request_play_inner(
-        ps,
-        meta,
-        PlaybackRequest {
-            sid,
-            rk: rk.to_owned(),
-            part: part.to_owned(),
-            vcodec: vcodec.to_owned(),
-            acodec: acodec.to_owned(),
-            title: title.to_owned(),
-            ctx: ctx.to_owned(),
-            preview: false,
-            tracks: tracks.filter(|t| !t.is_unset()),
-            order: None,
-        },
-        resume_ns,
-        None,
-        None,
-        false,
-    )
+    let tracks = tracks.filter(|t| !t.is_unset());
+    request_new(ps, meta, item, resume_ns, PlaybackRequest { tracks, ..Default::default() })
 }
 
-/// Same resolve door as [`request_play`], flagged as a preview. Does not push a route. Resume is
-/// zero. The caller keeps its page mounted. `ctx` is the trailer's context for a hero preview and
-/// the channel's for a Live TV one.
-#[allow(clippy::too_many_arguments)]
+/// Same resolve door as [`request_play`], flagged as a preview: a hero's trailer or a Live TV channel.
+/// Does not push a route. Resume is zero. The caller keeps its page mounted.
 pub(crate) fn request_preview(
     ps: &mut PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
-    sid: ServerId,
-    rk: &str,
-    part: &str,
-    vcodec: &str,
-    acodec: &str,
-    title: &str,
-    ctx: &str,
+    item: PlayItem,
 ) -> bool {
-    request_play_inner(
-        ps,
-        meta,
-        PlaybackRequest {
-            sid,
-            rk: rk.to_owned(),
-            part: part.to_owned(),
-            vcodec: vcodec.to_owned(),
-            acodec: acodec.to_owned(),
-            title: title.to_owned(),
-            ctx: ctx.to_owned(),
-            preview: true,
-            tracks: None,
-            order: None,
-        },
-        0,
-        None,
-        None,
-        false,
-    )
+    request_new(ps, meta, item, 0, PlaybackRequest { preview: true, ..Default::default() })
+}
+
+fn request_new(
+    ps: &mut PlaybackSession,
+    meta: &mut crate::stores::metadata::MetadataStore,
+    item: PlayItem,
+    resume_ns: i64,
+    how: PlaybackRequest,
+) -> bool {
+    // **The ITEM's server, not the browsed one**: a borrowed film's keys sent to our own server name a
+    // different film there, or none. The browsed one stands in only for a row without a server.
+    let item = std::sync::Arc::new(PlayItem { sid: item_sid(item.sid), ..item });
+    request_play_inner(ps, meta, PlaybackRequest { item, ..how }, resume_ns, None, None, false)
 }
 
 /// **A preview's stop writes nothing to the account, but a Live TV preview still holds the server.**
 /// Its channel was opened for it (`AutoOpenLiveStream`), and an iptv channel plays through a
-/// conversion: both are this client's to end, or the tuner and the encoder outlive the preview.
-/// `transcode_stop` ends exactly those two and reports nothing ([`crate::jf`]'s doc on it). A
-/// trailer preview is a direct play that opened nothing, so nothing is sent for one.
+/// conversion: both are this client's to end, or the tuner and the encoder outlive the preview. What
+/// plays holds both, also after its conversion was replaced. A trailer preview is a direct play that
+/// opened nothing, so nothing is sent for one.
 fn release_preview(ps: &mut PlaybackSession) {
-    let encoder = if is_live(ps) { take_active_encoder() } else { String::new() };
     ps.tsession.clear();
-    let identities = preview_release_identities(is_live(ps), &sess(ps), &encoder);
-    if !identities.is_empty() {
+    if !is_live(ps) {
+        return;
+    }
+    let playing = take_active_encoder();
+    if !playing.is_empty() {
         crate::player::log("preview: releasing the live channel's tuner and conversion");
-        retire_plan_resources(super::plan::AbandonedPlanResources { sid: cur_sid(ps), identities });
+        retire_plan_resources(super::plan::AbandonedPlanResources { sid: cur_sid(ps), identities: vec![playing] });
     }
-}
-
-/// The server identities a preview's stop ends: none for a trailer; a live channel's playback
-/// session, under which its tuner and any conversion are filed, and the encoder's own when it differs.
-fn preview_release_identities(live: bool, session: &str, encoder: &str) -> Vec<String> {
-    if !live {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(2);
-    for id in [session, encoder] {
-        if !id.is_empty() && !out.iter().any(|o| o == id) {
-            out.push(id.to_owned());
-        }
-    }
-    out
 }
 
 /// Common async request transaction. A retry waits for the real stop's PMS work on THIS worker
@@ -6640,12 +6518,10 @@ fn request_play_inner(
     trace_generation: Option<u32>,
     drain_previous: bool,
 ) -> bool {
-    let sid = request.sid;
-    let rk = &request.rk;
-    let part = &request.part;
-    let title = &request.title;
-    let ctx = &request.ctx;
-    if part.is_empty() && rk.is_empty() {
+    let sid = request.item.sid;
+    let rk = &request.item.rk;
+    let part = &request.item.part;
+    if part.is_empty() || rk.is_empty() {
         return false;
     }
     if !begin_playback_request() {
@@ -6666,8 +6542,7 @@ fn request_play_inner(
         trace_generation.unwrap_or_else(|| crate::player::report::requested(ps, sid))
     };
     let resume_ns = if request.preview { 0 } else { resume_ns.max(0) };
-    // The fields a play REQUEST owns, as against the ones only a landing may install: the HUD
-    // strings (published now, so the pre-roll has a title through the whole resolve) and the five
+    // The fields a play REQUEST owns, as against the ones only a landing may install: the five
     // the OUTGOING item leaves behind. Everything else — url, session ids, codecs — stays as it is
     // until `apply_plan` replaces it, which is what lets a still-running playback keep answering
     // for itself while the next one resolves.
@@ -6678,12 +6553,6 @@ fn request_play_inner(
         }
         s.request = Some(request.clone());
         s.requested_resume_ns = resume_ns;
-        // SAFETY: `s.title`/`s.ctxline` are exactly the fixed C buffers `set_c` is given the length
-        // of, taken from the arrays themselves so the two can never disagree.
-        unsafe {
-            set_c(s.title.as_mut_ptr(), s.title.len(), title);
-            set_c(s.ctxline.as_mut_ptr(), s.ctxline.len(), crate::metadata::context_label(ctx));
-        }
         s.cur_audio = None;
         s.cur_sub_sid = 0;
         s.cur_sub_sidecar = false;
@@ -6708,10 +6577,11 @@ fn request_play_inner(
         s.resolve_failed = None;
     } };
     // …and the outgoing item's track/marker/chapter store, for exactly the reason above: it stays
-    // the PREVIOUS leaf's until this resolve lands. See `metadata::retire_playing_item`.
+    // the PREVIOUS leaf's until this resolve lands. Its description goes with it, and the new one's
+    // takes its place. See `metadata::ask_for`.
     if !request.preview {
-        meta.run(crate::stores::metadata::MetadataCmd::RetirePlayingItem);
-        reset_track_selection(request.sid, &request.rk, retry);
+        meta.run(crate::stores::metadata::MetadataCmd::AskFor(request.item.clone()));
+        reset_track_selection(sid, rk, retry);
     }
     // Capture the reducer revision BEFORE projecting the environment. Both happen on the main
     // thread, so a later quality/track edit necessarily advances this revision after the snapshot
@@ -6721,7 +6591,8 @@ fn request_play_inner(
     let mut env = ResolveEnv::snapshot(ps, meta.view(), sid, rk);
     env.cached_item = meta.view().cached_playing(sid, rk, part);
     env.start_ns = resume_ns;
-    env.omit_queue_continuous = crate::metadata::context_omits_queue_continuous(ctx);
+    env.live = request.item.is_live();
+    env.omit_queue_continuous = matches!(request.item.now.what, What::Extra { .. });
     env.queue_order = request.order.clone();
     env.set_preview(request.preview);
     if let Some(retry) = retry {
@@ -6760,7 +6631,7 @@ fn request_play_inner(
         *PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, resume_ns));
     }
     PLAY_BUSY.store(true, Ordering::SeqCst);
-    let (rk, part, vc, ac) = (request.rk, request.part, request.vcodec, request.acodec);
+    let item = request.item;
     let spawned = nj_base::task::spawn_small("resolve", move || {
         if drain_previous {
             // The old attempt's `state=stopped` and transcode `/stop` were intentionally moved off
@@ -6770,14 +6641,14 @@ fn request_play_inner(
         }
         // catch_unwind OUTSIDE the mailbox write, like load_season: a panicking resolve must still
         // land (as !ok) or PLAY_BUSY latches and the screen wedges on a spinner forever.
-        let plan = std::panic::catch_unwind(|| build_stream(&rk, &part, &vc, &ac, &env))
+        let plan = std::panic::catch_unwind(|| build_stream(&item.rk, &item.part, &item.vcodec, &item.acodec, &env))
             .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, caps: Some(env.caps.clone()), ..Default::default() });
         let landing = PlayLanding {
             gen,
             trace_generation,
             contract_revision,
             plan,
-            rk,
+            rk: item.rk.clone(),
         };
         let abandoned = {
             let mut slot = PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -6994,80 +6865,6 @@ fn retry_context_with(ps: &PlaybackSession, resume_ns: i64, direct_play: Option<
     retry
 }
 
-/// ASYNC twins of `play_movie` / `play_episode`: identical HUD strings and inputs. On `true`, the
-/// network work runs on a worker and the caller flips the route THIS frame; an empty or Busy request
-/// returns `false` and leaves the current route alone. `app.rs` drains `pump_play` once a frame and
-/// starts the engine when the plan lands.
-///
-/// `ctx` is the HUD's context line (`year · rating · runtime`). The caller formats it
-/// (`app::playback::movie_ctx`) because the runtime string is `ui::fmt`'s and `route` sits below
-/// `ui`.
-pub(crate) fn request_play_movie(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, m: &PmsMovie, ctx: &str, resume_ns: i64) -> bool {
-    request_play_movie_with(ps, meta, m, ctx, resume_ns, None)
-}
-
-/// [`request_play_movie`] starting on the Detail page's pre-play track choice
-/// ([`request_play_with`]).
-pub(crate) fn request_play_movie_with(
-    ps: &mut PlaybackSession,
-    meta: &mut crate::stores::metadata::MetadataStore,
-    m: &PmsMovie,
-    ctx: &str,
-    resume_ns: i64,
-    tracks: Option<crate::metadata::TrackChoice>,
-) -> bool {
-    let implied;
-    let part = if !m.part.is_empty() {
-        m.part.as_str()
-    } else if let Some(p) = implied_part(m) {
-        implied = p;
-        implied.as_str()
-    } else {
-        return false;
-    };
-    // **The ITEM's server, not the browsed one.** This passed `surface_sid()` — i.e. whichever
-    // server happens to be current — while the row has carried its own `sid` since item identity
-    // became a `(server, key)` pair. Starting a borrowed film therefore sent that film's
-    // server-local `rk` and `Part.key` to OUR server, which is a different film or no film at all:
-    // owner-reported as "playback from the other server just fails with no error, or starves".
-    // Both symptoms are the same cause — our server either refuses the key (nothing to show) or
-    // hands back a part that is not the one the pipeline was told to expect.
-    //
-    // `surface_sid()` stays as the fallback for a row with no server on it: rows built by host
-    // tests, and any row parsed before a registry existed, carry `UNSET`.
-    request_play_with(
-        ps,
-        meta,
-        item_sid(m.sid),
-        &m.rk,
-        part,
-        &m.vcodec,
-        &m.acodec,
-        &m.title,
-        ctx,
-        resume_ns,
-        tracks,
-    )
-}
-
-/// **The part a playable row listed without one plays from**: the item's own id as its media
-/// source, the shape of every Jellyfin direct-play path ([`crate::jf::convert::part_key`]).
-///
-/// A server that resolves its streams at play time (AIOStreams) lists items without a media
-/// source wherever it does not offer a version list — its Continue Watching episodes among them —
-/// and a row with no part used to be refused here before anything was asked, so pressing one did
-/// nothing at all. The negotiation picks the real source from the item itself; AIOStreams'
-/// placeholder sources carry exactly this id. Only a movie or episode (kinds 0 and 3, the ones a
-/// card plays directly) whose key resolves to an item this process listed.
-fn implied_part(m: &PmsMovie) -> Option<String> {
-    if !matches!(m.kind, 0 | 3) {
-        return None;
-    }
-    let guid = crate::jf::ids::guid_of_key(&m.rk)?;
-    let own = crate::jf::models::MediaSourceInfo { id: guid.clone(), ..Default::default() };
-    Some(crate::jf::convert::part_key(&guid, &own))
-}
-
 /// The server an item's ids belong to: its own when it has one, else the browsed surface.
 ///
 /// A row's `sid` is `UNSET` only before any server was registered (and in host tests, which build
@@ -7086,23 +6883,14 @@ pub(crate) fn item_sid(sid: ServerId) -> ServerId {
 /// first act, and a `&UpNext` argument would therefore be pointing at a dropped `String` by the
 /// time this reads it — an aliasing bug the borrow checker cannot see through a `'static`. Callers
 /// clone (`route::up_next().cloned()`); the signature is what forces them to.
-///
-/// The HUD strings mirror the episode layout `draw_hud` uses once `now_playing` lands, so the
-/// pre-roll doesn't change shape underneath the user when it does. `ctx` is the context line, the
-/// episode kicker (`ui::fmt::episode_kicker(u.season, u.index, &u.ep_title)`): the caller formats it
-/// before handing `u` over, because `route` sits below `ui`.
-pub(crate) fn request_play_up_next(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, u: UpNext, ctx: &str, resume_ns: i64) -> bool {
-    // The successor comes out of the PlayQueue of the item now playing, so its server is that
-    // item's — [`cur_sid`], not whatever surface is behind the player. Falls back to the browsing
-    // surface only if nothing is playing, which the Up Next control cannot actually reach.
-    let sid = if cur_sid(ps).is_set() {
-        cur_sid(ps)
-    } else {
-        surface_sid()
-    };
+pub(crate) fn request_play_up_next(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, u: UpNext, resume_ns: i64) -> bool {
+    // The successor comes out of the queue or the season of the item that plays, so its server is that
+    // item's, not whatever surface is behind the player. An episode can be chosen from the season before
+    // the item has been resolved, when [`cur_sid`] still names the one before it.
+    let sid = item_sid(asked_for(ps).0);
     // A neighbour of a shuffled episode is the shuffle's next one, so the order travels on.
     let order = ps.request.as_ref().and_then(|r| r.order.clone());
-    request_play_ordered(ps, meta, sid, u, ctx, resume_ns, order)
+    request_new(ps, meta, u.into_item(sid), resume_ns, PlaybackRequest { order, ..Default::default() })
 }
 
 /// A series' Shuffle, drawn by the server: its first episode's queue row and the whole order.
@@ -7130,42 +6918,10 @@ pub(crate) fn request_play_shuffled(
     ps: &mut PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
     s: &Shuffle,
-    ctx: &str,
     resume_ns: i64,
 ) -> bool {
-    request_play_ordered(ps, meta, item_sid(s.sid), s.first.clone(), ctx, resume_ns, Some(s.order.clone()))
-}
-
-fn request_play_ordered(
-    ps: &mut PlaybackSession,
-    meta: &mut crate::stores::metadata::MetadataStore,
-    sid: ServerId,
-    u: UpNext,
-    ctx: &str,
-    resume_ns: i64,
-    order: Option<std::sync::Arc<[String]>>,
-) -> bool {
-    let title = if u.show_title.is_empty() { u.ep_title } else { u.show_title };
-    request_play_inner(
-        ps,
-        meta,
-        PlaybackRequest {
-            sid,
-            rk: u.rk,
-            part: u.part,
-            vcodec: u.vcodec,
-            acodec: u.acodec,
-            title,
-            ctx: ctx.to_owned(),
-            preview: false,
-            tracks: None,
-            order,
-        },
-        resume_ns,
-        None,
-        None,
-        false,
-    )
+    let order = Some(s.order.clone());
+    request_new(ps, meta, s.first.clone().into_item(s.sid), resume_ns, PlaybackRequest { order, ..Default::default() })
 }
 
 /// Supersede an in-flight resolve (BACK during a load). The landing is dropped by generation.
@@ -7288,7 +7044,7 @@ pub(crate) fn pump_play(ps: &mut PlaybackSession, meta: &mut crate::stores::meta
 ///
 /// **ONE assignment**, so the installed session is a value that can be read in one go rather than a
 /// sequence of pokes whose end state has to be inferred. Three groups of fields are not the plan's
-/// to set and are carried across it explicitly — the HUD strings, the `/identity` cache when this
+/// to set and are carried across it explicitly — the request, the `/identity` cache when this
 /// plan learned no id, and the codec quartet when the plan resolved no video codec — and each says
 /// below why it stays.
 fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::MetadataStore, plan: Plan, rk: &str) -> Option<RouteStartTransaction> {
@@ -7311,12 +7067,9 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
     // main thread only — `up_next()`/`with_queue()` lend out of this (see their docs). The rows
     // arrive already projected: the worker never retained a `Metadata` tree to install here.
     { let s = &mut *ps; {
-        // The HUD strings belong to the REQUEST, not to the landing: `request_play` published them
-        // synchronously at the press, and a plan resolving is not new information about the title.
-        let (title, ctxline) = (s.title, s.ctxline);
         // The descriptor belongs to the REQUEST and was published before the resolve worker ran.
-        // Carry it across the plan's whole-session assignment exactly like the HUD strings; a
-        // refusing plan needs it most, and has no URL from which it could be reconstructed.
+        // Carry it across the plan's whole-session assignment; a refusing plan needs it most, and has
+        // no URL from which it could be reconstructed.
         let request = std::mem::take(&mut s.request);
         let requested_resume_ns = s.requested_resume_ns;
         // "" = this plan fetched no id — either one was already known, or it never got as far as
@@ -7356,6 +7109,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             jail_load_blocked: false,
             native_start_refused: None,
             finished: false,
+            presented: false,
             engine_failure: None,
             repair_status: nj_platform::tv::sandbox::State::Idle,
             request,
@@ -7419,10 +7173,9 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             src_dv_decision: plan.src_dv_decision,
             src_fps: plan.src_fps,
             stream_immersive: plan.immersive,
-            title,
-            ctxline,
             up_next: plan.up_next,
             queue: plan.queue.into(),
+            queue_read_ms: now_ms,
             // The frame tick is the MACHINE's, not the plan's: a landing replaces the session's
             // contents and must not rewind the stamp `Player::set_now` wrote this iteration.
             now_ms,
@@ -7469,6 +7222,12 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
         crate::player::request_subtitle(ord);
     }
     adopt_subtitle_delivery(ps);
+    // Whether what plays has a length is the request's to say; how long it is, the demuxer measures.
+    crate::player::SHARED.length.store(if is_live(ps) && !ps.url.is_empty() {
+        crate::player::Length::Endless
+    } else {
+        crate::player::Length::Unknown
+    });
     // A retry or a remembered per-item correction carried its subtitle offset through the reset
     // (`reset_track_selection`); hold it to the range of the subtitle that actually landed, so an
     // advance never outlives its sidecar.
@@ -9537,6 +9296,22 @@ pub(crate) fn adjacent_channel(ps: &PlaybackSession, up: bool) -> Option<crate::
         .then(|| row.clone())
 }
 
+/// How long ago the playing queue was read, for a channel's lineup the age of its programmes; `now_ms`
+/// is the frame tick.
+pub(crate) fn lineup_age_ms(ps: &PlaybackSession, now_ms: u32) -> u32 { now_ms.wrapping_sub(ps.queue_read_ms) }
+
+/// The programmes of `sid`'s lineup read again (`(key, programme)`): each channel of the playing
+/// lineup takes its own, and keeps its place.
+pub(crate) fn update_lineup(ps: &mut PlaybackSession, sid: ServerId, on_air: Vec<(String, String)>) {
+    if !is_live(ps) || sid != cur_sid(ps) { return; }
+    let on_air: std::collections::HashMap<String, String> = on_air.into_iter().collect();
+    ps.queue = ps.queue.iter().cloned().map(|mut row| {
+        if let Some(name) = on_air.get(&row.rk) { row.summary.clone_from(name); }
+        row
+    }).collect::<Vec<_>>().into();
+    ps.queue_read_ms = ps.now_ms;
+}
+
 /// A playing Live TV channel's lineup, in the server's order (`jf::playback::create_play_queue`):
 /// what the player's number entry types against. Empty for anything that is not live.
 pub(crate) fn channel_lineup(ps: &PlaybackSession) -> &[crate::catalog::QueueRow] {
@@ -9547,16 +9322,14 @@ pub(crate) fn channel_lineup(ps: &PlaybackSession) -> &[crate::catalog::QueueRow
 /// player screen's number-entry tests (the session's fields are this module's).
 #[cfg(test)]
 pub(crate) fn live_session_for_test(channels: &[(&str, &str)], playing: &str) -> PlaybackSession {
-    let part = |rk: &str| crate::jf::convert::live_part(&format!("{rk:0>32}"));
+    let channel = |rk: &str| PlayItem::channel_for_test(ServerId::from_raw(0), rk);
     let mut ps = PlaybackSession::IDLE;
-    ps.request = Some(PlaybackRequest { sid: ServerId::from_raw(0), rk: playing.into(), part: part(playing),
-        vcodec: String::new(), acodec: String::new(), title: String::new(), ctx: String::new(), preview: false,
-        tracks: None, order: None });
+    ps.request = Some(PlaybackRequest { item: channel(playing).into(), ..Default::default() });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = playing.into();
     ps.queue = channels.iter().map(|(rk, number)| crate::catalog::QueueRow {
         sid: ServerId::from_raw(0), rk: (*rk).into(), kind: crate::jf::convert::CHANNEL_KIND.into(),
-        title: format!("Channel {number}"), channel_number: (*number).into(), part: part(rk), ..Default::default()
+        title: format!("Channel {number}"), channel_number: (*number).into(), part: channel(rk).part, ..Default::default()
     }).collect::<Vec<_>>().into();
     ps
 }
@@ -9606,31 +9379,5 @@ mod playback_navigation_settings_tests {
         assert!(!failed_dpad && !failed_buttons);
         assert_eq!(instant_dpad_seeking(), InstantDpadSeeking::On);
         assert_eq!(episode_navigation(), EpisodeNavigation::Off);
-    }
-}
-
-#[cfg(test)]
-mod implied_part_tests {
-    use super::*;
-
-    /// A Continue Watching episode AIOStreams listed without a media source still has a part to
-    /// play from — the item's own id as its source — so pressing the card starts a negotiation
-    /// instead of being refused before anything is asked. A row that names its own part keeps it,
-    /// and a show, season or unknown key implies none.
-    #[test]
-    fn a_playable_row_listed_without_a_source_plays_from_its_own_id() {
-        let guid = "a14102000000bc0e0e00010001000000";
-        let rk = crate::jf::ids::rating_key(guid);
-        let episode = PmsMovie { kind: 3, rk: rk.clone(), ..Default::default() };
-        assert_eq!(
-            implied_part(&episode).as_deref(),
-            Some(format!("/Videos/{guid}/stream.mkv?static=true&MediaSourceId={guid}").as_str())
-        );
-        let movie = PmsMovie { kind: 0, ..episode.clone() };
-        assert!(implied_part(&movie).is_some());
-        let show = PmsMovie { kind: 1, ..episode.clone() };
-        assert_eq!(implied_part(&show), None, "a show is opened, never played as a file");
-        let unknown = PmsMovie { kind: 3, rk: "999".into(), ..Default::default() };
-        assert_eq!(implied_part(&unknown), None, "a key this process never listed implies nothing");
     }
 }

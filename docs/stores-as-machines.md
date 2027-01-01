@@ -65,8 +65,8 @@ exactly these (file: callers):
 | viewstate | `ViewStateCmd::{Request,Reset}` | owned Detail emits `AppFx::Store`; `app/bridge.rs` delivers to its `ViewStateStore`; synchronous item-menu/boot boundaries call that Bridge; run pumps and drains addressed Detail refreshes through the same owner |
 | person | `PersonCmd::{Open,Reset,SetWatchedLocal}` + owner pump | Person emits an addressed Open effect; Bridge boot/run and ViewState call the same aggregate's `PersonStore` |
 | collection | `CollectionCmd::{Open,Reset,SetWatchedLocal}` + owner pump | Collection emits an addressed Open effect; Bridge boot/run and ViewState call the same aggregate's `CollectionStore` |
-| metadata | `MetadataCmd::{Open,RequestDetail,RequestPlaying,Clear,Reset,LoadSeason,LoadSeasonNow,SetNowPlaying,SetWatchedLocal,InstallPlaying,MarkSkipped}` — the private `request_detail`/`clear`/`load_season`/`set_now_playing`/`set_watched_local`/`install_playing`/`mark_skipped` functions behind them are not reachable directly | Detail emits `AppFx::Store` (the mount-time `RequestDetail` `screens/registry.rs` used to queue for a fresh Detail page raced `DetailScreen`'s own `Enter(Fresh)` decision and issued it twice; `registry.rs` no longer queues one, so `Enter` is the one owner of "does this page need a fetch"); `app/bridge.rs` delivers to that Bridge's `MetadataStore`; `app/boot.rs` and `app/content.rs` call `Bridge::metadata_run` directly (`load_detail_now` is deleted, D7) |
-| metadata | `pump_detail`, `pump_season`, `pump_alt_sources` | PUMP doors, `pub(crate)` by design — stepped by the store's own `run`/pump path, not called by a screen |
+| metadata | `MetadataCmd::{Open,RequestDetail,RequestPlaying,Clear,Reset,LoadSeason,LoadSeasonNow,SetNowPlaying,SetWatchedLocal,InstallPlaying,MarkSkipped,LeaveEpisode,AskFor}` — the private `request_detail`/`clear`/`load_season`/`set_now_playing`/`set_watched_local`/`install_playing`/`mark_skipped` functions behind them are not reachable directly | Detail emits `AppFx::Store` (the mount-time `RequestDetail` `screens/registry.rs` used to queue for a fresh Detail page raced `DetailScreen`'s own `Enter(Fresh)` decision and issued it twice; `registry.rs` no longer queues one, so `Enter` is the one owner of "does this page need a fetch"); `app/bridge.rs` delivers to that Bridge's `MetadataStore`; `app/boot.rs` and `app/content.rs` call `Bridge::metadata_run` directly (`load_detail_now` is deleted, D7) |
+| metadata | `pump_detail`, `pump_season`, `pump_alt_sources`, `follow_channel`, `follow_season` | PUMP doors, `pub(crate)` by design — stepped by the store's own `run`/pump path, not called by a screen |
 | search | `set_query`, `reset`, `pump` | none direct — reached only through `StoreCmd::Search` from the owned `screens/search/mod.rs` (`ui/search/mod.rs` and `ui/search/recents.rs` are both deleted) |
 | pms | `request_refetch_hubs`, `request_retry`, `reset` (`#[cfg(test)]`-only since D3's follow-up) | none direct — reached only through `HubsCmd::{RefetchHubs,Retry,Reset}` via `Bridge::hubs_run`, called from `app/{boot,run}.rs` (`ui/home.rs` is deleted; the owned Home emits `StoreCmd::Hubs(..)` and never a mutator — see the Phase 8 note below) |
 
@@ -175,7 +175,8 @@ about to establish. That fact is what decides §3 below.
    season, version or tracks chosen on the upper one. A detail page that comes back is read again
    behind what it shows; a person and a collection only go on with what they had not got yet.
    `current()` is the item asked for last. What the player asks for itself
-   (`MetadataCmd::RequestPlaying`) is one item beside the pages, and goes when the player closes.
+   (`MetadataCmd::RequestPlaying`, and `AskFor` for an item no open page describes) is one item beside
+   the pages, and goes when the player closes.
 
 ## 3. The decision the spec's §14 sentence hides: explicit owner calls apply NOW
 

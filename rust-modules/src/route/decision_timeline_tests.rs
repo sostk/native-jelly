@@ -239,17 +239,69 @@ fn replacement_timeline_waits_for_the_announced_old_stop_boundary() {
     reset_player_control_for_test(&ps);
 }
 
+/// **A stop never waits for an earlier one on the calling thread** (the SDL thread): a server slow to
+/// answer one playback's stop would freeze the app at the next one's, as channel changes in quick
+/// succession did. The second stop still reports after the first.
 #[test]
-fn every_concurrent_scrobble_drain_waits_for_the_same_taken_handle() {
+#[cfg(feature = "devtriggers")]
+fn a_stop_returns_while_the_previous_one_is_in_flight_and_reports_after_it() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    use std::time::Duration;
+
+    let _g = fresh_registry(&mut ps);
+    assert!(nj_net::net::global_init() && crate::curlio::available());
+    drain_scrobble();
+    reset_session(&mut ps);
+    reset_player_control_for_test(&ps);
+    let server = jf_loopback();
+    let rk_first = jf_rk();
+    let rk_second = crate::jf::ids::rating_key(OTHER_GUID);
+    apply_plan(&mut ps, Plan { sid: server.sid, sess: "logical-first".into(), ..Default::default() }, &rk_first);
+    install_active_encoder("");
+
+    // The first stop stays in flight until this is released. A helper releases it after a while, so
+    // that a second stop which waits for it fails the test instead of hanging it.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let reporter = std::thread::spawn(move || {
+        let _ = release_rx.recv();
+    });
+    let (returned_tx, returned_rx) = std::sync::mpsc::channel::<()>();
+    let helper = std::thread::spawn(move || {
+        let waited_out = returned_rx.recv_timeout(Duration::from_secs(3)).is_err();
+        let _ = release_tx.send(());
+        waited_out
+    });
+    scrobble_stop(&mut ps, Some((rk_first.clone(), 11_000, 20_000)), Some(reporter), true);
+    apply_plan(&mut ps, Plan { sid: server.sid, sess: "logical-second".into(), ..Default::default() }, &rk_second);
+    install_active_encoder("");
+    scrobble_stop(&mut ps, Some((rk_second, 12_000, 20_000)), None, true);
+    // Time for the second stop's worker to overtake, while the first is still held.
+    std::thread::sleep(Duration::from_millis(250));
+    let overtook = reports(&server.seen());
+    let _ = returned_tx.send(());
+    assert!(!helper.join().unwrap(), "the second stop waited for the first on the calling thread");
+    assert!(overtook.is_empty(), "the second stop reported before the first: {overtook:?}");
+    drain_scrobble();
+
+    let stopped: Vec<_> = reports(&server.seen()).into_iter().filter(|(path, _)| path.ends_with("/Stopped")).map(|(_, item)| item).collect();
+    assert_eq!(stopped, [JF_GUID.to_string(), OTHER_GUID.to_string()], "both are reported, in their order");
+    let _ = server.finish();
+    reset_session(&mut ps);
+}
+
+#[test]
+fn every_concurrent_scrobble_drain_waits_for_the_stops_in_flight() {
     use std::time::Duration;
 
     let join = std::sync::Arc::new(ScrobbleJoin::new());
-    let generation = join.reserve();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let turn = join.reserve();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker_join = join.clone();
     let worker = std::thread::spawn(move || {
-        let _ = release_rx.recv();
+        worker_join.in_turn(turn, || {
+            let _ = release_rx.recv();
+        })
     });
-    join.install(generation, worker);
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let first_join = join.clone();
@@ -266,7 +318,7 @@ fn every_concurrent_scrobble_drain_waits_for_the_same_taken_handle() {
 
     assert!(
         done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "a drainer escaped after another thread took the JoinHandle",
+        "a drainer escaped with a stop in flight",
     );
     release_tx.send(()).unwrap();
     let mut completed = [
@@ -275,6 +327,7 @@ fn every_concurrent_scrobble_drain_waits_for_the_same_taken_handle() {
     ];
     completed.sort_unstable();
     assert_eq!(completed, [1, 2]);
+    worker.join().unwrap();
     first.join().unwrap();
     second.join().unwrap();
 }
@@ -327,18 +380,8 @@ fn a_session_resolved_for_a_preview_never_reports_a_timeline() {
     let _g = nj_base::testlock::serial();
     reset_player_control_for_test(&ps);
     reset_session(&mut ps);
-    ps.request = Some(PlaybackRequest {
-        sid: ServerId::from_raw(0),
-        rk: "trailer".into(),
-        part: "/library/parts/1/file.mp4".into(),
-        vcodec: "h264".into(),
-        acodec: "aac".into(),
-        title: "Trailer".into(),
-        ctx: crate::metadata::TRAILER_CONTEXT.into(),
-        preview: true,
-        tracks: None,
-        order: None,
-    });
+    let trailer = PlayItem::for_test(ServerId::from_raw(0), "trailer", "/library/parts/1/file.mp4");
+    ps.request = Some(PlaybackRequest { item: trailer.into(), preview: true, ..Default::default() });
     apply_plan(
         &mut ps,
         Plan {
@@ -415,7 +458,7 @@ fn a_play_request_clears_a_stale_finished_flag() {
     reset_session(&mut ps);
     ps.finished = true;
     let mut meta = crate::stores::metadata::MetadataStore::default();
-    let _ = request_play(&mut ps, &mut meta, ServerId::from_raw(0), "1", "", "", "", "", "", 0);
+    let _ = request_play(&mut ps, &mut meta, PlayItem::for_test(ServerId::from_raw(0), "1", "/p/1"), 0, None);
     assert!(!ps.finished);
     // The request is live and its pending flag is process-global: a later test would read Resolving.
     cancel_play(&mut ps);
@@ -423,8 +466,9 @@ fn a_play_request_clears_a_stale_finished_flag() {
     reset_session(&mut ps);
 }
 
-/// **A shuffle's neighbour stays in the shuffle**: Up Next (and Next/Previous, which take the same
-/// door) from a shuffled episode carries its order on, and a play from a page starts a fresh one.
+/// **A shuffle's neighbour stays in the shuffle**: Up Next (and Next, Previous and the row of episodes,
+/// which take the same door) from a shuffled episode carries its order on, and a play from a page
+/// starts a fresh one.
 #[test]
 fn a_shuffled_episodes_up_next_keeps_the_shuffle() {
     let mut ps = crate::route::PlaybackSession::IDLE;
@@ -432,16 +476,24 @@ fn a_shuffled_episodes_up_next_keeps_the_shuffle() {
     reset_session(&mut ps);
     let mut meta = crate::stores::metadata::MetadataStore::default();
     let order: std::sync::Arc<[String]> = ["3".to_string(), "1".into(), "2".into()].into();
-    let row = |rk: &str| UpNext { rk: rk.into(), part: format!("/p/{rk}"), ..Default::default() };
+    crate::metadata::season_for_test(&mut meta, &["1", "2", "3"], "3");
+    let row = |rk: &str| UpNext { rk: rk.into(), part: format!("/p/{rk}"), show_rk: "show".into(), ..Default::default() };
     let shuffle = crate::route::Shuffle { sid: ServerId::from_raw(0), first: row("3"), order: order.clone() };
-    assert!(request_play_shuffled(&mut ps, &mut meta, &shuffle, "", 0));
+    assert!(request_play_shuffled(&mut ps, &mut meta, &shuffle, 0));
     assert_eq!(ps.request.as_ref().and_then(|r| r.order.clone()), Some(order.clone()));
     cancel_play(&mut ps);
-    assert!(request_play_up_next(&mut ps, &mut meta, row("1"), "", 0));
-    assert_eq!(ps.request.as_ref().map(|r| r.rk.as_str()), Some("1"));
-    assert_eq!(ps.request.as_ref().and_then(|r| r.order.clone()), Some(order), "the order travels to the neighbour");
+    assert!(request_play_up_next(&mut ps, &mut meta, row("1"), 0));
+    assert_eq!(ps.request.as_ref().map(|r| r.item.rk.as_str()), Some("1"));
+    assert_eq!(ps.request.as_ref().and_then(|r| r.order.clone()), Some(order.clone()), "the order travels to the neighbour");
+    assert_eq!(ps.request.as_ref().and_then(|r| r.item.now.page.as_deref()), Some("show"), "its show can be opened at once");
     cancel_play(&mut ps);
-    assert!(request_play(&mut ps, &mut meta, ServerId::from_raw(0), "2", "/p/2", "", "", "", "", 0));
+    let chosen = UpNext::of_season(meta.view(), "2").expect("an episode of the season that plays");
+    assert!(request_play_up_next(&mut ps, &mut meta, chosen, 0));
+    let request = ps.request.as_ref().unwrap();
+    assert_eq!((request.item.rk.as_str(), request.item.now.title.as_str(), request.item.now.page.as_deref()), ("2", "Show", Some("show")));
+    assert_eq!(request.order, Some(order), "…and to one chosen from the season");
+    cancel_play(&mut ps);
+    assert!(request_play(&mut ps, &mut meta, PlayItem::for_test(ServerId::from_raw(0), "2", "/p/2"), 0, None));
     assert!(ps.request.as_ref().is_some_and(|r| r.order.is_none()), "a page's play is not part of the shuffle");
     cancel_play(&mut ps);
     assert!(!play_pending());
@@ -449,27 +501,16 @@ fn a_shuffled_episodes_up_next_keeps_the_shuffle() {
 }
 
 /// **Only a Live TV channel's session is live.** The transport draws a live one full at the live
-/// edge, with a LIVE label for its clocks (`appkit::player_hud::Playbar::live_edge`); a film is not.
+/// edge, with a LIVE label for its clocks (`player::Length::Endless`); a film is not.
 #[test]
-fn a_channel_part_makes_the_session_live() {
+fn a_channel_makes_the_session_live() {
     let mut ps = crate::route::PlaybackSession::IDLE;
     let _g = nj_base::testlock::serial();
     assert!(!crate::route::is_live(&ps), "nothing requested");
-    let request = |part: String| PlaybackRequest {
-        sid: ServerId::from_raw(0),
-        rk: "1".into(),
-        part,
-        vcodec: String::new(),
-        acodec: String::new(),
-        title: "NJ Test One".into(),
-        ctx: String::new(),
-        preview: false,
-        tracks: None,
-        order: None,
-    };
-    ps.request = Some(request(crate::jf::convert::live_part("b963cb586628f3ccfd11cad3df04d119")));
+    let request = |item: PlayItem| Some(PlaybackRequest { item: item.into(), ..Default::default() });
+    ps.request = request(PlayItem::channel_for_test(ServerId::from_raw(0), "1"));
     assert!(crate::route::is_live(&ps));
-    ps.request = Some(request("/library/parts/1/file.mkv".into()));
+    ps.request = request(PlayItem::for_test(ServerId::from_raw(0), "1", "/library/parts/1/file.mkv"));
     assert!(!crate::route::is_live(&ps));
 }
 
@@ -488,18 +529,7 @@ fn the_channel_rocker_tunes_the_queue_neighbours() {
         part: crate::jf::convert::live_part(&format!("{rk:0>32}")),
         ..Default::default()
     };
-    ps.request = Some(PlaybackRequest {
-        sid: ServerId::from_raw(0),
-        rk: "2".into(),
-        part: crate::jf::convert::live_part(&format!("{:0>32}", 2)),
-        vcodec: String::new(),
-        acodec: String::new(),
-        title: "Two".into(),
-        ctx: String::new(),
-        preview: false,
-        tracks: None,
-        order: None,
-    });
+    ps.request = Some(PlaybackRequest { item: PlayItem::channel_for_test(ServerId::from_raw(0), "2").into(), ..Default::default() });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = "2".into();
     ps.pq_item_id = "2".into();
@@ -514,7 +544,7 @@ fn the_channel_rocker_tunes_the_queue_neighbours() {
     ps.queue = vec![channel("3")].into();
     assert_eq!((rk(&ps, true), rk(&ps, false)), (None, None), "one channel tunes nothing");
     ps.queue = vec![channel("3"), channel("1")].into();
-    ps.request.as_mut().unwrap().part = "/library/parts/1/file.mkv".into();
+    ps.request.as_mut().unwrap().item = PlayItem::for_test(ServerId::from_raw(0), "2", "/library/parts/1/file.mkv").into();
     assert_eq!((rk(&ps, true), rk(&ps, false)), (None, None), "a film is not tuned");
 }
 
@@ -531,28 +561,32 @@ fn a_typed_channel_is_tuned_from_the_queue() {
         part: crate::jf::convert::live_part(&format!("{rk:0>32}")),
         ..Default::default()
     };
-    ps.request = Some(PlaybackRequest {
-        sid: ServerId::from_raw(0),
-        rk: "2".into(),
-        part: crate::jf::convert::live_part(&format!("{:0>32}", 2)),
-        vcodec: String::new(),
-        acodec: String::new(),
-        title: "Two".into(),
-        ctx: String::new(),
-        preview: false,
-        tracks: None,
-        order: None,
-    });
+    ps.request = Some(PlaybackRequest { item: PlayItem::channel_for_test(ServerId::from_raw(0), "2").into(), ..Default::default() });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = "2".into();
     ps.queue = vec![channel("1"), channel("2"), channel("3")].into();
     assert_eq!(crate::route::queued_channel(&ps, "3").map(|r| r.rk), Some("3".into()));
     assert!(crate::route::queued_channel(&ps, "2").is_none(), "the channel playing");
     assert!(crate::route::queued_channel(&ps, "9").is_none(), "not in the queue");
-    ps.request.as_mut().unwrap().part = "/library/parts/1/file.mkv".into();
+    ps.request.as_mut().unwrap().item = PlayItem::for_test(ServerId::from_raw(0), "2", "/library/parts/1/file.mkv").into();
     assert!(crate::route::queued_channel(&ps, "3").is_none(), "a film tunes nothing");
 }
 
 fn rk(ps: &crate::route::PlaybackSession, up: bool) -> Option<String> {
     crate::route::adjacent_channel(ps, up).map(|r| r.rk)
+}
+
+/// The programmes read again for the channel strip change no channel's place, and count as read now.
+#[test]
+fn a_lineup_read_again_keeps_its_order_and_takes_the_programmes() {
+    let mut ps = crate::route::live_session_for_test(&[("10", "1"), ("20", "2"), ("30", "3")], "10");
+    ps.set_now(900_000);
+    let sid = crate::route::cur_sid(&ps);
+    let read = vec![("30".to_string(), "News".to_string()), ("10".into(), "Film".into()), ("99".into(), "Gone".into())];
+    crate::route::update_lineup(&mut ps, crate::catalog::ServerId::from_raw(sid.raw() + 1), read.clone());
+    assert_eq!(crate::route::lineup_age_ms(&ps, 900_000), 900_000, "another server's answer is not taken");
+    crate::route::update_lineup(&mut ps, sid, read);
+    let rows: Vec<_> = crate::route::channel_lineup(&ps.publication()).iter().map(|r| (r.rk.clone(), r.summary.clone())).collect();
+    assert_eq!(rows, [("10".into(), "Film".into()), ("20".into(), String::new()), ("30".into(), "News".into())]);
+    assert_eq!(crate::route::lineup_age_ms(&ps.publication(), 900_500), 500);
 }

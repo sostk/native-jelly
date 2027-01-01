@@ -33,7 +33,7 @@
 //! - `active_marker(head: Playhead) -> Option<Marker>`,
 //!   `synthesized_tail_marker(head: Playhead, has_next: bool) -> Option<Marker>` — the
 //!   skip-segment/Up-Next window logic; both take the playhead (`is_playing`, `playpos_ns`,
-//!   `duration_ns`, sampled by the caller — this layer reads no player state). Two free-function neighbours,
+//!   `length`, sampled by the caller — this layer reads no player state). Two free-function neighbours,
 //!   `tail_marker(pos_ms: i64, dur_ms: i64) -> Option<Marker>` and `marker_at(markers: &[Marker],
 //!   pos_ms: i64) -> Option<Marker>`, take their state explicitly and stay plain `crate::metadata`
 //!   functions — no owner to borrow from.
@@ -68,7 +68,6 @@
 //! - `LoadSeason{sid, rk, index}` → `metadata::load_season` — flip the season strip optimistically, fetch
 //!   the episodes off-thread (debounced landing through `pump_season`).
 //! - `LoadSeasonNow(usize)` → `metadata::load_season_now` — the BLOCKING season load.
-//! - `SetNowPlaying(Option<NowPlaying>)` → `metadata::set_now_playing`.
 //! - `SetWatchedLocal{sid, rk, on}` → `metadata::set_watched_local` — the optimistic half of a
 //!   view-state write, answers whether it actually changed anything.
 //! - `SelectVersion{sid, rk, part}` → `Detail::select_version` on the loaded item — the version
@@ -78,9 +77,11 @@
 //! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
 //!   (`route.rs`).
 //! - `MarkSkipped(Marker)` → `metadata::mark_skipped`.
-//! - `RetirePlaying` → `metadata::retire_playing`, `RetirePlayingItem` → `metadata::retire_playing_item`
-//!   — see that function's doc for why the two descriptions of "what was playing" must retire
-//!   together.
+//! - `LeaveEpisode(at)` → `metadata::playing_season::leave` — Previous, Next, Up Next and the row of episodes: the
+//!   season's list goes on with the next episode, and says where this one was left.
+//! - `AskFor(PlayItem)` → `metadata::ask_for` — every play request: `now_playing()` is about this item
+//!   from here on, and the track store of the one before is gone. An item that no open page describes is
+//!   read, as by `RequestPlaying`.
 //!
 //! Two route-unconditional per-frame landings sit beside `MetadataCmd` rather than inside it,
 //! because they are PUMPS (drain a mailbox, install what has landed) rather than requests a screen
@@ -95,6 +96,11 @@
 //! deleted route-gated `update()` used to drain it) and stayed missing — with nothing here to
 //! prove it was ever restored — until it was added back beside `pump_detail()` in `run.rs`; see
 //! `pump_wiring_tests` below for the regression pin a fixture-less `run.rs` cannot otherwise get.
+//!
+//! `follow_channel` is the fourth of them, and the one with a condition: `update()` calls it while the
+//! player is open. It takes the answer to what is on air on the channel that plays, and asks again when it
+//! is time (`metadata::on_air`). `follow_season` goes with it: the season of the episode that plays, which is
+//! read when the player shows something of it (`metadata::playing_season`).
 //!
 //! ## 3. `Spot`'s new location and shape
 //!
@@ -185,6 +191,7 @@ pub(crate) enum MetadataCmd {
     LoadSeason { sid: ServerId, rk: String, index: usize },
     /// The BLOCKING season load, for a caller that indexes the episodes in the same frame.
     LoadSeasonNow(usize),
+    #[cfg(test)]
     SetNowPlaying(Option<crate::metadata::NowPlaying>),
     /// The optimistic half of a view-state write on the loaded item, its episodes and Related.
     SetWatchedLocal { sid: ServerId, rk: String, on: bool },
@@ -197,8 +204,11 @@ pub(crate) enum MetadataCmd {
     /// The playback plan's leaf (`route.rs`).
     InstallPlaying(Option<crate::metadata::PlayingItem>),
     MarkSkipped(crate::metadata::Marker),
-    RetirePlaying,
-    RetirePlayingItem,
+    /// The player goes from its episode to another one, and leaves it at this place, in ms, which counts as
+    /// watched or not; `None` where the server is told nothing.
+    LeaveEpisode(Option<(i64, bool)>),
+    /// The player was asked for this item: describe it and forget the one before.
+    AskFor(Arc<crate::metadata::PlayItem>),
     /// Install the copies resolved for `(sid, rk)` by the alt-sources worker — the Also-Available
     /// panel's own store, addressed separately from the loaded item because a resolve lands one
     /// round trip later than the page mounts (D3: `metadata::alt_install` had no `Cmd` at all
@@ -315,6 +325,20 @@ impl MetadataStore {
     #[cfg(test)]
     pub(crate) fn adapter_for_test(&self) -> Arc<crate::metadata::MetadataAdapter> {
         self.adapter.clone()
+    }
+
+    /// The programme on air on the channel that plays ([`crate::metadata::follow_channel`]).
+    pub(crate) fn follow_channel(&mut self, gate: &nj_machine::landgate::Gate, now_s: i64) -> bool {
+        let changed = crate::metadata::follow_channel(&mut self.state, &self.adapter, gate, now_s);
+        if changed { self.bump(); }
+        changed
+    }
+
+    /// The season of the episode that plays ([`crate::metadata::follow_season`]).
+    pub(crate) fn follow_season(&mut self, gate: &nj_machine::landgate::Gate, need: crate::metadata::SeasonNeed) -> bool {
+        let changed = crate::metadata::follow_season(&mut self.state, gate, need);
+        if changed { self.bump(); }
+        changed
     }
 
     /// Route-unconditional landing/spawn pass across detail, season and alt-sources — the same

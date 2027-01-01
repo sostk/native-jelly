@@ -53,6 +53,7 @@
   "widgets.status.failed": "Přehrávání selhalo",
   "widgets.player.info": "Info",
   "widgets.player.chapters": "Kapitoly",
+  "widgets.player.episodes": "Epizody",
   "widgets.card.new_episode": "Nová epizoda",
   "widgets.card.show_new_episode": "{show} · Nová epizoda",
   "widgets.card.season_episode": "S{season} • E{episode}",

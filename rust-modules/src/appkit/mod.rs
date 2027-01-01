@@ -22,7 +22,11 @@
 #![allow(dead_code)]
 
 pub(crate) mod channel_entry; // typing a Live TV channel number (the player and the Live TV tab)
+pub mod card_strip;
+pub mod channels_panel;
 pub mod chapters_panel;
+pub(crate) mod episode_state; // what a card says of an episode (the title's page and the player's strip)
+pub mod episodes_panel;
 pub mod info_panel;
 pub mod more_menu; // the player's `…` overflow popover (holds the Stats for nerds toggle)
 pub mod player_hud;

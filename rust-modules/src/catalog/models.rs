@@ -301,6 +301,10 @@ pub struct Metadata {
     /// Jellyfin's (`jf::convert::channel`); Plex never sends one.
     #[serde(skip)]
     pub channel_number: String,
+    /// An episode the server knows of and has no file for, which it lists for a user who asked for
+    /// that ("Display missing episodes within seasons"). Jellyfin's; Plex never sends one.
+    #[serde(skip)]
+    pub missing: bool,
     /// A collection's member order, as its owner set it in Plex: `0` release date, `1`
     /// alphabetical, `2` custom (python-plexapi's `Collection.collectionSort`). Absent on every
     /// other row, and on a collection whose server did not send it.

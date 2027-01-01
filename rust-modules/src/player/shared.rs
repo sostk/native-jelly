@@ -583,7 +583,7 @@ pub(crate) struct Shared {
     // the HUD. Written only on the main thread; atomic because it is read from the draw path.
     pub pb_state: AtomicU8,
     // demux (D) -> main (M): the producer died before publishing a duration, so the EOS path
-    // (which needs `duration_ns > 0`) can never fire and the player would sit on a black screen
+    // (which needs a known length) can never fire and the player would sit on a black screen
     // forever. The pump turns this into `PlaybackState::Error` so the HUD can say so.
     pub demux_failed: AtomicBool,
     /// The media transport failed after open, possibly after frames were already presented.
@@ -688,7 +688,9 @@ pub(crate) struct Shared {
     /// sourceInfo callback has not supplied one; unlike `FRAMEREADY`, this is stream metadata and
     /// therefore does not mistake the firmware's ~5 Hz position tick for video cadence.
     pub video_fps_milli: AtomicI64,
-    pub duration_ns: AtomicI64, // was g_mkv.duration_ns (published)
+    /// How long what plays is. The landing of a request says whether there is a length at all
+    /// (`route::apply_plan`), the demuxer measures it, and a real stop clears it.
+    pub(crate) length: super::AtomicLength,
     /// Latest normalized timestamps successfully enqueued for each elementary stream. HLS writes
     /// its segment-normalized zero-based timeline; progressive Original writes absolute movie
     /// PTS. Their consumers apply the matching display-base rule. These are content-time facts
@@ -999,7 +1001,7 @@ impl Shared {
             video_raster: AtomicU64::new(0),
             video_aspect: AtomicU64::new(0),
             video_fps_milli: AtomicI64::new(0),
-            duration_ns: AtomicI64::new(0),
+            length: super::AtomicLength::new(),
             hls_video_tail_ns: AtomicI64::new(-1),
             hls_audio_tail_ns: AtomicI64::new(-1),
             hls_audio_expected: AtomicBool::new(false),
@@ -1545,9 +1547,9 @@ impl Shared {
     /// later, and until then a zero here is a playbar drawn at position ÷ 0 (`engine::teardown`
     /// has the account).
     pub(crate) fn reset_session_for_reload(&self) {
-        let duration_ns = self.duration_ns.load(Ordering::Relaxed);
+        let length = self.length.load();
         self.reset_session_inner(true);
-        self.duration_ns.store(duration_ns, Ordering::Relaxed);
+        self.length.store(length);
     }
 
     /// **NB: this does NOT clear the ABR seed OR Original failure** — see
@@ -1685,7 +1687,7 @@ impl Shared {
         self.video_raster.store(0, Ordering::Release);
         self.video_aspect.store(0, Ordering::Release);
         self.video_fps_milli.store(0, Ordering::Relaxed);
-        self.duration_ns.store(0, Ordering::Relaxed);
+        self.length.store(super::Length::Unknown);
         self.hls_video_tail_ns.store(-1, Ordering::Relaxed);
         self.hls_audio_tail_ns.store(-1, Ordering::Relaxed);
         self.hls_audio_expected.store(false, Ordering::Relaxed);

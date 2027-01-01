@@ -79,7 +79,8 @@ impl AssSubtitles {
         self.frame.as_ref().map_or(0, |f| f.serial)
     }
 
-    pub(crate) fn draw(&mut self, lift: bool) {
+    /// `ceiling`: see `PlayerScreen::caption_ceiling`.
+    pub(crate) fn draw(&mut self, ceiling: Option<f32>) {
         let Some(frame) = &self.frame else {
             if self.source == 0 {
                 clear_textures(&mut self.textures);
@@ -127,7 +128,7 @@ impl AssSubtitles {
         }
         self.spans.clear();
         self.spans.extend(frame.rects.iter().map(|r| (r.y,r.height)));
-        lift_dys(frame.origin, lift, &self.spans, frame.aligns, &mut self.dys);
+        lift_dys(frame.origin, ceiling, &self.spans, frame.aligns, &mut self.dys);
         let ink = crate::appkit::player_hud::subtitle_ink();
         for ((texture, rect), dy) in self.textures.iter().zip(&frame.rects).zip(&self.dys) {
             Painter::root().tex(
@@ -166,15 +167,15 @@ impl AssSubtitles {
 
 fn lift_dys(
     origin: ass::Origin,
-    lift: bool,
+    ceiling: Option<f32>,
     regions: &[(i32, i32)],
     aligns: text_ass::AlignSet,
     dys: &mut Vec<f32>,
 ) {
     dys.clear();
     dys.resize(regions.len(), 0.0);
-    let ass::Origin::Text(style) = origin else { return };
-    if !lift || !aligns.bottom {
+    let (ass::Origin::Text(style), Some(ceiling)) = (origin, ceiling) else { return };
+    if !aligns.bottom {
         return;
     }
     let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
@@ -210,10 +211,7 @@ fn lift_dys(
         dys.fill(-1.0);
     }
     let Some(top) = moving_top(regions, dys) else { return };
-    // A placement below `Low` has that much further to rise to clear the transport.
-    let under = text_style::position_lift_over_hud(style.position)
-        - text_style::position_lift(style.position);
-    let lift = (text_style::HUD_LIFT + under).min(top.max(0) as f32);
+    let lift = text_style::lift_over(style.position, ceiling).min(top.max(0) as f32);
     for dy in dys.iter_mut().filter(|d| **d != 0.0) {
         *dy = -lift;
     }
@@ -269,13 +267,19 @@ mod tests {
         let mixed=text_ass::AlignSet {top:true,bottom:true,middle:false};
         let mut dys=Vec::new();
         let regions=[(100,40),(940,40)];
-        lift_dys(ass::Origin::Text(style),true,&regions,mixed,&mut dys);
+        let hud=Some(text_style::SUB_CEIL_Y);
+        lift_dys(ass::Origin::Text(style),hud,&regions,mixed,&mut dys);
         assert_eq!(dys,[0.0,-200.0]);
-        lift_dys(ass::Origin::Authored,true,&regions,mixed,&mut dys);
+        lift_dys(ass::Origin::Authored,hud,&regions,mixed,&mut dys);
         assert_eq!(dys,[0.0,0.0]);
-        lift_dys(ass::Origin::Text(style),true,&[(100,880)],mixed,&mut dys);
+        lift_dys(ass::Origin::Text(style),hud,&[(100,880)],mixed,&mut dys);
         assert_eq!(dys,[0.0],"a merged top/bottom region conservatively stays still");
-        lift_dys(ass::Origin::Text(style),false,&regions,mixed,&mut dys);
+        lift_dys(ass::Origin::Text(style),None,&regions,mixed,&mut dys);
+        assert_eq!(dys,[0.0,0.0]);
+        // a panel that reaches higher than the transport
+        lift_dys(ass::Origin::Text(style),Some(650.0),&regions,mixed,&mut dys);
+        assert_eq!(dys,[0.0,-330.0]);
+        lift_dys(ass::Origin::Authored,Some(650.0),&regions,mixed,&mut dys);
         assert_eq!(dys,[0.0,0.0]);
     }
 

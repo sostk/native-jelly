@@ -603,9 +603,7 @@ fn metadata_reset_rotates_the_adapter_and_fences_a_late_old_worker() {
         guid: "plex://movie/old".into(), ..Default::default()
     }));
     assert!(bridge.metadata_run(crate::stores::metadata::MetadataCmd::SetNowPlaying(Some(crate::metadata::NowPlaying {
-        is_episode: false, is_real_episode: false, title: "Old Playing".into(), ep_title: String::new(),
-        season: 0, index: 0, summary: String::new(), year: 0, dur_ms: 0, rating: String::new(),
-        thumb: String::new(), detail_rk: "old-rk".into(),
+        title: "Old Playing".into(), page: Some("old-rk".into()), ..Default::default()
     }))));
     assert!(bridge.metadata_run(crate::stores::metadata::MetadataCmd::InstallPlaying(Some(crate::metadata::PlayingItem {
         sid, rk: "old-rk".into(), part: String::new(), audio: Vec::new(), subs: Vec::new(), video_fps: 0.0,

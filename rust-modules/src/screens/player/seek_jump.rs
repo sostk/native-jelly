@@ -54,8 +54,7 @@ impl PlayerScreen {
 
     fn commit_jump<H: AppLike>(&mut self, ps: &crate::route::PlaybackSession,
         forward: bool, now: u32, fx: &mut Effects<'_, H>) {
-        let duration = crate::player::duration_ns();
-        if duration <= 0 { return; }
+        let Length::Known(duration) = crate::player::length() else { return };
         let step = input::scrub_step_ns() * if forward { 1 } else { -1 };
         let position = self.jump_position(ps);
         let target = self.seek_burst.jump(now, position, step, duration);
@@ -132,7 +131,7 @@ impl PlayerScreen {
             self.seek_burst.reset();
             return false;
         }
-        if crate::player::duration_ns() <= 0 {
+        if !matches!(crate::player::length(), Length::Known(_)) {
             self.drop_transport_tap();
             return true;
         }

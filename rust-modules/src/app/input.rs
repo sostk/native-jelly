@@ -343,7 +343,7 @@ pub(crate) unsafe fn activate_card(
 ) {
     if mm.kind == crate::catalog_fetch::KIND_CHANNEL {
         // A channel has no page: pressing it is watching it.
-        play_item_now(ps, pa, mm, false, Origin::Here, hud_ms, ret.take(), pages, bridge);
+        play_card_now(ps, pa, mm, Origin::Here, hud_ms, ret.take(), pages, bridge);
         return;
     }
     if mm.kind == crate::catalog_fetch::KIND_COLLECTION {
@@ -358,7 +358,7 @@ pub(crate) unsafe fn activate_card(
     let rk = mm.rk.clone();
     if want_play {
         match mm.kind {
-            0 | 3 => play_item_now(ps, pa, mm, false, Origin::Here, hud_ms, ret.take(), pages, bridge),
+            0 | 3 => play_card_now(ps, pa, mm, Origin::Here, hud_ms, ret.take(), pages, bridge),
             _ => {
                 // show / season: request its page ASYNCHRONOUSLY and fire its Play once the
                 // load actually LANDS on the expected item — a failed fetch leaves the
@@ -630,7 +630,7 @@ impl<R: super::playback::PlaybackResources> LiveItemPlayback<'_, R> {
         pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
         bridge: &mut super::bridge::Bridge,
     ) {
-        super::playback::play_item_now_with(ps, pa, item, true, Origin::Here, HUD_LINGER_MS,
+        super::playback::play_item_now_with(ps, pa, crate::metadata::PlayItem::card(item), 0, Origin::Here, HUD_LINGER_MS,
             None, pages, bridge, self.0);
     }
 }
@@ -785,25 +785,7 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
                 playback.captured_card(ps, pa, mm, pages, bridge);
             }
         }
-        Action::PlayTrailer {
-            rk,
-            part,
-            vcodec,
-            acodec,
-            title,
-        } => {
-            if rk.is_empty() || part.is_empty() {
-                return;
-            }
-            let intent = crate::screens::registry::PlayIntent::Item {
-                sid,
-                rk,
-                part,
-                vcodec,
-                acodec,
-                title,
-                context: crate::metadata::TRAILER_CONTEXT.to_string(),
-            };
+        Action::PlayTrailer(trailer) => {
             // A press-and-hold context menu can reach here within the same beat as opening it,
             // which only STARTED the open preview's abandonment (`ContentReq::ItemMenu`'s own
             // `halt_preview`) — its Load thread may still hold the engine installed. Starting a
@@ -812,10 +794,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
             // (`ContentReq::Play` in `app::content`), so this takes the same hold-until-released
             // path rather than calling `request_play`/`start_playback_with` directly.
             if !super::content::clear_engine_for_play(ps, pa, super::bridge::player(pages).is_some()) {
-                super::content::hold_feature(intent, 0, None);
+                super::content::hold_feature(trailer, 0, None);
                 return;
             }
-            if !super::content::request_play_intent(ps, bridge.metadata_mut(), &intent, 0) {
+            if !crate::route::request_play(ps, bridge.metadata_mut(), trailer, 0, None) {
                 return;
             }
             super::playback::start_playback_with(
@@ -1692,11 +1674,9 @@ pub(crate) unsafe fn key_ok(
             press.begin_ctl(now);
             *ok_armed = true;
         } else if vis && focus == 2 {
-            if tab == 0 {
-                super::bridge::open_player_overlay(ps, bridge.metadata_view(), pages, crate::screens::player::overlay::OverlayKind::Info);
-            } else if tab == 1 {
-                super::bridge::open_player_overlay(ps, bridge.metadata_view(), pages, crate::screens::player::overlay::OverlayKind::Chapters);
-            }
+            let tabs = crate::appkit::player_hud::tabs(ps, bridge.metadata_view());
+            let kind = crate::screens::player::tab_overlay(tab, &tabs);
+            super::bridge::open_player_overlay(ps, bridge.metadata_view(), pages, kind);
         } else {
             let np = !super::lifecycle::viewer_paused();
             if np {

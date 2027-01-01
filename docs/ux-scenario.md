@@ -545,7 +545,7 @@ What it contains, over a scrim that fades up from the bottom of the screen:
 - **the elapsed clock**, which travels under the knob, and the **remaining clock**, right-aligned —
   the remaining clock hides itself if the travelling elapsed label would collide with it;
 - **the state mark**, next to the elapsed clock — §6.5;
-- the **Info** / **Chapters** tabs, bottom left;
+- the tabs, bottom left: **Info**, and whatever else there is to open — §6.8;
 - the **control row**, top right — §6.7.
 
 Both clocks are laid out on a `0`-digit template so the numbers do not wobble as they change.
@@ -559,7 +559,7 @@ removed.
 |---|---|---|
 | top | the **control row** | move between its items |
 | middle | the **scrubber** | seek (§6.6) |
-| bottom | the **Info / Chapters** tabs | move between them (*Chapters* is present only when the item has chapters) |
+| bottom | the tabs (**Info**, *Channels*, *Episodes*, *Chapters*) | move between those that are there (§6.8) |
 
 Two edges are worth knowing: **UP from the control row hides the HUD** — there is nothing above it,
 and dismissing is the useful answer — and **DOWN from the tabs does nothing**, since they are the
@@ -725,7 +725,7 @@ safe area and stays there over the bare video for the rest of the segment, drawn
 transport returns, the pill slides back up to its place in the control row. While it stands alone **OK presses it**
 (rather than toggling play/pause) without raising the transport, and the pointer can click it.
 Play/Pause still pauses, and every other key raises the transport as usual. It does not stand alone
-under an open Info card or Chapters strip, the Timing capsule or a failure read-out, and Up Next
+under an open Info card or card strip, the Timing capsule or a failure read-out, and Up Next
 never does: its countdown already holds the HUD up.
 
 **3. Over the credits with another episode queued: Up Next.** The row becomes the next episode's
@@ -756,18 +756,29 @@ At the end of an item with nothing queued — or with *Next episode* set to *Off
 timer at *End of current video* — the player simply exits to the page it came from. **There
 is no full-screen post-play interstitial** — one was built and is deliberately not shipped.
 
-### 6.8 Info and Chapters
+### 6.8 Info, Channels, Episodes and Chapters
 
-The two tabs at the HUD's bottom left. Both are modal panels on the live player, and BACK closes
-either back to the plain HUD; **DOWN past the end of either drops focus back onto the tab row**,
-which is the way out without BACK.
+The tabs at the HUD's bottom left; only *Info* is always there. All are modal panels on the live player,
+and BACK closes each back to the plain HUD; **DOWN past the end of any of them drops focus back onto the
+tab row**, which is the way out without BACK. *Channels*, *Episodes* and *Chapters* are the same
+horizontal strip of cards, and LEFT/RIGHT picks; the channel or episode that plays wears a mark.
+Subtitles stand above an open card or strip, as they stand above the transport.
 
 - **Info** — the episode still, title, synopsis and a metadata line with capability badges, beside a
   column of two actions: **From Beginning** and **Go to Show** / **Go to Movie**. UP/DOWN walks them,
   OK activates.
-- **Chapters** — a horizontal strip of chapter cards, each a thumbnail with its name and timestamp.
-  It opens focused on the chapter containing the playhead; LEFT/RIGHT picks, OK seeks there and
-  resumes. The tab exists only when the playing item has chapters.
+- **Channels** — while a Live TV channel plays and the lineup has another: each channel's logo, number
+  and name, and the programme on air. It opens focused on the channel that plays; OK tunes another.
+- **Episodes** — while an episode plays and its season has another: the season's episodes that the server
+  has a file for, each with its still, number and title, whether it was watched, and its length or the time
+  left in it, as on the title's page. It opens focused on the episode that plays; OK starts another where
+  the viewer left it, as *Next Episode* would, and OK on the playing one closes the strip. Another season
+  is reached by **Go to Show**. The tab is there as soon as the season is known: at once from the show's
+  page and for the next episode of the same season, otherwise when it has been read, after the episode has
+  started. The cards are brought up to date with the server when the focus reaches the tabs.
+- **Chapters** — each chapter's thumbnail with its name and timestamp. It opens focused on the chapter
+  containing the playhead; OK seeks there and resumes. The tab exists only when the playing item has
+  chapters.
 
 ---
 

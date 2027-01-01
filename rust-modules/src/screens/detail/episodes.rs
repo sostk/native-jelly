@@ -6,12 +6,13 @@
 
 use std::ffi::CString;
 
+use crate::appkit::episode_state;
 use crate::metadata::{Detail, Episode};
 use nj_machine::machine::GroupId;
 use crate::ui::card_row::{tile_rect, CardRow, RowLifts, RowStyle};
 use crate::ui::text_lift::{TextLift, TOP_CENTRE};
 use crate::ui::text_view::TextView;
-use crate::ui::widgets::{self, PosterMark};
+use crate::ui::widgets;
 use crate::ui::{on_axis, theme, Painter, Rect};
 
 /// The strip's places are the last range and have no end: a season is as long as the server says.
@@ -155,54 +156,6 @@ pub(crate) fn block_h(d: &Detail, measure: &dyn nj_machine::machine::Measure) ->
         + META_TOP
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Glyph {
-    Play,
-    Watched,
-    None,
-}
-
-struct State {
-    glyph: Glyph,
-    label: String,
-    progress: Option<f32>,
-}
-
-fn state(ep: &Episode) -> State {
-    let in_progress = ep.dur_ms > 0 && ep.resume_ms > 0 && ep.resume_ms < ep.dur_ms;
-    if in_progress {
-        return State {
-            glyph: Glyph::None,
-            label: crate::ui::fmt::time_left(ep.dur_ms - ep.resume_ms),
-            progress: Some((ep.resume_ms as f32 / ep.dur_ms as f32).clamp(0.0, 1.0)),
-        };
-    }
-    State {
-        glyph: if ep.watched {
-            Glyph::Watched
-        } else {
-            Glyph::Play
-        },
-        label: if ep.dur_ms > 0 {
-            crate::ui::fmt::dur_long(ep.dur_ms)
-        } else {
-            String::new()
-        },
-        progress: None,
-    }
-}
-
-pub(crate) fn watch_state(ep: &Episode) -> PosterMark {
-    let st = state(ep);
-    if st.progress.is_some() {
-        PosterMark::InProgress
-    } else if st.glyph == Glyph::Watched {
-        PosterMark::Watched
-    } else {
-        PosterMark::None
-    }
-}
-
 /// The kicker's cap-top offset from its texture origin — fixed by the font, so callers compute it
 /// once per draw rather than once per cell.
 fn kicker_cap_top() -> f32 {
@@ -301,7 +254,7 @@ fn draw_cell(
     } else {
         card
     };
-    let st = state(ep);
+    let st = episode_state::of(ep);
     widgets::art_scrim(
         p,
         drawn,
@@ -312,7 +265,7 @@ fn draw_cell(
     widgets::still_line(
         p,
         drawn,
-        watch_state(ep),
+        st.mark,
         "",
         &st.label,
         true,
@@ -402,87 +355,6 @@ mod tests {
             assert_ne!(still, text);
             assert_eq!(locate(still), Some((i, Row::Still)));
             assert_eq!(locate(text), Some((i, Row::Text)));
-        }
-    }
-
-    #[test]
-    fn in_progress_wins_over_watched() {
-        let ep = Episode {
-            watched: true,
-            resume_ms: 30,
-            dur_ms: 100,
-            ..Default::default()
-        };
-        assert_eq!(watch_state(&ep), PosterMark::InProgress);
-    }
-
-    #[test]
-    fn a_resume_at_the_end_is_not_in_progress() {
-        let ep = Episode {
-            watched: true,
-            resume_ms: 100,
-            dur_ms: 100,
-            ..Default::default()
-        };
-        assert_eq!(watch_state(&ep), PosterMark::Watched);
-    }
-
-    #[test]
-    fn an_episode_still_resolves_its_three_states_into_one_mark() {
-        let fresh = Episode {
-            dur_ms: 100,
-            ..Default::default()
-        };
-        let partial = Episode {
-            dur_ms: 100,
-            resume_ms: 25,
-            ..Default::default()
-        };
-        let watched = Episode {
-            dur_ms: 100,
-            watched: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            (state(&fresh).glyph, state(&fresh).progress),
-            (Glyph::Play, None)
-        );
-        assert_eq!(state(&partial).glyph, Glyph::None);
-        assert_eq!(state(&partial).progress, Some(0.25));
-        assert_eq!(
-            (state(&watched).glyph, state(&watched).progress),
-            (Glyph::Watched, None)
-        );
-    }
-
-    #[test]
-    fn an_episode_resolves_the_same_three_states_for_the_menu_opened_on_it() {
-        for (ep, expected) in [
-            (
-                Episode {
-                    dur_ms: 100,
-                    ..Default::default()
-                },
-                PosterMark::None,
-            ),
-            (
-                Episode {
-                    dur_ms: 100,
-                    resume_ms: 25,
-                    ..Default::default()
-                },
-                PosterMark::InProgress,
-            ),
-            (
-                Episode {
-                    dur_ms: 100,
-                    watched: true,
-                    ..Default::default()
-                },
-                PosterMark::Watched,
-            ),
-        ] {
-            assert_eq!(watch_state(&ep), expected);
         }
     }
 

@@ -3,8 +3,7 @@
 //! OK plays a playable extra only. A missing thumb draws the card placeholder. The hero Trailer
 //! disc is a separate control and stays until a preview path replaces it.
 
-use crate::metadata::{extra_play_context, Detail, Extra};
-use crate::screens::registry::PlayIntent;
+use crate::metadata::{Detail, Extra, PlayItem};
 use crate::ui::card_row::{self, CardRow, RowStyle, TileLabel};
 use nj_machine::machine::GroupId;
 use crate::ui::widgets::Art;
@@ -56,18 +55,10 @@ pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rec
     }
 }
 
-/// Play fields for one extra. `None` when the tile is missing or has no playable file.
-pub(crate) fn play(d: &Detail, key: u32) -> Option<PlayIntent> {
+/// One extra to play. `None` when the tile is missing or has no playable file.
+pub(crate) fn play(d: &Detail, key: u32) -> Option<PlayItem> {
     let extra = locate(key).and_then(|i| d.extras.get(i)).filter(|e| e.playable())?;
-    Some(PlayIntent::Item {
-        sid: crate::route::item_sid(d.sid),
-        rk: extra.rk.clone(),
-        part: extra.part.clone(),
-        vcodec: extra.vcodec.clone(),
-        acodec: extra.acodec.clone(),
-        title: extra.hud_title(d.title.as_str()).to_string(),
-        context: extra_play_context(extra).into(),
-    })
+    Some(PlayItem::extra(d, extra))
 }
 
 fn thumb<'a>(d: &'a Detail, extra: &'a Extra) -> Art<'a> {
@@ -210,15 +201,9 @@ mod tests {
             extras: vec![playable, dead],
             ..Default::default()
         };
-        let intent = play(&d, elem(0).unwrap()).expect("playable extra");
-        match intent {
-            PlayIntent::Item { rk, part, context, .. } => {
-                assert_eq!(rk, "9");
-                assert_eq!(part, "/p");
-                assert_eq!(context, crate::metadata::EXTRA_CONTEXT);
-            }
-            PlayIntent::Movie(_) => panic!("an extra is not the parent movie"),
-        }
+        let item = play(&d, elem(0).unwrap()).expect("playable extra");
+        assert_eq!((item.rk.as_str(), item.part.as_str()), ("9", "/p"));
+        assert!(matches!(item.now.what, crate::metadata::What::Extra { trailer: false, .. }), "{:?}", item.now);
         assert!(play(&d, elem(1).unwrap()).is_none());
     }
 }

@@ -28,6 +28,7 @@ pub(crate) mod dv_start; // the Dolby Vision landing guard: withdraw the node wh
 pub(crate) mod engine;
 pub(crate) mod es_carrier; // lossless audio to a receiver: DTS-HD/TrueHD bursts swapped into LG's DD+ pass-through route
 pub(crate) mod hbr_support; // HBR on rooted webOS 6 TVs: download, verify and install earc_route on request
+mod length;
 pub(crate) mod lifecycle;
 pub(crate) mod machine;
 pub(crate) mod native_stall; // the pre-picture watchdog for a swallowed native surround Opus feed
@@ -356,9 +357,10 @@ static PTYPE: AtomicI32 = AtomicI32::new(10); // g_ptype (PLAYER_TYPE_MSE)
 /// renumbering between webOS 4 and 5+, so the same on both. See `Shared::pipeline_eos`.
 const PIPELINE_END_OF_STREAM: c_int = 28;
 
+pub(crate) use length::{AtomicLength, Length};
 pub(crate) use engine::{
     acb_init, resume_at, start_bufferfeed, start_bufferfeed_tracked, stop_bufferfeed,
-    report_stop_without_engine, suspend_bufferfeed, suspend_bufferfeed_if_attempt, BufferfeedStartOutcome, ResumeOutcome,
+    suspend_bufferfeed, suspend_bufferfeed_if_attempt, BufferfeedStartOutcome, ResumeOutcome,
 };
 
 pub(crate) use pump::{pump, recover_failed_foreground_original, ForegroundOriginalRecovery};
@@ -584,8 +586,15 @@ pub(crate) fn seen_frame() -> bool {
 pub(crate) fn report_now() {
     threads::report_now();
 }
-pub(crate) fn duration_ns() -> i64 {
-    SHARED.duration_ns.load(Relaxed)
+/// How long what plays is. The transport asks [`length_for`].
+pub(crate) fn length() -> Length {
+    SHARED.length.load()
+}
+/// [`length`], also while the request is still being resolved: the landing writes it, and the request
+/// knows before that whether there is one at all. Derived in the one reader for the reason that
+/// [`state`] derives Resolving.
+pub(crate) fn length_for(ps: &crate::route::PlaybackSession) -> Length {
+    if crate::route::is_live(ps) { Length::Endless } else { length() }
 }
 pub(crate) fn seek_pending() -> i64 {
     TX.seek_to_ns.load(Relaxed)
@@ -1424,7 +1433,7 @@ pub(crate) struct Diag {
     pub video_h: i32,
     pub video_fps_milli: i64,
     pub pos_ns: i64,
-    pub dur_ns: i64,
+    pub(crate) length: Length,
     /// Whole-file transport requirement from the route resolve. Unlike the ABR fields this also
     /// exists for a manual Original session, so the diagnostics sweep can keep the same demand
     /// lane in every delivery mode.
@@ -1588,7 +1597,7 @@ pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> Diag {
         video_h,
         video_fps_milli: SHARED.video_fps_milli.load(Relaxed),
         pos_ns: SHARED.playpos_ns.load(Relaxed),
-        dur_ns: SHARED.duration_ns.load(Relaxed),
+        length: SHARED.length.load(),
         source_kbps: crate::route::transport_kbps(ps),
         abr_mode: SHARED.dg_abr_mode.load(Relaxed),
         abr_kbps: SHARED.dg_abr_kbps.load(Relaxed),
@@ -3933,13 +3942,13 @@ mod seek_hud_regressions {
     fn a_reload_keeps_the_files_duration_and_a_stop_does_not() {
         let _serial = nj_base::testlock::serial();
         SHARED.reset_session();
-        SHARED.duration_ns.store(5_400_000_000_000, Relaxed);
+        SHARED.length.store(Length::Known(5_400_000_000_000));
         SHARED.playpos_ns.store(1_200_000_000_000, Relaxed);
         SHARED.reset_session_for_reload();
-        assert_eq!(duration_ns(), 5_400_000_000_000, "the same file is about to be reopened");
+        assert_eq!(length(), Length::Known(5_400_000_000_000), "the same file is about to be reopened");
         assert_eq!(playpos_ns(), 0, "…and everything that IS the session's was still cleared");
         SHARED.reset_session();
-        assert_eq!(duration_ns(), 0, "a real stop: the next item is a new file");
+        assert_eq!(length(), Length::Unknown, "a real stop: the next item is a new file");
     }
 
     /// **A requested seek reads as Seeking at once**, not one pump pass later. `request_seek`

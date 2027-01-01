@@ -31,9 +31,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
-use crate::jf::livetv::{Channel, Error, Guide, Programme};
+use crate::jf::livetv::{Channel, Error, Guide, Programme, REFRESH_MS};
 use crate::appkit::channel_entry::{self, NumberEntry};
-use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab, PlayIntent};
+use crate::metadata::{NowPlaying, PlayItem, What};
+use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab};
 use crate::ui::card_row;
 use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
 use crate::ui::frame::Budget;
@@ -54,9 +55,6 @@ use nj_platform::i18n::msg;
 
 pub(crate) const NAME: &str = "livetv";
 pub(crate) const SHAPE: &str = "LiveTv{sid:u32,busy:bool,failed:bool,age:?u32,guide:bool,read:i64,offset:i64,channels:[{id:str,name:str,number:str,favourite:bool,thumb:str,programmes:[{name:str,start:i64,end:i64}]}],favourites:bool,scroll:f32,velocity:f32,pan:f32,pan_velocity:f32,list_scroll:f32,list_velocity:f32,typed:str,jump:Option<u32>}";
-
-/// How old the guide may grow before it is read again.
-pub(crate) const REFRESH_MS: u32 = 5 * 60 * 1000;
 
 const TOOLS: GroupId = GroupId(1);
 const GUIDE: GroupId = GroupId(2);
@@ -369,6 +367,17 @@ impl LiveTvScreen {
 
     fn age_ms(&self) -> i64 {
         self.landed.map_or(0, |at| i64::from(self.now.wrapping_sub(at)))
+    }
+
+    /// A channel to play, with what the guide has on it now.
+    fn play_item(&self, row: &Row) -> PlayItem {
+        let item = PlayItem::card(&row.movie);
+        let on_air = row.channel.on_at(self.age_ms()).map(|p| crate::metadata::Programme {
+            name: p.name.clone(),
+            overview: p.overview.clone(),
+            times: Some((self.read_unix_s + p.start_ms / 1000, self.read_unix_s + p.end_ms / 1000)),
+        });
+        PlayItem { now: NowPlaying { what: What::Channel { on_air }, ..item.now }, ..item }
     }
 
     fn origin(&self) -> i64 { origin_ms(self.read_unix_s, self.offset_s, self.age_ms()) }
@@ -830,7 +839,7 @@ impl LiveTvScreen {
                 let window = crate::player::preview::Window {
                     x: VIDEO.x as i32, y: VIDEO.y as i32, w: VIDEO.w as i32, h: VIDEO.h as i32,
                 };
-                fx.push(Fx::App(AppFx::Content(ContentReq::LivePreview { channel: row.movie.clone(), window })));
+                fx.push(Fx::App(AppFx::Content(ContentReq::LivePreview { channel: self.play_item(row), window })));
             }
         }
     }
@@ -865,7 +874,7 @@ impl LiveTvScreen {
         let Some(row) = channel.and_then(|c| self.rows.get(c)) else { return };
         if row.movie.part.is_empty() { return; }
         fx.push(Fx::App(AppFx::Content(ContentReq::Play {
-            play: PlayIntent::Movie(row.movie.clone()), resume_ns: 0, tracks: None,
+            play: self.play_item(row), resume_ns: 0, tracks: None,
         })));
     }
 
@@ -1462,6 +1471,22 @@ mod tests {
         // A channel with no programme reads as itself.
         let r = readout(&ch, "Seven", None, 0, clock);
         assert_eq!((r.title.as_str(), r.meta), ("Seven", format!("7  ·  {}", msg::jellyfin_livetv_nothing_on())));
+    }
+
+    /// A channel is handed to the player with the programme on now, not the one on when the guide was read.
+    #[test]
+    fn a_channel_starts_with_its_programme_on_now() {
+        let row = Row { movie: Default::default(), channel: channel(), at: 0 };
+        let mut screen = LiveTvScreen::new(EntryId(1), ServerId::UNSET);
+        (screen.read_unix_s, screen.landed) = (1_765_000_000, Some(0));
+        for (minute, on_air) in [(0, Some("News")), (25, Some("Weather")), (40, None)] {
+            screen.now = (minute * MINUTE_MS) as u32;
+            let What::Channel { on_air: starts_with } = screen.play_item(&row).now.what else { panic!("a channel") };
+            assert_eq!(starts_with.as_ref().map(|p| p.name.as_str()), on_air);
+            if let Some(Programme { start_ms, end_ms, .. }) = row.channel.on_at(minute * MINUTE_MS) {
+                assert_eq!(starts_with.unwrap().times, Some((1_765_000_000 + start_ms / 1000, 1_765_000_000 + end_ms / 1000)));
+            }
+        }
     }
 
     /// The axis starts on the half hour of the TV's own clock: a zone off UTC by a quarter hour

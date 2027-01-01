@@ -268,6 +268,11 @@ something.
   A transcode seek instead
   restarts the encode at `&offset` with a full fresh `Load`. The rebase machinery
   (`pts_shift`/`rebase_pending` in `shared.rs`) keeps Starfish from ever seeing a PTS jump.
+- **A channel (`Length::Endless`) has no place in it.** `arm_seek` arms nothing for one, the pump gives up a
+  seek asked of one, and `jf::playback` sends no `StartTimeTicks`. Its first keyframe is always rebased:
+  it is joined wherever its stream is, and one past the feed-ahead budget would never be fed. The sound
+  before that keyframe is dropped. The three cases of a length are `player/length.rs`; do not turn one
+  into a number that a reader compares with 0.
 - **`frames` is SEEK-scoped, `seen_frame` is SESSION-scoped.** `pump` zeroes `SHARED.frames` as
   *part of applying* an in-place seek (it counts only post-seek frames, for the rebind + resume
   re-pause gate), so `frames == 0` does **not** mean "we have never shown a picture" — it is true
@@ -278,10 +283,20 @@ something.
 - **App-switch lifecycle** (handled in `app/run.rs`, the frame loop; the machine and the
   transport-pause contract are `player/lifecycle.rs`, which `app::lifecycle` re-exports; details in
   the `docs/agent-reference.md` gotchas): OS
-  background suspends the buffer-feed preserving the session. Foreground tracks one exact Load
+  background suspends the buffer-feed preserving the session; a channel is stopped as well, and asked
+  for again (`docs/jellyfin-playback.md`, "The live stream of a channel"). Foreground tracks one exact Load
   attempt at a time, follows reducer-approved superseding or rollback attempts, retries an exact
   failure without repeating route preparation, and applies the saved clock only after `Started`.
   Preserve the suspend/reload pairing if you touch playback.
+
+## Every kind of playback is one playback
+
+A film, an episode, an extra and a Live TV channel take the same way from the request to the stop. What
+plays is a `metadata::PlayItem`, and what only its kind has is in its `What`; how long it is, is a
+`Length`. What every playback does never asks whether it is a channel. What depends on the kind
+matches on `What` or `Length`, so the compiler names each place that a new kind needs. The two tables `every_kind_of_playback_goes_the_same_way` (`app/run.rs`) and
+`what_the_keys_do_on_each_kind_of_playback` (`screens/player/mod.rs`) run every kind through it: a new
+thing that a playback does gets a column there, and a new kind a row.
 
 ## Verifying playback changes
 
@@ -297,9 +312,12 @@ Both have hard bounds, teardown/seek handling and real-demux fixtures in
 `ff_late_audio_tests` (`make check-ffmpeg`; requires the ffmpeg and ffprobe CLIs).
 
 A terminal Engine that has presented video releases its pipeline on the next pump frame.
-The session retains its failure cause and retry position; a real stop consumes that error
-once and sends Jellyfin the retained position. The deferred flag belongs to the Engine,
-so a replacement Engine cannot inherit a previous one's pending release.
+The session retains its failure cause and retry position until a real stop. The deferred flag
+belongs to the Engine, so a replacement Engine cannot inherit a previous one's pending release.
+
+A playback has one end, `engine::stop_bufferfeed`, whether an Engine is left or not. A teardown that
+keeps the playback (a reload, an app switch, a failure) leaves what that end reports: the position in
+`SHARED.playpos_ns`, the length, and `PlaybackSession::presented`. A way out never reports by itself.
 
 **Start with `make check`** — the host unit suite (`cargo test --lib`, ~28 s for 3,639 tests,
 measured 2026-09-17; do not re-quote that number, `time` it) covers a real

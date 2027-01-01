@@ -12,6 +12,9 @@ use serde::Deserialize;
 
 /// How far ahead the guide reads: the programmes starting within it.
 pub(crate) const HORIZON_S: i64 = 12 * 3600;
+/// How old what was read of the guide may grow before it is read again: on the Live TV page, and on
+/// the cards of the player's channel strip.
+pub(crate) const REFRESH_MS: u32 = 5 * 60 * 1000;
 /// At most this many programmes a channel within [`HORIZON_S`] (one every quarter hour), so a
 /// server with hundreds of channels answers a bounded page; sorted by start, a cut shortens the far
 /// end of the guide for every channel alike.

@@ -53,6 +53,7 @@
   "widgets.status.failed": "Falha na reprodução",
   "widgets.player.info": "Informações",
   "widgets.player.chapters": "Capítulos",
+  "widgets.player.episodes": "Episódios",
   "widgets.card.new_episode": "Novo episódio",
   "widgets.card.show_new_episode": "{show} · Novo episódio",
   "widgets.card.season_episode": "T{season} • E{episode}",

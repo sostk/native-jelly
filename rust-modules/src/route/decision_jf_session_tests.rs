@@ -288,19 +288,31 @@ fn negotiate_direct(lb: &JfLoopback) -> crate::catalog::Negotiated {
     }
 }
 
+/// The ask for a Live TV channel, under `session`.
+fn channel(lb: &JfLoopback, session: &str, direct_play: bool) -> crate::catalog::Negotiated {
+    match ask_for(lb, session, direct_play, true, false) {
+        crate::catalog::Negotiation::Playable(n) => n,
+        _ => panic!("the loopback negotiates"),
+    }
+}
+
 fn ask_with(lb: &JfLoopback, direct_play: bool, direct_unproven: bool) -> crate::catalog::Negotiation {
+    ask_for(lb, "jf-remote", direct_play, false, direct_unproven)
+}
+
+fn ask_for(lb: &JfLoopback, session: &str, direct_play: bool, live: bool, direct_unproven: bool) -> crate::catalog::Negotiation {
     let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
     let rk = jf_rk();
     client.negotiate(&crate::catalog::PlaybackAsk {
         rk: &rk,
-        session: "jf-remote",
+        session,
         media_source_id: None,
         audio_index: None,
         subtitle_index: None,
         start_ticks: 0,
         ceiling: None,
         direct_play,
-        live: false,
+        live,
         direct_unproven,
         video_copy: true,
         forced: false,
@@ -594,35 +606,6 @@ fn a_short_playback_reports_its_start_before_its_stop() {
     assert_eq!(stopped["PositionTicks"], 30_000_000_i64);
 }
 
-/// Releasing a terminal native pipeline keeps the logical Jellyfin playback alive under
-/// the error readout. Leaving it must send one stop at the retained position, even though
-/// the Engine (and therefore the live clock and reporter) is already gone.
-#[test]
-fn leaving_a_released_failed_engine_reports_the_saved_position_once() {
-    let mut ps = PlaybackSession::IDLE;
-    let _g = fresh_registry(&mut ps);
-    let lb = loopback(remux_info());
-    let contract = crate::catalog::EncodeContract { remux: true, ..Default::default() };
-    encode(&lb, "jf-failed", "", 0, contract);
-    ps.cur_rk = jf_rk();
-    ps.cur_sid = lb.sid;
-    ps.sess = "jf-failed".into();
-    // A backward seek can leave the actual failure position before the original resume.
-    ps.requested_resume_ns = 120_000_000_000;
-    note_engine_failure(&mut ps, crate::player::RuntimeFailure::PlaybackInterrupted, 60_000_000_000);
-    assert_eq!(unpresented_resume_ns(&ps), 60_000_000_000);
-    crate::player::SHARED.duration_ns.store(7_200_000_000_000, Ordering::Relaxed);
-    let mut pa = crate::player::adapter::PlayerAdapter::new(unsafe { nj_base::task::MainThread::assume() });
-    crate::player::stop_bufferfeed(&mut ps, &mut pa);
-    crate::player::stop_bufferfeed(&mut ps, &mut pa);
-    drain_scrobble();
-    let seen = lb.finish();
-    let stopped = posts(&seen, "/Sessions/Playing/Stopped");
-    assert_eq!(stopped.len(), 1, "{seen:?}");
-    assert_eq!(stopped[0].json()["PositionTicks"], 600_000_000_i64);
-    assert!(engine_failure(&ps).is_none());
-}
-
 /// A playback that never put a picture on the panel (a load that failed, a BACK during loading)
 /// is no playback: it reports neither a start nor a stop — whose position would overwrite the
 /// resume point — and only its encoder is ended.
@@ -642,6 +625,10 @@ fn a_playback_that_never_showed_a_picture_reports_nothing_and_ends_its_encoder()
 }
 
 // ---- Live TV ---------------------------------------------------------------------------------
+
+fn channel_request(lb: &JfLoopback, preview: bool) -> PlaybackRequest {
+    PlaybackRequest { item: PlayItem { sid: lb.sid, rk: jf_rk(), ..PlayItem::channel_for_test(lb.sid, "ch1") }.into(), preview, ..Default::default() }
+}
 
 fn live_closes(seen: &[JfRequest]) -> Vec<&JfRequest> {
     posts(seen, "/LiveStreams/Close")
@@ -664,13 +651,14 @@ fn a_live_channel_is_opened_and_played_from_its_live_stream() {
     assert_eq!(n.method, crate::catalog::PlayMethod::DirectPlay, "{}", n.url);
     assert!(n.url.contains("static=true"), "{}", n.url);
     assert!(n.url.contains(&format!("LiveStreamId={LIVE_STREAM_ID}")), "{}", n.url);
-    assert!(n.live, "an infinite source is live");
     assert_eq!(n.runtime_ns, 0);
 }
 
 /// **Every open is closed, once.** The server counts a live stream's consumers and holds the tuner
 /// while any remain, so a playback that ends without `POST /LiveStreams/Close` keeps the tuner
-/// busy for everyone in the house. The stop closes it after its report.
+/// busy for everyone in the house. The server closes the one that the stop's report names. Viewers
+/// of one channel share its stream, so a second close would count for another of them and take the
+/// picture away there.
 #[test]
 fn stopping_a_live_channel_closes_its_live_stream_once() {
     let mut ps = PlaybackSession::IDLE;
@@ -681,10 +669,78 @@ fn stopping_a_live_channel_closes_its_live_stream_once() {
     stop(&lb, "jf-remote", 5_000, true);
     let seen = lb.finish();
 
+    let stopped = posts(&seen, "/Sessions/Playing/Stopped");
+    assert_eq!(stopped.len(), 1, "{seen:?}");
+    assert_eq!(stopped[0].json()["LiveStreamId"], LIVE_STREAM_ID);
+    assert!(live_closes(&seen).is_empty(), "{seen:?}");
+}
+
+/// A channel that the server converts reports the same way, and goes on doing so when the conversion
+/// is replaced: no second start, and the position counts on.
+#[test]
+fn a_converted_channel_reports_through_a_replacement() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = converting_channel();
+    let contract = crate::catalog::EncodeContract { no_video_copy: true, ..Default::default() };
+    channel(&lb, "jf-live-1", false);
+    report(&lb, "jf-live-1", crate::catalog::TimelineState::Playing, 95_443_000);
+    encode(&lb, "jf-live-2", "jf-live-1", 0, contract);
+    report(&lb, "jf-live-2", crate::catalog::TimelineState::Playing, 95_463_000);
+    stop(&lb, "jf-live-2", 95_473_000, true);
+    let seen = lb.finish();
+
+    let sent: Vec<_> = seen.iter().filter(|r| r.line.starts_with("POST /Sessions/Playing")).map(|r| {
+        let body = r.json();
+        assert_eq!((&body["PlayMethod"], &body["CanSeek"], &body["LiveStreamId"]), (&"Transcode".into(), &false.into(), &LIVE_STREAM_ID.into()));
+        (r.line.split(' ').nth(1).unwrap(), body["PositionTicks"].as_i64().unwrap() / 10_000_000)
+    }).collect();
+    assert_eq!(sent, [("/Sessions/Playing", 0), ("/Sessions/Playing/Progress", 20), ("/Sessions/Playing/Stopped", 30)]);
+    assert!(live_closes(&seen).is_empty(), "{seen:?}");
+}
+
+/// **What was asked for says that a channel plays, not the server's answer.** A source that is not
+/// marked endless, or that names no live stream, is a channel's all the same: it can not be sought, its
+/// position counts from where it started, and a conversion of it names no media source.
+#[test]
+fn a_channel_stays_one_whatever_its_source_says() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let info = live_info_answering(false, Some(&format!("/videos/{JF_GUID}/stream.ts?VideoCodec=h264&AudioCodec=aac&PlaySessionId=ps-loopback")))
+        .replace(r#""IsInfiniteStream":true"#, r#""IsInfiniteStream":false"#)
+        .replace(&format!(r#""LiveStreamId":"{LIVE_STREAM_ID}","#), "");
+    assert!(!info.contains("LiveStreamId") && info.contains(r#""IsInfiniteStream":false"#), "{info}");
+    let lb = loopback(info);
+    channel(&lb, "jf-live-1", false);
+    report(&lb, "jf-live-1", crate::catalog::TimelineState::Playing, 95_443_000);
+    encode(&lb, "jf-live-2", "jf-live-1", 0, crate::catalog::EncodeContract { no_video_copy: true, ..Default::default() });
+    report(&lb, "jf-live-2", crate::catalog::TimelineState::Playing, 95_463_000);
+    let seen = lb.finish();
+
+    let asked: Vec<_> = seen.iter().filter(|r| r.line.contains("/PlaybackInfo")).map(|r| r.json()["MediaSourceId"].clone()).collect();
+    assert_eq!(asked, [serde_json::Value::Null, serde_json::Value::Null], "a channel names no media source");
+    let sent: Vec<_> = seen.iter().filter(|r| r.line.starts_with("POST /Sessions/Playing")).map(|r| {
+        let body = r.json();
+        (body["CanSeek"].as_bool().unwrap(), body["PositionTicks"].as_i64().unwrap() / 10_000_000)
+    }).collect();
+    assert_eq!(sent, [(false, 0), (false, 20)]);
+}
+
+/// A server that did not take the stop has closed nothing: the client closes the stream itself.
+#[test]
+fn a_live_channel_whose_stop_is_refused_closes_its_live_stream_itself() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = loopback(live_info());
+    negotiate_direct(&lb);
+    report(&lb, "jf-remote", crate::catalog::TimelineState::Playing, 1_000);
+    lb.refuse_stops();
+    stop(&lb, "jf-remote", 5_000, true);
+    let seen = lb.finish();
+
     let closes = live_closes(&seen);
     assert_eq!(closes.len(), 1, "{seen:?}");
     assert_eq!(query_param(&closes[0].line, "liveStreamId"), Some(LIVE_STREAM_ID), "{}", closes[0].line);
-    assert!(seen.iter().position(|r| r.line.contains("/Sessions/Playing/Stopped")) < seen.iter().position(|r| r.line.contains("/LiveStreams/Close")));
 }
 
 /// A channel stopped before its first picture opened the tuner all the same: it reports nothing
@@ -702,21 +758,117 @@ fn a_live_channel_that_never_showed_a_picture_still_closes_its_live_stream() {
     assert_eq!(live_closes(&seen).len(), 1, "{seen:?}");
 }
 
-/// A re-negotiation (a track switch, a reconnect) opens another consumer of the same channel, so the
-/// playback it replaced closes ITS consumer when it is retired, though a direct play has no encoder
-/// to end.
+/// A server that converts the channel, whatever it is asked for.
+fn converting_channel() -> JfLoopback {
+    loopback(live_info_answering(false, Some(&format!(
+        "/videos/{JF_GUID}/stream.ts?VideoCodec=h264&AudioCodec=aac&LiveStreamId={LIVE_STREAM_ID}&TranscodeReasons=VideoCodecNotSupported&PlaySessionId=ps-loopback"
+    ))))
+}
+
+/// **One playback of a channel has one stream on the server**, however often its conversion is replaced. A
+/// change of quality, audio or subtitle names the open stream and opens nothing, as in the web client's
+/// `changeStream`. When the server no longer has the stream, because it closed it by itself meanwhile, the
+/// channel is opened as at the start, in the same go. Leaving it closes what is open, once, whether the new
+/// conversion was taken, given up, or came after the viewer had left.
+///
+/// Not in the table: the server closing it by itself while somebody else watches. That takes this app's share
+/// of a stream that stays open, and no answer says so.
 #[test]
-fn retiring_a_replaced_live_playback_closes_its_live_stream() {
+fn a_channel_that_goes_on_keeps_its_one_live_stream() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then { Taken, GivenUp, LeftBefore }
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
-    let lb = loopback(live_info());
-    negotiate_direct(&lb);
-    let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
-    assert!(client.transcode_stop("jf-remote"));
-    let seen = lb.finish();
+    let contract = crate::catalog::EncodeContract { no_video_copy: true, ..Default::default() };
+    let playing = crate::catalog::TimelineState::Playing;
+    for (others, before_10_11, gone) in [(0, false, false), (0, false, true), (0, true, false), (0, true, true), (1, false, false), (1, true, false)] {
+        for then in [Then::Taken, Then::GivenUp, Then::LeftBefore] {
+            let case = format!("{others} others, before 10.11 {before_10_11}, gone {gone}, {then:?}");
+            let lb = converting_channel();
+            *lb.live.lock().unwrap() = crate::jf::live_stream_fixture::LiveStream::watched_by(others, before_10_11);
+            let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
+            let left_open = || lb.live.lock().unwrap().left_open();
+            channel(&lb, "a", true);
+            report(&lb, "a", playing, 1_000);
+            if gone { lb.live.lock().unwrap().closed_by_the_server(); }
+            match then {
+                Then::Taken => {
+                    for (next, before) in [("b", "a"), ("c", "b")] {
+                        encode(&lb, next, before, 0, contract);
+                        assert!(client.transcode_stop(before));
+                        assert_eq!(left_open(), 1, "{case}: {next} plays");
+                        report(&lb, next, playing, 2_000);
+                    }
+                    stop(&lb, "c", 5_000, true);
+                }
+                Then::GivenUp => {
+                    encode(&lb, "b", "a", 0, contract);
+                    assert!(client.transcode_stop("b"));
+                    assert_eq!(left_open(), 1, "{case}: a plays on");
+                    stop(&lb, "a", 5_000, true);
+                }
+                Then::LeftBefore => {
+                    stop(&lb, "a", 5_000, true);
+                    encode(&lb, "b", "a", 0, contract);
+                    assert!(client.transcode_stop("b"));
+                }
+            }
+            assert_eq!(left_open(), 0, "{case}: the channel was left");
+            let seen = lb.finish();
+            let asks: Vec<_> = seen.iter().filter(|r| r.line.contains("/PlaybackInfo")).map(JfRequest::json).collect();
+            let named = |ask: &serde_json::Value| (ask["LiveStreamId"].as_str().map(str::to_owned), ask["MediaSourceId"].as_str().map(str::to_owned));
+            let open = (Some(LIVE_STREAM_ID.to_owned()), Some(JF_GUID.to_owned()));
+            if then != Then::LeftBefore {
+                // its media source goes with the stream: the server hears the choice of tracks only for the one that is named
+                assert_eq!((named(&asks[0]), named(&asks[1])), ((None, None), open), "{case}");
+            }
+            if then == Then::Taken {
+                assert_eq!(asks.len(), if gone { 4 } else { 3 }, "{case}: {asks:?}");
+            }
+        }
+    }
+}
 
-    assert_eq!(live_closes(&seen).len(), 1, "{seen:?}");
-    assert!(posts(&seen, "/Sessions/Playing/Stopped").is_empty(), "{seen:?}");
+/// The muted preview has a stream of its own beside the playback it turns into: each closes one, in either order.
+#[test]
+fn a_preview_and_its_playback_each_close_their_own_live_stream() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    for preview_first in [true, false] {
+        let lb = converting_channel();
+        let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
+        channel(&lb, "preview", true);
+        if preview_first { client.release("preview"); }
+        channel(&lb, "a", true);
+        if !preview_first { client.release("preview"); }
+        assert_eq!(lb.live.lock().unwrap().left_open(), 1, "preview first: {preview_first}");
+        report(&lb, "a", crate::catalog::TimelineState::Playing, 1_000);
+        stop(&lb, "a", 5_000, true);
+        assert_eq!(lb.live.lock().unwrap().left_open(), 0, "preview first: {preview_first}");
+        lb.finish();
+    }
+}
+
+/// The server opens the stream before it says how the channel can be played. When that is not at all, for an
+/// account that may not convert, nobody plays the stream, and no stop will close it. An ask that goes on with
+/// a playing channel leaves that one's stream alone.
+#[test]
+fn a_channel_that_is_refused_leaves_no_live_stream_open() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = loopback(live_info_answering(false, None));
+    assert!(matches!(ask_for(&lb, "refused", true, true, false), crate::catalog::Negotiation::Refused(_)));
+    assert_eq!(lb.live.lock().unwrap().left_open(), 0);
+    lb.answer_playback_info(&live_info());
+    channel(&lb, "a", true);
+    lb.answer_playback_info(&live_info_answering(false, None));
+    let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
+    let rk = jf_rk();
+    let spec = transcode_spec(&rk, "b", "b", "a", crate::catalog::TranscodeOffset::from_seconds(0), 0, 0, Default::default(), nj_platform::devcaps::caps());
+    assert!(matches!(client.transcode(&spec), crate::catalog::Negotiation::Refused(_)));
+    client.transcode_stop("b");
+    assert_eq!(lb.live.lock().unwrap().left_open(), 1, "a plays on");
+    lb.finish();
 }
 
 /// **A Live TV preview ends what it opened, and reports nothing.** The channel list's preview window
@@ -727,25 +879,17 @@ fn retiring_a_replaced_live_playback_closes_its_live_stream() {
 fn stopping_a_live_preview_closes_its_live_stream_and_reports_nothing() {
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
-    let lb = loopback(live_info());
-    negotiate_direct(&lb);
+    let lb = converting_channel();
+    channel(&lb, "jf-live-1", true);
+    encode(&lb, "jf-live-2", "jf-live-1", 0, Default::default()); // its sound was refused, say
     ps.cur_sid = lb.sid;
-    ps.sess = "jf-remote".into();
+    ps.sess = "jf-live-1".into();
+    install_active_encoder("jf-live-2");
     ps.preview = true;
-    ps.request = Some(PlaybackRequest {
-        sid: lb.sid,
-        rk: jf_rk(),
-        part: "/LiveTv/Channels/ch1".into(),
-        vcodec: String::new(),
-        acodec: String::new(),
-        title: "Channel".into(),
-        ctx: String::new(),
-        preview: true,
-        tracks: None,
-        order: None,
-    });
+    ps.request = Some(channel_request(&lb, true));
     scrobble_stop(&mut ps, None, None, false);
     assert!(lb.await_line("/LiveStreams/Close"), "the preview's stop closed nothing");
+    assert_eq!(lb.live.lock().unwrap().left_open(), 0);
     let seen = lb.finish();
 
     assert_eq!(live_closes(&seen).len(), 1, "{seen:?}");
@@ -756,10 +900,19 @@ fn stopping_a_live_preview_closes_its_live_stream_and_reports_nothing() {
 /// A trailer preview opened nothing: its stop sends nothing at all.
 #[test]
 fn a_trailer_preview_releases_nothing() {
-    assert!(preview_release_identities(false, "jf-remote", "jf-remote").is_empty());
-    assert_eq!(preview_release_identities(true, "jf-remote", "jf-remote"), vec!["jf-remote".to_owned()]);
-    assert_eq!(preview_release_identities(true, "a", "b"), vec!["a".to_owned(), "b".to_owned()]);
-    assert_eq!(preview_release_identities(true, "", ""), Vec::<String>::new());
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = loopback(remote_info(r#"{"User-Agent":"ua"}"#, true, None));
+    negotiate_direct(&lb);
+    let asked = lb.seen().len();
+    ps.cur_sid = lb.sid;
+    install_active_encoder("jf-remote");
+    ps.preview = true;
+    ps.request = Some(PlaybackRequest { item: PlayItem::for_test(lb.sid, &jf_rk(), "part").into(), preview: true, ..Default::default() });
+    scrobble_stop(&mut ps, None, None, false);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(lb.finish().len(), asked);
+    install_active_encoder("");
 }
 
 /// A file is not live: no `LiveStreamId` on its URL, nothing to close at its stop.
@@ -773,6 +926,6 @@ fn a_file_has_no_live_stream_to_name_or_close() {
     stop(&lb, "jf-remote", 5_000, true);
     let seen = lb.finish();
 
-    assert!(!n.live && !n.url.contains("LiveStreamId"), "{}", n.url);
+    assert!(!n.url.contains("LiveStreamId"), "{}", n.url);
     assert!(live_closes(&seen).is_empty(), "{seen:?}");
 }

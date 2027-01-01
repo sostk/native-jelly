@@ -49,7 +49,7 @@ So the fork inserts one word ahead of the keysym and leaves an ordinary
 `SDL_Keysym { scancode, sym }` at +20/+24. That one sentence explains the rest of this file:
 
 * **Codes with no `sym` are LG's own scancodes.** SDL's enumeration ends at 286
-  (`SDL_SCANCODE_AUDIOFASTFORWARD`); everything from **300 upwards** here — 300/301 channel, 450
+  (`SDL_SCANCODE_AUDIOFASTFORWARD`); everything from **300 upwards** here — 300/301 and 480/481 channel, 450
   play, 451/452 FF/RW, 482 BACK, 505 EXIT — is LG's private extension, for which SDL's keymap has
   no keycode, so `sym` arrives as 0. That is why the transport arms are matched in `wcode`.
 * **A code below ~290 in `wcode` is a KEYBOARD key**, and reading one as a remote button is the
@@ -117,8 +117,10 @@ before `SDL_Init` (§5).
 | --- | --- | --- | --- |
 | `75 \| 1<<30` | `sym` | `page_dir`, Library route only | page the grid up |
 | `78 \| 1<<30` | `sym` | `page_dir`, Library route only | page the grid down |
-| `300` | `wcode` | `page_dir`, Library route only | CH▲ pages up (evdev 402 `KEY_CHANNELUP`) |
-| `301` | `wcode` | `page_dir`, Library route only | CH▼ pages down (evdev 403 `KEY_CHANNELDOWN`) |
+| `300` | `wcode` | `page_dir`, Library route and a playing Live TV channel | CH▲ pages up, or tunes the next channel (evdev 402 `KEY_CHANNELUP`), for the remotes that send it |
+| `301` | `wcode` | `page_dir`, Library route and a playing Live TV channel | CH▼ pages down, or tunes the previous channel (evdev 403 `KEY_CHANNELDOWN`), for the remotes that send it |
+| `480` | `wcode` | `page_dir`, Library route and a playing Live TV channel | CH▲ of the MR26GA Magic Remote (webOS 11.2): pages up, or tunes the next channel. Evdev 293 in the translation table; measured from the remote, whose press the television's key log names `KEY_CHANNELUP`. `sym` 0. |
+| `481` | `wcode` | `page_dir`, Library route and a playing Live TV channel | CH▼ of the same remote: pages down, or tunes the previous channel. Evdev 294, `KEY_CHANNELDOWN` in the key log, `sym` 0. |
 | `8` | `sym` | `screens::search::SearchScreen::step`, while editing | backspace |
 | `156 \| 1<<30` | `sym` | `screens::search::SearchScreen::step`, while editing | the panel's **Clear all**. **Not producible from the evdev table** — it reaches us through the fork's own text/IME path, which is why it is measured but has no evdev provenance. |
 | `48..=57` | `sym` | `screens::profiles`, PIN keypad | type that digit into the PIN. `screens::profiles::digit_of` also reads the range out of `wcode`, where it is **not** a digit — §9. |
@@ -184,7 +186,8 @@ simulator before the fix — the digit `5` moved the grid focus a full page, and
 in the script acting on a different item. The real rocker, 300/301, was already bound beside them,
 so the two constants are **deleted**, not repointed: a constant that silently changes value is how a
 doc or a log predating the change comes to read as the opposite of what it says. `page_dir` now
-answers `SDLK_PAGEUP`/`SDLK_PAGEDOWN` and 300/301 and nothing else.
+answers `SDLK_PAGEUP`/`SDLK_PAGEDOWN` and the two rockers of §2, 300/301 and 480/481, and nothing
+else.
 
 Graded three ways: `page_dir(digit) == None` and `is_bound(digit) == true` in `ui::consts`' host
 tests, and the `k:53,34` row of `tests/keytable.json`, which is inert on all three recorded screens.

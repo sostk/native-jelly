@@ -190,6 +190,7 @@ fn wire(value: &impl serde::Serialize) -> Result<Value, &'static str> {
 /// decoded into executable requests. Keep these matches exhaustive so a new request/panel cannot
 /// silently inherit a payload-free tag or an unrelated domain's refusal.
 fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Value, &'static str> {
+    use crate::metadata::{PlayItem, What};
     use crate::screens::registry::{ContentPanel, ContentReq};
     Ok(match request {
         ContentReq::Push(arg) => json!({"push":content(arg)}),
@@ -197,9 +198,11 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
         ContentReq::Back => json!("back"),
         ContentReq::MainTab(tab) => json!({"main_tab":tab.strip_elem()}),
         ContentReq::Account => json!("account"),
-        ContentReq::PreviewStart { sid, rk, part, vcodec, acodec, title } =>
+        ContentReq::PreviewStart(PlayItem { sid, rk, part, vcodec, acodec, now }) => {
+            let title = if let What::Extra { name, .. } = &now.what { name.as_str() } else { "" };
             json!({"preview_start":{"sid":sid.raw(),"rk":rk,"part":part,
-                "vcodec":vcodec,"acodec":acodec,"title":title}}),
+                "vcodec":vcodec,"acodec":acodec,"title":title}})
+        }
         ContentReq::LivePreview { channel, window } =>
             json!({"live_preview":{"sid":channel.sid.raw(),"rk":channel.rk,"part":channel.part,
                 "window":[window.x, window.y, window.w, window.h]}}),
@@ -376,18 +379,19 @@ mod tests {
 
     #[test]
     fn controlled_content_records_preview_and_panel_payloads() {
+        use crate::metadata::PlayItem;
         use crate::screens::registry::{AppFx, ContentPanel, ContentReq};
         use serde_json::json;
         let sid = crate::catalog::ServerId::from_raw(7);
         let cases = [
-            (ContentReq::PreviewStart { sid, rk: "1001".into(), part: "/part".into(),
-                vcodec: "h264".into(), acodec: "aac".into(), title: "s12345678".into() },
+            (ContentReq::PreviewStart(PlayItem::extra(&crate::metadata::Detail { sid, ..Default::default() },
+                &crate::metadata::Extra { rk: "1001".into(), part: "/part".into(), vcodec: "h264".into(),
+                    acodec: "aac".into(), title: "s12345678".into(), ..Default::default() })),
                 json!({"preview_start":{"sid":7,"rk":"1001","part":"/part",
                     "vcodec":"h264","acodec":"aac","title":"s12345678"}})),
             (ContentReq::PreviewStop, json!("preview_stop")),
             (ContentReq::LivePreview {
-                channel: crate::catalog_fetch::PmsMovie { sid, rk: "ch1".into(), part: "/LiveTv/Channels/ch1".into(),
-                    ..Default::default() },
+                channel: PlayItem::for_test(sid, "ch1", "/LiveTv/Channels/ch1"),
                 window: crate::player::preview::Window { x: 1, y: 2, w: 3, h: 4 } },
                 json!({"live_preview":{"sid":7,"rk":"ch1","part":"/LiveTv/Channels/ch1","window":[1,2,3,4]}})),
             (ContentReq::PreviewTransport(None), json!({"preview_transport":null})),

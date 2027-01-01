@@ -80,6 +80,8 @@ pub struct QueueRow {
     pub title: String,
     /// `grandparentTitle` — the show, empty for a movie
     pub show_title: String,
+    /// `grandparentRatingKey` — the show's own key, empty for a movie
+    pub show_rk: String,
     /// `parentIndex` — season number (0 for a movie)
     pub season: i64,
     pub index: i64,
@@ -136,6 +138,7 @@ impl QueueRow {
             kind: m.kind,
             title: m.title,
             show_title: m.grandparent_title,
+            show_rk: m.grandparent_rating_key,
             season: m.parent_index,
             index: m.index,
             thumb: m.thumb,

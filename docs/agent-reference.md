@@ -660,7 +660,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   (`mod.rs` `Painter`/`View`), reusable components (`widgets.rs`/`table.rs`/`label.rs`/`icons.rs`),
   and, since phase 9 (Player was the last), no legacy screens at all — every route mounts an owned
   screen under `screens/`. The player's drawing/state modules (`appkit/player_hud.rs`,
-  `track_menu.rs`, `info_panel.rs`, `chapters_panel.rs`, `up_next.rs`, `more_menu.rs`,
+  `track_menu.rs`, `info_panel.rs`, `card_strip.rs` (with `chapters_panel.rs`, `channels_panel.rs` and `episodes_panel.rs`), `up_next.rs`, `more_menu.rs`,
   `timing_capsule.rs`, `skip_pill.rs`) and the Sources row model (`appkit/source_list.rs`) live in
   `rust-modules/src/appkit/`, the layer between `ui/` and `screens/` for widgets several screens
   share — they name application types, so not `ui/`, and the `sibling` gate keeps them out of
@@ -1029,7 +1029,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
 - **App-switch lifecycle (was a black-screen bug), handled in `app/run.rs` (the `0x103`–`0x106` arms of the frame loop):** the TV sends SDL app
   events — `0x103`/`0x104` (will/did enter **background**) and `0x105`/`0x106` (will/did enter
   **foreground**). On background during playback the loop **suspends the buffer-feed** (preserving the
-  session) and **PARKS the page stack**: `Dispatcher::suspend`, which sends `ScreenEvent::Suspend`
+  session; a channel's ends, `docs/jellyfin-playback.md`) and **PARKS the page stack**: `Dispatcher::suspend`, which sends `ScreenEvent::Suspend`
   down every mounted body and moves nothing. **It used to drop to Home and that was a bug**, fixed
   by restructure phase 12 (D1): writing `route = Home` turned into a `Root(Home)` that RETIRED the
   player entry and the page it was launched from, so `0x106` minted a fresh player over a stack

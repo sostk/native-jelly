@@ -786,7 +786,7 @@ fn a_live_channel_lets_the_server_choose_and_names_no_media_source() {
     restore_quality(Quality::Original);
     let lb = JfLoopback::start(live_info(), default_user());
     let rk = jf_rk();
-    let env = ResolveEnv::snapshot(&ps, crate::stores::metadata::MetadataStore::default().view(), lb.sid, &rk);
+    let env = ResolveEnv { live: true, ..ResolveEnv::snapshot(&ps, crate::stores::metadata::MetadataStore::default().view(), lb.sid, &rk) };
     let part = crate::jf::convert::live_part(JF_GUID);
     let plan = build_stream(&rk, &part, "", "", &env);
     let requests = lb.finish();

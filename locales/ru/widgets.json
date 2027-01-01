@@ -53,6 +53,7 @@
   "widgets.status.failed": "Ошибка воспроизведения",
   "widgets.player.info": "Инфо",
   "widgets.player.chapters": "Главы",
+  "widgets.player.episodes": "Серии",
   "widgets.card.new_episode": "Новая серия",
   "widgets.card.show_new_episode": "{show} · Новая серия",
   "widgets.card.season_episode": "С{season} • Э{episode}",

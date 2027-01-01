@@ -45,4 +45,6 @@ pub use api::{keep_unanswered, Jf, JfPage, JfSearch, JfShelf, PersonProfile, Una
 pub use listing::{Keep, KeepField};
 
 #[cfg(test)]
+pub(crate) mod live_stream_fixture;
+#[cfg(test)]
 pub(crate) mod live_tests;

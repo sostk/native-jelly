@@ -802,6 +802,34 @@ fn the_players_own_item_goes_with_the_player() {
     clear(test_state(), test_adapter());
 }
 
+/// What plays is read for the transport and the Info card where no open page has it already, and once:
+/// asking for the same item again waits for the read that is out. A channel, a trailer and a clip before
+/// the feature are no items of the library's own, so a read would say nothing more.
+#[test]
+fn what_plays_is_read_only_when_nothing_open_describes_it() {
+    use crate::catalog_fetch::{PmsMovie, KIND_CHANNEL};
+    use crate::stores::metadata::MetadataCmd::AskFor;
+    let _serial = nj_base::testlock::serial();
+    clear(test_state(), test_adapter());
+    let sid = crate::catalog::ServerId::UNSET;
+    let card = |rk: &str, kind| PlayItem::card(&PmsMovie { rk: rk.into(), part: "/p".into(), kind, ..Default::default() });
+    let ask = |item: PlayItem| { run(test_state(), test_adapter(), AskFor(item.into())); };
+    let film = Detail { rk: "open".into(), kind: "movie".into(), title: "Open".into(), ..Default::default() };
+    let trailer = PlayItem::extra(&film, &Extra { rk: "trailer".into(), ..Default::default() });
+    for (item, reads) in [(card("film", 0), 1), (card("episode", 3), 1), (card("channel", KIND_CHANNEL), 0),
+        (trailer, 0), (PlayItem::for_test(sid, "clip", "/p"), 0)] {
+        ask(item.clone());
+        ask(item.clone());
+        assert_eq!(test_adapter().run_held_detail_fetches_for_test(), reads, "{}", item.rk);
+        pump_detail(test_state(), test_adapter());
+    }
+    set_current_for_test(test_state(), Some(film.clone()));
+    ask(card("open", 0));
+    assert_eq!(test_adapter().run_held_detail_fetches_for_test(), 0, "its page is open");
+    assert_eq!(test_state().now.as_ref().map(|now| now.title.as_str()), Some("Open"));
+    clear(test_state(), test_adapter());
+}
+
 /// The page that comes on top is the current item at once. It is read again, but not while a read of
 /// it, its rows included, is still out.
 #[test]

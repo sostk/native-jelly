@@ -874,6 +874,34 @@ fn tracks_to_timing_hands_off_without_stacking_a_second_surface() {
     assert_eq!(left.len(), 1, "exactly one player-overlay surface once the fade settles");
 }
 
+/// **Captions rise once and come down once.** The strip's top is known from the frame that opens it, before it has
+/// faded in, and until it has gone. The track menu and the `…` menu leave the transport where it is.
+#[test]
+fn a_panel_over_the_transports_middle_has_a_top_as_long_as_it_is_on_screen() {
+    use crate::screens::player::overlay::OverlayKind;
+    let ps = crate::route::PlaybackSession::IDLE;
+    let _g = nj_base::testlock::serial();
+    let strip = Some(crate::appkit::card_strip::top());
+    let card = Some(crate::appkit::info_panel::top());
+    for (kind, top) in [(OverlayKind::Chapters, strip), (OverlayKind::Channels, strip), (OverlayKind::Episodes, strip),
+        (OverlayKind::Info, card), (OverlayKind::Tracks { tab: 1 }, None), (OverlayKind::More { quality: false }, None)] {
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        frame(&mut d, &mut rig, AppArg::Player, tick(0), vec![]);
+        assert_eq!(player_panel_top(&d), None);
+        open_player_overlay(&ps, crate::stores::metadata::MetadataStore::default().view(), &mut d, kind);
+        frame(&mut d, &mut rig, AppArg::Player, tick(1), vec![]);
+        let phase = |d: &Dispatcher<AppHost>| d.nav.modals.surfaces.iter().find(|s| matches!(s.entry.arg, AppArg::PlayerOverlay(_))).map(|s| s.phase);
+        assert!(phase(&d).is_some_and(|phase| phase != Phase::Open), "{kind:?}: premise: still opening");
+        assert_eq!(player_panel_top(&d), top, "{kind:?}: as it opens");
+        dismiss_player_overlays(&mut d);
+        frame(&mut d, &mut rig, AppArg::Player, tick(2), vec![]);
+        assert_eq!((phase(&d), player_panel_top(&d)), (Some(Phase::Closing), top), "{kind:?}: while it closes");
+        for ms in 3..200 { frame(&mut d, &mut rig, AppArg::Player, tick(ms), vec![]); }
+        assert_eq!((phase(&d), player_panel_top(&d)), (None, None), "{kind:?}: once it has gone");
+    }
+}
+
 /// **`player_hud_policy` over every phase a surface can be in.** Opening, Open and
 /// Closing all count (a closing panel is still on screen); Hidden never does. A Tracks panel
 /// alone lifts the captions and leaves the transport alone; the capsule in ANY visible phase

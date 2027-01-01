@@ -1436,18 +1436,8 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
     let mut ps = crate::route::PlaybackSession::IDLE;
     let _g = nj_base::testlock::serial();
     reset_session(&mut ps);
-    let request = PlaybackRequest {
-        sid: ServerId::UNSET,
-        rk: "episode-42".into(),
-        part: "/library/parts/987/1700000000/file.mkv".into(),
-        vcodec: "hevc".into(),
-        acodec: "eac3".into(),
-        title: "Episode".into(),
-        ctx: "S01 E02".into(),
-        preview: false,
-        tracks: None,
-        order: None,
-    };
+    let item = PlayItem::new(ServerId::UNSET, "episode-42", "/library/parts/987/1700000000/file.mkv", ("hevc", "eac3"), Default::default());
+    let request = PlaybackRequest { item: item.into(), ..Default::default() };
     { let s = &mut ps; {
         s.request = Some(request.clone());
         s.requested_resume_ns = 3_600_000_000_000;

@@ -53,6 +53,7 @@
   "widgets.status.failed": "Не ўдалося прайграць",
   "widgets.player.info": "Звесткі",
   "widgets.player.chapters": "Раздзелы",
+  "widgets.player.episodes": "Серыі",
   "widgets.card.new_episode": "Новая серыя",
   "widgets.card.show_new_episode": "{show} · Новая серыя",
   "widgets.card.season_episode": "С{season} • Серыя {episode}",
