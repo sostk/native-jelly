@@ -2,7 +2,8 @@
 
 Settings has **Video & playback** and **Audio & subtitle languages** pages. Quality and Direct Play
 are saved on this television; language preferences are saved to the signed-in Jellyfin user on
-the server and are shared with that user's other Jellyfin clients.
+the server and are shared with that user's other Jellyfin clients. *Prefer external subtitles*
+stands beside them but is saved on this television.
 
 ## Quality and Direct Play
 
@@ -110,18 +111,24 @@ LG soundbar on eARC.
 
 ## Jellyfin user preferences
 
-**Audio & subtitle languages** edits the four playback fields of the signed-in user's Jellyfin
+**Audio & subtitle languages** edits six playback fields of the signed-in user's Jellyfin
 `UserConfiguration` (`jf/preferences.rs`, issue #41):
 
 | Row | Field | Options |
 |---|---|---|
 | Preferred audio language | `AudioLanguagePreference` | No preference, or one of the server's languages |
-| Subtitles | `SubtitleMode` | As the file marks them (`Default`), When audio isn't in the subtitle language (`Smart`), Always, Only forced subtitles (`OnlyForced`), Off (`None`) |
+| Subtitles | `SubtitleMode` | External files and marked tracks (`Default`), When audio isn't in the subtitle language (`Smart`), Always, Only forced subtitles (`OnlyForced`), Off (`None`) |
 | Subtitle language | `SubtitleLanguagePreference` | No preference, or one of the server's languages |
+| Keep the last subtitle track | `RememberSubtitleSelections` | On, Off (a switch) |
 | Default audio track | `PlayDefaultAudioTrack` | Play the file's default track, or Prefer my audio language |
+| Keep the last audio track | `RememberAudioSelections` | On, Off (a switch) |
 
-The values live on the server, per user, so every Jellyfin client of that user shares them, and
-nothing is stored on the television. Playback reads them from `/Users/Me` at each start
+The two "keep the last" switches are the web client's "Set audio/subtitle track based on previous
+item", on when the server does not send them; what they do is under "Which tracks start" in
+`docs/jellyfin-playback.md`.
+
+These six values live on the server, per user, so every Jellyfin client of that user shares them,
+and none of them is stored on the television. Playback reads them from `/Users/Me` at each start
 (`Jf::language_prefs`), so a save applies from the next playback.
 
 A load reads `GET /Users/Me` (its `Id` must be the signed-in user, or the answer is refused as
@@ -132,13 +139,25 @@ visible and selected.
 
 `POST /Users/Configuration?userId=` replaces the WHOLE configuration, so a save reads
 `/Users/Me` again, changes only the field picked, and sends every other field back as the server
-gave it. If the four fields no longer match what the page showed (another client changed them),
+gave it. If the six fields no longer match what the page showed (another client changed them),
 the save is refused as stale and the page reloads instead of overwriting a change nobody saw. A
 pick of the value already checked sends nothing. Confirmed values stay authoritative if a save
 fails; the page offers Retry. A request captured under one sign-in cannot be saved under another.
 
 Jellyfin has no forced-subtitle preference beside the mode, so the Plex-era *Forced subtitles*
 row is gone; `OnlyForced` is a Subtitles mode.
+
+### Prefer external subtitles
+
+A switch in its row, off by default and saved on this television (`prefer_external_subtitles`),
+because Jellyfin has no user setting for it. On, a text file beside the video starts before the
+tracks inside it when it is in the subtitle language or names no language; with no subtitle language
+set, any text file does. A file in another language gives way to full embedded subtitles in the
+subtitle language, in `Default` only to those that are flagged as default in the video. The setting
+works in the modes that start subtitles by themselves: `Default`, `Always`, and `Smart` when the
+audio is not in the subtitle language. In the last two a file without a language then also starts
+where the server's rule finds no track. The rule is `route::plan::choose_subtitle`; the row is a
+`Switch` of `screens::preferences`, the form of an On/Off setting on these pages.
 
 ## Verification boundary
 

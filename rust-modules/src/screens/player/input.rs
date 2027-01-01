@@ -274,6 +274,12 @@ impl HudState {
         self.dismissed = false;
     }
 
+    /// A play queue read late can turn the offer over the closing credits into Up Next. It names
+    /// the same segment, so forget that the segment was offered: Up Next raises the transport.
+    pub(crate) fn queue_arrived(&mut self) {
+        self.last_offer.take_if(|(kind, _)| *kind == crate::metadata::MarkerKind::Credits);
+    }
+
     /// **A fresh segment offer has arrived** — the loop calls this once per segment. `shown` is
     /// whether the transport is on screen.
     ///
@@ -626,6 +632,20 @@ mod hud_visibility_tests {
             hud.offer_began(slot(MarkerKind::Credits, true, true), false, now);
             assert!(hud.visible(&ps, now, false), "Up Next still raises it: its countdown must be seen");
         });
+    }
+
+    /// The queue came in during the credits: the row's Skip becomes Up Next over the same segment,
+    /// which must count as a new offer.
+    #[test]
+    fn a_queue_read_during_the_credits_offers_up_next_again() {
+        use crate::metadata::MarkerKind;
+        let mut hud = HudState::IDLE;
+        hud.last_offer = Some((MarkerKind::Intro, 1_000));
+        hud.queue_arrived();
+        assert_eq!(hud.last_offer, Some((MarkerKind::Intro, 1_000)), "an intro is not affected");
+        hud.last_offer = Some((MarkerKind::Credits, 9_000));
+        hud.queue_arrived();
+        assert_eq!(hud.last_offer, None);
     }
 
     /// The resting-position clause, the other half of the same call: an offer never takes the ring

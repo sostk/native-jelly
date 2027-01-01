@@ -209,3 +209,19 @@ fn subtitle_modes_round_trip_and_unknown_reads_as_default() {
     assert_eq!(SubtitleMode::parse("smart"), SubtitleMode::Smart);
     assert_eq!(SubtitleMode::parse("Sometimes"), SubtitleMode::Default);
 }
+
+/// The two "remember" fields are on when the server does not send them, and a save writes only the
+/// one asked for.
+#[test]
+fn the_remember_fields_are_on_when_unsent_and_saved_one_at_a_time() {
+    let mut server = Server::new(config());
+    let base = load(&mut server).unwrap();
+    assert!(base.preferences.remember_audio_selections && base.preferences.remember_subtitle_selections);
+    server.calls.clear();
+    let saved = save(&mut server, &base, PreferenceUpdate { remember_subtitle_selections: Some(false), ..Default::default() }).unwrap();
+    assert!(!saved.preferences.remember_subtitle_selections && saved.preferences.remember_audio_selections);
+    let mut expected = config();
+    expected["RememberSubtitleSelections"] = json!(false);
+    expected["SubtitleLanguagePreference"] = Value::Null;
+    assert_eq!(server.calls.last().unwrap().2.clone().unwrap(), expected);
+}

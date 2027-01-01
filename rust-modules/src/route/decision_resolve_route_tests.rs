@@ -681,6 +681,28 @@ fn hls_commit_during_a_staged_user_contract_merges_only_physical_fields() {
     reset_player_control_for_test(&ps);
 }
 
+/// A conversion refresh that fails leaves subtitles off by the viewer's choice, as before the pick.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_refused_subtitle_change_keeps_the_viewers_off() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let previous = route_projection(&ps);
+    ps.url = "http://fixture.invalid/live.mkv".into();
+    ps.tsession = "live".into();
+    ps.sub_off = true;
+    reset_player_control_for_test(&ps);
+
+    commit_subtitle_selection(&mut ps, 0, 5, true);
+    let action = claim_route_action().expect("the conversion is refreshed for the pick");
+    finish_route_action(&mut ps, &action, RouteApplyResult::Rejected);
+
+    assert_eq!((cur_sub_sid(&ps), ps.sub_off), (0, true));
+
+    install_route_projection(&mut ps, &previous);
+    reset_player_control_for_test(&ps);
+}
+
 #[test]
 #[cfg(feature = "devtriggers")]
 fn rejected_user_retranscode_keeps_the_physical_worker_authorized() {
@@ -1447,6 +1469,7 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
         preview: false,
         tracks: None,
         order: None,
+        carried: None,
     };
     { let s = &mut ps; {
         s.request = Some(request.clone());

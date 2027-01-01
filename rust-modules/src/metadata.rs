@@ -890,6 +890,18 @@ pub(crate) struct Stream {
     /// Video track only: chroma subsampling as PMS spells it, e.g. `"4:2:0"`.
     pub(crate) chroma: String,
     pub(crate) title: String,
+    /// The server's `DisplayTitle`, as sent: one of the things the next title's tracks are
+    /// compared by (`route::plan::rank_stream_type`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) display_title: String,
+    /// The server names this track as the version's default: its own rule's answer, or the track
+    /// it remembers for this user (`route::plan::keep_tracks` tells them apart).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) server_default: bool,
+    /// On a subtitle track: the server's default for the version is Off (index -1), which only a
+    /// remembered choice gives.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) server_off: bool,
     pub(crate) sdh: bool,
     pub(crate) ad: bool,
     pub(crate) forced: bool,
@@ -2483,6 +2495,9 @@ fn convert_streams(streams: &[crate::catalog::Stream]) -> Streams {
             forced: s.forced != 0,
             default: s.is_default != 0,
             title: s.title.clone(),
+            display_title: s.display_title.clone(),
+            server_default: s.server_default,
+            server_off: s.server_off,
             // embedded container streams carry no delivery key; sidecars do
             external: s.stream_type == 3 && !s.key.is_empty(),
             key: s.key.clone(),
@@ -2719,29 +2734,27 @@ fn cached_playing(state: &MetadataState, sid: crate::catalog::ServerId, rk: &str
 ///
 /// `part` is the version being played: its streams and frame size are the ones a multi-version item
 /// plays with. A part the response does not list (or an empty one) falls back to the first version.
-pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: &str) -> Option<PlayingItem> {
+///
+/// `Ok(None)` for a part played without an item (no `rk`); an item that could not be read is an
+/// error, never an item without tracks.
+pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: &str)
+    -> Result<Option<PlayingItem>, crate::catalog::NoAnswer>
+{
     if rk.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let it = crate::catalog::client_for(sid).and_then(|c| c.metadata(rk));
-    let version = it.as_ref().and_then(|it| {
-        it.media
-            .iter()
-            .find(|m| !part.is_empty() && m.part.first().is_some_and(|p| p.key == part))
-            .or_else(|| it.primary_media())
-    });
+    let it = crate::catalog::client_for(sid).ok_or(crate::catalog::NoAnswer::NoServer)?.playing_metadata(rk)?;
+    let version = it
+        .media
+        .iter()
+        .find(|m| !part.is_empty() && m.part.first().is_some_and(|p| p.key == part))
+        .or_else(|| it.primary_media());
     // Markers and chapters hang off the ITEM, streams off its first Part — so a part-less response
     // still yields both of those instead of discarding all three. `Client::metadata` already sends
     // `includeChapters=1` (plex/library.rs), so the Chapter[] is on the wire either way: taking it
     // here costs no request, and dropping it is what hid the Chapters tab on the episode path.
-    let markers = it
-        .as_ref()
-        .map(|it| convert_markers(&it.marker, it.duration))
-        .unwrap_or_default();
-    let chapters = it
-        .as_ref()
-        .map(|it| convert_chapters(&it.chapter))
-        .unwrap_or_default();
+    let markers = convert_markers(&it.marker, it.duration);
+    let chapters = convert_chapters(&it.chapter);
     let st = version
         .and_then(|m| m.part.first().map(|p| convert_streams(&p.stream)))
         .unwrap_or_default();
@@ -2749,11 +2762,8 @@ pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: 
     // the frame size rides the same version the streams come from (route.rs's direct-play gate
     // tests it against the device bound — see the field doc)
     let (width, height, bitrate) = version.map(|m| (m.width, m.height, m.bitrate)).unwrap_or((0, 0, 0));
-    let blur = it
-        .as_ref()
-        .and_then(|it| it.ultra_blur_colors)
-        .and_then(|u| u.corners());
-    Some(PlayingItem {
+    let blur = it.ultra_blur_colors.and_then(|u| u.corners());
+    Ok(Some(PlayingItem {
         sid,
         rk: rk.to_string(),
         part: version.and_then(|m| m.part.first()).map(|p| p.key.clone()).unwrap_or_default(),
@@ -2767,7 +2777,7 @@ pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: 
         markers,
         chapters,
         blur,
-    })
+    }))
 }
 
 /// Retire BOTH descriptions of the item that was playing, together.

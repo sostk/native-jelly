@@ -63,6 +63,9 @@ pub struct UserConfiguration {
     /// `Default | Always | OnlyForced | None | Smart`.
     pub subtitle_mode: String,
     pub play_default_audio_track: bool,
+    /// Both are on when the server does not send them, as on the server.
+    pub remember_audio_selections: Option<bool>,
+    pub remember_subtitle_selections: Option<bool>,
     pub enable_next_episode_auto_play: bool,
     pub ordered_views: Vec<String>,
     pub my_media_excludes: Vec<String>,

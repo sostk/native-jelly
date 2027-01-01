@@ -478,6 +478,11 @@ impl PlayerScreen {
             && self.hud_policy != HudPolicy::Hidden
     }
 
+    /// Is a channel number being typed?
+    pub(crate) fn typing_channel(&self) -> bool {
+        self.channel_entry.open()
+    }
+
     /// **Push this frame's [`HudPolicy`]** (`app/run.rs`, from `bridge::player_hud_policy`) — and
     /// the ONE place a HUD-hiding surface's close becomes a dismissed transport. On the falling
     /// edge out of [`HudPolicy::Hidden`] (the capsule's surface has just left, whatever closed it:
@@ -1624,8 +1629,10 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Screen<H> for Playe
         // the scrim; BEFORE the overlay panels, which the container draws above this page.
         crate::appkit::player_hud::draw_readout(ps, self.busy, now, self.failure_sel, f.measure);
         if self.channel_entry.open() {
-            let reach = self.channel_entry.best(channel_numbers(ps)).and_then(|at| crate::route::channel_lineup(ps).get(at))
-                .map(|row| row.title.as_str());
+            let lineup = crate::route::channel_lineup(ps);
+            // A playing channel's lineup holds it at least, so an empty one has not been read.
+            let reach = (!lineup.is_empty()).then(|| self.channel_entry.best(channel_numbers(ps))
+                .and_then(|at| lineup.get(at)).map(|row| row.title.as_str()));
             channel_entry::draw(f.painter, &self.channel_entry, reach, channel_entry::TOP, f.measure);
         }
         if self.repair_alert.visible() {

@@ -138,7 +138,54 @@ prints all of this once per process:
 jf: capabilities video=h264,hevc audio=aac,ac3,eac3 channels=- containers=mkv,mp4,m4v,mov max=3840x2176 bitrate=unbounded dv=… hdr10=yes hlg=yes hw_decode=yes passthrough=unknown table=measured
 ```
 
+## Which tracks start
+
+For audio and for subtitles, the first of these that names a track
+(`route::plan::keep_tracks`, one function for every way into playback):
+
+1. **The track that was on in the title before**, when playback goes from one title to the next
+   (the end of an episode, Up Next, Next, Previous, a drawn shuffle). This is the web client's
+   `autoSetNextTracks` (jellyfin-web `playbackmanager.js`, read at v12.4): each track of the new
+   title scores same codec 1, same place among the tracks of its kind 1, same `DisplayTitle` 2 and
+   same language other than `und` 2, and the best with 3 or more is taken
+   (`route::plan::rank_stream_type`). Whether somebody picked the track or the rule did makes no
+   difference. Off is carried when somebody chose it; subtitles that the rule left off are not. In
+   the web client a carried track also beats one chosen for the title in the queue, and so it does
+   here. A Cinema Mode clip carries nothing to the film.
+2. **The choice made for this title**: the track chooser on its page, a command from another
+   client, or a retry.
+3. **The track the server remembers** for the user and the title, Off included. The server names it
+   as `DefaultAudioStreamIndex` / `DefaultSubtitleStreamIndex` of the item's media source and does
+   not say whether that is a memory or its own rule's answer
+   (`MediaSourceManager.SetDefault{Audio,Subtitle}StreamIndex`, v12.4). The client applies the
+   server's rule to the same tracks, without *Prefer external subtitles*: a different answer is a
+   remembered one, and an equal one is left to the rule below. Where the two rules differ for
+   another reason (Jellyfin 10.10), the client starts what the server names, as the web client
+   does. A playback started from a title page uses the item that page has read, so after a preference
+   was changed on another client the old answer can count as a memory until the page reads the item
+   again. This app reports `-1` whenever no subtitle is on, so a title played here without one is
+   remembered as off, also when nobody chose that.
+4. The rule: the audio preferences (`route::plan::audio_intents`), and "Subtitles" below.
+
+1 and 3 obey the user's `RememberAudioSelections` and `RememberSubtitleSelections`, on when the
+server does not send them; both are rows in Settings (`docs/playback-settings.md`). A subtitle the client cannot draw takes no part. An audio track the
+television cannot play is carried only into a conversion that happens anyway: unlike a pick on the
+title's page it never causes one, and direct play takes the first playable track in its language,
+else the track the rule would take.
+
 ## Subtitles
+
+Which one starts when nothing above names a track: the one the server's own rule
+gives (`MediaStreamSelector.GetDefaultSubtitleStreamIndex`, which `route::plan::choose_subtitle`
+follows; read on `master` 2026-12-25). Servers 10.11 and 12.0 have the same rule, except that the
+order between the spellings of one language (`GetLanguageRank`) is on `master` only. Servers 10.10
+have an older one, so there a title can start with another track here than in the web client: a
+forced track comes before one flagged default and counts in any language, and `Smart` and `Always`
+start what `Default` would when no track is in the preferred language or none is set. In
+`SubtitleMode` `Default` the rule gives an external file, else a track flagged default, else a
+forced one; the preferred language only decides between equals. `Smart` and `Always` take the
+preferred language, and with no preferred language any track. The function's comment lists where
+this client differs, and what *Prefer external subtitles* changes (`docs/playback-settings.md`).
 
 Direct play draws the file's own track: the embedded renderer, or the sidecar file for an
 external one. A conversion asks for the same pick in `SubtitleStreamIndex` — else the sidecar the
@@ -195,6 +242,29 @@ dashboard derives "Remux"/"Direct Stream" from. `DirectStream` (a static stream 
 server marks `SupportsDirectStream` only) never occurs on 10.10–12: `MediaInfoHelper` forces
 `EnableDirectStream` off and sets `SupportsDirectStream = SupportsDirectPlay`.
 
+## When a read at the start fails
+
+A failed read is never taken for an answer of "there is none".
+
+* **The item** (`GET /Items/{id}`): its tracks, size, Dolby Vision and chapters decide how it
+  plays, so the start fails with the failure read-out and *Try again* (`Jf::playing_metadata`). An
+  open title page stands in for the request.
+* **Its segments** (`GET /MediaSegments/{id}`) only give Skip Intro and the credits marker, so the
+  title plays without them and the event log says so (`Jf::segments`). They are not asked again. A
+  404 is a server without that route.
+* **The account's settings** (`GET /Users/Me`): the ones read or saved last for this user on this
+  server stand, kept in memory while the app runs (`jf::preferences`). If none were, the defaults
+  apply and the event log says so. The report then names the tracks that played, which the server
+  keeps as this user's choice for the title if the account remembers selections (see below), and
+  later starts take that over the language preference.
+* **The play queue** (an episode's neighbours, the places around it in a shuffle, the channel
+  list): the title plays with no queue, which is not a queue of one (`Jf::create_play_queue`). It
+  is read again when something needs it: the row of controls is shown, playback reaches the
+  closing credits or the tail, a channel key or number is pressed (`route::note_queue_needs`,
+  `route::press_for_queue`). There is no timer. A repeat that fails changes nothing. A CH▲ / CH▼
+  or previous-channel press is applied when the list arrives; a number is matched against the list
+  if it arrives while the badge is up.
+
 ## Session lifecycle
 
 One *playback* may use several *encoders*: a seek, a track switch, a quality change and every
@@ -204,7 +274,11 @@ resumed conversion re-negotiate under a new `PlaySessionId` (web does the same i
   session key, `started = false`.
 * The first timeline report sends `/Sessions/Playing` and stamps `PlaybackStartTimeTicks`; later
   ones send `/Progress` with the same stamp, `IsPaused`, positions in ticks, the indexes,
-  `PlaylistItemId` when the queue has one.
+  `PlaylistItemId` when the queue has one. `SubtitleStreamIndex` is `-1` while no subtitle is on.
+  While the user's settings remember subtitle selections, the server keeps the index from each
+  `/Progress` as the choice for that title (`UpdatePlaybackSettings`) and offers it to every client
+  as `DefaultSubtitleStreamIndex`; a report without the field leaves the choice as it is on 12.x and
+  clears it on 10.10 and 10.11.
 * When the reporter reports (`player::threads::timeline_thread`): `/Sessions/Playing` as soon as
   the Engine has presented its first picture (`SHARED.seen_frame`) and knows the duration — not
   after a first 10-second wait. A direct play reads the duration from the file and an HLS
@@ -265,7 +339,7 @@ resume percentages, `docs/jf-spikes.md`).
 | any other `ErrorCode` | `Refused(Unrecognized(code))` | `server_refused` |
 | no media source | `Refused(NoMediaSource)` | `server_no_media_source` |
 | neither direct play nor `TranscodingUrl` | `Refused(NoDeliveryMethod)` | `server_no_delivery` |
-| transport failure, unknown item, malformed body | `Unreachable` | the existing network failure read-out |
+| transport failure, unknown item, malformed body, or the same from the read of the item | `Unreachable` | the existing network failure read-out |
 | Force Direct Play could not play the original | — | `forced_*` (unchanged) |
 
 The technical code goes to the event log (`jf: playbackinfo refused item=… code=…`); the failure
@@ -307,6 +381,13 @@ Automated (host, `make check`; loopback Jellyfin in `route/decision_test_support
 | Audio by language / PlayDefaultAudioTrack | `plan_tests::the_users_audio_language_preference_picks_the_track` |
 | Smart direct play sibling track | `plan_tests::smart_direct_play_asks_for_the_ac3_sibling_of_a_truehd_default` |
 | SubtitleMode Always | `plan_tests::subtitle_mode_always_turns_on_the_preferred_language` |
+| Every SubtitleMode starts the track the server would | `track_selection_tests::every_subtitle_mode_starts_the_track_the_server_would` |
+| Smart is judged by the audio that will play, also on a conversion | `plan_tests::smart_subtitles_are_judged_by_the_audio_a_conversion_carries` |
+| *Prefer external subtitles*, on and off | `track_selection_tests::preferring_external_subtitles_moves_only_the_files_a_viewer_can_mean`, `plan_tests::a_playback_follows_the_external_subtitle_setting` |
+| An external file that starts by itself, on a direct play and on a conversion | `plan_tests::an_external_file_that_starts_by_itself_is_asked_for_on_every_path` |
+| The next episode keeps the track that was on, and Off | `carried_tracks_tests::the_next_episode_keeps_the_subtitle_that_was_on`, `carried_tracks_tests::off_picked_by_hand_carries_to_the_next_episode` |
+| A title played again takes what the server remembers | `carried_tracks_tests::a_title_the_viewer_comes_back_to_keeps_the_tracks_the_server_remembers` |
+| The score, and a remembered track told from the rule's answer | `track_selection_tests::the_track_of_the_next_title_is_scored_as_the_web_client_scores_it`, `track_selection_tests::a_remembered_track_is_told_from_the_rules_own_answer` |
 | Conversion carries the preferred text subtitle as the server's file, video copied | `plan_tests::a_conversion_carries_the_preferred_subtitle_as_the_servers_external_file` |
 | Muxed subtitle drawn at the output's ordinal 0 | `plan_tests::an_embedded_subtitle_is_drawn_from_the_converted_streams_own_ordering` |
 | `Encode` is the server's burn; nothing drawn | `plan_tests::an_encoded_subtitle_is_the_servers_burn_and_the_client_draws_nothing` |

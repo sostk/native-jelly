@@ -652,6 +652,12 @@ pub struct Stream {
     /// the failure mode I2/I5 exist to prevent.
     #[serde(rename = "canNormalizeLoudness", default, deserialize_with = "de_bool")]
     pub can_normalize_loudness: bool,
+    /// Named as its source's default (`Default{Audio,Subtitle}StreamIndex`).
+    #[serde(default)]
+    pub server_default: bool,
+    /// A subtitle of a source whose default is Off (`DefaultSubtitleStreamIndex` -1).
+    #[serde(default)]
+    pub server_off: bool,
 }
 
 /// A tag row — `Genre[]`, `Country[]`, `Role[]`, `Director[]`, `Writer[]`. The three PEOPLE

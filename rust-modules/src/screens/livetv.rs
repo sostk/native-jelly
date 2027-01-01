@@ -1396,7 +1396,7 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
         self.draw_page(f);
         if self.typing.open() {
             let reach = self.typing.best(numbers(&self.lineup)).map(|at| self.lineup[at].movie.title.as_str());
-            channel_entry::draw(f.painter, &self.typing, reach, channel_entry::TOP_UNDER_BAR, f.measure);
+            channel_entry::draw(f.painter, &self.typing, Some(reach), channel_entry::TOP_UNDER_BAR, f.measure);
         }
     }
     fn ground_ready(&self) -> bool { self.ground_ready }

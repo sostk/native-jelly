@@ -12,6 +12,7 @@ use super::models::*;
 use super::{convert, ids, seat, url};
 use crate::http::Method;
 use crate::catalog::collections::CollectionOutcome;
+use crate::catalog::{Marker, NoAnswer};
 use crate::catalog::{
     Client, Hub, LibrarySection, MediaContainer, Meta, MetaType, Metadata, SectionQuery,
     SortOption, Tag,
@@ -253,7 +254,7 @@ impl<'a> Jf<'a> {
         Self { c, device_user: Some(device_user.to_string()) }
     }
 
-    fn seat(&self) -> seat::Seat {
+    pub(super) fn seat(&self) -> seat::Seat {
         seat::get(self.c.origin()).unwrap_or_default()
     }
 
@@ -322,6 +323,13 @@ impl<'a> Jf<'a> {
             return None;
         }
         parse(path, &r.body)
+    }
+
+    /// [`Self::get`] that says how the server fell short, for a caller that must not take a
+    /// failed read for an empty answer.
+    fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T, NoAnswer> {
+        let r = self.send(path, Method::Get, None).ok_or(NoAnswer::NoResponse)?;
+        super::playback::playback_info_answer(r.status, r.ok(), || parse(path, &r.body))
     }
 
     fn get_status<T: DeserializeOwned>(&self, path: &str) -> (Option<i32>, Option<T>) {
@@ -667,17 +675,44 @@ impl<'a> Jf<'a> {
         Some(MediaContainer { size: rows.len() as i64, directory: rows, ..Default::default() })
     }
 
-    /// The full item, with its markers (MediaSegments) and — for a show — the next episode.
-    pub fn metadata(&self, rk: &str) -> Option<Metadata> {
-        let guid = self.guid(rk)?;
-        let uid = self.user_id()?;
-        let it: BaseItemDto = self.get(&Q::new(format!("/Items/{guid}")).s("userId", &uid).build())?;
-        let mut m = convert::item(&it, 0);
-        if matches!(it.kind.as_str(), "Movie" | "Episode" | "Video") {
-            if let Some(segs) = self.get::<QueryResult<MediaSegmentDto>>(&format!("/MediaSegments/{guid}")) {
-                m.marker = convert::markers(&segs.items, m.duration);
+    fn item_record(&self, rk: &str) -> Result<(String, BaseItemDto), NoAnswer> {
+        let guid = self.guid(rk).ok_or(NoAnswer::UnknownItem)?;
+        let uid = self.user_id().ok_or(NoAnswer::NoUser)?;
+        let it = self.read(&Q::new(format!("/Items/{guid}")).s("userId", &uid).build())?;
+        Ok((guid, it))
+    }
+
+    /// The item's intro and credits segments. A kind that has none is not asked, and a server
+    /// without the route (404) has none. A failed read costs only Skip Intro and the credits
+    /// marker, so the item goes on without them.
+    fn segments(&self, guid: &str, kind: &str, duration_ms: i64) -> Vec<Marker> {
+        if !matches!(kind, "Movie" | "Episode" | "Video") {
+            return Vec::new();
+        }
+        match self.read::<QueryResult<MediaSegmentDto>>(&format!("/MediaSegments/{guid}")) {
+            Ok(segs) => convert::markers(&segs.items, duration_ms),
+            Err(why) => {
+                if why != NoAnswer::Status(404) {
+                    nj_base::eventlog::log(&format!("jf: the segments could not be read ({})", why.describe()));
+                }
+                Vec::new()
             }
         }
+    }
+
+    /// The item a playback starts, or why it could not be read.
+    pub(crate) fn playing_metadata(&self, rk: &str) -> Result<Metadata, NoAnswer> {
+        let (guid, it) = self.item_record(rk)?;
+        let mut m = convert::item(&it, 0);
+        m.marker = self.segments(&guid, &it.kind, m.duration);
+        Ok(m)
+    }
+
+    /// The full item, with its markers (MediaSegments) and — for a show — the next episode.
+    pub fn metadata(&self, rk: &str) -> Option<Metadata> {
+        let (guid, it) = self.item_record(rk).ok()?;
+        let mut m = convert::item(&it, 0);
+        m.marker = self.segments(&guid, &it.kind, m.duration);
         if it.kind == "Series" {
             if let Some(next) = self.items(Q::new("/Shows/NextUp").s("SeriesId", &guid).i("Limit", 1)
                 .s("Fields", PLAYABLE_FIELDS).b("EnableResumable", true))

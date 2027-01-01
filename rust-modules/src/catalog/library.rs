@@ -132,6 +132,15 @@ impl Client {
         self.get_json(&path)?.metadata.into_iter().next()
     }
 
+    /// [`Self::metadata`] for a playback start, which must not take a failed read for an item
+    /// with no tracks, chapters or segments.
+    pub(crate) fn playing_metadata(&self, rating_key: &str) -> Result<Metadata, super::NoAnswer> {
+        match self.jf() {
+            Some(j) => j.playing_metadata(rating_key),
+            None => self.metadata(rating_key).ok_or(super::NoAnswer::NoResponse),
+        }
+    }
+
     /// GET /library/metadata/{rating_key}/extras → clip rows (`subtype` trailer / behindTheScenes / …).
     /// Same playable `Media`/`Part` as `?includeExtras=1` nested under the parent (docs/pms-api.md §4).
     /// A refused GET is `None`; an empty list is `Some` with `metadata` empty.

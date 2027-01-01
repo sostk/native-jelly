@@ -75,6 +75,41 @@ fn posts<'a>(requests: &'a [JfRequest], path: &str) -> Vec<&'a JfRequest> {
     requests.iter().filter(|r| r.line.starts_with(&line) || r.line.starts_with(&query)).collect()
 }
 
+/// A report names the subtitle that is on, and says so when none is: a subtitle turned off during
+/// direct play was reported as still on for the rest of the playback. The audio track stays the
+/// negotiated one while the app names none.
+#[test]
+fn a_subtitle_turned_off_is_off_in_the_report() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = loopback(remux_info());
+    let contract = crate::catalog::EncodeContract { remux: true, ..Default::default() };
+    encode(&lb, "jf-subtitle", "", 0, contract);
+    let client = crate::catalog::client_for(lb.sid).expect("loopback registered");
+    let rk = jf_rk();
+    for subtitle_stream_id in [0, 3, 0] {
+        assert!(client.timeline(&crate::catalog::TimelineReport {
+            rating_key: &rk,
+            state: crate::catalog::TimelineState::Playing,
+            time_ms: 1_000,
+            duration_ms: 7_200_000,
+            session: "jf-subtitle",
+            play_queue_id: "",
+            play_queue_item_id: "",
+            audio_stream_id: 0,
+            subtitle_stream_id,
+            presented: true,
+        }));
+    }
+    let seen = lb.finish();
+    let tracks: Vec<_> = seen
+        .iter()
+        .filter(|r| r.line.starts_with("POST /Sessions/Playing"))
+        .map(|r| (r.json()["AudioStreamIndex"].as_i64(), r.json()["SubtitleStreamIndex"].as_i64()))
+        .collect();
+    assert_eq!(tracks, [(Some(1), Some(-1)), (Some(1), Some(2)), (Some(1), Some(-1))]);
+}
+
 /// A remux is ffmpeg copying streams into a new container from the `TranscodingUrl`. The server
 /// itself marks every TranscodingUrl playback `Transcode` (`MediaInfoHelper`), the web client
 /// reports it so, and the dashboard derives "Remux" from `TranscodingInfo` — which the server
@@ -743,6 +778,7 @@ fn stopping_a_live_preview_closes_its_live_stream_and_reports_nothing() {
         preview: true,
         tracks: None,
         order: None,
+        carried: None,
     });
     scrobble_stop(&mut ps, None, None, false);
     assert!(lb.await_line("/LiveStreams/Close"), "the preview's stop closed nothing");

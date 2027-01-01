@@ -5,7 +5,8 @@
 //! activating it pushes `SettingsPage::Picker(field)` through [`form_activate`], the family's one
 //! activation path, so the surface's stack executor and its one push spring (`RouteSurface`'s
 //! `Push`) carry a picker exactly as they carry Legal or Privacy. This page owns no submenu, no
-//! second table and no `RoutePush`.
+//! second table and no `RoutePush`. A setting that is only On or Off has no picker: it is a
+//! [`Switch`], flipped in its row.
 //!
 //! **The picker owns its transaction.** [`PickerPage`] (a child module, so it shares this file's
 //! private `Value`/option/readout helpers without a screen naming a sibling) loads or adopts the
@@ -104,6 +105,79 @@ enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(Subtitle
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
 
+/// **An On/Off setting, as a switch in its row.** OK flips it there, as on the Settings root: the
+/// row shows the new state at once, and falls back to the stored one when the write fails. One
+/// constant says all a row needs; its place in [`rows_of`] puts it on a page.
+#[derive(Clone, Copy, Debug)]
+struct Switch {
+    /// The row's focus key, unique in its page's list ([`RowId`]).
+    key: u32,
+    title: fn() -> &'static str,
+    /// The line under the title.
+    detail: fn() -> &'static str,
+    store: Store,
+}
+/// Where a [`Switch`] is kept.
+#[derive(Clone, Copy, Debug)]
+enum Store {
+    Television {
+        stored: fn() -> bool,
+        /// Stores the state and puts it to use; `false` when it could not be stored. Runs on the storage worker.
+        save: fn(bool) -> bool,
+    },
+    /// On the signed-in Jellyfin user (`jf::preferences`), written as a picker writes its field.
+    Account {
+        stored: fn(&AudioPreferences) -> bool,
+        write: fn(bool) -> PreferenceUpdate,
+        /// The state a write in flight is setting, when it is this switch's.
+        writing: fn(&PreferenceUpdate) -> Option<bool>,
+    },
+}
+impl PartialEq for Switch { fn eq(&self, other: &Self) -> bool { self.key == other.key } }
+impl Eq for Switch {}
+impl Switch {
+    /// What the row shows: the state being written, else the stored one. `flips` are the
+    /// television's writes in flight, `saving` the account's.
+    fn on(&self, flips: &[Flip], prefs: Option<&AudioPreferences>, saving: Option<&PreferenceUpdate>) -> bool {
+        match self.store {
+            Store::Television { stored, .. } => flips.iter().find(|f| f.switch == self).map_or_else(stored, |f| f.on),
+            // The server's own default, for a row drawn before the preferences loaded.
+            Store::Account { stored, writing, .. } => saving.and_then(writing).unwrap_or_else(|| prefs.is_none_or(stored)),
+        }
+    }
+}
+const PREFER_EXTERNAL_SUBTITLES: Switch = Switch {
+    key: 4,
+    title: nj_platform::i18n::msg::settings_audio_prefer_external,
+    detail: nj_platform::i18n::msg::settings_audio_prefer_external_detail,
+    store: Store::Television {
+        stored: || crate::catalog::session::peek().prefer_external_subtitles,
+        save: crate::route::set_prefer_external_subtitles,
+    },
+};
+const REMEMBER_SUBTITLES: Switch = Switch {
+    key: 5,
+    title: nj_platform::i18n::msg::settings_audio_remember_subtitles,
+    detail: nj_platform::i18n::msg::settings_audio_remember_subtitles_detail,
+    store: Store::Account {
+        stored: |prefs| prefs.remember_subtitle_selections,
+        write: |on| PreferenceUpdate { remember_subtitle_selections: Some(on), ..Default::default() },
+        writing: |update| update.remember_subtitle_selections,
+    },
+};
+const REMEMBER_AUDIO: Switch = Switch {
+    key: 7,
+    title: nj_platform::i18n::msg::settings_audio_remember_audio,
+    detail: nj_platform::i18n::msg::settings_audio_remember_audio_detail,
+    store: Store::Account {
+        stored: |prefs| prefs.remember_audio_selections,
+        write: |on| PreferenceUpdate { remember_audio_selections: Some(on), ..Default::default() },
+        writing: |update| update.remember_audio_selections,
+    },
+};
+/// A switch of this television flipped here whose write has not been answered yet.
+struct Flip { switch: &'static Switch, on: bool, saved: Receiver<bool> }
+
 /// What the copy under a title explains: a field-list page, or one field's picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Subject { Page(Kind), Picker(PickerKind) }
@@ -169,11 +243,15 @@ impl Txn {
     fn new(adopt_existing: bool) -> Self {
         let mut txn = Self { request: None, snapshot: None, pending: None, retry: None, saving: false,
             seen: if adopt_existing { 0 } else { CONFIRMED.with(|c| c.borrow().0) } };
-        txn.adopt_shared();
+        txn.adopt_shared(&mut Io { busy: false, status: String::new() });
         txn
     }
     fn prefs(&self) -> Option<&AudioPreferences> { self.snapshot.as_ref().map(|s| &s.preferences) }
     fn stale(&self) -> bool { self.request.as_ref().is_some_and(|r| !r.is_current()) }
+    /// The account write in flight.
+    fn writing(&self) -> Option<&PreferenceUpdate> {
+        self.retry.as_ref().filter(|_| self.saving && self.pending.is_some())
+    }
     /// Publish the confirmed snapshot for the other page of the pair.
     fn publish(&mut self) {
         let (Some(request), Some(snapshot)) = (self.request.clone(), self.snapshot.clone()) else { return; };
@@ -185,7 +263,8 @@ impl Txn {
         });
     }
     /// Take a newer published snapshot, unless a load/save of our own is in flight. True when taken.
-    fn adopt_shared(&mut self) -> bool {
+    /// What `io` still says about an earlier load or save of this page is then out of date.
+    fn adopt_shared(&mut self, io: &mut Io) -> bool {
         if self.pending.is_some() { return false; }
         let taken = CONFIRMED.with(|c| {
             let c = c.borrow();
@@ -195,7 +274,7 @@ impl Txn {
         self.seen = generation;
         match shared {
             Some((request, snapshot)) if request.is_current() => {
-                self.request = Some(request); self.snapshot = Some(snapshot); self.retry = None; true
+                self.request = Some(request); self.snapshot = Some(snapshot); self.retry = None; io.status.clear(); true
             }
             _ => false,
         }
@@ -314,7 +393,7 @@ impl Txn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowId { Field(PickerKind), Retry }
+enum RowId { Field(PickerKind), Switch(&'static Switch), Retry }
 impl FormId for RowId {
     /// Hand-assigned, per page: each field's position in ITS page's list (what its table index was
     /// before the page moved onto a form, so a recorded focus on a field row is unchanged), Retry
@@ -336,12 +415,13 @@ impl FormId for RowId {
             Self::Field(PickerKind::TruehdPassthrough) => 11,
             Self::Field(PickerKind::BackHidesControls) => 14,
             Self::Field(PickerKind::StillWatching) => 15,
+            Self::Switch(switch) => switch.key,
             Self::Retry => 6,
         })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action { Open, Retry }
+enum Action { Open, Flip(&'static Switch), Retry }
 
 struct State {
     kind: Kind, selected: u32, io: Io,
@@ -364,6 +444,9 @@ pub(crate) struct PreferencesPage {
     state: State,
     copy: String,
     txn: Txn,
+    flips: Vec<Flip>,
+    /// The listed switches and the state each row was last built with (not canonical state, like `look`).
+    switches: Vec<(&'static Switch, bool)>,
     /// The caption Size/Position the rows were last built from. Not canonical state: it only
     /// notices a pick made elsewhere (the player's Style pages, or this page's picker, which
     /// publish the live value before their write lands) so the cached read-outs are rebuilt.
@@ -390,7 +473,7 @@ impl PreferencesPage {
         let mut s = Self { entry, form: FormTable::new(BAND),
             state: State { kind, selected: 0, io: Io { busy: false, status: String::new() },
                 quality: crate::route::quality(), direct_play: crate::route::direct_play_mode(), values: Vec::new() },
-            copy: String::new(), txn: Txn::new(false),
+            copy: String::new(), txn: Txn::new(false), flips: Vec::new(), switches: Vec::new(),
             look: (crate::route::subtitle_size(), crate::route::subtitle_position()),
             font: Default::default(),
             player_title: PlayerTitle::Text,
@@ -433,11 +516,17 @@ impl PreferencesPage {
         self.copy = copy_text(Subject::Page(self.state.kind), &self.state.io.status, self.state.direct_play).into_owned();
         let inputs = FieldListInputs {
             kind: self.state.kind, quality: self.state.quality, direct_play: self.state.direct_play,
-            prefs: self.txn.prefs(), busy: self.state.io.busy, show_retry: !self.state.io.status.is_empty(),
+            prefs: self.txn.prefs(), saving: self.txn.writing(), flips: &self.flips, busy: self.state.io.busy, show_retry: !self.state.io.status.is_empty(),
             hbr_row: (self.dts_passthrough.is_on() || self.truehd_passthrough.is_on()) && crate::player::hbr_support::offered(),
         };
-        self.state.values = fields_of(&inputs).iter()
-            .map(|&f| field_readout(f, inputs.quality, inputs.direct_play, inputs.prefs)).collect();
+        self.switches = rows_of(&inputs).iter()
+            .filter_map(|row| match row { RowId::Switch(switch) => Some((*switch, inputs.on(switch))), _ => None }).collect();
+        self.state.values = rows_of(&inputs).iter().map(|row| match row {
+            RowId::Field(field) => field_readout(*field, inputs.quality, inputs.direct_play, inputs.prefs),
+            RowId::Switch(switch) if inputs.on(switch) => nj_platform::i18n::msg::widgets_toggle_on().into(),
+            RowId::Switch(_) => nj_platform::i18n::msg::widgets_toggle_off().into(),
+            RowId::Retry => String::new(),
+        }).collect();
         self.form.table.compact = false; self.form.table.header_ink = theme::TEXT_READING; self.form.table.list_focused = true;
         self.form.set(field_form(&inputs), keep.as_ref());
         self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
@@ -455,17 +544,32 @@ impl PreferencesPage {
                 self.rebuild_keeping();
                 fx.invalidate(nj_machine::present::Provenance::Input);
             }
+            Some(Action::Flip(switch)) => {
+                let on = !switch.on(&self.flips, self.txn.prefs(), self.txn.writing());
+                match switch.store {
+                    Store::Television { save, .. } => {
+                        let (reply, saved) = mpsc::channel();
+                        fx.push(Fx::App(AppFx::Preferences(PreferenceCmd::Switch { save, on, reply })));
+                        self.flips.retain(|f| f.switch != switch);
+                        self.flips.push(Flip { switch, on, saved });
+                    }
+                    Store::Account { write, .. } => self.txn.start_account(&mut self.state.io, Some(write(on)), fx),
+                }
+                self.rebuild_keeping();
+                fx.invalidate(nj_machine::present::Provenance::Input);
+            }
             Some(Action::Open) | None => {}
         }
     }
 }
 
-/// Which fields `kind`'s list shows: Audio & subtitle languages has none until a snapshot has loaded.
-fn fields_of(inputs: &FieldListInputs<'_>) -> &'static [PickerKind] {
+/// Which rows `kind`'s list shows, in order: Audio & subtitle languages has none until a snapshot has loaded.
+fn rows_of(inputs: &FieldListInputs<'_>) -> &'static [RowId] {
+    use RowId::{Field, Switch};
     match inputs.kind {
-        Kind::Playback if inputs.hbr_row => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough, PickerKind::HbrSupport],
-        Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleFont, PickerKind::PlayerTitle, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::BackHidesControls, PickerKind::EpisodeNavigation, PickerKind::DtsPassthrough, PickerKind::TruehdPassthrough],
-        Kind::AudioSubtitles if inputs.prefs.is_some() => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
+        Kind::Playback if inputs.hbr_row => &[Field(PickerKind::Quality), Field(PickerKind::DirectPlay), Field(PickerKind::SubtitleSize), Field(PickerKind::SubtitlePosition), Field(PickerKind::SubtitleFont), Field(PickerKind::PlayerTitle), Field(PickerKind::NextEpisode), Field(PickerKind::StillWatching), Field(PickerKind::SkipInterval), Field(PickerKind::InstantDpadSeeking), Field(PickerKind::BackHidesControls), Field(PickerKind::EpisodeNavigation), Field(PickerKind::DtsPassthrough), Field(PickerKind::TruehdPassthrough), Field(PickerKind::HbrSupport)],
+        Kind::Playback => &[Field(PickerKind::Quality), Field(PickerKind::DirectPlay), Field(PickerKind::SubtitleSize), Field(PickerKind::SubtitlePosition), Field(PickerKind::SubtitleFont), Field(PickerKind::PlayerTitle), Field(PickerKind::NextEpisode), Field(PickerKind::StillWatching), Field(PickerKind::SkipInterval), Field(PickerKind::InstantDpadSeeking), Field(PickerKind::BackHidesControls), Field(PickerKind::EpisodeNavigation), Field(PickerKind::DtsPassthrough), Field(PickerKind::TruehdPassthrough)],
+        Kind::AudioSubtitles if inputs.prefs.is_some() => &[Field(PickerKind::AudioLanguage), Field(PickerKind::SubtitleMode), Field(PickerKind::SubtitleLanguage), Switch(&PREFER_EXTERNAL_SUBTITLES), Switch(&REMEMBER_SUBTITLES), Field(PickerKind::DefaultAudioTrack), Switch(&REMEMBER_AUDIO)],
         _ => &[],
     }
 }
@@ -615,17 +719,35 @@ struct FieldListInputs<'a> {
     direct_play: DirectPlayMode,
     /// The signed-in account's audio/subtitle preferences, once a snapshot has loaded.
     prefs: Option<&'a AudioPreferences>,
+    /// The account write in flight.
+    saving: Option<&'a PreferenceUpdate>,
+    /// The television's switches flipped on this page and not stored yet.
+    flips: &'a [Flip],
     busy: bool,
     /// Show the Retry row: the account kind has a non-empty status message and nothing is in flight.
     show_retry: bool,
     /// Show the HBR row: DTS or TrueHD to a receiver is on, on the firmware the module is built for.
     hbr_row: bool,
 }
-/// The page's field list as a [`Form`]: each field a `Nav` item onto its picker page, plus the
-/// Audio & subtitle languages Retry button, built from [`FieldListInputs`] alone.
+impl FieldListInputs<'_> {
+    fn on(&self, switch: &Switch) -> bool {
+        switch.on(self.flips, self.prefs, self.saving)
+    }
+}
+/// The page's list as a [`Form`]: each field a `Nav` item onto its picker page, each [`Switch`] a
+/// toggle, plus the Audio & subtitle languages Retry button, built from [`FieldListInputs`] alone.
 fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage> {
     let mut section = FormSection::new("");
-    for &field in fields_of(inputs) {
+    for &row in rows_of(inputs) {
+        let field = match row {
+            RowId::Field(field) => field,
+            RowId::Switch(switch) => {
+                section = section.item(row, RowKind::Toggle, Action::Flip(switch),
+                    Row::new((switch.title)()).detail((switch.detail)()).toggle(inputs.on(switch)).dim(inputs.busy));
+                continue;
+            }
+            RowId::Retry => continue,
+        };
         let value = field_readout(field, inputs.quality, inputs.direct_play, inputs.prefs);
         let mut row = Row::new(field.title()).value(&value).chevron(true).dim(inputs.busy);
         // A language's name is the server's text, not the app's.
@@ -704,7 +826,7 @@ impl Machine<InnerHost> for PreferencesPage {
         match ev {
             ScreenEvent::Enter(_) => {
                 // A return from a picker: its save may have confirmed a new snapshot.
-                let adopted = self.txn.adopt_shared();
+                let adopted = self.txn.adopt_shared(&mut self.state.io);
                 if self.start_initial_load(fx) || adopted {
                     self.rebuild_keeping(); fx.invalidate(nj_machine::present::Provenance::Input);
                 }
@@ -714,10 +836,14 @@ impl Machine<InnerHost> for PreferencesPage {
                 let started = self.start_initial_load(fx);
                 let stale = self.txn.stale();
                 if stale { self.txn.recover_stale(&mut self.state.io, fx); }
-                let adopted = self.txn.adopt_shared();
+                let adopted = self.txn.adopt_shared(&mut self.state.io);
                 let had_rows = self.form.table.n_rows() > 0;
                 let landed = self.txn.poll(&mut self.state.io, fx) != Landed::Nothing;
-                if landed || stale || started || adopted || self.state.quality != crate::route::quality()
+                // As on the Settings root: the session is read AFTER the receipt, and the flipped
+                // state stays until the session can be read again.
+                self.flips.retain(|f| matches!(f.saved.try_recv(), Err(mpsc::TryRecvError::Empty))
+                    || crate::catalog::session::peek_settled().is_none());
+                if landed || self.switches.iter().any(|(switch, on)| switch.on(&self.flips, self.txn.prefs(), self.txn.writing()) != *on) || stale || started || adopted || self.state.quality != crate::route::quality()
                     || self.state.direct_play != crate::route::direct_play_mode()
                     || self.look != (crate::route::subtitle_size(), crate::route::subtitle_position())
                     || self.font != (crate::player::sub_font::list_generation(), crate::player::sub_font::choice())
@@ -749,6 +875,10 @@ impl Machine<InnerHost> for PreferencesPage {
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
+            // A switch's account write is in flight: leaving now would drop its receipt, and with
+            // it the error and Retry of a failure.
+            ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Back, edge: Edge::Down, .. }, .. })
+                if self.txn.writing().is_some() => Handled::Yes,
             ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: Key::Right, at_edge: true, .. }, .. }) => {
                 if let Some(key) = cx.focus.current.and_then(|k| form_right_target(&self.form, k.elem)) {
                     self.activate(key, fx);
@@ -791,7 +921,7 @@ impl Screen<InnerHost> for PreferencesPage {
 pub(super) fn nav_items_for_test(kind: Kind, prefs: Option<&AudioPreferences>) -> Vec<(u32, SettingsPage)> {
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(&FieldListInputs { kind, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs, busy: false, show_retry: false, hbr_row: false }), None);
+        prefs, saving: None, flips: &[], busy: false, show_retry: false, hbr_row: false }), None);
     (0..form.table.n_rows() as usize).filter_map(|i| match form.binding_at(i)?.kind.clone() {
         RowKind::Nav(dest) => Some((form.key_at(i)?.0, dest)),
         _ => None,

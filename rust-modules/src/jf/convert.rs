@@ -418,7 +418,19 @@ pub fn media(item_guid: &str, source: &MediaSourceInfo) -> Media {
             size: source.size.unwrap_or(0),
             container,
             stream: source.media_streams.iter().filter(|s| stream_type(&s.kind) != 0)
-                .map(|s| stream(s, item_guid, &source.id)).collect(),
+                .map(|s| {
+                    let named = match s.kind.as_str() {
+                        "Audio" => source.default_audio_stream_index,
+                        "Subtitle" => source.default_subtitle_stream_index,
+                        _ => None,
+                    };
+                    Stream {
+                        server_default: named == Some(s.index),
+                        server_off: s.kind == "Subtitle" && source.default_subtitle_stream_index == Some(-1),
+                        ..stream(s, item_guid, &source.id)
+                    }
+                })
+                .collect(),
             ..Default::default()
         }],
     }

@@ -338,6 +338,7 @@ fn a_session_resolved_for_a_preview_never_reports_a_timeline() {
         preview: true,
         tracks: None,
         order: None,
+        carried: None,
     });
     apply_plan(
         &mut ps,
@@ -466,6 +467,7 @@ fn a_channel_part_makes_the_session_live() {
         preview: false,
         tracks: None,
         order: None,
+        carried: None,
     };
     ps.request = Some(request(crate::jf::convert::live_part("b963cb586628f3ccfd11cad3df04d119")));
     assert!(crate::route::is_live(&ps));
@@ -499,6 +501,7 @@ fn the_channel_rocker_tunes_the_queue_neighbours() {
         preview: false,
         tracks: None,
         order: None,
+        carried: None,
     });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = "2".into();
@@ -542,6 +545,7 @@ fn a_typed_channel_is_tuned_from_the_queue() {
         preview: false,
         tracks: None,
         order: None,
+        carried: None,
     });
     ps.cur_sid = ServerId::from_raw(0);
     ps.cur_rk = "2".into();

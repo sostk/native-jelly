@@ -1652,6 +1652,14 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // failure there is. It observes the value the HUD renders and reports only transitions,
         // so the steady-state cost is one atomic load.
         crate::player::report::tick(&mut app.player.session);
+        // Before the end-of-stream hand-off, which reads the queue.
+        if playback_may_run(app)
+            && crate::app::playback::follow_queue(&mut app.player.session, &mut app.adapters.player,
+                &mut app.pages, &mut app.bridge, fr.now)
+        {
+            // The row was sampled without this queue: it would be taken as the offer again.
+            fr.ctrl = crate::appkit::player_hud::slot(&app.player.session, app.bridge.metadata_view());
+        }
         // Before every automatic hand-off: when the time is up, nothing is started and nothing asked.
         if !sleep_timer_tick(app, fr.now) {
             hand_off(app, fr);
@@ -4810,6 +4818,49 @@ mod lifecycle_regression_tests {
         step(&mut rig.app, &mut t, vec![]);
         step(&mut rig.app, &mut t, vec![]);
         t
+    }
+
+    /// The start could not read the queue, so the credits offer Skip over hidden controls. When
+    /// the repeated read lands, Up Next raises the controls and counts down.
+    #[test]
+    fn a_queue_read_during_the_credits_raises_up_next_over_hidden_controls() {
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_queue_read_during_the_credits_raises_up_next_over_hidden_controls: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(crate::route::NextEpisodeMode::Countdown);
+        rig.request();
+        rig.resolve();
+        super::super::bridge::nav_push(&mut rig.app.pages, AppArg::Player);
+        frame(&mut rig.app, 16);
+        super::super::bridge::player_mut(&mut rig.app.pages).unwrap().hud.dismissed = true;
+        let arrive = crate::route::unread_queue_for_test(&mut rig.app.player.session);
+        crate::metadata::set_playing_markers_for_test(
+            rig.app.bridge.metadata_mut().state_mut(),
+            vec![crate::metadata::Marker {
+                kind: crate::metadata::MarkerKind::Credits,
+                start_ms: 0,
+                end_ms: 60_000,
+                final_seg: true,
+            }],
+        );
+        crate::player::restore_state_for_test(crate::player::PlaybackState::Playing as u8);
+        crate::player::SHARED.playpos_ns.store(30_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        let mut t = 16;
+        step(&mut rig.app, &mut t, vec![]);
+        step(&mut rig.app, &mut t, vec![]);
+        let shown = |app: &App, now| super::super::bridge::player(&app.pages).unwrap().hud_up(&app.player.session, now);
+        assert!(!shown(&rig.app, t), "a Skip offer leaves hidden controls hidden");
+
+        arrive();
+        step(&mut rig.app, &mut t, vec![]);
+        step(&mut rig.app, &mut t, vec![]);
+        assert!(shown(&rig.app, t), "Up Next puts the controls on screen");
+        t += crate::appkit::up_next::COUNTDOWN_MS;
+        step(&mut rig.app, &mut t, vec![]);
+        assert!(crate::route::play_pending(), "the countdown requests the successor");
     }
 
     /// **Next episode: After credits.** The credits of an episode with a successor queued arm no

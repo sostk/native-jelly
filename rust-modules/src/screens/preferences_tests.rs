@@ -212,8 +212,146 @@ fn the_field_list_rereads_a_subtitle_look_picked_elsewhere() {
     crate::route::restore_subtitle_position(position);
 }
 
+/// *Prefer external subtitles* is flipped in its row, like the switches of the Settings root: OK opens
+/// no page, shows the new state at once and asks for one write; a write that fails puts the stored
+/// state back. RIGHT opens nested pages only, so it leaves the switch alone.
+#[test]
+fn an_on_off_row_flips_in_place_and_falls_back_when_the_write_fails() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("pref-switch");
+    let account = Account::new("pref-switch", 13, AudioPreferences::default());
+    let mut page = loaded_audio_page(&account);
+    let id = RowId::Switch(&PREFER_EXTERNAL_SUBTITLES);
+    let (row, key) = (page.form.index_of(&id).unwrap(), id.key().0);
+    let shown = |page: &PreferencesPage| (page.form.table.sections[0].rows[row].toggle, page.state.values[row].clone());
+    let (on, off) = ((Some(true), nj_platform::i18n::msg::widgets_toggle_on().to_string()), (Some(false), nj_platform::i18n::msg::widgets_toggle_off().to_string()));
+    assert_eq!(shown(&page), off, "off until it is chosen");
+    form_focus(&mut page.form, key);
+    let right = ScreenEvent::Input(InputEvent { at: Tick::default(), source: nj_machine::machine::Source::RemoteFifo,
+        kind: InputKind::Key { key: Key::Right, edge: Edge::Down, sym: 0, wcode: 0, at_edge: true, held_ms: 0 } });
+    assert_eq!(preference_commands(&drive(&mut page, right, key)), 0, "RIGHT");
+    for stored in [false, true] {
+        let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+        assert!(pushed(&emitted).is_empty(), "no page of its own");
+        assert_eq!(preference_commands(&emitted), 1, "one write");
+        assert_eq!(shown(&page), on, "shown at once");
+        assert_eq!(page.form.selected_id(), Some(&id), "the cursor stays on the row");
+        let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Switch { save, on: true, reply }))) = emitted.into_iter().map(|e| e.fx)
+            .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("OK asks for the write") };
+        drive(&mut page, tick(), key);
+        assert_eq!(shown(&page), on, "while it is being written");
+        reply.send(stored && save(true)).unwrap();
+        drive(&mut page, tick(), key);
+        assert_eq!(shown(&page), if stored { on.clone() } else { off.clone() }, "written: {stored}");
+        assert!(page.flips.is_empty() && page.state.io.status.is_empty());
+    }
+    assert!(crate::catalog::session::peek().prefer_external_subtitles);
+    // A change from elsewhere shows on the next tick, and OK on a switch that is on turns it off.
+    assert!(crate::route::set_prefer_external_subtitles(false));
+    drive(&mut page, tick(), key);
+    assert_eq!(shown(&page), off);
+}
+
+/// The two "keep the last track" switches are the account's: OK shows the new state at once and
+/// asks for one write that changes that field alone; a write that fails puts the server's state back.
+#[test]
+fn an_account_switch_flips_in_place_writes_its_field_and_falls_back_when_the_write_fails() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("pref-account-switch");
+    // A server that does not send the fields has them on.
+    let on_server = AudioPreferences { remember_audio_selections: true, remember_subtitle_selections: true, ..Default::default() };
+    for (switch, audio) in [(&REMEMBER_SUBTITLES, false), (&REMEMBER_AUDIO, true)] {
+        for written in [false, true] {
+            let account = Account::new("pref-account-switch", 14, on_server.clone());
+            let mut page = loaded_audio_page(&account);
+            let id = RowId::Switch(switch);
+            let (row, key) = (page.form.index_of(&id).unwrap(), id.key().0);
+            let shown = |page: &PreferencesPage| (page.form.table.sections[0].rows[row].toggle, page.state.values[row].clone());
+            let (on, off) = ((Some(true), nj_platform::i18n::msg::widgets_toggle_on().to_string()), (Some(false), nj_platform::i18n::msg::widgets_toggle_off().to_string()));
+            assert_eq!(shown(&page), on);
+            form_focus(&mut page.form, key);
+            let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+            assert!(pushed(&emitted).is_empty(), "no page of its own");
+            assert_eq!(preference_commands(&emitted), 1, "one write");
+            assert_eq!(shown(&page), off, "shown at once");
+            assert_eq!(page.form.selected_id(), Some(&id), "the cursor stays on the row");
+            let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Save { update, reply, .. }))) = emitted.into_iter().map(|e| e.fx)
+                .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("OK asks for the write") };
+            assert_eq!(update.remember_audio_selections, audio.then_some(false));
+            assert_eq!(update.remember_subtitle_selections, (!audio).then_some(false));
+            assert!(update.audio_language.is_none() && update.subtitle_language.is_none()
+                && update.subtitle_mode.is_none() && update.play_default_audio_track.is_none());
+            drive(&mut page, tick(), key);
+            assert_eq!(shown(&page), off, "while it is being written");
+            let mut answer = account.reply(AudioPreferences {
+                remember_audio_selections: !audio, remember_subtitle_selections: audio, ..Default::default() });
+            if !written {
+                answer.outcome = Err(PreferenceError::Unavailable);
+            }
+            reply.send(answer).unwrap();
+            drive(&mut page, tick(), key);
+            assert_eq!(shown(&page), if written { off } else { on }, "written: {written}");
+        }
+    }
+}
+
+/// BACK waits for a switch's write, so a failure still has a page to say it and offer Retry.
+#[test]
+fn back_is_held_while_an_account_switch_is_being_written() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("pref-switch-back");
+    let account = Account::new("pref-switch-back", 16, AudioPreferences::default());
+    let mut page = loaded_audio_page(&account);
+    let key = RowId::Switch(&REMEMBER_AUDIO).key().0;
+    let back = || ScreenEvent::Input(InputEvent { at: Tick::default(), source: nj_machine::machine::Source::RemoteFifo,
+        kind: InputKind::Key { key: Key::Back, edge: Edge::Down, sym: 0, wcode: 0, at_edge: false, held_ms: 0 } });
+    let handled = |page: &mut PreferencesPage| {
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        page.step(&back(), &context(key), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present))
+    };
+    assert_eq!(handled(&mut page), Handled::No, "nothing in flight");
+    let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+    let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Save { reply, .. }))) = emitted.into_iter().map(|e| e.fx)
+        .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("OK asks for the write") };
+    assert_eq!(handled(&mut page), Handled::Yes, "swallowed until the receipt lands");
+    let mut answer = account.reply(AudioPreferences::default());
+    answer.outcome = Err(PreferenceError::Unavailable);
+    reply.send(answer).unwrap();
+    drive(&mut page, tick(), key);
+    assert!(page.form.index_of(&RowId::Retry).is_some(), "the failure offers Retry");
+    assert_eq!(handled(&mut page), Handled::No);
+}
+
+/// A switch write that failed leaves its error on the list only until the list takes a newer
+/// confirmed snapshot, from a picker that saved afterwards.
+#[test]
+fn a_later_pickers_save_clears_a_failed_switch_writes_error() {
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("pref-switch-error");
+    let account = Account::new("pref-switch-error", 15, AudioPreferences::default());
+    let mut page = loaded_audio_page(&account);
+    let key = RowId::Switch(&REMEMBER_AUDIO).key().0;
+    let emitted = drive(&mut page, ScreenEvent::Activate(key), key);
+    let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Save { reply, .. }))) = emitted.into_iter().map(|e| e.fx)
+        .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("OK asks for the write") };
+    let mut answer = account.reply(AudioPreferences::default());
+    answer.outcome = Err(PreferenceError::Unavailable);
+    reply.send(answer).unwrap();
+    drive(&mut page, tick(), key);
+    assert!(page.form.index_of(&RowId::Retry).is_some(), "the failure offers Retry");
+    let mut picker = PickerPage::new(EntryId(0), PickerKind::SubtitleMode);
+    let emitted = drive(&mut picker, ScreenEvent::Activate(2), 2);
+    let Some(Fx::App(AppFx::Preferences(PreferenceCmd::Save { reply, .. }))) = emitted.into_iter().map(|e| e.fx)
+        .find(|f| matches!(f, Fx::App(AppFx::Preferences(_)))) else { panic!("choosing Always must save") };
+    reply.send(account.reply(AudioPreferences { subtitle_mode: crate::jf::preferences::SubtitleMode::Always, ..Default::default() })).unwrap();
+    drive(&mut picker, tick(), 2);
+    drive(&mut page, ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::FirstInGroup(GroupId(0)) }), 0);
+    assert!(page.state.io.status.is_empty() && page.form.index_of(&RowId::Retry).is_none(), "{}", page.state.io.status);
+}
+
 /// Every field belongs to exactly the page whose list shows it: the Audio & Subtitles page lists
-/// its four account fields and nothing else, the Playback page the six local ones, so a picker's
+/// its four account fields and three switches, the Playback page the six local ones, so a picker's
 /// `kind()` (its crumb, its copy, whether it loads the Jellyfin user preferences) can never disagree with the
 /// list that opened it.
 #[test]
@@ -221,14 +359,16 @@ fn every_field_reports_the_page_whose_list_shows_it() {
     let prefs = AudioPreferences::default();
     for kind in [Kind::Playback, Kind::AudioSubtitles] {
         let inputs = FieldListInputs { kind, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-            prefs: Some(&prefs), busy: false, show_retry: false, hbr_row: true };
-        for &field in fields_of(&inputs) {
-            assert_eq!(field.kind(), kind, "{field:?} is listed by {kind:?}");
+            prefs: Some(&prefs), saving: None, flips: &[], busy: false, show_retry: false, hbr_row: true };
+        for &row in rows_of(&inputs) {
+            if let RowId::Field(field) = row { assert_eq!(field.kind(), kind, "{field:?} is listed by {kind:?}"); }
         }
     }
     let audio = FieldListInputs { kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs: Some(&prefs), busy: false, show_retry: false, hbr_row: true };
-    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack]);
+        prefs: Some(&prefs), saving: None, flips: &[], busy: false, show_retry: false, hbr_row: true };
+    assert_eq!(rows_of(&audio), &[RowId::Field(PickerKind::AudioLanguage), RowId::Field(PickerKind::SubtitleMode), RowId::Field(PickerKind::SubtitleLanguage),
+        RowId::Switch(&PREFER_EXTERNAL_SUBTITLES), RowId::Switch(&REMEMBER_SUBTITLES), RowId::Field(PickerKind::DefaultAudioTrack),
+        RowId::Switch(&REMEMBER_AUDIO)]);
 }
 
 /// The HBR row is offered only while DTS or TrueHD to receiver is on, on the firmware its module is built for
@@ -236,10 +376,10 @@ fn every_field_reports_the_page_whose_list_shows_it() {
 #[test]
 fn the_hbr_row_shows_only_when_offered() {
     let playback = |hbr_row| FieldListInputs { kind: Kind::Playback, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs: None, busy: false, show_retry: false, hbr_row };
-    assert_eq!(fields_of(&playback(true)).last(), Some(&PickerKind::HbrSupport));
-    assert!(!fields_of(&playback(false)).contains(&PickerKind::HbrSupport));
-    assert_eq!(fields_of(&playback(true)).len(), fields_of(&playback(false)).len() + 1);
+        prefs: None, saving: None, flips: &[], busy: false, show_retry: false, hbr_row };
+    assert_eq!(rows_of(&playback(true)).last(), Some(&RowId::Field(PickerKind::HbrSupport)));
+    assert!(!rows_of(&playback(false)).contains(&RowId::Field(PickerKind::HbrSupport)));
+    assert_eq!(rows_of(&playback(true)).len(), rows_of(&playback(false)).len() + 1);
 }
 
 /// Not installed: the checked option is *Not installed*, and installing is a separate, explicit

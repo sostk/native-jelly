@@ -689,17 +689,62 @@ pub(crate) fn player_requests(
                 }
             }
             PlayerReq::Tune { up } => {
-                if let Some(row) = crate::route::adjacent_channel(ps, up) {
-                    tune_channel(ps, pa, pages, bridge, row);
-                }
+                press_channel(ps, pa, pages, bridge, crate::route::ChannelPress::Step { up });
             }
             PlayerReq::TuneTo { rk } => {
-                if let Some(row) = crate::route::queued_channel(ps, &rk) {
-                    tune_channel(ps, pa, pages, bridge, row);
-                }
+                press_channel(ps, pa, pages, bridge, crate::route::ChannelPress::Named { rk });
             }
         }
     }
+}
+
+/// Tune what a channel key asks for. With the channel list unread the press waits for it
+/// ([`follow_queue`]).
+fn press_channel(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    press: crate::route::ChannelPress,
+) {
+    let row = match &press {
+        crate::route::ChannelPress::Step { up } => crate::route::adjacent_channel(ps, *up),
+        crate::route::ChannelPress::Named { rk } => crate::route::queued_channel(ps, rk),
+    };
+    match row {
+        Some(row) => tune_channel(ps, pa, pages, bridge, row),
+        None => crate::route::press_for_queue(ps, press),
+    }
+}
+
+/// Once a frame on the player: take in a repeated queue read, act on the press that waited for it,
+/// and say what needs the queue now ([`crate::route::note_queue_needs`]). `true` when a queue came
+/// in: the control row can offer something else from this frame on.
+pub(crate) fn follow_queue(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    now: u32,
+) -> bool {
+    let mut arrived = false;
+    if let Some(press) = crate::route::pump_queue(ps) {
+        arrived = true;
+        if let Some(player) = super::bridge::player_mut(pages) {
+            player.hud.queue_arrived();
+        }
+        if let Some(press) = press {
+            press_channel(ps, pa, pages, bridge, press);
+        }
+    }
+    let Some(player) = super::bridge::player(pages) else { return arrived };
+    let needs = crate::route::QueueNeeds {
+        controls: player.hud_up(ps, now),
+        up_next: crate::appkit::player_hud::up_next_due(ps, bridge.metadata_view()),
+        channel_entry: player.typing_channel(),
+    };
+    crate::route::note_queue_needs(ps, needs);
+    arrived
 }
 
 /// Tune a Live TV channel from the playing one's queue ([`crate::route::adjacent_channel`]): the

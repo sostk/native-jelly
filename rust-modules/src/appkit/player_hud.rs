@@ -900,6 +900,24 @@ pub(crate) fn slot_for(marker: Option<crate::metadata::Marker>, has_next: bool, 
     }
 }
 
+/// The data layer does not read the player: the playhead is sampled here and handed in.
+fn playhead(ps: &crate::route::PlaybackSession) -> crate::metadata::Playhead {
+    crate::metadata::Playhead {
+        playing: crate::player::is_playing(ps),
+        pos_ns: crate::player::playpos_ns(),
+        dur_ns: crate::player::duration_ns(),
+    }
+}
+
+/// Is this where Up Next is offered, whether or not anything is queued: the closing credits, or
+/// the tail, which a title with an earlier credits marker reaches without them.
+pub(crate) fn up_next_due(ps: &crate::route::PlaybackSession, meta: crate::metadata::MetadataView<'_>) -> bool {
+    let head = playhead(ps);
+    crate::route::next_episode_mode_for(ps) != crate::route::NextEpisodeMode::Off
+        && (meta.active_marker(head).is_some_and(|m| m.kind == crate::metadata::MarkerKind::Credits && m.final_seg)
+            || head.playing && crate::metadata::tail_marker(head.pos_ns / 1_000_000, head.dur_ns / 1_000_000).is_some())
+}
+
 /// Sample the live globals ONCE and resolve the row. Call this once per frame and pass the result
 /// around: `playpos_ns` is written by LG's media thread and `player::pump` runs between the input
 /// handlers and the draw, so re-deriving per call site let a keypress dispatch to a control that
@@ -907,12 +925,7 @@ pub(crate) fn slot_for(marker: Option<crate::metadata::Marker>, has_next: bool, 
 pub(crate) fn slot(ps: &crate::route::PlaybackSession, meta: crate::metadata::MetadataView<'_>) -> ControlSlot {
     let has_next = crate::route::up_next(ps).is_some();
     let mode = crate::route::next_episode_mode_for(ps);
-    // The data layer does not read the player: the playhead is sampled here, once, and handed in.
-    let head = crate::metadata::Playhead {
-        playing: crate::player::is_playing(ps),
-        pos_ns: crate::player::playpos_ns(),
-        dur_ns: crate::player::duration_ns(),
-    };
+    let head = playhead(ps);
     // Server marker first; the synthesized tail only exists where credits DETECTION does not
     // (a Plex Pass server feature) — see `metadata::synthesized_tail_marker` — and only to feed
     // the Up Next countdown, so it is not even computed in the other modes.

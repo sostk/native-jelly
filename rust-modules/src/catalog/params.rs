@@ -270,9 +270,9 @@ pub struct SectionQuery<'a> {
 }
 
 /// One `/:/timeline` progress report (POST — the spec verb). `play_queue_*` empty = omit;
-/// `*_stream_id` 0 = omit. PMS exposes timeline playback and encoder ownership independently,
-/// but active HLS playback reports the current encoder's coupled wire identity so they remain
-/// correlated.
+/// `audio_stream_id` 0 = not known, `subtitle_stream_id` 0 = no subtitle is on. PMS exposes
+/// timeline playback and encoder ownership independently, but active HLS playback reports the
+/// current encoder's coupled wire identity so they remain correlated.
 pub struct TimelineReport<'a> {
     pub rating_key: &'a str,
     pub state: TimelineState,

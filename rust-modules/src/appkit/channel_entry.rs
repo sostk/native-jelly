@@ -20,6 +20,9 @@ use std::ffi::c_uint;
 /// How long the badge waits for another digit before it takes the channel shown.
 pub(crate) const TIMEOUT_MS: u32 = 2500;
 
+/// The most digits kept while the lineup is not known: longer than any tuner's number.
+const UNREAD_DIGITS: usize = 6;
+
 /// The digit a remote's number key spells, from `sym` alone (`ui::consts::is_bound` says why
 /// `wcode` is not read: 48–57 there are punctuation scancodes, not digits).
 pub(crate) fn digit(sym: c_uint) -> Option<u8> {
@@ -55,9 +58,9 @@ impl NumberEntry {
     pub(crate) fn cancel(&mut self) { self.typed.clear(); }
 
     /// One number key. Takes the channel at once when the digits are its whole number and no other
-    /// number goes on from them.
+    /// number goes on from them. With no numbers at all, a list not read yet, every digit is kept.
     pub(crate) fn press<'a>(&mut self, d: u8, now_ms: u32, numbers: impl Iterator<Item = &'a str> + Clone) -> Step {
-        let longest = numbers.clone().map(|n| digits_of(n).len()).max().unwrap_or(0).max(1);
+        let longest = numbers.clone().map(|n| digits_of(n).len()).max().map_or(UNREAD_DIGITS, |len| len.max(1));
         if self.typed.len() >= longest { self.typed.clear(); }
         self.typed.push(char::from(b'0' + d));
         self.last_ms = now_ms;
@@ -117,9 +120,10 @@ const PAD: f32 = 32.0;
 const RADIUS: f32 = 24.0;
 
 /// The badge: the digits typed, then the name of the channel they reach or "No channel N".
-/// `reach` is that channel's name, if any. `top` is its upper edge: [`TOP`] over a playing channel,
+/// `reach` is that channel's name, if any; `None` for the whole of it is a lineup not read yet,
+/// about which nothing is said. `top` is its upper edge: [`TOP`] over a playing channel,
 /// [`TOP_UNDER_BAR`] on the tab, whose bar is drawn after the page and would cover the digits.
-pub(crate) fn draw(p: Painter, entry: &NumberEntry, reach: Option<&str>, top: f32, measure: &dyn Measure) {
+pub(crate) fn draw(p: Painter, entry: &NumberEntry, reach: Option<Option<&str>>, top: f32, measure: &dyn Measure) {
     if !entry.open() { return; }
     let r = Rect::new(SCR_W - MARGIN_X - W, top, W, H);
     p.rrect(r, RADIUS, RADIUS, theme::PANEL_TOP);
@@ -127,6 +131,7 @@ pub(crate) fn draw(p: Painter, entry: &NumberEntry, reach: Option<&str>, top: f3
     let digits = measure.fit_line(entry.typed(), inner, size::HEADLINE, true);
     Label::new(digits.as_ptr(), size::HEADLINE, theme::TEXT_PRIMARY).bold().h(HAlign::Left).v(VAlign::CapTop)
         .draw(p, Rect::new(r.x + PAD, r.y + PAD, inner, 0.0));
+    let Some(reach) = reach else { return };
     let (line, colour) = match reach {
         Some(name) => (name.to_owned(), theme::TEXT_PRIMARY),
         None => (nj_platform::i18n::msg::jellyfin_livetv_no_channel(entry.typed()), theme::TEXT_SECONDARY),
@@ -194,6 +199,15 @@ mod tests {
         assert_eq!(e.typed(), "33");
         e.press(9, 0, n());
         assert_eq!(e.typed(), "9");
+    }
+
+    #[test]
+    fn digits_typed_before_the_lineup_is_known_are_all_kept() {
+        let mut e = NumberEntry::default();
+        e.press(2, 0, std::iter::empty());
+        assert_eq!(e.press(1, 0, std::iter::empty()), Step::Typing);
+        assert_eq!(e.typed(), "21");
+        assert_eq!(e.ok(n()), Step::Take(3), "the list came in while the badge was up");
     }
 
     #[test]

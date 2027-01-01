@@ -217,7 +217,7 @@ pub enum Negotiation {
     Unreachable(NoAnswer),
 }
 
-/// **Why a playback negotiation got no usable answer.** Issue #72: every one of these used to end
+/// **Why a playback negotiation, or a read it needs, got no usable answer.** Issue #72: every one of these used to end
 /// in the same untyped `Unreachable`, which the player could only report as `unspecified` — 55
 /// reports with no delivery, no HTTP status and nothing to say which of them it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl NoAnswer {
 /// **The PlaybackInfo reply, sorted.** A 2xx with a body that parses is the answer; a 2xx that
 /// does not parse is [`NoAnswer::Malformed`]; anything else is the status the server gave. Pure
 /// over the reply's parts so the sorting is host-tested without a server.
-fn playback_info_answer<T>(status: i32, ok: bool, parse: impl FnOnce() -> Option<T>) -> Result<T, NoAnswer> {
+pub(super) fn playback_info_answer<T>(status: i32, ok: bool, parse: impl FnOnce() -> Option<T>) -> Result<T, NoAnswer> {
     if !ok {
         return Err(NoAnswer::Status(status));
     }
@@ -1212,9 +1212,9 @@ impl Jf<'_> {
         if r.audio_stream_id > 0 {
             s.audio_index = Some(ids::stream_index(r.audio_stream_id));
         }
-        if r.subtitle_stream_id > 0 {
-            s.subtitle_index = Some(ids::stream_index(r.subtitle_stream_id));
-        }
+        // Off is said as -1, as the web and Android TV clients say it: the server keeps the last
+        // choice for the next time, and 12.x takes a missing field for no news.
+        s.subtitle_index = Some(ids::stream_index(r.subtitle_stream_id));
         // Stamped once, on the first report, and carried by every later one. Taken here rather
         // than at the negotiation because one that never reaches the engine (a refusal, a
         // superseded resolve) never starts a playback to attribute time to.
@@ -1284,17 +1284,25 @@ impl Jf<'_> {
     }
 
     /// The signed-in user's language preferences (`UserConfiguration`), which every track pick
-    /// ranks against.
+    /// ranks against. When they cannot be read, the ones read last for this user on this server
+    /// stand; `None` when none ever were.
     pub fn language_prefs(&self) -> Option<LanguagePrefs> {
-        let me: UserDto = self.get("/Users/Me")?;
+        let server = self.origin().server_url();
+        let Some(me) = self.get::<UserDto>("/Users/Me") else {
+            return super::preferences::last_read(&server, &self.seat().user_id);
+        };
         let c = me.configuration;
         let lang = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        Some(LanguagePrefs {
+        let prefs = LanguagePrefs {
             audio: lang(c.audio_language_preference),
             subtitle: lang(c.subtitle_language_preference),
             subtitle_mode: c.subtitle_mode,
             play_default_audio_track: c.play_default_audio_track,
-        })
+            remember_audio: c.remember_audio_selections.unwrap_or(true),
+            remember_subtitles: c.remember_subtitle_selections.unwrap_or(true),
+        };
+        super::preferences::keep_read(&server, &me.id, prefs.clone());
+        Some(prefs)
     }
 
     /// Cinema Mode clips in provider order. A failed lookup leaves the feature playable.
@@ -1326,15 +1334,16 @@ impl Jf<'_> {
     }
 
     /// `rk` and the episodes either side of it in `order`, with their media sources, in that order.
-    /// `None` when `rk` is not in `order` or the server does not return all of them.
-    fn order_neighbourhood(&self, uid: &str, rk: &str, order: &[String]) -> Option<Vec<crate::catalog::Metadata>> {
-        let at = order.iter().position(|o| o == rk)?;
+    /// `None` when the server did not answer; `Some(None)` when `rk` is not in `order` or the
+    /// server does not return all of them.
+    fn order_neighbourhood(&self, uid: &str, rk: &str, order: &[String]) -> Option<Option<Vec<crate::catalog::Metadata>>> {
+        let Some(at) = order.iter().position(|o| o == rk) else { return Some(None) };
         let keys = &order[at.saturating_sub(1)..(at + 2).min(order.len())];
-        let guids: Vec<String> = keys.iter().map(|k| self.guid(k)).collect::<Option<_>>()?;
+        let Some(guids) = keys.iter().map(|k| self.guid(k)).collect::<Option<Vec<String>>>() else { return Some(None) };
         let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new("/Items").s("userId", uid)
             .s("Ids", &guids.join(",")).s("Fields", "MediaSources").build())?;
-        guids.iter().map(|g| r.items.iter().find(|e| ids::normalize(&e.id) == *g && e.kind == "Episode")
-            .map(|e| convert::item(e, 0))).collect()
+        Some(guids.iter().map(|g| r.items.iter().find(|e| ids::normalize(&e.id) == *g && e.kind == "Episode")
+            .map(|e| convert::item(e, 0))).collect())
     }
 
     /// A bounded episode neighbourhood in the server's series order, or in `order` when the
@@ -1343,7 +1352,8 @@ impl Jf<'_> {
     /// A Live TV channel's queue is the server's whole channel lineup, in its order
     /// ([`channel_queue`]): CH▲ / CH▼ tune its neighbours and the player's number entry types any
     /// channel in it, whatever `continuous` says.
-    /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
+    /// Movies and extras are a one-item queue. `None` when a read failed, the item's, the
+    /// neighbours' or the channel list's: a queue that was not read is not a queue of one.
     pub fn create_play_queue(&self, rk: &str, continuous: bool, order: &[String]) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
@@ -1352,10 +1362,10 @@ impl Jf<'_> {
         let mut rows = vec![convert::item(&it, 0)];
         if it.kind == "TvChannel" {
             rows = vec![convert::channel(&it)];
-            let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new("/LiveTv/Channels")
+            let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new("/LiveTv/Channels")
                 .s("userId", &uid).b("AddCurrentProgram", true).b("EnableUserData", false)
-                .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build());
-            let channels = r.map(|r| r.items).unwrap_or_default();
+                .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build())?;
+            let channels = r.items;
             if let Some(at) = channels.iter().position(|c| ids::normalize(&c.id) == guid) {
                 let numbered: Vec<_> = channels.iter().zip(convert::lineup_numbers(&channels)).collect();
                 rows = channel_queue(&numbered, at).into_iter().map(|(it, number)| {
@@ -1365,15 +1375,15 @@ impl Jf<'_> {
                 }).collect();
             }
         } else if continuous && it.kind == "Episode" {
-            if let Some(shuffled) = self.order_neighbourhood(&uid, rk, order) {
+            if let Some(shuffled) = self.order_neighbourhood(&uid, rk, order)? {
                 rows = shuffled;
             } else if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
-                let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
-                    .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build());
-                if let Some(r) = r.filter(|r| r.items.len() <= 3
+                let r: QueryResult<BaseItemDto> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
+                    .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build())?;
+                if r.items.len() <= 3
                     && r.items.iter().any(|e| ids::normalize(&e.id) == guid)
                     && r.items.iter().all(|e| e.kind == "Episode"
-                        && e.series_id.as_deref().is_some_and(|s| ids::normalize(s) == series))) {
+                        && e.series_id.as_deref().is_some_and(|s| ids::normalize(s) == series)) {
                     rows = r.items.iter().map(|e| convert::item(e, 0)).collect();
                 }
             }
@@ -1430,6 +1440,10 @@ pub struct LanguagePrefs {
     pub subtitle_mode: String,
     /// `PlayDefaultAudioTrack` — the file's default track wins over the language preference.
     pub play_default_audio_track: bool,
+    /// `RememberAudioSelections` / `RememberSubtitleSelections` ("Set audio/subtitle track based
+    /// on previous item" in the web client).
+    pub remember_audio: bool,
+    pub remember_subtitles: bool,
 }
 
 #[cfg(test)]
