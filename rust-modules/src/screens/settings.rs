@@ -50,7 +50,8 @@ use crate::ui::table::Row;
 use crate::ui::table_screen::{Header, TableScreen};
 use crate::ui::{theme, Painter, Rect};
 
-use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, SettingsPage, ALERT_GROUP};
+use super::family::{form_activate, form_focus, form_right_target, inner_cx, InnerHost, PickerKind, SettingsPage, ALERT_GROUP};
+use crate::catalog::session::RemoteControlMode;
 use super::plaintext_question;
 use crate::ui::decision_prompt::{DecisionPrompt, PromptStep};
 use super::registry::{word, AppFx, DirectoryLike};
@@ -962,6 +963,7 @@ enum RootId {
     CinemaMode,
     ShowClock,
     CompressLibrary,
+    RemoteControl,
     RootBack,
     HoldAcceleration,
     /// One server's switch. Its key is [`PLAINTEXT_KEY_BASE`] plus its position in the section
@@ -987,6 +989,7 @@ impl FormId for RootId {
             RootId::CinemaMode => 11,
             RootId::ShowClock => 13,
             RootId::CompressLibrary => 14,
+            RootId::RemoteControl => 16,
             RootId::Privacy => 7,
             RootId::Legal => 8,
             RootId::About => 9,
@@ -1046,6 +1049,7 @@ struct RootState {
     show_clock: bool,
     hold_acceleration: bool,
     compress_library: bool,
+    remote_control: RemoteControlMode,
     language: nj_platform::i18n::Preference,
     /// Each unencrypted-connection switch, in row order. Written to the canon only when there is
     /// one, so every other root's digest is unchanged.
@@ -1060,6 +1064,7 @@ impl LogicalState for RootState {
         // Written only when off, its non-default, and named so it cannot hash like the unnamed
         // switch above.
         if !self.compress_library { w.str("compress_library_data=off"); }
+        if self.remote_control != RemoteControlMode::default() { w.str("remote_control").u32(self.remote_control as u32); }
         if !self.plaintext.is_empty() {
             w.u32(self.plaintext.len() as u32);
             for &on in &self.plaintext {
@@ -1074,6 +1079,9 @@ impl LogicalState for RootState {
         ));
         if !self.compress_library {
             out.push_str(" compress_library_data=false");
+        }
+        if self.remote_control != RemoteControlMode::default() {
+            out.push_str(&format!(" remote_control={:?}", self.remote_control));
         }
         if !self.plaintext.is_empty() {
             out.push_str(&format!(" plaintext={:?}", self.plaintext));
@@ -1119,6 +1127,7 @@ struct RootInputs {
     show_clock: bool,
     hold_acceleration: bool,
     compress_library: bool,
+    remote_control: RemoteControlMode,
     language: nj_platform::i18n::Preference,
     /// Unencrypted-connection switches, in row order — empty when signed out or when nobody has
     /// answered the plaintext question.
@@ -1132,8 +1141,9 @@ struct RootInputs {
 fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
     let signed_in = inputs.signed_in;
     // Order: Libraries, Playback (player experience only), System (Language, Automatically Sign
-    // In, Trailer autoplay, Cinema Mode, Compress library data, Back on Home, Hold acceleration,
-    // Show clock), Unencrypted connections, Privacy, then About alone at the very end.
+    // In, Trailer autoplay, Cinema Mode, Compress library data, Remote control, Back on
+    // Home, Hold acceleration, Show clock), Unencrypted connections, Privacy, then About alone at the
+    // very end.
     //
     // The Libraries section is Libraries and the row is Favorite libraries: the switch governs
     // the whole app — Home's shelves, the top tab strip and the Library's Sources picker.
@@ -1211,6 +1221,16 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Row::new(nj_platform::i18n::msg::settings_compression_title())
                 .detail(nj_platform::i18n::msg::settings_compression_detail())
                 .toggle(inputs.compress_library),
+        )
+        .item_if(
+            signed_in,
+            RootId::RemoteControl,
+            RowKind::Nav(SettingsPage::Picker(PickerKind::RemoteControl)),
+            Action::Door,
+            Row::new(nj_platform::i18n::msg::settings_remote_control_title())
+                .detail(nj_platform::i18n::msg::settings_remote_control_detail())
+                .value(super::preferences::remote_control_readout(inputs.remote_control))
+                .chevron(true),
         )
         .item(
             RootId::RootBack,
@@ -1304,6 +1324,7 @@ impl RootPage {
                 trailer_autoplay: true, cinema_mode: false, show_clock: false,
                 hold_acceleration: true,
                 compress_library: crate::catalog::session::COMPRESS_LIBRARY_DATA_DEFAULT,
+                remote_control: RemoteControlMode::default(),
                 language: nj_platform::i18n::Preference::System,
                 plaintext: Vec::new(),
             },
@@ -1326,6 +1347,11 @@ impl RootPage {
         let show_clock = self.pending_clock.as_ref().map_or_else(|| sess.show_clock, |(value, _)| *value);
         let hold_acceleration = self.pending_hold.as_ref().map_or_else(|| sess.hold_acceleration(), |(value, _)| *value);
         let compress_library = self.pending_compress.as_ref().map_or_else(|| sess.compress_library_data(), |(value, _)| *value);
+        let remote_control = sess.remote_control;
+        // The answer takes a moment: asked here, it is usually there when the page that lists Always opens.
+        if signed_in && remote_control == RemoteControlMode::WhileOpen {
+            crate::stores::remote_control::door::ask_whether_possible();
+        }
         // Several Plex Home profiles, or several Jellyfin users kept on this television: either
         // way there is a who's-watching screen for Automatically Sign In to skip.
         let multi_user = sess.home_users.len() > 1 || crate::jf::store::roster().users.len() > 1;
@@ -1335,11 +1361,12 @@ impl RootPage {
         self.state.show_clock = show_clock;
         self.state.hold_acceleration = hold_acceleration;
         self.state.compress_library = compress_library;
+        self.state.remote_control = remote_control;
         self.state.language = nj_platform::i18n::saved_preference();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, language: self.state.language, plaintext,
+            auto_sign_in, trailer_autoplay, cinema_mode, show_clock, hold_acceleration, compress_library, remote_control, language: self.state.language, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.table.compact = false;

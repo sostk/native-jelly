@@ -26,6 +26,8 @@ pub struct Port {
     pub poll_home: fn(),
     /// Show another installed app instead of the television's Home. A refusal falls back to Home.
     pub launch_app: fn(&str),
+    /// Start a service of this package by calling it. `false`: there is none to call.
+    pub start_service: fn(&str) -> bool,
     pub deliver_toast: fn(&str, toast::Identity) -> toast::Sent,
     pub bind_window: fn(*mut c_void),
     pub grab_surface: fn(*mut c_void),
@@ -70,6 +72,7 @@ static ABSENT: Port = Port {
     go_home: nothing,
     poll_home: nothing,
     launch_app: |_| {},
+    start_service: |_| false,
     deliver_toast: toast::deliver_without_port,
     bind_window: |_| {},
     grab_surface: |_| {},
@@ -112,6 +115,7 @@ fn absent() -> &'static Port {
 pub fn probe_device() { (port().probe_device)() }
 pub fn start_capability_probe() { (port().start_capability_probe)() }
 pub fn system_locale() -> LocaleReply { (port().system_locale)() }
+pub fn start_service(name: &str) -> bool { (port().start_service)(name) }
 pub fn refresh_volume() { (port().refresh_volume)() }
 pub fn refresh_sound_output() { (port().refresh_sound_output)() }
 pub fn root_exec(command: &str) -> Result<String, String> { (port().root_exec)(command) }

@@ -26,6 +26,11 @@ interface and architecture are his work; see [credits](docs/credits.md).
 - Audio the TV cannot decode (TrueHD, FLAC, LPCM) converted to Dolby Digital on the TV
 - DTS and Dolby TrueHD sent unchanged to an AV receiver or soundbar —
   [lossless audio](docs/lossless-audio.md)
+- Start a title, pause, skip and change tracks from another Jellyfin app, such as the web client on a
+  phone. It is off by default: choose under **Settings → Remote control** when the TV can be controlled,
+  then tap the cast icon in the other app and pick the TV. With **While the app is open** the TV is listed
+  there only while Native Jelly is on screen. With **Always** it is listed for as long as it is on, and
+  choosing a title opens the app. That choice is there on TVs that allow it.
 - Dolby Vision, HDR10, audio and subtitle track choice, styled subtitles, scrub previews, Up Next
 - Search your server's subtitle providers from **Audio & Subtitles** on a title or **Subtitles**
   during playback. Search starts in your Jellyfin subtitle language, or English if you haven't set

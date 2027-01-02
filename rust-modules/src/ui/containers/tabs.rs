@@ -9,6 +9,7 @@
 //!
 //! The application publishes strip members by stable control identity, with drawn and target
 //! geometry from the shared renderer. Removing a destination never renumbers another control.
+//! Which page has them is the container's answer, from the route on top ([`TabContainer::worn_strip`]).
 //!
 //! **A cover-and-mint's focus arrival always animates, whichever pill sent it** (issue #17,
 //! fixed 2026-09-28). `NavStack::apply`'s `SelectTab` "cover-and-mint" arm — a peer pill pressed
@@ -27,7 +28,7 @@
 //! See `machine.rs`'s doc on `FocusTarget::FirstInGroupAnimated` and the regression test
 //! `containers::tests::a_fresh_tab_mint_reports_a_deliberate_move_not_a_restore`.
 
-use nj_machine::machine::{EntryId, GroupId, Host};
+use nj_machine::machine::{Chrome, EntryId, GroupId, Host, ScreenArg};
 use super::super::screen::{AxisMask, EdgeRule, ElemKind, GroupKind, GroupSpec, Seat};
 use super::super::Rect;
 use super::stack::NavStack;
@@ -54,7 +55,9 @@ pub struct TabContainer<H: Host> {
     pub stack: NavStack<H>,
     /// The pills, in strip order: what each selects.
     pub pills: Vec<H::Arg>,
-    /// Visual order is independent of identity. Geometry is render state, keys are logical state.
+    /// The members the application published last, whichever page is on top: a page is composed, drawn
+    /// and recorded with [`Self::worn_strip`]. Visual order is independent of identity. Geometry is
+    /// render state, keys are logical state.
     pub strip: Vec<StripMember<H::Elem>>,
     /// Preferred surviving destination if the focused member disappears. Independent of visual
     /// order: a profile chip may be first without being the application's recovery destination.
@@ -71,6 +74,16 @@ impl<H: Host> TabContainer<H> {
             strip: Vec::new(),
             strip_fallback: None,
             selected: 0,
+        }
+    }
+
+    /// The strip as the top page wears it: every member if its route wears the tab bar, none if it
+    /// does not. It follows the page change itself, so a page is never asked about the bar of the
+    /// page before it. (Before the first page there is no route yet, and the bar stands as published.)
+    pub fn worn_strip(&self) -> &[StripMember<H::Elem>] {
+        match self.stack.top() {
+            Some(page) if page.arg.chrome() == Chrome::None => &[],
+            _ => &self.strip,
         }
     }
 

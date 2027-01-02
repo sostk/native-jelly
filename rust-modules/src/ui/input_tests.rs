@@ -406,6 +406,26 @@ fn a_folded_page_keeps_visible_strip_clicks_without_hover_reseating() {
     assert!(events_of(&d, 0).contains("\"activate\""));
 }
 
+/// The page that opens over Home's has no bar from its first frame on, for the pointer either, and Home has
+/// its own again on the frame it is back.
+#[test]
+fn a_page_whose_route_wears_no_bar_has_no_strip_stops_from_its_first_frame() {
+    let (mut d, mut rig) = boot(FixtureArg::Home);
+    d.nav.tabs.strip = vec![StripMember::new(STRIP_BASE, Rect::new(100.0, 10.0, 160.0, 48.0))];
+    let stops = |d: &Dispatcher<FixtureHost>| d.last_stops().iter().filter(|s| s.key.elem >= STRIP_BASE).count();
+    d.draw(&mut rig, true);
+    assert_eq!(stops(&d), 1, "premise: Home's bar is clickable");
+    for (op, ms, bar) in [(NavOp::Push(FixtureArg::Page(41)), 16, 0), (NavOp::Pop, 48, 1)] {
+        d.request(MachineId::Nav, op);
+        d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
+        d.draw(&mut rig, true);
+        assert_eq!(stops(&d), bar);
+        let activated = events_of(&d, 0).matches("\"activate\"").count();
+        d.frame(&mut rig, tick(ms + 16), vec![click(150.0, 30.0, tick(ms + 16))], vec![], &mut NoTap);
+        assert_eq!(events_of(&d, 0).matches("\"activate\"").count() - activated, bar);
+    }
+}
+
 #[test]
 fn a_covered_strip_cannot_focus_or_activate_the_modal_and_counts_as_an_outside_click() {
     let (mut d, mut rig) = boot(FixtureArg::Home);

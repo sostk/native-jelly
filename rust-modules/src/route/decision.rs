@@ -4583,6 +4583,12 @@ pub(crate) fn scrub_preview_owner(ps: &PlaybackSession) -> Option<(ServerId, cra
 pub(crate) fn cur_rk(ps: &PlaybackSession) -> String {
     ps.cur_rk.clone()
 }
+/// Test-only: the item that was asked for last, whether its plan has landed or not. `cur_rk` names
+/// it only from the landing on, and `play_pending` only until then.
+#[cfg(all(test, feature = "hostsim"))]
+pub(crate) fn requested_rk(ps: &PlaybackSession) -> &str {
+    ps.request.as_ref().map_or("", |r| &r.rk)
+}
 /// The server the currently-playing item came from — see [`PlaybackSession::cur_sid`]. MAIN THREAD.
 ///
 /// A worker must be handed this by value at its spawn site, never call it: read on a worker it is

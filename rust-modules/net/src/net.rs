@@ -36,6 +36,8 @@ use std::sync::{Mutex, OnceLock};
 /// `Origin`, `Scheme`, `ResolvePin`, `url_host`: the address types the transport reads, which the
 /// Plex layer re-exports (`plex::origin`). They live here so this layer names nothing above it.
 pub mod origin;
+/// The WebSocket client, over the same libcurl.
+pub mod ws;
 
 use crate::coding::ContentCoding;
 
@@ -1005,7 +1007,7 @@ mod loopback_pms {
         });
     }
 
-    fn tls_config(cert: &TestCert) -> Arc<rustls::ServerConfig> {
+    pub(super) fn tls_config(cert: &TestCert) -> Arc<rustls::ServerConfig> {
         ring_provider_once();
         let mut certs = vec![cert.cert_der.clone()];
         certs.extend(cert.chain_tail.iter().cloned());
@@ -2093,7 +2095,7 @@ pub fn https_get_public(url: &str) -> Option<Resp> {
     request(url, &[], "GET", None, API, true, None, None)
 }
 
-/// The `nowan` gate shared by the three resolver doors ([`request_tls_result`],
+/// The `nowan` gate shared by the four resolver doors ([`request_tls_result`], [`ws`],
 /// [`crate::curlio`] and [`crate::stream`]): `true` when `/tmp/nativejelly-nowan` is armed and
 /// `host` is a NAME rather than a literal, i.e. when a dead resolver would have refused it. The
 /// `slow` variant first spends `connect_s`, the budget a worker would have lost waiting on that

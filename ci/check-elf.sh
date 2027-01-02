@@ -2,12 +2,16 @@
 # Artifact assertions on the cross-built binary. Runs on any host — GNU readelf reads any ELF
 # regardless of the host architecture.
 #
+#   check-elf.sh [BINARY]         the app (pkg/nativejelly)
+#   check-elf.sh --any BINARY     another program of the package: only what holds for all of them
+#
 # These exist because the stub-.so link trick (see the Makefile header) makes the LINK succeed
 # whether or not a symbol or library is really on the TV. The first sign of trouble would
 # otherwise be a rejected webosbrew PR, or a television that will not start.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+ANY=; if [ "${1:-}" = --any ]; then ANY=1; shift; fi
 BIN="${1:-pkg/nativejelly}"
 # macOS ships no readelf; fall back to the NDK's, which is on any machine that can build this.
 NDK_BIN="${WEBOS_SDK:-$HOME/webos-ndk/arm-webos-linux-gnueabi_sdk-buildroot}/bin"
@@ -41,6 +45,7 @@ A=$("$READELF" -A "$BIN") || fail "readelf -A failed"
 grep -q 'Tag_CPU_arch: v7' <<<"$A" || fail "not ARMv7 (Tag_CPU_arch)"
 ok "ELF32 / ARM / soft-float / ARMv7"
 
+if [ -z "$ANY" ]; then # the app's own exports and its crash report, down to the barriers
 echo "== Starfish callback interposer =="
 # libplayerAPIs' fixed libpf thunk calls this exact C++ symbol through an R_ARM_JUMP_SLOT. A normal
 # executable-private definition is absent from .dynsym and therefore cannot preempt that slot; the
@@ -114,6 +119,7 @@ grep -qi 'Build ID: *[0-9a-f]\{40\}' <<<"$NOTES" \
   || fail "no 40-hex GNU build id — -Wl,--build-id=sha1 was lost, and nothing can then pair a \
 crash report with its symbols"
 ok "ET_EXEC, image base $LOAD_BASE, sha1 build id present"
+fi
 
 echo "== CP15 barrier regression =="
 # The SIGILL bug: default arm-*-gnueabi (ARMv6) codegen emits `mcr p15,...,c7,c10,5`, which is
@@ -133,6 +139,7 @@ else
   ok "0 CP15 barriers, $DMB dmb (scan verified live)"
 fi
 
+if [ -z "$ANY" ]; then
 echo "== DT_NEEDED =="
 # Adding a call to any library that happens to be in the NDK sysroot silently adds a DT_NEEDED
 # entry. webosbrew CI resolves this exact list against 14 firmware databases and rejects on a
@@ -149,6 +156,7 @@ if ! diff -u ci/expected-dt-needed.txt "$AUDIT_TMP/dt-needed.actual"; then
   fail "DT_NEEDED drifted. If intended, confirm with tools/fwcompat.py that it exists on every supported release, then update ci/expected-dt-needed.txt"
 fi
 ok "$(wc -l < "$AUDIT_TMP/dt-needed.actual" | tr -d ' ') entries, unchanged"
+fi
 
 echo "== build-host identity =="
 # docs/distribution.md §4: a public build must not carry the developer's LAN or home directory.
@@ -174,6 +182,7 @@ fi
 # The pattern is anchored to a path BOUNDARY rather than matching '/home/[a-z]' anywhere, because
 # the plex.tv endpoint '/api/v2/home/users' is a substring match and would fail every build.
 ok "no build-host paths"
+if [ -n "$ANY" ]; then echo "all ELF assertions for any program passed"; exit 0; fi
 
 if [ -f src/config.local.h ] && [ "${CI:-}" != "true" ]; then
   echo "  SKIP (private-IP + placeholder) — src/config.local.h present: a dev build, not a release."

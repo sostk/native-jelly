@@ -119,6 +119,7 @@ mod window_activity;
 pub(crate) mod events;
 pub(crate) mod lifecycle;
 pub(crate) mod playback;
+mod remote_control;
 mod preferences;
 mod jf_login;
 pub(crate) mod input;
@@ -306,6 +307,9 @@ pub(crate) struct App {
     pub(crate) refresh_detail_after_playback: Option<(crate::stores::viewstate::DetailRefresh, Option<(i64, String)>)>,
     /// Noticing a library change on the server (`stores::library_poll`), stepped every frame.
     pub(crate) library_poll: crate::stores::library_poll::LibraryPoll,
+    /// The connection another Jellyfin client's commands come over (`stores::remote_control`),
+    /// stepped every frame.
+    pub(crate) remote_control: crate::stores::remote_control::RemoteControl,
     /// The HTTPS retry for servers on a plaintext grant (`plex::grant::UpgradeRetry`), stepped
     /// every frame beside the view-state pump (`app/run.rs`).
     pub(crate) plaintext_upgrade: crate::catalog::grant::UpgradeRetry,

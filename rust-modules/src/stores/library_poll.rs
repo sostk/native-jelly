@@ -1,8 +1,9 @@
 //! **Noticing that a server's library changed**, by asking it now and then.
 //!
-//! Upstream gets this from a Plex notification socket; this app's libcurl 7.61 has no WebSocket, so
-//! it polls instead, slowly: one small request per server every [`POLL_MS`], and once on the way back
-//! to the foreground, never while the player is on screen.
+//! Upstream gets this from a Plex notification socket. A Jellyfin server announces changes too, but the
+//! socket here is open only while the viewer allows control from other devices
+//! (`stores::remote_control`), so this polls instead, slowly: one small request per server every
+//! [`POLL_MS`], and once on the way back to the foreground, never while the player is on screen.
 //!
 //! The question is [`Signature`], the listing's total and its newest item. Measured on Jellyfin 12.0:
 //! about 20 ms, unmoved by a playback report or a mark-played. It is compared with the last answer

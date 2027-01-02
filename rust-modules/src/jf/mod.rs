@@ -33,6 +33,7 @@ pub(crate) mod playback;
 pub mod plaintext;
 pub(crate) mod playlists;
 pub(crate) mod preferences;
+pub(crate) mod remote_control;
 pub mod seat;
 mod signed_in;
 pub mod store;

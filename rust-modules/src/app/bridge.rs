@@ -831,6 +831,9 @@ impl Bridge {
         self.with_home(d, |home, _, _| home.snap_pos()).unwrap_or(0.0)
     }
 
+    /// Publishes the bar for a page that wears it. A page without it leaves the bar as it was: the
+    /// container shows it to no such page (`TabContainer::worn_strip`), and the page that comes back
+    /// finds it on the frame of the page change, which is after this one ran.
     fn capture_chrome(&mut self, d: &mut Dispatcher<AppHost>) {
         let route = d.top_arg().cloned().unwrap_or(AppArg::Home);
         let route = &route;
@@ -855,9 +858,6 @@ impl Bridge {
             } else { self.chrome.position(tab).unwrap_or(0) as u32 };
             let selected = self.navigation_presentation().view_tab.unwrap_or(self.chrome_selection) as i32;
             self.chrome.members(selected, Self::home_focus(d), self.strip.scroll_pos(), &mut d.nav.tabs.strip);
-        } else {
-            d.nav.tabs.strip.clear();
-            d.nav.tabs.strip_fallback = None;
         }
     }
 
@@ -2996,7 +2996,7 @@ fn tracks_probe(d: &Dispatcher<AppHost>) -> (bool, i32) {
     (true, page)
 }
 
-fn surface_up(d: &Dispatcher<AppHost>, which: impl Fn(&AppArg) -> bool) -> bool {
+pub(super) fn surface_up(d: &Dispatcher<AppHost>, which: impl Fn(&AppArg) -> bool) -> bool {
     d.nav
         .modals
         .surfaces
@@ -3107,6 +3107,11 @@ pub(crate) fn owns_input(d: &Dispatcher<AppHost>) -> bool {
 /// page of the family to be up (`nativejelly-legaldoc`, `nativejelly-alert`).
 pub(crate) fn surface_word(d: &Dispatcher<AppHost>) -> Option<&'static str> {
     d.top_surface_name()
+}
+
+/// A page change is asked for or in its transition: the page on top is about to be another one.
+pub(crate) fn page_changes(d: &Dispatcher<AppHost>) -> bool {
+    d.has_pending_navigation() || d.nav.tabs.stack.pending_dest().is_some()
 }
 
 /// The host page under the surfaces is FROZEN (§8.3): the loop skips its update.
@@ -3386,6 +3391,10 @@ mod session_plaintext_repair_tests;
 #[cfg(test)]
 #[path = "session_dispatch_tests.rs"]
 mod session_dispatch_tests;
+
+#[cfg(test)]
+#[path = "page_arrow_tests.rs"]
+mod page_arrow_tests;
 
 #[cfg(test)]
 #[path = "home_retention_tests.rs"]

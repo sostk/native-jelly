@@ -51,10 +51,14 @@ pub enum FixtureArg {
     VideoPlane,
 }
 
+/// `FixtureArg::Page(n)` in here is a tab like Home: its route wears the bar.
+pub const TAB_PAGES: std::ops::RangeInclusive<u32> = 880..=890;
+
 impl ScreenArg for FixtureArg {
     fn chrome(&self) -> Chrome {
         match self {
             FixtureArg::Home => Chrome::TabBar,
+            FixtureArg::Page(n) if TAB_PAGES.contains(n) => Chrome::TabBar,
             FixtureArg::Page(_) | FixtureArg::Modal | FixtureArg::VideoPlane => Chrome::None,
             FixtureArg::Legacy | FixtureArg::Snapped => Chrome::TabBar,
         }

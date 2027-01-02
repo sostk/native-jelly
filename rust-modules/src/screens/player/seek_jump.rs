@@ -52,13 +52,19 @@ impl PlayerScreen {
         self.scrub.commit_at = 0;
     }
 
-    fn commit_jump<H: AppLike>(&mut self, ps: &crate::route::PlaybackSession,
-        forward: bool, now: u32, fx: &mut Effects<'_, H>) {
+    /// Where one Skip interval on or back leads, counted from the last jump of a quick row of them.
+    /// `None` while the length is unknown and for a live channel, where nothing can be sought.
+    pub(super) fn jump_target(&mut self, ps: &crate::route::PlaybackSession, forward: bool, now: u32) -> Option<i64> {
         let duration = crate::player::duration_ns();
-        if duration <= 0 { return; }
+        if duration <= 0 { return None; }
         let step = input::scrub_step_ns() * if forward { 1 } else { -1 };
         let position = self.jump_position(ps);
-        let target = self.seek_burst.jump(now, position, step, duration);
+        Some(self.seek_burst.jump(now, position, step, duration))
+    }
+
+    fn commit_jump<H: AppLike>(&mut self, ps: &crate::route::PlaybackSession,
+        forward: bool, now: u32, fx: &mut Effects<'_, H>) {
+        let Some(target) = self.jump_target(ps, forward, now) else { return };
         self.supersede_scrub();
         self.instant_press_armed = true;
         self.dismiss_transport();

@@ -134,12 +134,14 @@ APPID_STABLE = com.sostk.nativejelly
 APPID        = $(if $(filter stable,$(FLAVOR)),$(APPID_STABLE),$(APPID_STABLE).$(FLAVOR))
 APPDIR       = /media/developer/apps/usr/palm/applications/$(APPID)
 
-# The native storage helper's LS2 service directory, installed by `ci/mkipk.py`'s
-# `stage_storage_service` beside the app under the SAME devmode prefix (`usr/palm/services/`, not
+# The package's LS2 services, the storage helper and the program that stays while the app is closed,
+# and what the directories of both begin with. They are installed by `ci/mkipk.py`'s
+# `stage_services` beside the app under the SAME devmode prefix (`usr/palm/services/`, not
 # `usr/palm/applications/`) — `make FLAVOR=… install` is what first lays this down and writes its
 # `services.json` role manifest; `deploy` below only ever updates the BINARY already registered
 # there, never invents the directory.
-SERVICEDIR   = /media/developer/apps/usr/palm/services/$(APPID).storage
+SERVICEDIR   = /media/developer/apps/usr/palm/services/$(APPID)
+SERVICE_BINS = pkg/nativejelly-storage pkg/nativejelly-connect
 
 # Where this install's runtime files live — the event log, the crash log, the `nativejelly-*` dev
 # triggers and the remote FIFO. The app resolves this itself (`paths::resolve_runtime_dir`); this
@@ -688,7 +690,7 @@ SIDE_EFFECT_FREE = $(QUERY_GOALS) release-guard lab-guard disk build-bench build
 PURE_QUERY := $(if $(MAKECMDGOALS),$(if $(filter-out $(SIDE_EFFECT_FREE),$(MAKECMDGOALS)),,yes),)
 ifneq ($(PURE_QUERY),yes)
 ifneq ($(RUST_CFG),$(shell cat $(RUST_STAMP) 2>/dev/null))
-  $(shell mkdir -p pkg && printf '%s' '$(RUST_CFG)' > $(RUST_STAMP) && rm -f pkg/nativejelly pkg/nativejelly-storage \
+  $(shell mkdir -p pkg && printf '%s' '$(RUST_CFG)' > $(RUST_STAMP) && rm -f pkg/nativejelly $(SERVICE_BINS) \
           vendor/ffmpeg-prefix/include/libavformat/avformat.h pkg/lib*-plx.so.* pkg/.ffabi-ok)
 endif
 endif
@@ -714,10 +716,11 @@ RUST_LIB    = rust-modules/$(RUST_TDIR)/$(RUST_TARGET)/release/libnativejelly_mo
 
 # Every ordinary C translation unit ships; gpdebug remains an opt-in allocator guard.
 # ass.c belongs to the privately bundled renderer, never the application ELF.
-SRCS = $(filter-out src/gpdebug.c src/ass.c,$(wildcard src/*.c)) src/compat/getauxval.c
+# connect.c is the `main` of another program (pkg/nativejelly-connect below).
+SRCS = $(filter-out src/gpdebug.c src/ass.c src/connect.c,$(wildcard src/*.c)) src/compat/getauxval.c
 OBJS = $(SRCS:.c=.o)
 
-all: pkg/nativejelly pkg/nativejelly-storage
+all: pkg/nativejelly $(SERVICE_BINS)
 
 # per-file compile; each object depends on ALL headers so a header edit rebuilds all, plus the
 # config.local.h presence/hash stamp so its appearance, change or disappearance also rebuilds
@@ -928,6 +931,14 @@ pkg/nativejelly: $(OBJS) $(RUST_LIB) $(FFMPEG_STAGED) $(LIBASS_STAGED) $(SENTRY_
 	  $(OBJS) $(RUST_LIB) $(SENTRY_NATIVE_LIB) \
 	  $(SENTRY_UNWIND_LIB) $(LIBS_REAL) -ldl -lrt -lpthread -lm -o $@
 
+# The program that stays while the app is closed (rust-modules/src/stores/remote_control/closed.rs),
+# linked from the app's own library: --gc-sections keeps what its `main` reaches. It has to stay small
+# in memory for as long as the television is on, so it is given no library of graphics, media or SDL:
+# code that needs one fails to link here. Stripped (-s), because nothing symbolizes it.
+pkg/nativejelly-connect: src/connect.o src/compat/getauxval.o $(RUST_LIB) Makefile ci/arm-cc.py ci/check-link-evidence.py
+	$(CC) $(CFLAGS) -s -Wl,--build-id=sha1 $(GC_SECTIONS_LDFLAG) src/connect.o src/compat/getauxval.o $(RUST_LIB) \
+	  -lluna-service2 -lglib-2.0 -ldl -lrt -lpthread -lm -o $@
+
 # --- NDK bootstrap -----------------------------------------------------------
 # Download + extract + relocate the webosbrew native-toolchain into $(WEBOS_SDK), or on
 # linux-x86_64 build the same release from source.
@@ -1126,17 +1137,17 @@ pkg/.flavor/$(FLAVOR)/appinfo.json: pkg/appinfo.json ci/flavor.py ci/install-ide
 # prerequisites run left to right, and a cold `make deploy` spends ~2 minutes building FFmpeg
 # before it touches the television. Taking the lock first would hold the set through a build that
 # needs no television — and, on the short implicit lease, could even let it expire before the scp.
-deploy: pkg/nativejelly pkg/nativejelly-storage $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release-guard tv-lock-require
+deploy: pkg/nativejelly $(SERVICE_BINS) $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release-guard tv-lock-require
 	@echo "deploying $(if $(RELEASE),RELEASE,dev) build ($(RUST_CFG)) to $(APPID) [$(FLAVOR)]"
 	@$(SSH) 'test -d $(APPDIR)' || { \
 	  echo "$(APPDIR) does not exist on the TV — the $(FLAVOR) flavour is not installed."; \
 	  echo "install it once:  make FLAVOR=$(FLAVOR)$(if $(RELEASE), RELEASE=1,) install"; exit 1; }
-	# The storage helper's service directory is laid down by `make install` too (`ci/mkipk.py`'s
-	# `stage_storage_service`), never invented by `deploy` — a hand-made one would carry no
-	# `services.json` role manifest, so LS2 would refuse every call the helper makes and the
-	# failure would look like the helper crashing rather than never having been registered.
-	@$(SSH) 'test -d $(SERVICEDIR)' || { \
-	  echo "$(SERVICEDIR) does not exist on the TV — the storage helper was never installed for the $(FLAVOR) flavour."; \
+	# The services' directories are laid down by `make install` too (`ci/mkipk.py`'s
+	# `stage_services`), never invented by `deploy` — a hand-made one would carry no
+	# `services.json` role manifest, so LS2 would refuse every call the service makes and the
+	# failure would look like the service crashing rather than never having been registered.
+	@$(SSH) 'test -d $(SERVICEDIR).storage && test -d $(SERVICEDIR).connect' || { \
+	  echo "$(SERVICEDIR).{storage,connect} do not exist on the TV — the services were never installed for the $(FLAVOR) flavour."; \
 	  echo "install it once:  make FLAVOR=$(FLAVOR)$(if $(RELEASE), RELEASE=1,) install"; exit 1; }
 	# The descriptor and the directory it lands in must name the same app: `paths::app_id` reads
 	# the DIRECTORY, so a mismatch means the running binary and its own appinfo disagree about
@@ -1158,15 +1169,22 @@ deploy: pkg/nativejelly pkg/nativejelly-storage $(FFMPEG_STAGED) $(SENTRY_NATIVE
 	# leaves the old process on its old inode while the next launch gets this one.
 	$(SCP) $(SENTRY_HANDLER) tv:$(APPDIR)/sentry-crash.new
 	$(SSH) 'chmod 755 $(APPDIR)/sentry-crash.new && mv $(APPDIR)/sentry-crash.new $(APPDIR)/sentry-crash'
-	# The storage helper is a registered LS2 SERVICE, not part of the app directory — `ipk` has
+	# The storage helper is a registered LS2 SERVICE, not part of the app directory, and so is the
+	# program that stays while the app is closed. `ipk` has
 	# shipped it since the service existed (`ci/stage-link-evidence.py` into
 	# `usr/palm/services/$(APPID).storage/`), but `deploy` never had a path to it at all, so an
 	# iterated fix to `storage_service/*.rs` only ever reached the TV via a full `make install`
 	# reinstall. Same `.new` + `mv` dance as the crash handler and for the same reason: LS2 may
 	# already have this service's OLD binary running (`appinstalld` execs `services.json`'s
 	# `executable` under its own uid), so `scp` straight onto that inode risks `ETXTBSY`.
-	$(SCP) pkg/nativejelly-storage tv:$(SERVICEDIR)/nativejelly-storage.new
-	$(SSH) 'chmod 755 $(SERVICEDIR)/nativejelly-storage.new && mv $(SERVICEDIR)/nativejelly-storage.new $(SERVICEDIR)/nativejelly-storage'
+	for service in storage connect; do \
+	  $(SCP) pkg/nativejelly-$$service tv:$(SERVICEDIR).$$service/nativejelly-$$service.new && \
+	  $(SSH) "cd $(SERVICEDIR).$$service && chmod 755 nativejelly-$$service.new && mv nativejelly-$$service.new nativejelly-$$service" || exit 1; \
+	done
+	# The program that stays would go on as the old one: nothing ends it but a package installation,
+	# which this is not. The next call starts the new one. By its path, because another flavour's may
+	# run; seen from here, that begins with the jail's own directory.
+	$(SSH) 'for p in /proc/[0-9]*; do case "$$(readlink $$p/exe)" in *$(SERVICEDIR).connect/*) kill $${p#/proc/};; esac; done'
 	# ...then retire any FFmpeg from a PREVIOUS version. `scp` only adds, so bumping the bundled
 	# release left the old majors sitting in the app directory forever — observed on the dev TV,
 	# which was carrying libavcodec-plx.so.60 and .so.58 from an earlier experiment alongside the
@@ -1229,17 +1247,18 @@ deploy: pkg/nativejelly pkg/nativejelly-storage $(FFMPEG_STAGED) $(SENTRY_NATIVE
 # report to find weeks later. `VERIFY_FILES` is deliberately not `DEPLOY_FILES` alone: the binary,
 # the crash handler and the FFmpeg libraries take their own path to the device above and are just
 # as capable of silently drifting, so they are verified too.
-VERIFY_FILES = pkg/nativejelly $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(DEPLOY_FILES) pkg/nativejelly-storage \
+VERIFY_FILES = pkg/nativejelly $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(DEPLOY_FILES) $(SERVICE_BINS) \
                $(SUBS_FONT_FILES) $(if $(LAB),pkg/lab.json,)
 verify-deploy: tv-lock-require
 	@echo "verify-deploy: comparing $(words $(VERIFY_FILES)) files against $(APPID) [$(FLAVOR)]"
-	@# The storage helper lands in $(SERVICEDIR), a different directory from everything else here —
+	@# Each service lands in a directory of its own, different from everything else here —
 	@# `ci/verify-deploy.py` keys purely by basename (see its module doc), so a second `cd && md5sum`
 	@# appended to the same ssh round trip merges into one stream it already knows how to read,
 	@# rather than needing a transport of its own.
-	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out pkg/nativejelly-storage $(SUBS_FONT_FILES),$(VERIFY_FILES))) 2>&1; \
+	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out $(SERVICE_BINS) $(SUBS_FONT_FILES),$(VERIFY_FILES))) 2>&1; \
 	         cd $(APPDIR)/$(SUBS_FONT_DIR) && md5sum $(notdir $(SUBS_FONT_FILES)) 2>&1; \
-	         cd $(SERVICEDIR) && md5sum nativejelly-storage 2>&1' | \
+	         cd $(SERVICEDIR).storage && md5sum nativejelly-storage 2>&1; \
+	         cd $(SERVICEDIR).connect && md5sum nativejelly-connect 2>&1' | \
 	  python3 ci/verify-deploy.py $(VERIFY_FILES)
 
 # NB (this webOS build): luna-send must stay subscribed (-i) for the launch to
@@ -1313,7 +1332,7 @@ kill: tv-lock-require
 	$(SSH) '$(CLOSE_SH) echo closed $(APPID)'
 
 clean:
-	rm -f src/*.o pkg/nativejelly pkg/nativejelly-storage
+	rm -f src/*.o pkg/nativejelly $(SERVICE_BINS)
 
 test: deploy run
 
@@ -1782,8 +1801,8 @@ sentry-symbols: symbols
 	@SENTRY_ORG='$(SENTRY_ORG)' SENTRY_PROJECT='$(SENTRY_PROJECT)' \
 	  $(SENTRY_CLI) debug-files upload --include-sources pkg/nativejelly.debug pkg/nativejelly
 
-ipk: pkg/nativejelly pkg/nativejelly-storage $(APPINFO) release-guard
-	python3 ci/check-link-evidence.py pkg/nativejelly pkg/nativejelly-storage $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(LIBASS_STAGED)
+ipk: pkg/nativejelly $(SERVICE_BINS) $(APPINFO) release-guard
+	python3 ci/check-link-evidence.py pkg/nativejelly $(SERVICE_BINS) $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(LIBASS_STAGED)
 	@echo "packaging $(if $(RELEASE),RELEASE,dev) build ($(RUST_CFG)) as $(APPID) [$(FLAVOR)]"
 	rm -rf ipkroot/data/usr && mkdir -p $(STAGE)/licenses
 	cp $(APP_FILES) $(STAGE)/
@@ -1804,8 +1823,10 @@ ipk: pkg/nativejelly pkg/nativejelly-storage $(APPINFO) release-guard
 	@# Only THIS flavour's artifact — packaging one must never delete the other's.
 	rm -f pkg/$(APPID)_*_arm.ipk
 	FLAVOR=$(FLAVOR) python3 ci/mkipk.py
-	python3 ci/stage-link-evidence.py pkg/nativejelly-storage ipkroot/data/usr/palm/services/$(APPID).storage/nativejelly-storage \
-	  --evidence-base pkg/link-evidence/$(FLAVOR)/nativejelly-storage
+	@for service in storage connect; do \
+	  python3 ci/stage-link-evidence.py pkg/nativejelly-$$service ipkroot/data/usr/palm/services/$(APPID).$$service/nativejelly-$$service \
+	    --evidence-base pkg/link-evidence/$(FLAVOR)/nativejelly-$$service || exit $$?; \
+	done
 	@# Emitted from INSIDE pkg/ so the line carries the bare filename. With the `pkg/` prefix
 	@# in it, `shasum -a 256 -c ipk.sha256` fails for everyone who downloads the two release
 	@# assets side by side — which is every user, and is what shipped through v0.2.1.

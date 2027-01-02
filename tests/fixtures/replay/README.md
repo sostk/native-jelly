@@ -392,3 +392,14 @@ and landings are the same, and the measurements differ in those line heights and
 did not move, so it was imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow
 contains 876 frames. All three anchors replayed SAME in Targets and Resolve on two consecutive runs of
 `tests/replay_fixtures.py`.
+
+**A page's bar and its first focus (28 December 2026):** a page has the bar at the top exactly when its route
+wears it, on the frame of the page change as well, and a page that had nothing to focus when it was opened is
+given the focus once something of it is read. `12-person-detail-return` diverged for both: the state of frame 6,
+which opens the title over Home, held Home's bar (Targets, `diverged=1`), and the person's page had no focus on
+frames 16 to 253, until the first DOWN gave it one (Resolve, `focus_diffs=238`). The other two anchors stayed
+SAME. The flow presses DOWN once now instead of twice, so that it opens the same film, and was recorded afresh
+in the Linux simulator with the pacing above, outbound network denied. Against the old recording the order of
+the pages, the elements that get the focus and the measurements are the same. The shape did not move, so it was
+imported with `tools/nativejelly-rec import` and marked `anchor: true` again. The flow contains 866 frames. All
+three anchors replayed SAME in Targets and Resolve on two consecutive runs of `tests/replay_fixtures.py`.

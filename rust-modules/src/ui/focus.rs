@@ -19,7 +19,8 @@
 //! extent's head;
 //! (5) the engine records the move and emits it; (6) after a landing, the owner's pure
 //! `reconcile(want)` — if the answer differs, `FocusMoved{by: Reconcile}` (the Slot→Item
-//! promotion is exactly this); (7) scope: the input owner's groups only.
+//! promotion is exactly this) — or, for an owner with no focus yet, its entry seat again;
+//! (7) scope: the input owner's groups only.
 
 use std::hash::Hash;
 use std::sync::Arc;
@@ -222,7 +223,8 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
                     // scope's current key is the OUTGOING page's, and a family whose pages share
                     // one `EntryId` (the Settings surface) would read it as a row of this page
                     // once rows land — clamped onto its last row. Nothing of this page is
-                    // focused, so the scope says so and the page seats its own first landing.
+                    // focused, so the scope says so; the page seats its own first landing, or
+                    // [`Self::reconcile`] does.
                     self.clear(owner);
                     return Outcome::Nothing;
                 };
@@ -403,10 +405,15 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
     }
 
     /// After a landing and before draw (§7.3 step 6): the owner's pure `reconcile` on the
-    /// current key; a different answer is a `Reconcile` move.
+    /// current key; a different answer is a `Reconcile` move. A page that had nothing to focus when it
+    /// was entered has no key yet: it is entered again, until something of it has landed, and that seat is
+    /// a `Reconcile` move too, the one cause a recording has for what is answered here.
     pub fn reconcile<H: Host<Elem = K>>(&mut self, owner: InputOwner, f: &dyn Focusable<H>, cx: &Cx<'_, H>) -> Outcome<K> {
         let Some(cur) = self.current(owner) else {
-            return Outcome::Nothing;
+            return match self.enter(owner, f, FocusTarget::FirstInGroup(GroupId(0)), None, cx) {
+                Outcome::Moved { from, to, .. } => Outcome::Moved { from, to, by: By::Reconcile },
+                nothing => nothing,
+            };
         };
         let want = f.reconcile(cur, cx);
         if want == cur {

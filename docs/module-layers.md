@@ -330,13 +330,15 @@ still webOS's. Three things are left:
    - `plex::identity`'s platform constant and client headers.
    - The Magic Remote's key codes and pointer in `app::{input, boot, events}`.
    - `paths`'s fallback install prefix.
-   - Outside `rust-modules/src`: `src/starfish.c`, `src/main.c`'s boot shim, the storage helper
+   - Outside `rust-modules/src`: `src/starfish.c`, `src/main.c`'s boot shim, `src/connect.c`, the storage helper
      crate (`rust-modules/storage`, an LS2 service over DB8), and the Makefile's NDK cross-build
      and `.ipk` packaging.
 
 L15b is done when the sink is OS-neutral, the simulator is its own port, and these facts are the
 port's. The port can then leave its layers for a crate of its own on top: it names `app` to start
-it, and nothing names it. `nativejelly-modules` stays the staticlib the Makefile links, now holding
+it, and nothing names it. Its second entry, `port::connect`, is the program that stays while the app is
+closed (`stores::remote_control::closed`, in `data`), which the Makefile links from the same staticlib.
+`nativejelly-modules` stays the staticlib the Makefile links, now holding
 the port. Another TV OS is another port in that position. The simulator binary, `src/bin/sim.rs`,
 is already a separate crate there, and enters through `port::nj_run`.
 

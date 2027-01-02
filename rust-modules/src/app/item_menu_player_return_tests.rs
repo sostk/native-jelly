@@ -245,3 +245,28 @@ fn refused_menu_resources_leave_the_retained_host_and_do_not_repeat_work() {
         chain(detail(), episode, true, false);
     }
 }
+
+/// A title that starts on the player page that is already up takes it as a new session: the seek
+/// the one before it still waited for is not its own.
+#[test]
+fn a_start_on_the_mounted_player_drops_the_seek_that_was_still_waiting() {
+    let _serial = nj_base::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    let mut now = 0;
+    bridge::show_page(&mut d, detail());
+    settle(&mut d, &mut rig, &mut now);
+    playback::enter_player(&mut d, &mut rig, playback::Origin::Here, None);
+    settle(&mut d, &mut rig, &mut now);
+    let mut ps = crate::route::PlaybackSession::default();
+    let store = crate::stores::metadata::MetadataStore::default();
+    let length = crate::player::SHARED.duration_ns.swap(100_000_000_000, std::sync::atomic::Ordering::Relaxed);
+    let seek = crate::jf::remote_control::Command::Seek(40_000_000_000);
+    bridge::player_mut(&mut d).expect("the player is up").remote_command(&ps, store.view(), seek, now);
+    crate::player::SHARED.duration_ns.store(length, std::sync::atomic::Ordering::Relaxed);
+
+    let mut pa = crate::player::adapter::PlayerAdapter::new(unsafe { nj_base::task::MainThread::assume() });
+    let mut resources = Resources { calls: Vec::new(), accept_request: true, accept_start: true };
+    playback::start_playback_with(&mut ps, &mut pa, 0, playback::Origin::Here, 0, None, &mut d, &mut rig, &mut resources);
+    assert_eq!(bridge::player_mut(&mut d).expect("the same player").take_queued_jump(), None);
+}

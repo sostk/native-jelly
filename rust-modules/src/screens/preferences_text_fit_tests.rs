@@ -124,6 +124,7 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
 #[test]
 fn every_picker_level_fits_its_column_in_every_language() {
     let _serial = nj_base::testlock::serial();
+    crate::stores::remote_control::door::set_possible_for_test(true);
     let mut out = Vec::new();
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -131,13 +132,13 @@ fn every_picker_level_fits_its_column_in_every_language() {
         for kind in [Kind::Playback, Kind::AudioSubtitles] {
             let prefs = AudioPreferences::default();
             let fields: &[PickerKind] = match kind {
-                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval],
+                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::RemoteControl],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack],
             };
             for &field in fields {
                 let current = resolve_value(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs));
                 let section = field_options(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs)).into_iter()
-                    .fold(Section::new(""), |section, (label, value)| section.row(Row::new(&label).checked(value == current)));
+                    .fold(Section::new(""), |section, (label, value)| section.row(Row::new(&label).detail(option_detail(&value)).checked(value == current)));
                 out.extend(table_of(section).app_fit_failures(frame_w(), &format!("{tag} {field:?} picker")));
             }
         }
@@ -230,7 +231,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     const MAX_COPY_LINES: usize = 5;
     let _serial = nj_base::testlock::serial();
     let layout = RouteLayout::screen();
-    let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
+    let all_fields = [PickerKind::RemoteControl, PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition,
         PickerKind::NextEpisode, PickerKind::StillWatching, PickerKind::SkipInterval, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
         PickerKind::SubtitleLanguage, PickerKind::DefaultAudioTrack];
     let mut out = Vec::new();

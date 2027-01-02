@@ -211,3 +211,109 @@ fn live_playback_decisions_reports_and_watched_state() {
     assert!(c.remove_from_continue_watching(&rk));
     let _ = ids::guid_of_key(&rk).expect("interned");
 }
+
+/// A client that lists only the devices that were active lately finds this one for as long as it is
+/// connected, because the registration is repeated. The answered signs of life are not enough.
+#[test]
+#[ignore]
+fn a_resting_connection_stays_active_by_repeating_the_registration() {
+    use super::remote_control::serve_registering;
+    use std::time::Duration;
+    let _g = nj_base::testlock::serial();
+    let app = need_live!().client;
+    assert!(nj_net::net::curl_ready());
+    let jf = app.jf().unwrap();
+    let device = jf.identity().device_id;
+    let window = 5;
+    for (every, found) in [(Duration::from_secs(2), true), (Duration::from_secs(600), false)] {
+        let (open, stop) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (up_tx, up) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = scope.spawn(|| serve_registering(every, &app, &stop, || up_tx.send(()).unwrap(), |_| {}));
+            up.recv_timeout(Duration::from_secs(20)).expect("connected and registered");
+            // Longer than two signs of life, which are 30 s apart. Nothing is asked meanwhile.
+            std::thread::sleep(Duration::from_secs(65));
+            let listed = |query: &str| {
+                let sessions: Vec<serde_json::Value> = jf.get(&format!("/Sessions{query}")).unwrap();
+                sessions.iter().any(|s| s["DeviceId"] == device.as_str())
+            };
+            assert_eq!(listed(&format!("?activeWithinSeconds={window}")), found, "every {every:?}");
+            assert!(listed(""), "connected all the time");
+            drop(open);
+            assert_eq!(held.join().unwrap(), Ok(()));
+        });
+    }
+}
+
+/// What another client sees and does: this one appears in the list of devices it may control once
+/// its socket is up, gets the commands sent there, and is off the list when the socket is closed.
+#[test]
+#[ignore]
+fn another_client_finds_this_one_and_its_commands_arrive() {
+    use super::remote_control::{item, serve, Command, Play};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _g = nj_base::testlock::serial();
+    let app = need_live!().client;
+    assert!(nj_net::net::curl_ready());
+    let (user, pass) = (std::env::var("JF_USER").unwrap(), std::env::var("JF_PASS").unwrap_or_default());
+    const PHONE: &str = "nativejelly-jf-live-test-phone";
+    let phone = auth::sign_in_with_password(app.origin(), PHONE, &user, &pass).expect("the phone's sign-in");
+    let phone = crate::catalog::unregistered_client(app.origin().clone(), &phone.token, PHONE);
+    let phone = phone.jf().unwrap();
+    let me = phone.user_id().unwrap();
+    let device = app.jf().unwrap().identity().device_id;
+    let films: serde_json::Value = phone.get(&format!("/Items?userId={me}&Recursive=true&IncludeItemTypes=Movie&Limit=1")).unwrap();
+    let film = ids::guid(films["Items"][0]["Id"].as_str().expect("a film on the server")).unwrap();
+    let play = Play { item: film.clone(), start_ns: 30_000_000_000, version: Some(film.clone()), audio: Some(2), subtitle: Some(0) };
+    let read = item(&app, &play).unwrap();
+    assert_eq!((read.kind.as_str(), read.media_type.as_deref(), read.media_sources.len()), ("Movie", Some("Video"), 1));
+    let gone = item(&app, &Play { item: "0123456789abcdef0123456789abcdef".into(), ..Default::default() });
+    assert_eq!(gone.err().as_deref(), Some("the server answered 404 for the item"));
+    let listed = || {
+        let sessions: Vec<serde_json::Value> = phone.get(&format!("/Sessions?controllableByUserId={me}")).unwrap();
+        sessions.into_iter().find(|s| s["DeviceId"] == device.as_str())
+    };
+    assert!(listed().is_none(), "nothing is connected yet");
+
+    let (open, stop) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (tx, commands) = mpsc::channel();
+    let (up_tx, up) = mpsc::channel();
+    let held = std::thread::spawn(move || serve(&app, &stop, || up_tx.send(()).unwrap(), |command| tx.send(command).unwrap()));
+    up.recv_timeout(Duration::from_secs(20)).expect("connected and registered");
+    let session = listed().expect("listed for the other client");
+    let id = session["Id"].as_str().unwrap();
+    let wait = Duration::from_secs(5);
+    for (command, asked) in [
+        ("Playing/Pause", Command::Pause), ("Playing/Unpause", Command::Resume), ("Playing/PlayPause", Command::Toggle),
+        ("Playing/NextTrack", Command::Next), ("Playing/PreviousTrack", Command::Previous),
+        ("Playing/Rewind", Command::Rewind), ("Playing/FastForward", Command::FastForward), ("Playing/Stop", Command::Stop),
+        ("Playing/Seek?seekPositionTicks=600000000", Command::Seek(60_000_000_000)),
+    ] {
+        assert!(phone.post_ok(&format!("/Sessions/{id}/{command}"), None::<&()>), "{command}");
+        assert_eq!(commands.recv_timeout(wait), Ok(asked), "{command}");
+    }
+    for (name, index, asked) in [
+        ("SetAudioStreamIndex", 2, Command::Audio(3)), ("SetSubtitleStreamIndex", 0, Command::Subtitle(1)),
+        ("SetSubtitleStreamIndex", -1, Command::Subtitle(0)),
+    ] {
+        let body = serde_json::json!({"Name": name, "Arguments": {"Index": index.to_string()}});
+        assert!(phone.post_ok(&format!("/Sessions/{id}/Command"), Some(&body)), "{name}");
+        assert_eq!(commands.recv_timeout(wait), Ok(asked), "{name}");
+    }
+
+    let chosen = |how: &str| phone.post_ok(&format!("/Sessions/{id}/Playing?playCommand={how}&itemIds={film}&startPositionTicks=300000000\
+        &mediaSourceId={film}&audioStreamIndex=1&subtitleStreamIndex=-1"), None::<&()>);
+    assert!(chosen("PlayNext") && chosen("PlayNow"));
+    assert_eq!(commands.recv_timeout(wait), Ok(Command::Play(play)), "PlayNext is not carried out");
+
+    // Past the server's 60 seconds, so that only an answered sign of life keeps the client listed.
+    std::thread::sleep(Duration::from_secs(95));
+    assert!(phone.post_ok(&format!("/Sessions/{id}/Playing/Pause"), None::<&()>));
+    assert_eq!(commands.recv_timeout(wait), Ok(Command::Pause), "still there after a minute and a half");
+
+    drop(open);
+    assert_eq!(held.join().unwrap(), Ok(()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(listed().is_none(), "gone from the list at once");
+}

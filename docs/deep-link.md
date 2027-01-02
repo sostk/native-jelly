@@ -27,6 +27,9 @@ keys (`tmdbId`, `mediaType`, `title`) are ignored.
 - **Any app on the television can switch to a kept user this way, with no prompt**, just as any
   app can call `launch`. A household with a kids profile (or any user another app should not be
   able to open) should know that every user kept on the television can be reached this way.
+- The user is picked in the same way when a title is chosen for the signed-in user in another
+  Jellyfin client while the who's-watching screen is up (`app::remote_control`). That title comes from
+  the server over the user's own connection, not from a launch, so it plays.
 - The link waits for Home (behind sign-in, the who's-watching screen or a first-run question)
   and is dropped after 45 seconds.
 - Anything that is not a GUID is refused before it reaches the catalog or the log.

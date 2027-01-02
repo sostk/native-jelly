@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mkipk import storage_archive_errors
+from mkipk import service_archive_errors
 import flavor  # noqa: E402  — ci/flavor.py, which DECIDES a flavour's id and title
 import version_rule  # noqa: E402  — ci/version_rule.py, the shared "next X.Y.Z" arithmetic
 
@@ -1546,7 +1546,7 @@ if built:
         offset += 60 + size + size % 2
 if data_blob is not None:
     import tarfile
-    errors = storage_archive_errors(data_blob, appinfo["id"])
+    errors = service_archive_errors(data_blob, appinfo["id"])
     check(not errors, "actual archive storage service contract" + (": " + "; ".join(errors) if errors else ""))
     with tarfile.open(fileobj=io.BytesIO(data_blob), mode="r:gz") as t:
         members = [m for m in t.getmembers() if m.isfile()]

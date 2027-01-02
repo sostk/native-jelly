@@ -38,6 +38,16 @@ pub fn normalize(guid: &str) -> String {
         .collect()
 }
 
+/// `s` as a GUID in any of its spellings, normalized; `None` for anything else. For ids that come
+/// from outside and are put into a request.
+pub fn guid(s: &str) -> Option<String> {
+    if !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let n = normalize(s);
+    (n.len() == 32).then_some(n)
+}
+
 /// The integer id for a GUID, minting the reverse entry. `0` for an empty or non-hex input — the
 /// app's own "absent" — never a value a real GUID maps to.
 ///

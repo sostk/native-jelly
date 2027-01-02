@@ -460,9 +460,11 @@ impl<H: Host> Navigation<H> {
     /// The tree's contribution to the logical-state hash (§5.4): entry ids, bodies' hashes,
     /// surface phases, in a fixed order.
     pub fn write(&self, c: &mut Canon) where H::Elem: IndexElem {
-        c.option(self.tabs.strip_fallback.and_then(|key| key.index()), |c, key| { c.u32(key); });
-        c.seq(self.tabs.strip.len());
-        for member in &self.tabs.strip {
+        let strip = self.tabs.worn_strip();
+        let fallback = self.tabs.strip_fallback.filter(|_| !strip.is_empty());
+        c.option(fallback.and_then(|key| key.index()), |c, key| { c.u32(key); });
+        c.seq(strip.len());
+        for member in strip {
             c.option(member.elem.index(), |c, id| { c.u32(id); });
         }
         c.seq(self.tabs.stack.entries.len());

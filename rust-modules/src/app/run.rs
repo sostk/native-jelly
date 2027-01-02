@@ -3480,7 +3480,7 @@ mod lifecycle_regression_tests {
     /// One `BaseItemDto`: an episode of the fixture series (with `index`) or a film.
     fn lifecycle_item(guid: &str, title: &str, episode: Option<i64>) -> String {
         let source = format!(
-            r#"{{"Id":"{guid}","Container":"mkv","Protocol":"File","RunTimeTicks":600000000,"MediaStreams":[{{"Type":"Video","Codec":"h264","Index":0,"Width":1280,"Height":720}},{{"Type":"Audio","Codec":"aac","Index":1,"Channels":2,"IsDefault":true}}]}}"#
+            r#"{{"Id":"{guid}","Container":"mkv","Protocol":"File","RunTimeTicks":600000000,"MediaStreams":[{{"Type":"Video","Codec":"h264","Index":0,"Width":1280,"Height":720}},{{"Type":"Audio","Codec":"aac","Index":1,"Channels":2,"IsDefault":true}},{{"Type":"Audio","Codec":"aac","Index":2,"Channels":2}}]}}"#
         );
         let kind = match episode {
             Some(index) => format!(
@@ -3488,7 +3488,7 @@ mod lifecycle_regression_tests {
             ),
             None => r#""Type":"Movie""#.to_string(),
         };
-        format!(r#"{{"Id":"{guid}","Name":"{title}",{kind},"RunTimeTicks":600000000,"MediaSources":[{source}]}}"#)
+        format!(r#"{{"Id":"{guid}","Name":"{title}",{kind},"MediaType":"Video","RunTimeTicks":600000000,"MediaSources":[{source}]}}"#)
     }
 
     /// The fixture's answer to one request line, or `None` for its empty reply (404 for a GET,
@@ -3510,7 +3510,7 @@ mod lifecycle_regression_tests {
                 r#""SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true"#.into()
             };
             return Some(format!(
-                r#"{{"MediaSources":[{{"Id":"{guid}","Container":"mkv","Protocol":"File","RunTimeTicks":600000000,{delivery},"MediaStreams":[{{"Type":"Video","Codec":"h264","Index":0}},{{"Type":"Audio","Codec":"aac","Index":1,"Channels":2,"IsDefault":true}}]}}],"PlaySessionId":"ps-lifecycle"}}"#
+                r#"{{"MediaSources":[{{"Id":"{guid}","Container":"mkv","Protocol":"File","RunTimeTicks":600000000,{delivery},"MediaStreams":[{{"Type":"Video","Codec":"h264","Index":0}},{{"Type":"Audio","Codec":"aac","Index":1,"Channels":2,"IsDefault":true}},{{"Type":"Audio","Codec":"aac","Index":2,"Channels":2}}]}}],"PlaySessionId":"ps-lifecycle"}}"#
             ));
         }
         if !request.starts_with("GET ") {
@@ -3571,6 +3571,7 @@ mod lifecycle_regression_tests {
             refresh_hubs_at: Default::default(),
             refresh_detail_after_playback: None,
             library_poll: Default::default(),
+            remote_control: Default::default(),
             plaintext_upgrade: Default::default(),
             ev: [0; 128],
             remote: Default::default(),
@@ -4097,7 +4098,8 @@ mod lifecycle_regression_tests {
         /// the item (`/Items/{id}`), an episode's successors (`/Shows/{series}/Episodes`) and
         /// `PlaybackInfo`. Items are keyed so their rating keys are `1`, `2` and `3`
         /// (`jf::ids::rating_key` reads the GUID's first 13 hex digits). The FIRST request is held
-        /// until `release`, which is how the tests keep a resolve in flight.
+        /// until `release`, which is how the tests keep a resolve in flight, and so is the question
+        /// for a film's Cinema Mode clips.
         fn fixture(successor: bool, convert: bool) -> Option<Rig> {
             crate::catalog::reset_servers_for_test();
             for guid in [LIFECYCLE_FIRST, LIFECYCLE_NEXT, LIFECYCLE_REPLACEMENT] {
@@ -4146,12 +4148,12 @@ mod lifecycle_regression_tests {
                     let mut sent = vec![0; length];
                     reader.read_exact(&mut sent).unwrap();
                     log.lock().unwrap().push(format!("{request}{}", String::from_utf8_lossy(&sent)));
-                    if first {
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if first || path.ends_with("/Intros") {
                         first = false;
                         arrived.send(()).unwrap();
                         let _ = wait.recv_timeout(Duration::from_secs(5));
                     }
-                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
                     let body = lifecycle_answer(&request, &path, successor, convert);
                     let _ = match body {
                         Some(body) => write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
@@ -4990,6 +4992,450 @@ mod lifecycle_regression_tests {
             event(&mut app, &mut fr, et);
             assert!(app.last_input.wrapping_sub(now) < 60_000, "event {et:#x} is somebody being there");
         }
+    }
+
+    /// A command from another Jellyfin client, carried out as a frame carries it out.
+    fn remote(app: &mut App, command: crate::jf::remote_control::Command, now: u32) {
+        let requests = super::super::remote_control::carry_out(app, command, now).into_iter().collect();
+        let ctrl = Frame::begin(&app.player.session, app.bridge.metadata_view()).ctrl;
+        player_requests(&mut app.player.repair, &mut app.player.session, &mut app.adapters.player, requests, now, ctrl, false,
+            &mut app.refresh_hubs_at, &mut app.pages, &mut app.bridge, &mut app.ok_armed, &mut app.input.press, &mut app.repause_at);
+    }
+
+    /// **Whoever controls the playback from another device is there**, as somebody who presses a key
+    /// is: the next episode starts without the question. Without a player a command is nothing.
+    #[test]
+    fn a_command_from_another_client_ends_the_idle_time() {
+        use crate::jf::remote_control::Command;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_command_from_another_client_ends_the_idle_time: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(crate::route::NextEpisodeMode::Countdown);
+        let _still = StillWatchingGuard::set(crate::route::StillWatching::Episodes2);
+        let idle = rig.app.last_input;
+        remote(&mut rig.app, Command::Pause, 5_000);
+        assert_eq!((rig.app.last_input, paused()), (idle, false), "nothing is playing");
+
+        let mut t = playing_inside_final_credits(&mut rig);
+        an_hour_without_input(&mut rig.app, t);
+        remote(&mut rig.app, Command::Resume, t);
+        assert_eq!(rig.app.last_input, t);
+        t += crate::appkit::up_next::COUNTDOWN_MS;
+        settle(&mut rig.app, &mut t);
+        assert!(!asking(&rig.app));
+        assert_eq!(crate::route::requested_rk(&rig.app.player.session), "2", "the next episode starts by itself");
+    }
+
+    /// Next from another client answers the open question, and Stop leaves the player.
+    #[test]
+    fn another_client_can_answer_the_question_and_leave_the_player() {
+        use crate::jf::remote_control::Command;
+        let _serial = nj_base::testlock::serial();
+        for (command, goes_on) in [(Command::Next, true), (Command::Stop, false)] {
+            let Some(mut rig) = Rig::new() else {
+                eprintln!("SKIPPED another_client_can_answer_the_question_and_leave_the_player: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _mode = NextEpisodeGuard::set(crate::route::NextEpisodeMode::Countdown);
+            let _still = StillWatchingGuard::set(crate::route::StillWatching::Episodes2);
+            let mut t = playing_inside_final_credits(&mut rig);
+            an_hour_without_input(&mut rig.app, t);
+            t += crate::appkit::up_next::COUNTDOWN_MS;
+            settle(&mut rig.app, &mut t);
+            assert!(asking(&rig.app), "premise");
+            remote(&mut rig.app, command.clone(), t);
+            settle(&mut rig.app, &mut t);
+            assert_eq!(crate::route::requested_rk(&rig.app.player.session), if goes_on { "2" } else { "1" }, "{command:?}");
+            assert_eq!(super::super::bridge::player(&rig.app.pages).is_some(), goes_on, "{command:?}");
+            assert!(!asking(&rig.app), "{command:?}");
+        }
+    }
+
+    /// Next and Previous take the way of the transport's buttons: Previous goes back to the start
+    /// first and does nothing in a clip before a film, whose button is off, and Next goes on.
+    #[test]
+    fn next_and_previous_from_another_client_do_what_the_buttons_do() {
+        use crate::jf::remote_control::Command;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED next_and_previous_from_another_client_do_what_the_buttons_do: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(crate::route::NextEpisodeMode::AfterCredits); // no offer in the row
+        let t = playing_inside_final_credits(&mut rig); // 30 s in
+        let clip = crate::route::Cinema { movie: Default::default(), clips: [Default::default()].into(), index: 0, tracks: None };
+        rig.app.player.session.cinema = Some(clip);
+        remote(&mut rig.app, Command::Previous, t);
+        assert_eq!(seek_pending(), -1, "in a clip");
+        rig.app.player.session.cinema = None;
+        remote(&mut rig.app, Command::Previous, t);
+        assert_eq!(seek_pending(), 0, "to the start");
+        assert_eq!(crate::route::requested_rk(&rig.app.player.session), "1");
+        remote(&mut rig.app, Command::Next, t);
+        assert_eq!(crate::route::requested_rk(&rig.app.player.session), "2", "on to the next episode");
+        assert!(super::super::bridge::player(&rig.app.pages).is_some());
+    }
+
+    /// The fixture as a server somebody is signed in to, with its requests let through.
+    fn signed_in_rig() -> Option<Rig> {
+        let rig = Rig::serving(false)?;
+        crate::catalog::set_current(rig.sid);
+        rig.release.send(()).unwrap();
+        Some(rig)
+    }
+
+    fn play_command(guid: &str) -> crate::jf::remote_control::Command {
+        crate::jf::remote_control::Command::Play(crate::jf::remote_control::Play { item: guid.into(), ..Default::default() })
+    }
+
+    /// Let the title be looked up, and whatever it leads to begin.
+    fn looked_up(rig: &mut Rig, t: u32, begun: impl Fn(&App) -> bool) {
+        poll_until("the title was not looked up", || {
+            super::super::remote_control::play_looked_up(&mut rig.app, t);
+            begun(&rig.app)
+        });
+    }
+
+    /// The film another client chose plays over whatever page is up, from the position and with the
+    /// track it named, and BACK leads there again: the same page, with what was open on it. The
+    /// television's keyboard goes.
+    #[test]
+    fn a_title_from_another_client_plays_from_wherever_the_viewer_is() {
+        use super::super::bridge;
+        let _serial = nj_base::testlock::serial();
+        for (detail, settings) in [(false, false), (true, false), (false, true)] {
+            let Some(mut rig) = signed_in_rig() else {
+                eprintln!("SKIPPED a_title_from_another_client_plays_from_wherever_the_viewer_is: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let mut t = product_transition(&mut rig.app);
+            settle(&mut rig.app, &mut t);
+            if detail { bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, "1", None, None); }
+            if settings { bridge::open_settings(&mut rig.app.pages); }
+            settle(&mut rig.app, &mut t);
+            let before = rig.app.pages.nav.top_page().unwrap().id;
+
+            remote(&mut rig.app, crate::jf::remote_control::Command::Play(crate::jf::remote_control::Play {
+                item: LIFECYCLE_REPLACEMENT.into(), start_ns: 30_000_000_000, audio: Some(3), ..Default::default()
+            }), t);
+            looked_up(&mut rig, t, |_| crate::route::play_pending());
+            assert_eq!(rig.app.last_input, t, "whoever chose it is there");
+            assert!(rig.app.inputs.iter().any(|i| matches!(i.kind, nj_machine::machine::InputKind::SystemKeyboard(false))));
+            settle(&mut rig.app, &mut t);
+            assert!(bridge::player(&rig.app.pages).is_some());
+            assert!(!bridge::surface_up(&rig.app.pages, |a| matches!(a, AppArg::Settings(_))), "nothing covers the film");
+            poll_until("the film did not start", || { step(&mut rig.app, &mut t, vec![]); rig.app.adapters.player.is_live() });
+            assert_eq!((crate::route::cur_rk(&rig.app.player.session).as_str(), intended_pos(&rig.app.player.session)), ("3", 30_000_000_000));
+            let asked = rig.requests.lock().unwrap().iter().find(|r| r.contains(&format!("/Items/{LIFECYCLE_REPLACEMENT}/PlaybackInfo"))).cloned().unwrap();
+            assert!(asked.contains(r#""AudioStreamIndex":2"#), "{asked}");
+
+            let back = back_key(t + 16);
+            step(&mut rig.app, &mut t, vec![back]);
+            settle(&mut rig.app, &mut t);
+            assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(before), "{detail} {settings}");
+            assert_eq!(bridge::surface_up(&rig.app.pages, |a| matches!(a, AppArg::Settings(_))), settings);
+        }
+    }
+
+    /// What is playing ends when the chosen title is ready to start, not before, and BACK leads to
+    /// where the viewer was before the first of the two.
+    #[test]
+    fn a_title_from_another_client_takes_the_place_of_the_one_that_plays() {
+        use super::super::bridge;
+        let _serial = nj_base::testlock::serial();
+        for cinema_mode in [false, true] {
+            let Some(mut rig) = Rig::serving(false) else {
+                eprintln!("SKIPPED a_title_from_another_client_takes_the_place_of_the_one_that_plays: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _session = crate::catalog::session::TempSession::new("remote-play");
+            crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), cinema_mode, ..Default::default() });
+            crate::catalog::set_current(rig.sid);
+            let mut t = product_transition(&mut rig.app);
+            settle(&mut rig.app, &mut t);
+            bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, "1", None, None);
+            settle(&mut rig.app, &mut t);
+            let origin = play_with_a_landing_inside_the_dip(&mut rig, &mut t);
+            let page = rig.app.pages.nav.top_page().unwrap().id;
+
+            remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), t);
+            assert!(rig.app.adapters.player.is_live(), "it plays on while the title is looked up");
+            looked_up(&mut rig, t, |app| app.last_input == t);
+            assert_eq!(rig.app.adapters.player.is_live(), cinema_mode, "…and while its clips are");
+            if cinema_mode {
+                rig.release.send(()).unwrap();
+            }
+            poll_until("the film did not start", || {
+                step(&mut rig.app, &mut t, vec![]);
+                rig.app.adapters.player.is_live() && crate::route::cur_rk(&rig.app.player.session) == "3"
+            });
+            settle(&mut rig.app, &mut t);
+            assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(page), "on the same player page");
+            rig.app.bridge.metadata_mut().adapter_for_test().run_held_detail_fetches_for_test();
+            poll_until("the transport does not name the film", || {
+                step(&mut rig.app, &mut t, vec![]);
+                rig.app.bridge.metadata_view().now_playing().is_some_and(|n| n.title == "Replacement")
+            });
+
+            let back = back_key(t + 16);
+            step(&mut rig.app, &mut t, vec![back]);
+            settle(&mut rig.app, &mut t);
+            assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(origin));
+        }
+    }
+
+    /// While a chosen title waits for its clips, going to the background neither ends the playback
+    /// that is parked there nor starts the title, and a Stop takes the title back, with nothing
+    /// playing too. The clips do not arrive here: once the time to wait for them is over, only these
+    /// two keep the title from starting without them.
+    #[test]
+    fn a_title_from_another_client_that_waits_does_not_start_in_the_background_or_after_a_stop() {
+        let _serial = nj_base::testlock::serial();
+        for stop in [false, true] {
+            let Some(mut rig) = Rig::serving(false) else {
+                eprintln!("SKIPPED a_title_from_another_client_that_waits_does_not_start_in_the_background_or_after_a_stop: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _session = crate::catalog::session::TempSession::new("remote-play-waits");
+            crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), cinema_mode: true, ..Default::default() });
+            crate::catalog::set_current(rig.sid);
+            let mut t = product_transition(&mut rig.app);
+            settle(&mut rig.app, &mut t);
+            if stop {
+                rig.release.send(()).unwrap();
+            } else {
+                play_with_a_landing_inside_the_dip(&mut rig, &mut t);
+            }
+            remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), t);
+            looked_up(&mut rig, t, |app| app.last_input == t);
+            let before = if stop { "" } else { "1" };
+            assert_eq!(crate::route::requested_rk(&rig.app.player.session), before, "the title waits");
+            if stop {
+                remote(&mut rig.app, crate::jf::remote_control::Command::Stop, t);
+            } else {
+                let mut fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
+                fr.now = t;
+                event(&mut rig.app, &mut fr, 0x104);
+            }
+            clock::set_replay(clock::now().wrapping_add(2_000));
+            settle(&mut rig.app, &mut t);
+            assert_eq!(crate::route::requested_rk(&rig.app.player.session), before);
+            assert_eq!(rig.app.player.lifecycle.awaiting_load(), !stop, "the parked film is still owed");
+            assert_eq!(super::super::bridge::player(&rig.app.pages).is_some(), !stop);
+        }
+    }
+
+    /// A title waits for the page change that is under way, and goes with the sign-in it was chosen
+    /// under.
+    #[test]
+    fn a_title_from_another_client_waits_for_the_next_page_and_ends_with_the_sign_in() {
+        use super::super::bridge;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = signed_in_rig() else {
+            eprintln!("SKIPPED a_title_from_another_client_waits_for_the_next_page_and_ends_with_the_sign_in: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _session = crate::catalog::session::TempSession::new("remote-play-page");
+        crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), remote_control: crate::catalog::session::RemoteControlMode::WhileOpen, ..Default::default() });
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), t);
+        poll_until("the title was not looked up", || rig.app.remote_control.has_answer());
+        bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, "1", None, None);
+        step(&mut rig.app, &mut t, vec![]);
+        assert!(bridge::page_changes(&rig.app.pages) && rig.app.remote_control.is_looking_up(), "on the way to the page");
+        settle(&mut rig.app, &mut t);
+        settle(&mut rig.app, &mut t);
+        assert!(bridge::player(&rig.app.pages).is_some());
+        let back = back_key(t + 16);
+        step(&mut rig.app, &mut t, vec![back]);
+        settle(&mut rig.app, &mut t);
+        assert!(rig.app.route().same_instance(&detail_arg(rig.sid)), "BACK leads to the page that was on its way");
+
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), t);
+        crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), ..Default::default() });
+        settle(&mut rig.app, &mut t);
+        assert!(!rig.app.remote_control.is_looking_up() && !crate::route::play_pending(), "no longer allowed");
+        assert!(rig.app.route().same_instance(&detail_arg(rig.sid)));
+    }
+
+    /// Of two titles only the last is played. One that the server does not give out changes
+    /// nothing, and a Stop takes back one that has not started.
+    #[test]
+    fn the_last_title_another_client_names_is_the_one_that_plays() {
+        use crate::jf::remote_control::Command;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = signed_in_rig() else {
+            eprintln!("SKIPPED the_last_title_another_client_names_is_the_one_that_plays: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let home = rig.app.pages.nav.top_page().unwrap().id;
+        remote(&mut rig.app, play_command("000000000000000000000000000000ff"), 16);
+        looked_up(&mut rig, 16, |app| !app.remote_control.is_looking_up());
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 32);
+        remote(&mut rig.app, Command::Stop, 32);
+        assert!(!rig.app.remote_control.is_looking_up());
+        assert_eq!(crate::route::requested_rk(&rig.app.player.session), "");
+        assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(home));
+
+        remote(&mut rig.app, play_command(LIFECYCLE_FIRST), 48);
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 48);
+        looked_up(&mut rig, 48, |_| crate::route::play_pending());
+        assert_eq!(crate::route::requested_rk(&rig.app.player.session), "3");
+    }
+
+    /// On the page that asks who is watching, the title another client chose is the answer: the user it
+    /// was chosen for is picked, and it starts from their Home. A first-run question that comes up
+    /// meanwhile still has to be answered by somebody at the television, and then nothing starts.
+    #[test]
+    fn a_title_at_whos_watching_picks_the_connections_user_and_plays() {
+        use super::super::bridge;
+        use crate::telemetry::consent::{self, Consent};
+        let _serial = nj_base::testlock::serial();
+        let before = consent::current();
+        consent::install(Consent { asked_version: consent::POLICY_VERSION, ..Default::default() });
+        for question in [false, true] {
+            let Some(mut rig) = signed_in_rig() else {
+                eprintln!("SKIPPED a_title_at_whos_watching_picks_the_connections_user_and_plays: \
+                    lifecycle fixture worker thread could not be spawned");
+                return;
+            };
+            let _session = crate::catalog::session::TempSession::new("remote-play-picks");
+            crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), remote_control: crate::catalog::session::RemoteControlMode::WhileOpen, ..Default::default() });
+            let server = crate::catalog::client_opt().unwrap().origin().server_url();
+            for user_id in ["b".repeat(32), "a".repeat(32)] {
+                crate::jf::store::remember(crate::jf::store::Stored { server: server.clone(), token: "synthetic".into(), user_id, ..Default::default() });
+            }
+            let mut t = product_transition(&mut rig.app);
+            bridge::nav_root(&mut rig.app.pages, AppArg::Profiles);
+            settle(&mut rig.app, &mut t);
+            assert!(rig.app.route().same_instance(&AppArg::Profiles));
+
+            remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), t);
+            assert!(rig.app.remote_control.is_looking_up());
+            if question { bridge::open_first_run_consent_at(&mut rig.app.pages, 0); }
+            poll_until("the title neither started nor was refused", || {
+                step(&mut rig.app, &mut t, vec![]);
+                !rig.app.remote_control.is_looking_up()
+            });
+            assert_eq!(crate::route::requested_rk(&rig.app.player.session), if question { "" } else { "3" });
+            assert_eq!(crate::jf::store::current().map(|user| user.user_id), Some("a".repeat(32)));
+        }
+        consent::install(before.unwrap_or_default());
+        crate::jf::store::forget_everything();
+    }
+
+    /// A launcher's link can wait for Home for a while. A title chosen on another client after it does not
+    /// wait behind it.
+    #[test]
+    fn a_title_from_another_client_goes_before_a_link_that_still_waits() {
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = signed_in_rig() else {
+            eprintln!("SKIPPED a_title_from_another_client_goes_before_a_link_that_still_waits: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        super::super::deep_link::nj_launch_params(c"{\"itemId\":\"0123456789abcdef0123456789abcdef\"}".as_ptr());
+        rig.app.deep_link = super::super::deep_link::take_launch();
+        assert!(rig.app.deep_link.is_some());
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 16);
+        assert!(rig.app.deep_link.is_none() && rig.app.remote_control.is_looking_up());
+    }
+
+    /// Nothing starts on a page that comes before anybody sat down to watch: not when the command
+    /// arrives there, and not when such a page came up while the title was looked up.
+    #[test]
+    fn a_title_from_another_client_is_refused_before_somebody_is_signed_in_to_watch() {
+        use super::super::bridge;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = signed_in_rig() else {
+            eprintln!("SKIPPED a_title_from_another_client_is_refused_before_somebody_is_signed_in_to_watch: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 16);
+        assert!(rig.app.remote_control.is_looking_up(), "Home is no such page");
+        for page in [AppArg::Login, AppArg::Onboard] {
+            bridge::nav_root(&mut rig.app.pages, page.clone());
+            frame(&mut rig.app, 32);
+            assert!(rig.app.route().same_instance(&page));
+            looked_up(&mut rig, 32, |app| !app.remote_control.is_looking_up());
+            remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 48);
+            assert!(!rig.app.remote_control.is_looking_up(), "{:?}", page.id());
+            assert_eq!(crate::route::requested_rk(&rig.app.player.session), "", "{:?}", page.id());
+        }
+        bridge::nav_root(&mut rig.app.pages, AppArg::Home);
+        frame(&mut rig.app, 64);
+        bridge::open_first_run_consent_at(&mut rig.app.pages, 0);
+        frame(&mut rig.app, 80);
+        assert!(bridge::consent_up(&rig.app.pages));
+        remote(&mut rig.app, play_command(LIFECYCLE_REPLACEMENT), 96);
+        assert!(!rig.app.remote_control.is_looking_up());
+    }
+
+    /// The app's connection is wanted with either choice but Off, and only while the app is on screen.
+    #[test]
+    fn remote_control_is_connected_only_while_it_is_allowed_and_on_screen() {
+        use super::super::remote_control::wanted;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED remote_control_is_connected_only_while_it_is_allowed_and_on_screen: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _session = crate::catalog::session::TempSession::new("remote-control");
+        crate::catalog::set_current(rig.sid);
+        use crate::catalog::session::RemoteControlMode::{Always, Off, WhileOpen};
+        let allow = |remote_control| crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), remote_control, ..Default::default() });
+        allow(Off);
+        assert_eq!(wanted(&rig.app), None);
+        for mode in [Always, WhileOpen] {
+            allow(mode);
+            assert!(wanted(&rig.app).is_some(), "{mode:?}");
+        }
+        super::super::bridge::background(&mut rig.app.pages);
+        assert_eq!(wanted(&rig.app), None, "in the background");
+        super::super::bridge::foreground(&mut rig.app.pages);
+        assert!(wanted(&rig.app).is_some());
+        allow(Off);
+        assert_eq!(wanted(&rig.app), None);
+    }
+
+    /// The program for the closed app is to stay with Always and somebody signed in, on the screen and
+    /// off it: it is what takes over then.
+    #[test]
+    fn the_program_for_the_closed_app_stays_with_always_and_somebody_signed_in() {
+        use super::super::remote_control::stays_closed;
+        let _serial = nj_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED the_program_for_the_closed_app_stays_with_always_and_somebody_signed_in: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _session = crate::catalog::session::TempSession::new("remote-control-closed");
+        use crate::catalog::session::RemoteControlMode::{Always, Off, WhileOpen};
+        let allow = |remote_control| crate::catalog::session::save(&crate::catalog::session::Session { client_id: "c".into(), remote_control, ..Default::default() });
+        allow(Always);
+        assert!(!stays_closed(&rig.app), "nobody is signed in");
+        crate::jf::store::remember(crate::jf::store::Stored { server: "http://192.0.2.1:8096".into(), token: "synthetic".into(), user_id: "a".repeat(32), ..Default::default() });
+        assert!(stays_closed(&rig.app));
+        super::super::bridge::background(&mut rig.app.pages);
+        assert!(stays_closed(&rig.app));
+        for mode in [WhileOpen, Off] {
+            allow(mode);
+            assert!(!stays_closed(&rig.app), "{mode:?}");
+        }
+        crate::jf::store::forget_everything();
     }
 
     /// The question waits for its answer while the app is in the background, instead of ending a

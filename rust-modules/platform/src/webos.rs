@@ -42,6 +42,8 @@ pub mod caps;
 pub mod toast;
 pub mod volume;
 pub mod sound_output;
+#[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+pub mod service; // the program that stays while the app is closed: its name on the bus, and being started with the television
 pub mod restart; // the app's in-place restart: execve of its own image after a clean shutdown
 pub mod hbr; // root commands through Homebrew Channel's exec service, for HBR audio support
 
@@ -477,6 +479,14 @@ pub fn activate_storage_helper(_service: &str) -> crate::storage::wire::failure:
     Detail::new(Stage::Unsupported, None)
 }
 
+/// Hosts and the simulator have no services of the package either.
+#[cfg(any(feature = "hostsim", test, feature = "test-support"))]
+pub fn start_service(_name: &str) -> bool {
+    false
+}
+#[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+pub use service::start as start_service;
+
 /// What the platform's settings service says about the locale; `i18n` owns the parse and the log
 /// lines. The same 600 ms bus budget as a root press, and for the same reason: the caller is the
 /// main thread at boot.
@@ -637,6 +647,14 @@ pub mod ls2 {
         magic: libc::c_ulong,
     }
 
+    /// `LSMethod` from `luna-service2/lunaservice.h`; a table of them ends with a null one.
+    #[repr(C)]
+    struct LSMethod {
+        name: *const c_char,
+        function: Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool>,
+        flags: c_int,
+    }
+
     extern "C" {
         fn LSErrorInit(error: *mut LSError) -> bool;
         fn LSErrorFree(error: *mut LSError);
@@ -676,9 +694,20 @@ pub mod ls2 {
         ) -> bool;
         fn LSCallCancel(handle: *mut c_void, token: libc::c_ulong, error: *mut LSError) -> bool;
         fn LSMessageGetPayload(message: *mut c_void) -> *const c_char;
+        fn LSRegisterCategory(
+            handle: *mut c_void,
+            category: *const c_char,
+            methods: *mut LSMethod,
+            signals: *mut c_void,
+            properties: *mut c_void,
+            error: *mut LSError,
+        ) -> bool;
+        fn LSMessageReply(handle: *mut c_void, message: *mut c_void, reply: *const c_char, error: *mut LSError) -> bool;
         fn LSUnregister(handle: *mut c_void, error: *mut LSError) -> bool;
         fn g_main_context_new() -> *mut c_void;
         fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
+        fn g_main_context_wakeup(context: *mut c_void);
+        fn g_main_context_ref(context: *mut c_void) -> *mut c_void;
         fn g_main_context_unref(context: *mut c_void);
     }
 
@@ -756,6 +785,11 @@ pub mod ls2 {
     /// Register as a plain anonymous client — the one shape the hub accepts from this process
     /// (module doc) — on a private glib context.
     pub fn register() -> Result<Registration, RegisterFail> {
+        register_as(None)
+    }
+
+    /// [`register`], or under `name`: what a service of the package does, whose name is its own.
+    pub fn register_as(name: Option<&CStr>) -> Result<Registration, RegisterFail> {
         let mut error: LSError = unsafe { std::mem::zeroed() };
         unsafe { LSErrorInit(&mut error) };
         let context = unsafe { g_main_context_new() };
@@ -767,7 +801,7 @@ pub mod ls2 {
             });
         }
         let mut handle = std::ptr::null_mut();
-        let registered = unsafe { LSRegister(std::ptr::null(), &mut handle, &mut error) };
+        let registered = unsafe { LSRegister(name.map_or(std::ptr::null(), CStr::as_ptr), &mut handle, &mut error) };
         if !registered || handle.is_null() {
             let code = Some(error.error_code);
             let detail = error_text(&error);
@@ -840,7 +874,45 @@ pub mod ls2 {
         }
     }
 
+    /// Every call is answered alike: what a caller wants is that the program runs.
+    extern "C" fn on_call(handle: *mut c_void, message: *mut c_void, _: *mut c_void) -> bool {
+        let mut error: LSError = unsafe { std::mem::zeroed() };
+        unsafe {
+            LSErrorInit(&mut error);
+            LSMessageReply(handle, message, c"{\"returnValue\":true}".as_ptr(), &mut error);
+            LSErrorFree(&mut error);
+        }
+        true
+    }
+
     impl Registration {
+        /// Let others call `/<method>` of this name. The bus keeps the table, so it is never freed.
+        pub fn answer(&self, method: &'static CStr) -> bool {
+            let table = Box::leak(Box::new([
+                LSMethod { name: method.as_ptr(), function: Some(on_call), flags: 0 },
+                LSMethod { name: std::ptr::null(), function: None, flags: 0 },
+            ]));
+            let mut error: LSError = unsafe { std::mem::zeroed() };
+            unsafe { LSErrorInit(&mut error) };
+            let none = std::ptr::null_mut();
+            let registered = unsafe { LSRegisterCategory(self.handle, c"/".as_ptr(), table.as_mut_ptr(), none, none, &mut error) };
+            unsafe { LSErrorFree(&mut error) };
+            registered
+        }
+
+        /// Sleep until the bus has something for this registration, which is dealt with here, or
+        /// [`Self::waker`] is called.
+        pub fn wait(&self) {
+            unsafe { g_main_context_iteration(self.context, 1) };
+        }
+
+        /// Ends a [`Self::wait`] from any thread, which glib allows for this call. It keeps the context
+        /// for good.
+        pub fn waker(&self) -> impl Fn() + Send + Sync {
+            let context = unsafe { g_main_context_ref(self.context) } as usize;
+            move || unsafe { g_main_context_wakeup(context as *mut c_void) }
+        }
+
         /// One call, one reply, waited for up to `budget` on this registration's own context. An
         /// `Err` never means "the method said no" — a refusal comes back as the platform's own JSON
         /// in the `Ok`, for the caller to grade.

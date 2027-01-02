@@ -117,10 +117,26 @@ pub fn app_id() -> &'static str {
 /// `OnceLock` and reads the real `current_exe`, neither of which a test can pin.
 fn installed_app_id(exe: &Path) -> Option<String> {
     let dir = exe.parent()?;
-    if dir.parent()?.file_name()? != "applications" {
-        return None;
+    let name = dir.file_name()?.to_string_lossy();
+    match dir.parent()?.file_name()?.to_str()? {
+        "applications" => Some(name.into_owned()),
+        // The program that stays while the app is closed shares what is the app's: its sign-in and its
+        // log. The storage helper is another crate and has an answer of its own.
+        "services" => name.strip_suffix(CONNECT_SUFFIX).map(str::to_owned),
+        _ => None,
     }
-    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
+/// What the id of that program's service has behind the app's.
+const CONNECT_SUFFIX: &str = ".connect";
+
+/// The service of that program, and the socket the app finds it at.
+pub fn connect_service() -> String {
+    format!("{}{CONNECT_SUFFIX}", app_id())
+}
+
+pub fn connect_socket() -> PathBuf {
+    PathBuf::from(format!("/tmp/{}.sock", connect_service()))
 }
 
 /// The flavour suffix of [`app_id`] — `None` for the app users get, `Some("debug")` for
@@ -775,6 +791,10 @@ mod tests {
             super::installed_app_id(Path::new(nightly)).as_deref(),
             Some("com.sostk.nativejelly.nightly")
         );
+        // The program beside the app is the app's; any other service is not.
+        let service = |id: &str| super::installed_app_id(&Path::new("/media/developer/apps/usr/palm/services").join(id).join("x"));
+        assert_eq!(service("com.sostk.nativejelly.debug.connect").as_deref(), Some("com.sostk.nativejelly.debug"));
+        assert_eq!(service("com.sostk.nativejelly.storage"), None);
         // A host build: the parent is `debug`, whose parent is `target-sim` — not `applications`.
         // Without this arm the simulator would mint an app called `debug`, take `/tmp/debug` as its
         // runtime root and look for a session file named after it.

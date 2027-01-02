@@ -77,7 +77,8 @@ pub fn flavor() -> Result<Flavor, ClientError> {
     Flavor::from_app_id(nj_base::paths::app_id()).ok_or(ClientError::Invalid)
 }
 
-fn service_name() -> String {
+/// The storage helper's name on the bus.
+pub fn service_name() -> String {
     format!("{}.storage", nj_base::paths::app_id())
 }
 
@@ -614,6 +615,18 @@ fn read_descriptor(path: &Path) -> Result<Descriptor, ClientError> {
         return Err(failed(Stage::DescriptorInvalid, None, ClientError::Protocol));
     }
     serde_json::from_slice(&bytes).map_err(|_| failed(Stage::DescriptorInvalid, None, ClientError::Protocol))
+}
+
+/// Does the other end of `stream` run as this program's own user?
+pub fn same_user(stream: &UnixStream) -> bool {
+    #[cfg(target_os = "linux")]
+    return authenticate(stream).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut user, mut group) = (0, 0);
+        // SAFETY: both are plain numbers the call fills.
+        unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) == 0 && user == libc::getuid() }
+    }
 }
 
 #[cfg(target_os = "linux")]

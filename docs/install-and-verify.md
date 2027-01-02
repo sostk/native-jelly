@@ -146,6 +146,8 @@ The installation walkthrough ends above. The sections below are a technical refe
 
 The app runs in LG's normal sandbox: an unprivileged uid, chrooted, under the stock jail profile. `appinfo.json` declares two ACGs, `database.operation` and `securitykey.operation` — both are the storage helper's, for the local DB8 keystore and the platform key manager it uses to keep your sign-in off plain disk; neither reaches the network or anything outside this app's own data.
 
+Beside the app, the package holds two small programs that the television starts as its services, `<app id>.storage` and `<app id>.connect`. Both run as the app's own user and in the same sandbox, and neither runs as root. The first is the storage helper: it runs while the app reads or writes what it keeps, and for half a minute after. The second stays only if you choose Always under Settings › Remote control. It then starts with the television and keeps the connection to your Jellyfin server that lets other devices control the app, while the app is closed. What it sends is in the [privacy policy](../PRIVACY.md).
+
 Per-release facts — the hash, sizes, payload, and what was tested on which set — are in that version's [technical audit](https://github.com/sostk/native-jelly/tree/main/docs/release-audits).
 
 ### Which file to download

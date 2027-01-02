@@ -324,7 +324,7 @@ impl<'a> Jf<'a> {
         parse(path, &r.body)
     }
 
-    fn get_status<T: DeserializeOwned>(&self, path: &str) -> (Option<i32>, Option<T>) {
+    pub(super) fn get_status<T: DeserializeOwned>(&self, path: &str) -> (Option<i32>, Option<T>) {
         match self.send(path, Method::Get, None) {
             None => (None, None),
             Some(r) if r.ok() => (Some(r.status), parse(path, &r.body)),

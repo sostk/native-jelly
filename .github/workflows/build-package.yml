@@ -73,7 +73,7 @@ on:
       fwcompat:
         description: >
           Run the per-binary firmware-database compatibility check (tools/fwcompat.py) against
-          pkg/nativejelly and pkg/nativejelly-storage, in addition to webosbrew-ipk-verify. Nightly and
+          pkg/nativejelly and the package's services, in addition to webosbrew-ipk-verify. Nightly and
           release both pass this true; a non-publishing caller can still opt out.
         type: boolean
         default: false
@@ -326,6 +326,7 @@ jobs:
           REQUIRE_PACKAGE: "1"
         run: |
           ./ci/check-elf.sh
+          ./ci/check-elf.sh --any pkg/nativejelly-connect
           python3 ci/check-package.py
           # A gate row is appended only AFTER the gate passed — `run:` is `bash -e`, so a failure
           # never reaches these lines. The audit therefore lists gates that really ran, which is
@@ -372,6 +373,7 @@ jobs:
           set -euo pipefail
           ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/nativejelly | tee -a "$GITHUB_STEP_SUMMARY"
           ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/nativejelly-storage | tee -a "$GITHUB_STEP_SUMMARY"
+          ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/nativejelly-connect | tee -a "$GITHUB_STEP_SUMMARY"
           # The bundled FFmpeg libraries are dlopen'd, so neither line above nor webosbrew-ipk-verify
           # (which grades the app and service executables only) resolves THEIR DT_NEEDED against a
           # firmware; #235's `libz.so.1` on libavformat was graded by nobody. `--shipped pkg` takes

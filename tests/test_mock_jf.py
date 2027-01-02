@@ -1,5 +1,6 @@
 """The seeded Jellyfin mock's contracts, over real HTTP against an in-process server."""
 import json
+import socket
 import struct
 import threading
 import unittest
@@ -8,7 +9,7 @@ import urllib.request
 import zlib
 from urllib.parse import quote
 
-from mock_jf import make_server
+from mock_jf import USER_ID, make_server
 
 # The server is on loopback; a proxy from the environment must not be asked for it.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -110,6 +111,13 @@ class SeededLibrary(unittest.TestCase):
         members = self.get(f"/Items?ParentId={boxes[0]['Id']}")["Items"]
         self.assertEqual([c["Id"] for c in self.get(f"/Items/{members[0]['Id']}/Collections")["Items"]], [boxes[0]["Id"]])
         self.assertEqual(self.get(f"/Items/{self.library(0)[0]['Id']}/Collections")["Items"], [])
+
+    def test_what_plays_says_that_it_is_video(self):
+        """A title chosen on another client is refused unless the item says so."""
+        rows = self.get("/Items?IncludeItemTypes=Movie,Episode,Video&Recursive=true")["Items"]
+        self.assertEqual({r["Type"] for r in rows}, {"Movie", "Episode", "Video"})
+        for row in rows:
+            self.assertEqual(self.get(f"/Items/{row['Id']}").get("MediaType"), "Video", row["Type"])
 
     def test_seasons_and_episodes(self):
         show = self.library(1, "Series")[0]["Id"]
@@ -231,11 +239,82 @@ class FixedAnswers(unittest.TestCase):
         self.assertEqual(server.get(f"/Items/{found[0]['Id']}")["Type"], "BoxSet")
         self.assertEqual(server.get(f"/Items/{video}/Collections")["Items"], [])
 
+    def test_what_plays_says_that_it_is_video(self):
+        server = Server(None)
+        self.addCleanup(server.close)
+        for iid in ("c" * 32, "8" * 32):
+            self.assertEqual(server.get(f"/Items/{iid}").get("MediaType"), "Video", iid)
+
     def test_latest_and_filters_are_not_taken_for_an_item(self):
         server = Server(None)
         self.addCleanup(server.close)
         self.assertEqual([i["Type"] for i in server.get("/Items/Latest")], ["Movie"])
         self.assertEqual(server.get("/Items/Filters2"), {"Genres": []})
+
+
+class Controlled(unittest.TestCase):
+    """The app's side of remote control, spoken by hand: the socket, the registration, the commands."""
+
+    def setUp(self):
+        self.server = Server()
+        self.addCleanup(self.server.close)
+
+    def open(self):
+        sock = socket.create_connection(self.server.httpd.server_address, timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(b"GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        stream = sock.makefile("rb")
+        self.addCleanup(stream.close)
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            head += stream.readline()
+        self.assertIn(b" 101 ", head)
+        self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", head)  # RFC 6455's example
+        self.assertEqual(self.message(stream), {"MessageId": "0" * 32, "Data": 60, "MessageType": "ForceKeepAlive"})
+        return sock, stream
+
+    def message(self, stream):
+        kind, n = stream.read(2)
+        self.assertEqual(kind, 0x81)
+        return json.loads(stream.read(n if n < 126 else struct.unpack(">H", stream.read(2))[0]))
+
+    def test_an_app_is_controlled_while_it_is_connected_and_registered(self):
+        post = lambda path, body=None: self.server.raw(path, "POST", {} if body is None else body)
+        sock, stream = self.open()
+        self.assertEqual(self.server.get("/Sessions"), [], "connected, not registered")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            post("/Sessions/session1/Playing/Pause")
+        self.assertEqual(caught.exception.code, 404)
+        post("/Sessions/Capabilities/Full", {"SupportsMediaControl": True, "SupportedCommands": []})
+
+        text = json.dumps({"MessageType": "KeepAlive"}).encode()
+        sock.sendall(bytes([0x81, 0x80 | len(text)]) + b"\0\0\0\0" + text)
+        self.assertEqual(self.message(stream)["MessageType"], "KeepAlive")
+
+        movie = self.server.get(MOVIES)["Items"][0]["Id"]
+        post("/Sessions/Playing", {"ItemId": movie, "PositionTicks": 5, "IsPaused": False, "CanSeek": True})
+        [row] = self.server.get("/Sessions")
+        self.assertEqual((row["NowPlayingItem"]["Id"], row["PlayState"]["PositionTicks"]), (movie, 5))
+        post(f"/Sessions/session1/Playing?playCommand=PlayNow&itemIds={movie},{'a' * 32}&startPositionTicks=5&subtitleStreamIndex=-1")
+        self.assertEqual(self.message(stream), {"MessageId": "0" * 32, "MessageType": "Play", "Data": {
+            "PlayCommand": "PlayNow", "ItemIds": [movie, "a" * 32], "StartPositionTicks": 5, "SubtitleStreamIndex": -1,
+            "ControllingUserId": USER_ID}})
+        post("/Sessions/session1/Playing/Seek?seekPositionTicks=600000000")
+        asked = self.message(stream)
+        self.assertEqual((asked["MessageType"], asked["Data"]["Command"], asked["Data"]["SeekPositionTicks"]),
+                         ("Playstate", "Seek", 600000000))
+        post("/Sessions/session1/Command", {"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": "-1"}})
+        asked = self.message(stream)
+        self.assertEqual((asked["MessageType"], asked["Data"]["Name"], asked["Data"]["Arguments"]),
+                         ("GeneralCommand", "SetSubtitleStreamIndex", {"Index": "-1"}))
+        post("/Sessions/Playing/Stopped", {"ItemId": movie, "PositionTicks": 5})
+        self.assertNotIn("NowPlayingItem", self.server.get("/Sessions")[0])
+
+        sock.sendall(b"\x88\x80\0\0\0\0")  # goodbye
+        self.assertEqual(stream.read(1), b"", "hung up")
+        self.assertEqual(self.server.get("/Sessions"), [])
+        self.assertEqual(self.server.httpd.unknown, [])
 
 
 if __name__ == "__main__":

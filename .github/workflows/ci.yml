@@ -356,7 +356,9 @@ jobs:
           python3 ci/check-build-budgets.py --binary "$staged"
 
       - name: ELF assertions
-        run: ./ci/check-elf.sh
+        run: |
+          ./ci/check-elf.sh
+          ./ci/check-elf.sh --any pkg/nativejelly-connect
         env:
           WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
 
@@ -422,9 +424,9 @@ jobs:
         # It grades whether the app STARTS. It says nothing about playback, which above 4.10.0 has
         # never been observed on hardware — see docs/webos5-port.md §4.
         #
-        # pkg/nativejelly-storage ships alongside the main binary as of 0.7.0 (the LS2 storage
-        # helper) and gets graded the same way — a helper that fails to exec is as invisible to
-        # every other check as the main binary would be.
+        # pkg/nativejelly-storage and pkg/nativejelly-connect ship alongside the main binary (the
+        # package's LS2 services) and get graded the same way — a service that fails to exec is as
+        # invisible to every other check as the main binary would be.
         run: |
           set -euo pipefail
           {
@@ -435,6 +437,8 @@ jobs:
               --min-release 4.4.2 pkg/nativejelly
             ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
               --min-release 4.4.2 pkg/nativejelly-storage
+            ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
+              --min-release 4.4.2 pkg/nativejelly-connect
             # The dlopen'd bundled FFmpeg: nothing above resolves its own DT_NEEDED (#235's
             # libz.so.1). Its sibling libraries ship in pkg/, so --shipped takes them off the list.
             for lib in pkg/lib*-plx.so.*; do

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// How long a link waits for Home before it is dropped.
-const WAIT_MS: u32 = 45_000;
+const WAIT_MS: u32 = crate::stores::remote_control::closed::TITLE_WAIT.as_millis() as u32;
 /// A launch parameter longer than this is not one of ours.
 const MAX_PARAMS: usize = 2048;
 
@@ -54,24 +54,27 @@ pub(crate) struct Pending {
     picked: bool,
 }
 
+impl Pending {
+    fn new(link: DeepLink) -> Self {
+        Self { link, deadline: None, seated: false, picked: false }
+    }
+
+    /// Be this kept user, as a link that names nobody's item: for a title that another Jellyfin client
+    /// chose for them while nobody is picked yet (`app::remote_control`, which plays it from their Home).
+    pub(crate) fn for_user(user_id: &str) -> Self {
+        Self::new(DeepLink { item: None, user: Some(crate::jf::ids::normalize(user_id)), server: None })
+    }
+}
+
 static LAUNCH: Mutex<Option<DeepLink>> = Mutex::new(None);
 /// SAM relaunched the running app; the loop raises the window and arms any link in [`LAUNCH`].
 static RELAUNCHED: AtomicBool = AtomicBool::new(false);
-
-/// A Jellyfin GUID in any of its spellings, normalized; `None` for anything else.
-fn guid(s: &str) -> Option<String> {
-    if !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return None;
-    }
-    let n = crate::jf::ids::normalize(s);
-    (n.len() == 32).then_some(n)
-}
 
 /// An optional GUID key: absent or null is `None`, a present non-GUID refuses the whole link.
 fn opt_guid(v: &serde_json::Value, key: &str) -> Result<Option<String>, ()> {
     match v.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(s) => s.as_str().and_then(guid).map(Some).ok_or(()),
+        Some(s) => s.as_str().and_then(crate::jf::ids::guid).map(Some).ok_or(()),
     }
 }
 
@@ -167,8 +170,7 @@ pub(crate) fn take_relaunch() -> bool {
 
 /// The link this process was launched with, once (the boot arms it into `App`).
 pub(crate) fn take_launch() -> Option<Pending> {
-    let link = LAUNCH.lock().ok()?.take()?;
-    Some(Pending { link, deadline: None, seated: false, picked: false })
+    LAUNCH.lock().ok()?.take().map(Pending::new)
 }
 
 /// What one frame should do about an armed link.

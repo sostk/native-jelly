@@ -21,7 +21,7 @@ use std::sync::mpsc::{self, Receiver};
 use crate::jf::preferences::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate, SubtitleMode};
 use crate::player::hbr_support::HbrError;
 use crate::route::{DirectPlayMode, NextEpisodeMode, StillWatching, Quality, SkipInterval, InstantDpadSeeking, BackHidesControls, DtsPassthrough, EpisodeNavigation, SubtitlePosition, SubtitleSize};
-use crate::catalog::session::PlayerTitle;
+use crate::catalog::session::{PlayerTitle, RemoteControlMode};
 use crate::ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -57,6 +57,7 @@ impl PickerKind {
         Self::HbrSupport => nj_platform::i18n::msg::settings_playback_hbr_support(),
         Self::EpisodeNavigation => nj_platform::i18n::msg::settings_playback_episode_navigation(),
         Self::SkipInterval => nj_platform::i18n::msg::settings_playback_skip_interval(),
+        Self::RemoteControl => nj_platform::i18n::msg::settings_remote_control_title(),
         Self::AudioLanguage => nj_platform::i18n::msg::settings_audio_language(), Self::SubtitleMode => nj_platform::i18n::msg::settings_audio_subtitles(),
         Self::SubtitleLanguage => nj_platform::i18n::msg::settings_audio_subtitle_language(), Self::DefaultAudioTrack => nj_platform::i18n::msg::settings_audio_default_track(),
     }}
@@ -78,12 +79,18 @@ impl PickerKind {
         Self::HbrSupport => nj_platform::i18n::msg::settings_playback_hbr_support_copy(),
         Self::EpisodeNavigation => nj_platform::i18n::msg::settings_playback_episode_navigation_copy(),
         Self::SkipInterval => nj_platform::i18n::msg::settings_playback_skip_interval_copy(),
+        Self::RemoteControl => nj_platform::i18n::msg::settings_remote_control_copy(),
         Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::DefaultAudioTrack => nj_platform::i18n::msg::settings_audio_account_note(),
     }}
-    /// The field-list page this field belongs to.
+    /// Where BACK goes from this field's picker.
+    fn crumb(self) -> &'static str {
+        if self.parent() == SettingsPage::Root { nj_platform::i18n::msg::settings_title() } else { self.kind().title() }
+    }
+    /// The field-list page this field belongs to; one on the root is this television's own setting,
+    /// like the Playback ones.
     fn kind(self) -> Kind {
         match self {
-            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle => Kind::Playback,
+            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::NextEpisode | Self::StillWatching | Self::SkipInterval | Self::InstantDpadSeeking | Self::BackHidesControls | Self::EpisodeNavigation | Self::DtsPassthrough | Self::TruehdPassthrough | Self::HbrSupport | Self::SubtitleFont | Self::PlayerTitle | Self::RemoteControl => Kind::Playback,
             Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::DefaultAudioTrack => Kind::AudioSubtitles,
         }
     }
@@ -99,7 +106,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
+enum Value { Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(String), PlayerTitle(PlayerTitle), NextEpisode(NextEpisodeMode), StillWatching(StillWatching), SkipInterval(SkipInterval), RemoteControl(RemoteControlMode), EpisodeNavigation(EpisodeNavigation), InstantDpadSeeking(InstantDpadSeeking), BackHidesControls(BackHidesControls), DtsPassthrough(DtsPassthrough), TruehdPassthrough(DtsPassthrough), HbrSupport(bool), Language(String), Mode(SubtitleMode), DefaultTrack(bool) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -241,6 +248,7 @@ impl Txn {
             Value::TruehdPassthrough(value) => PreferenceCmd::TruehdPassthrough { value, reply },
             Value::EpisodeNavigation(value) => PreferenceCmd::EpisodeNavigation { value, reply },
             Value::SkipInterval(interval) => PreferenceCmd::SkipInterval { interval, reply },
+            Value::RemoteControl(mode) => PreferenceCmd::RemoteControl { mode, reply },
             Value::HbrSupport(install) => {
                 let (reply, rx) = mpsc::channel();
                 self.pending = Some(Pending::Hbr(rx)); io.busy = true; self.saving = true;
@@ -336,6 +344,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::TruehdPassthrough) => 11,
             Self::Field(PickerKind::BackHidesControls) => 14,
             Self::Field(PickerKind::StillWatching) => 15,
+            Self::Field(PickerKind::RemoteControl) => 17,
             Self::Retry => 6,
         })
     }
@@ -488,6 +497,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::HbrSupport => Value::HbrSupport(crate::player::es_carrier::hbr_available()),
         PickerKind::EpisodeNavigation => Value::EpisodeNavigation(crate::route::episode_navigation()),
         PickerKind::SkipInterval => Value::SkipInterval(crate::route::skip_interval()),
+        PickerKind::RemoteControl => Value::RemoteControl(crate::catalog::session::peek().remote_control),
         PickerKind::AudioLanguage => Value::Language(prefs.and_then(|p| p.audio_language.clone()).unwrap_or_default()),
         PickerKind::SubtitleLanguage => Value::Language(prefs.and_then(|p| p.subtitle_language.clone()).unwrap_or_default()),
         PickerKind::SubtitleMode => Value::Mode(prefs.map_or(SubtitleMode::Default, |p| p.subtitle_mode)),
@@ -544,6 +554,11 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
                 else { nj_platform::i18n::msg::settings_playback_instant_dpad_seeking_off() }).into(), Value::TruehdPassthrough(v))).collect(),
         PickerKind::SkipInterval => SkipInterval::LADDER.into_iter()
             .map(|i| (skip_interval_label(i), Value::SkipInterval(i))).collect(),
+        // Always only where the television starts a program by itself, or where it is chosen already.
+        PickerKind::RemoteControl => RemoteControlMode::LADDER.into_iter()
+            .filter(|&m| m != RemoteControlMode::Always || crate::stores::remote_control::door::possible()
+                || crate::catalog::session::peek().remote_control == m)
+            .map(|m| (remote_control_label(m).into(), Value::RemoteControl(m))).collect(),
         PickerKind::HbrSupport => hbr_options(crate::player::es_carrier::hbr_available()),
         PickerKind::SubtitleMode => SubtitleMode::ALL.into_iter()
             .map(|mode| (subtitle_mode_label(mode).into(), Value::Mode(mode))).collect(),
@@ -563,6 +578,20 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
             }
             result
         }
+    }
+}
+/// The line under an option whose name does not say all of it, else empty.
+fn option_detail(value: &Value) -> &'static str {
+    if *value == Value::RemoteControl(RemoteControlMode::Always) { nj_platform::i18n::msg::settings_remote_control_always_detail() } else { "" }
+}
+/// What `field`'s options are built from besides the checked value and can change while its picker is
+/// up, as a number that moves with it.
+fn options_generation(field: PickerKind) -> u32 {
+    match field {
+        // The server's font names, and what the television answers, arrive after the page is up.
+        PickerKind::SubtitleFont => crate::player::sub_font::list_generation(),
+        PickerKind::RemoteControl => crate::stores::remote_control::door::possible().into(),
+        _ => 0,
     }
 }
 /// The trailing read-out `PickerKind`'s row shows for its current value. Direct Play, Default audio
@@ -658,6 +687,21 @@ fn still_watching_label(value: StillWatching) -> String {
         None => nj_platform::i18n::msg::settings_playback_next_episode_off().into(),
         Some((episodes, minutes)) =>
             nj_platform::i18n::msg::settings_playback_still_watching_after(episodes.into(), minutes.into()),
+    }
+}
+/// The Remote control row's trailing read-out: a short form where the picker's label would take the
+/// room of the line under the title.
+pub(super) fn remote_control_readout(mode: RemoteControlMode) -> &'static str {
+    match mode {
+        RemoteControlMode::WhileOpen => nj_platform::i18n::msg::settings_remote_control_while_open_short(),
+        mode => remote_control_label(mode),
+    }
+}
+fn remote_control_label(mode: RemoteControlMode) -> &'static str {
+    match mode {
+        RemoteControlMode::Off => nj_platform::i18n::msg::settings_playback_next_episode_off(),
+        RemoteControlMode::WhileOpen => nj_platform::i18n::msg::settings_remote_control_while_open(),
+        RemoteControlMode::Always => nj_platform::i18n::msg::settings_remote_control_always(),
     }
 }
 fn skip_interval_label(interval: SkipInterval) -> String {

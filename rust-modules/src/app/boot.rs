@@ -1513,6 +1513,7 @@ pub(crate) unsafe fn construct(
         refresh_hubs_at,
         refresh_detail_after_playback: None,
         library_poll: Default::default(),
+        remote_control: Default::default(),
         plaintext_upgrade: Default::default(),
         ev,
         remote,

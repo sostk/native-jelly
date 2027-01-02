@@ -3,8 +3,9 @@
 //! `net` is the blocking HTTPS client over the television's own libcurl (bound at run time by a
 //! SONAME candidate list through `nj_base::dynlib!`, so nothing is linked here) and `stream` is
 //! the plaintext socket stream; `coding` names the one content coding a request asks for, which
-//! both report and neither decodes. It is the `net` layer of `ci/module-layers.ini`: it uses `base`
-//! (and `platform`, which it does not name today) and nothing else.
+//! both report and neither decodes. `net::ws` is the WebSocket client over the same libcurl. The
+//! crate is the `net` layer of `ci/module-layers.ini`: it uses `base` (and `platform`, which it
+//! does not name today) and nothing else.
 //!
 //! `test-support` exposes the loopback PMS fixtures (`net::mint_cert`, `spawn_dual_protocol`, ...),
 //! the `keypin` and `resolve` test seams and the canned-response helpers that the layers above

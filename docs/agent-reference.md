@@ -602,9 +602,9 @@ once, in `ff::demux`: `http` reads through `stream.rs`'s raw socket, `https` thr
 **`curlio.rs`** — libcurl's *multi* interface behind a `read`/`seek`/`size`/`status`/`abort` pull
 source, so `ff.rs` never learns curl-multi mechanics. It exists because LG's reviewers have no PMS
 on their LAN and stream from the public internet, which `stream.rs` cannot reach: it speaks
-cleartext. So **libcurl is used by two modules for two jobs** — `net.rs` for plex.tv plus HTTPS PMS
-control calls, `curlio.rs` for the media bytes — and each binds its own `dynlib!` table,
-which the linking section explains is load-bearing rather than tidy.
+cleartext. So **libcurl is used by three modules for three jobs** — `net.rs` for plex.tv plus HTTPS
+PMS control calls, `curlio.rs` for the media bytes, `net/ws.rs` for a WebSocket — and each binds its
+own `dynlib!` table, which the linking section explains is load-bearing rather than tidy.
 
 ### Module-cycle ratchet (`ci/check-module-cycle.py`)
 
@@ -741,19 +741,21 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   pages; `metadata` reads go through `MetadataView`, which borrows from the owner (`&'a`), not
   a compatibility global or mailbox.
 - `rust-modules/base/src/dynlib.rs` — the runtime library binder (`dlopen`, by SONAME candidate list or
-  by absolute path). **Four** callers in a lab build and three in every other, each for its own
+  by absolute path). Every caller has its own
   reason: `net.rs` binds **curl** by candidate list because its SONAME moves between releases;
-  `ff.rs` binds the **bundled FFmpeg** by absolute path because ours ships beside the binary, on
-  no library search path — not because any
+  `ff.rs` and `player/ass.rs` bind the **bundled FFmpeg and libass** by absolute path because ours
+  ship beside the binary, on no library search path — not because any
   version varies; and `curlio.rs` binds **`curl_multi_*` in a SECOND table of its own**, from the
   same candidate list, because `load_into` is all-or-nothing and a set missing one multi symbol
   must still be able to SIGN IN. That table is frozen to the oldest supported set:
   `curl_multi_poll`/`curl_multi_wakeup` resolve on the dev Mac, are absent on the dev television,
   and first appear at webOS 7.4.0 — so binding them would have emptied this table on four of the
-  nine gated releases. The fourth is `nj_base::diag::zlib` (`rust-modules/base/src/diag/zlib.rs`), which binds **one** symbol — `compress2` — in
+  nine gated releases. `net/ws.rs`, the WebSocket client, binds `curl_easy_send` and
+  `curl_easy_recv` in a third table from that list, for the same reason. The last is
+  `nj_base::diag::zlib` (`rust-modules/base/src/diag/zlib.rs`), which binds **one** symbol — `compress2` — in
   a table of its own so that a television without libz degrades to an uncompressed upload rather
   than emptying anybody else's table; it exists only in a `lab-diagnostics` build, which is not the
-  default set, so an ordinary binary really does have three. (**ACB** is the same idea but not this
+  default set. (**ACB** is the same idea but not this
   module: `src/starfish.c` is C and does its own `dlopen`.) Replaced `stub/`, which is deleted.
   `tools/fwcompat.py` grades the result;
   `docs/webos5-port.md` is the full account.

@@ -261,6 +261,7 @@ pub(crate) enum PreferenceCmd {
     HbrSupport { install: bool, reply: std::sync::mpsc::Sender<Result<(), crate::player::hbr_support::HbrError>> },
     EpisodeNavigation { value: crate::catalog::session::EpisodeNavigation, reply: std::sync::mpsc::Sender<bool> },
     SkipInterval { interval: crate::catalog::session::SkipInterval, reply: std::sync::mpsc::Sender<bool> },
+    RemoteControl { mode: crate::catalog::session::RemoteControlMode, reply: std::sync::mpsc::Sender<bool> },
     RootBack { choice: crate::catalog::session::RootBack, reply: std::sync::mpsc::Sender<bool> },
     SubtitleSize { size: crate::catalog::session::SubtitleSize, reply: std::sync::mpsc::Sender<bool> },
     SubtitlePosition { position: crate::catalog::session::SubtitlePosition, reply: std::sync::mpsc::Sender<bool> },
@@ -376,6 +377,9 @@ pub(crate) enum PlayerReq {
     /// The viewer is still watching: start the episode the question held back
     /// (`appkit::still_watching`).
     PlayUpNext,
+    /// The next or the previous episode, for another client (`remote_command`): what the
+    /// transport's Next and Previous buttons do (`app::playback::step_item`).
+    Step { forward: bool },
     /// CH▲ (`up`) or CH▼ on a Live TV channel: tune the neighbouring channel
     /// (`route::adjacent_channel`). Nothing happens while the channel list has not landed.
     Tune { up: bool },

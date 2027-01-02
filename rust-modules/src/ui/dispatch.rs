@@ -788,8 +788,9 @@ where
         let inst = e.inst.as_ref()?;
         let page: &dyn Screen<H> = &*inst.screen;
         let is_top_page = nav.top_page().map(|t| t.id) == Some(entry);
-        let strip = (is_top_page && page.strip_reachable() && !nav.tabs.strip.is_empty())
-            .then(|| (nav.tabs.strip_group(), nav.tabs.strip.as_slice()));
+        let members = nav.tabs.worn_strip();
+        let strip = (is_top_page && page.strip_reachable() && !members.is_empty())
+            .then(|| (nav.tabs.strip_group(), members));
         Some(PageWithStrip { page, strip, strip_fallback: nav.tabs.strip_fallback, entry })
     }
 
@@ -1558,7 +1559,7 @@ where
                     let hover = if entry.inst.as_ref().is_some_and(|i| i.screen.strip_reachable()) {
                         super::screen::Hover::Focus
                     } else { super::screen::Hover::Ignore };
-                    stops.extend(nav.tabs.strip.iter().map(|member| Stop {
+                    stops.extend(nav.tabs.worn_strip().iter().map(|member| Stop {
                         key: FocusKey { entry: entry.id, elem: member.elem },
                         rect: member.drawn, rest_rect: member.target, clip: member.clip,
                         hover, activate: Activate::Direct,
@@ -3065,7 +3066,7 @@ mod edge_back_tests {
         let ok = || ScreenEvent::PressCommit(nj_machine::machine::PressId(1));
         assert_eq!(press(&mut d, &mut rig, first, ok(), EMPTY.start, 16), Some((true, first)), "from the root");
         assert_eq!(press(&mut d, &mut rig, second, ok(), EMPTY.start + 1, 80), Some((true, second)), "from another tab");
-        assert_eq!(press(&mut d, &mut rig, first, ok(), DEPTH_BASE + 1, 160), Some((true, first)), "a page without the named group");
+        assert_eq!(press(&mut d, &mut rig, first, ok(), EMPTY.end, 160), Some((true, first)), "a page without the named group");
         assert_eq!(press(&mut d, &mut rig, 0, ScreenEvent::Activate(second), EMPTY.start + 2, 240), Some((true, second)), "a click, focus on the page");
     }
 

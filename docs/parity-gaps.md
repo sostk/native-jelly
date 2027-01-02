@@ -29,6 +29,11 @@ The playlist and subtitle-search findings also describe the earlier Plex client.
 now edits custom video playlists through Jellyfin and can download subtitles through the
 server's configured providers from the title page or player.
 
+So do the findings that nothing can control the app from another device: another Jellyfin client can
+start a title, pause, seek, skip and change tracks once the viewer allows it in Settings. The app
+keeps no queue for it: of several titles sent at once the chosen one plays, and after an episode the
+next one of its series. "Play next" and "Add to queue" there do nothing.
+
 ## Parity means the capability, never the presentation
 
 The reference clients put nearly every action behind a **full-screen modal sheet** — a title, a

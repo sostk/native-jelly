@@ -293,6 +293,8 @@ struct Session {
     /// The live stream this playback opened (Live TV), closed when the playback stops or is
     /// replaced: the server counts a live stream's consumers and holds the tuner while any remain.
     live_stream_id: Option<String>,
+    /// A Live TV channel ([`Negotiated::live`]).
+    live: bool,
     /// When this entry was last written, in table order: the eviction key.
     seq: u64,
 }
@@ -789,7 +791,7 @@ fn report_body(
         play_session_id: s.play_session_id.clone(),
         position_ticks: ticks::from_ms(time_ms),
         is_paused: paused,
-        can_seek: true,
+        can_seek: !s.live,
         audio_stream_index: s.audio_index,
         subtitle_stream_index: s.subtitle_index,
         play_method: s.play_method.as_str().into(),
@@ -1047,6 +1049,7 @@ impl Jf<'_> {
             started: false,
             start_time_ticks: 0,
             live_stream_id: src.live_stream_id.clone().filter(|id| !id.is_empty()),
+            live: src.is_infinite_stream,
             seq: 0,
         });
         let path = if super::url::has_api_key(&path) { path } else { super::url::with_api_key(&path, &self.token()) };
@@ -1629,6 +1632,15 @@ mod tests {
         assert_eq!(read["VolumeLevel"], 12);
         let unread = serde_json::to_value(report_body(&s, 0, false, None, false, None)).unwrap();
         assert!(unread.get("IsMuted").is_none() && unread.get("VolumeLevel").is_none(), "{unread}");
+    }
+
+    /// Another client offers a seek bar by this field, and nothing can be sought on a channel.
+    #[test]
+    fn the_report_says_that_a_live_channel_cannot_be_sought() {
+        for live in [false, true] {
+            let s = Session { item_guid: "g".into(), live, ..Default::default() };
+            assert_eq!(report_body(&s, 0, false, None, false, None).can_seek, !live);
+        }
     }
 
     /// The server is told the panel's dynamic ranges once they are measured, so an HDR source on an

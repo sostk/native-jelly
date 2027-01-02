@@ -51,6 +51,7 @@ pub(crate) mod library_poll;
 pub(crate) mod metadata;
 pub(crate) mod person;
 pub(crate) mod collection;
+pub(crate) mod remote_control;
 pub(crate) mod search;
 pub(crate) mod tape;
 pub(crate) mod viewstate;

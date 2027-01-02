@@ -71,6 +71,34 @@
     "value": "Smaller lists and details. Video and images unchanged.",
     "description": "Library compression switch in Settings: detail"
   },
+  "settings.remote_control.title": {
+    "value": "Remote control",
+    "description": "Settings root, System section, row and page title: when Jellyfin on another device can control the playback on this television"
+  },
+  "settings.remote_control.detail": {
+    "value": "Choose titles and control playback from your phone.",
+    "description": "Settings root, System section: the line under the Remote control row"
+  },
+  "settings.remote_control.copy": {
+    "value": "In Jellyfin on your phone, tap the cast icon and select this TV.",
+    "description": "Explanation under the title of the Remote control page, whose options are Off, While the app is open and Always"
+  },
+  "settings.remote_control.while_open": {
+    "value": "While the app is open",
+    "description": "Remote control option: this television can be controlled only while Native Jelly is on screen"
+  },
+  "settings.remote_control.while_open_short": {
+    "value": "App open",
+    "description": "Settings root, System section, Remote control row: the short read-out of the option While the app is open. It stands at the right of the row and has little room"
+  },
+  "settings.remote_control.always": {
+    "value": "Always",
+    "description": "Remote control option and row read-out: this television can be controlled for as long as it is on"
+  },
+  "settings.remote_control.always.detail": {
+    "value": "No need to open Native Jelly first. Titles start right away.",
+    "description": "Remote control page: the line under the option Always. A title chosen on the phone opens the app and plays"
+  },
   "settings.trailers.title": {
     "value": "Play trailers automatically",
     "description": "Settings, account, onboarding or privacy UI: settings.trailers.title"
@@ -879,7 +907,7 @@
     "description": "Settings, consent or sign-in UI: settings.audio.loading"
   },
   "settings.playback.saving": {
-    "value": "Saving playback preference…",
+    "value": "Saving…",
     "description": "Settings, consent or sign-in UI: settings.playback.saving"
   },
   "settings.audio.manual": {

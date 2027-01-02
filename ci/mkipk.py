@@ -81,29 +81,45 @@ EPOCH = 1262304000
 STORAGE_PERMISSIONS = ["database.operation", "securitykey.operation"]
 
 
-def stage_storage_service(repo: Path, data: Path, app: dict) -> Path:
-    """Stage the native owner whose installer-generated LS2 name survives app restarts."""
-    executable = repo / "pkg/nativejelly-storage"
-    if not executable.is_file() or executable.is_symlink():
-        raise SystemExit("native storage helper is missing; build pkg/nativejelly-storage first")
-    service_id = app["id"] + ".storage"
-    target = data / "usr/palm/services" / service_id
-    target.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(executable, target / "nativejelly-storage")
-    (target / "nativejelly-storage").chmod(0o755)
-    (target / "services.json").write_text(json.dumps({
-        "id": service_id, "description": "Native Jelly private storage",
-        "engine": "native", "executable": "nativejelly-storage",
-        "services": [{"name": service_id, "commands": []}],
-    }, indent=4) + "\n")
-    return target
+# The package's own LS2 services, which the television starts when they are called: what each id has
+# behind the app's, its executable in pkg/, and its description.
+SERVICES = {
+    ".storage": ("nativejelly-storage", "Native Jelly private storage"),
+    ".connect": ("nativejelly-connect", "Native Jelly connection while the app is closed"),
+}
 
 
-def storage_archive_errors(blob: bytes, app_id: str) -> list[str]:
-    """Grade the archive itself: private activation-only service, identities, modes, no state."""
+def service_ids(app_id: str) -> list[str]:
+    return [app_id + suffix for suffix in SERVICES]
+
+
+def service_descriptor(app_id: str, suffix: str) -> dict:
+    executable, description = SERVICES[suffix]
+    return {
+        "id": app_id + suffix, "description": description, "engine": "native", "executable": executable,
+        "services": [{"name": app_id + suffix, "commands": []}],
+    }
+
+
+def stage_services(repo: Path, data: Path, app: dict) -> None:
+    """Stage the native services, whose installer-generated LS2 names survive app restarts."""
+    for suffix, (name, _) in SERVICES.items():
+        executable = repo / "pkg" / name
+        if not executable.is_file() or executable.is_symlink():
+            raise SystemExit(f"a native service is missing; build pkg/{name} first")
+        target = data / "usr/palm/services" / (app["id"] + suffix)
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(executable, target / name)
+        (target / name).chmod(0o755)
+        (target / "services.json").write_text(json.dumps(service_descriptor(app["id"], suffix), indent=4) + "\n")
+
+
+def service_archive_errors(blob: bytes, app_id: str) -> list[str]:
+    """Grade the archive itself: private activation-only services, identities, modes, no state."""
     errors = []
-    service_id = app_id + ".storage"
-    prefix = f"usr/palm/services/{service_id}/"
+    prefixes = {suffix: f"usr/palm/services/{app_id}{suffix}/" for suffix in SERVICES}
+    executables = [prefixes[suffix] + SERVICES[suffix][0] for suffix in SERVICES]
+    descriptors = {prefixes[suffix] + "services.json": service_descriptor(app_id, suffix) for suffix in SERVICES}
     try:
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
             entries = tf.getmembers()
@@ -113,30 +129,31 @@ def storage_archive_errors(blob: bytes, app_id: str) -> list[str]:
             if any(n.startswith(f"usr/palm/applications/{app_id}/state") for n in members):
                 errors.append("obsolete writable app state is forbidden")
             files = {n for n, m in members.items() if m.isfile() and n.startswith("usr/palm/services/")}
-            if files != {prefix + "services.json", prefix + "nativejelly-storage"}:
-                errors.append("service payload must contain exactly this flavor's descriptor and helper")
-            executable = members.get(prefix + "nativejelly-storage")
-            if executable is None or not executable.isfile() or executable.mode & 0o7777 != 0o755:
-                errors.append("storage helper must be a regular executable with mode 0755")
-            elif executable.uid != 0 or executable.gid != 0:
-                errors.append("storage helper must have normalized root ownership")
-            else:
-                header = tf.extractfile(executable).read(20)
-                if len(header) != 20 or header[:6] != b"\x7fELF\x01\x01" or header[18:20] != b"\x28\x00":
-                    errors.append("storage helper must be a little-endian ARM ELF32 binary")
-            for name in (prefix + "services.json", f"usr/palm/packages/{app_id}/packageinfo.json", f"usr/palm/applications/{app_id}/appinfo.json"):
+            if files != {*executables, *descriptors}:
+                errors.append("service payload must contain exactly this flavor's descriptors and programs")
+            for name in executables:
+                executable = members.get(name)
+                if executable is None or not executable.isfile() or executable.mode & 0o7777 != 0o755:
+                    errors.append(name + " must be a regular executable with mode 0755")
+                elif executable.uid != 0 or executable.gid != 0:
+                    errors.append(name + " must have normalized root ownership")
+                else:
+                    header = tf.extractfile(executable).read(20)
+                    if len(header) != 20 or header[:6] != b"\x7fELF\x01\x01" or header[18:20] != b"\x28\x00":
+                        errors.append(name + " must be a little-endian ARM ELF32 binary")
+            for name in (*descriptors, f"usr/palm/packages/{app_id}/packageinfo.json", f"usr/palm/applications/{app_id}/appinfo.json"):
                 member = members.get(name)
                 if member is None or not member.isfile():
                     errors.append("missing regular " + name)
                     continue
                 metadata = json.load(tf.extractfile(member))
-                if name.endswith("services.json"):
-                    if metadata != {"id": service_id, "description": "Native Jelly private storage", "engine": "native", "executable": "nativejelly-storage", "services": [{"name": service_id, "commands": []}]}:
+                if name in descriptors:
+                    if metadata != descriptors[name]:
                         errors.append("service identity/activation-only metadata differs")
                 else:
                     if metadata.get("id") != app_id or metadata.get("requiredPermissions") != STORAGE_PERMISSIONS:
                         errors.append("app/package identity or storage capability groups differ")
-                    if name.endswith("packageinfo.json") and (metadata.get("app") != app_id or metadata.get("services") != [service_id]):
+                    if name.endswith("packageinfo.json") and (metadata.get("app") != app_id or metadata.get("services") != service_ids(app_id)):
                         errors.append("package/app/service membership differs")
             if any(Path(n).name in {"auth.json", "session.json", "consent.json", "state.json", "rendezvous.json", "storage.sock"} for n in members):
                 errors.append("runtime credentials or rendezvous files must not be packaged")
@@ -162,7 +179,7 @@ def add_tree(tf: tarfile.TarFile, src: Path, arc_root: str, skip: set = ()) -> N
         ti.mtime = EPOCH
         # Normalise mode: the binary and directories executable, everything else 0644. Otherwise
         # a stray local chmod changes the archive.
-        ti.mode = 0o755 if (ti.isdir() or p.name in {"nativejelly", "nativejelly-storage", "sentry-crash"}) else 0o644
+        ti.mode = 0o755 if (ti.isdir() or p.name in {"nativejelly", "sentry-crash", *(name for name, _ in SERVICES.values())}) else 0o644
         if ti.isfile():
             with open(p, "rb") as fh:
                 tf.addfile(ti, fh)
@@ -197,7 +214,7 @@ def write_packageinfo(data: Path, app: dict) -> Path:
     # stock-tooling package shows only the values.
     out.write_text(json.dumps({
         "app": app["id"],
-        "services": [app["id"] + ".storage"],
+        "services": service_ids(app["id"]),
         "requiredPermissions": STORAGE_PERMISSIONS,
         "id": app["id"],
         "loc_name": app["title"],
@@ -332,7 +349,7 @@ def main() -> int:
     if [p.name for p in staged] != [app["id"]]:
         sys.exit(f"staged applications/{[p.name for p in staged]} does not match appinfo id {app['id']}")
     write_packageinfo(root / "data", app)
-    stage_storage_service(repo, root / "data", app)
+    stage_services(repo, root / "data", app)
     # Before `control_with_size`, which sums the staged tree for `Installed-Size`.
     locales = stage_resources(repo, root / "data", app)
     control, kib = control_with_size(root / "ctl" / "control", root / "data", flav)

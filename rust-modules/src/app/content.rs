@@ -131,11 +131,14 @@ struct HeldFeature {
     play: crate::screens::registry::PlayIntent,
     resume_ns: i64,
     /// `Some` for a page navigation's own captured spot (BACK returns there); `None` for an
-    /// item-menu-initiated play, which never carried one — see [`hold_feature`].
+    /// item-menu-initiated play and for one another client chose, which never carried one — see
+    /// [`hold_feature`].
     ret: Option<ReturnState<u32, PageMemory>>,
     hud_ms: u32,
     /// The Detail page's pre-play track choice, carried through the hold.
     tracks: Option<crate::metadata::TrackChoice>,
+    /// Another client chose it ([`play_chosen`]), so no page here has read what it is.
+    chosen_elsewhere: bool,
 }
 
 /// A Shuffle press whose order is still being drawn, and the page it plays for. Dropping it
@@ -296,6 +299,39 @@ pub(super) fn hold_feature(
     hold_feature_with(None, play, resume_ns, ret, None);
 }
 
+/// **Play a title another client chose** (`app::remote_control`): what Play on its own page does,
+/// from wherever the viewer is. The player goes over the page on top, which keeps its open menus
+/// and gets them back with BACK, as for any page that comes over it. What is playing goes on until
+/// this one is ready to be asked for ([`drain_held_feature`]), then ends and is replaced on the same
+/// player page, so BACK leads to where the viewer was before the first of them.
+pub(super) fn play_chosen(app: &mut App, chosen: crate::stores::remote_control::Chosen, now: u32) {
+    // It takes the place of whatever else was about to play.
+    PENDING_SHUFFLE.with(|slot| *slot.borrow_mut() = None);
+    app.menu_play_await = None;
+    // A field being typed in is no menu: the television's keyboard would stay up over the film.
+    app.inputs.push(nj_machine::machine::InputEvent {
+        at: nj_machine::machine::Tick { ms: now, dt_us: 0 }, source: nj_machine::machine::Source::Sdl,
+        kind: nj_machine::machine::InputKind::SystemKeyboard(false),
+    });
+    let play = crate::screens::registry::PlayIntent::Movie(chosen.movie);
+    let intros = IntroLookup::begin(app, &play, chosen.start_ns);
+    HELD_FEATURE.with(|slot| *slot.borrow_mut() = Some(HeldFeature {
+        intros,
+        play,
+        resume_ns: chosen.start_ns,
+        ret: None,
+        hud_ms: page_play_hud_ms(),
+        tracks: chosen.tracks,
+        chosen_elsewhere: true,
+    }));
+    drain_held_feature(app);
+}
+
+/// Nothing that waits to start is wanted any more.
+pub(super) fn drop_held_feature() {
+    HELD_FEATURE.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// How long the HUD lingers over a play a page started.
 fn page_play_hud_ms() -> u32 {
     if crate::dev::scenarios::detailplay_forces_headless_hud() { HUD_HEADLESS_MS } else { HUD_LINGER_MS }
@@ -317,6 +353,7 @@ fn hold_feature_with(
             ret,
             tracks,
             hud_ms: page_play_hud_ms(),
+            chosen_elsewhere: false,
         });
     });
 }
@@ -421,7 +458,8 @@ pub(super) fn clear_engine_for_play(
 }
 
 fn drain_held_feature(app: &mut App) {
-    if HELD_FEATURE.with(|slot| slot.borrow().is_none()) {
+    // Off the screen a playback is parked for the way back, and what is held waits for that too.
+    if app.pages.nav.suspended || HELD_FEATURE.with(|slot| slot.borrow().is_none()) {
         return;
     }
     let mounted = super::bridge::player(&app.pages).is_some();
@@ -430,11 +468,12 @@ fn drain_held_feature(app: &mut App) {
     }
     let held = HELD_FEATURE.with(|slot| slot.borrow_mut().take());
     let Some(held) = held else { return };
+    let mut clips = Vec::new();
     if let Some(lookup) = &held.intros {
         // Dropping this receiver also discards any late reply after Back or profile change.
-        if mounted || app.pages.has_pending_navigation() || app.pages.top_page() != Some(lookup.page)
+        if bridge::page_changes(&app.pages) || app.pages.top_page() != Some(lookup.page)
             || crate::catalog::session::current_gen() != lookup.profile { return; }
-        let clips = match lookup.result.try_recv() {
+        clips = match lookup.result.try_recv() {
             Ok(clips) => clips,
             Err(std::sync::mpsc::TryRecvError::Empty)
                 if super::clock::now().wrapping_sub(lookup.started) < 2000 => {
@@ -443,18 +482,32 @@ fn drain_held_feature(app: &mut App) {
             }
             Err(_) => Vec::new(),
         };
-        if !clips.is_empty() {
-            let cinema = crate::route::Cinema {
-                movie: lookup.movie.clone(), tracks: held.tracks, clips: clips.into(), index: 0,
-            };
-            if super::playback::request_cinema_item(&mut app.player.session, &mut app.bridge, cinema) {
-                start_playback(&mut app.player.session, &mut app.adapters.player, 0,
-                    super::playback::Origin::Here, held.hud_ms, held.ret, &mut app.pages, &mut app.bridge);
-            }
-            return;
-        }
     }
-    if !request_play_intent_with(&mut app.player.session, app.bridge.metadata_mut(), &held.play, held.resume_ns, held.tracks) {
+    if mounted {
+        super::playback::end_playback(&mut app.player.session, &mut app.adapters.player, &mut app.pages);
+    }
+    let requested = match &held.intros {
+        // Looked up only for a start from the beginning, so `resume_ns` is the clip's too.
+        Some(lookup) if !clips.is_empty() => {
+            super::playback::request_cinema_item(&mut app.player.session, &mut app.bridge, crate::route::Cinema {
+                movie: lookup.movie.clone(), tracks: held.tracks, clips: clips.into(), index: 0,
+            })
+        }
+        _ => {
+            let (session, meta) = (&mut app.player.session, app.bridge.metadata_mut());
+            let requested = request_play_intent_with(session, meta, &held.play, held.resume_ns, held.tracks);
+            if requested && held.chosen_elsewhere {
+                if let crate::screens::registry::PlayIntent::Movie(m) = &held.play {
+                    super::playback::follow_new_playing(meta, crate::route::item_sid(m.sid), m.rk.clone());
+                }
+            }
+            requested
+        }
+    };
+    if !requested {
+        if mounted {
+            super::playback::exit_player(&mut app.player.session, &mut app.adapters.player, &mut app.refresh_hubs_at, &mut app.pages);
+        }
         return;
     }
     start_playback(
@@ -712,6 +765,8 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     // loop the same way every other owned screen's decision does — as requests, drained here,
     // after the dispatcher and before the frame's own arms (`playback::player_requests`).
     let mut player_reqs = app.bridge.take_player_reqs();
+    // …and so does what another Jellyfin client asks for.
+    player_reqs.extend(super::remote_control::step(app, fr.now));
     if remove_replayed_repairs(&mut player_reqs,
         matches!(app.rec, super::recorder::Recplay::Replaying(_)), app.bridge.is_controlled_replay()) {
         app.rec.refuse("replay cannot authorize sandbox repair");
@@ -731,6 +786,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             &mut app.repause_at,
         );
     }
+    super::remote_control::play_looked_up(app, fr.now);
     // …and the item context menu's committed row, for the same reason and at the same moment: it
     // is a surface on the shared stack, so what it decides reaches the loop as a request. The
     // dispatch asks the container for a navigation and takes the playback session's `&mut`,
@@ -789,7 +845,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
             }
             ContentReq::Play { play, resume_ns, tracks } => {
                 let mounted = bridge::player(&app.pages).is_some();
-                HELD_FEATURE.with(|slot| *slot.borrow_mut() = None);
+                drop_held_feature();
                 let intros = IntroLookup::begin(app, &play, resume_ns);
                 if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) || intros.is_some() {
                     hold_feature_with(intros, play, resume_ns, Some(ret), tracks);

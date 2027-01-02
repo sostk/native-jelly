@@ -295,11 +295,12 @@ fi
 # 11 pointer clicks on every stop class incl. a clipped one and one under the tab track
 record_flow 11 pointer-stops "" "ck:960,92 sleep:1 ck:133,92 sleep:1 back sleep:1 ck:220,960 sleep:1 ck:1850,960 sleep:1 ck:960,540" 'hubs: landed'
 # 12 Person -> a title's Detail -> BACK to the same Person card -> BACK, recorded as controlled content.
+# The page has the focus on its header once it is read, so one DOWN is on a film.
 # `nowan` makes every WAN name refuse locally and at once, the same offline reproduction
 # `docs/agent-reference.md` documents, so the flow's stability does not depend on the internet.
 # Controlled recording captures that offline policy in the typed initial input. Replay supplies every
 # recorded reply and admission with the mock off and resource execution denied.
-record_flow 12 person-detail-return "detail=$RK_MOVIE detailsec=1 detailok nowan" "sleep:2 down down ok sleep:2 back sleep:2 back" 'route=person'
+record_flow 12 person-detail-return "detail=$RK_MOVIE detailsec=1 detailok nowan" "sleep:2 down ok sleep:2 back sleep:2 back" 'route=person'
 
 # What the Jellyfin mock could not answer. Listed, not graded.
 if [ "$SERVER" = jf ] && [ -n "$MOCK_PID" ]; then

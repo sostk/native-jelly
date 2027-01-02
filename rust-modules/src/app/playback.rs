@@ -408,16 +408,17 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     //
     // **Both paths, because there are two.** An ordinary start flips the route and the page mounts
     // next frame, so the pin is SEEDED for that mount; an auto-advance chain (episode → episode →
-    // …) re-enters here with the player already on screen and never passes through `exit_player`,
-    // so the live instance is reset in place. Stamped from NOW rather than from the keypress —
+    // …) or a title chosen on another client re-enters here with the player already on screen and
+    // never passes through `exit_player`, so the live instance is reset in place, the seek it still
+    // waited for included: that one was in the title before. Stamped from NOW rather than from the keypress —
     // callers used to pass `last_input + HUD_LINGER_MS`, a timestamp taken BEFORE the blocking
     // resolve above, so a load longer than the 4.5 s linger expired the HUD before it was ever
     // drawn and the user got a blank screen instead of a transport.
     bridge.seed_player_hud(hud_ms);
     if let Some(player) = super::bridge::player_mut(pages) {
+        player.transport_reset(false);
         player.hud = HudState::IDLE;
         player.scrub = Scrub::IDLE;
-        player.up_next.reset();
         player.still_watching_over();
         player.hud.extend(clock::now(), hud_ms);
         player.publish();
@@ -688,6 +689,7 @@ pub(crate) fn player_requests(
                     exit_player(ps, pa, refresh_hubs_at, pages);
                 }
             }
+            PlayerReq::Step { forward } => step_item(ps, pa, forward, refresh_hubs_at, pages, bridge),
             PlayerReq::Tune { up } => {
                 if let Some(row) = crate::route::adjacent_channel(ps, up) {
                     tune_channel(ps, pa, pages, bridge, row);
@@ -788,6 +790,26 @@ pub(crate) fn exit_player(
     refresh_hubs_at: &mut u32,
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
+    end_playback(ps, pa, pages);
+    // **The return is a `PopTo` of the ORIGIN ENTRY** (§5.1) — the page that was on top when the
+    // push was asked for, captured at the player's own mount and read back off the instance. It
+    // replaces `App.play_from: Node` plus `enter_node` plus `Trail::ensure`, which between them
+    // said "re-derive a page from a remembered description, then make the history agree". An
+    // entry needs no re-deriving and there is no second history to reconcile. A stale entry falls
+    // through `nav_pop_to`'s Home floor; a live Content entry with no identity takes the explicit
+    // Home floor in `return_from_player`, preserving `return_page`'s old anti-strand contract.
+    return_from_player(pages);
+    *refresh_hubs_at = clock::now().wrapping_add(800).max(1);
+}
+
+/// End the playback the player page is showing, and everything that belonged to it: the half of
+/// [`exit_player`] that does not leave the page, for a title that takes its place there
+/// (`content::play_chosen`).
+pub(super) fn end_playback(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+) {
     ps.cinema = None;
     ps.sleep = crate::route::SleepTimer::OFF;
     crate::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
@@ -801,15 +823,6 @@ pub(crate) fn exit_player(
     // lives on `ps.jail_load_blocked`, and `cancel_play` at the top of this function clears it
     // via `clear_play_verdict` the same way it clears a `/decision` refusal — see that function's
     // doc for why a verdict left standing described the item the user walked away from.
-    // **The return is a `PopTo` of the ORIGIN ENTRY** (§5.1) — the page that was on top when the
-    // push was asked for, captured at the player's own mount and read back off the instance. It
-    // replaces `App.play_from: Node` plus `enter_node` plus `Trail::ensure`, which between them
-    // said "re-derive a page from a remembered description, then make the history agree". An
-    // entry needs no re-deriving and there is no second history to reconcile. A stale entry falls
-    // through `nav_pop_to`'s Home floor; a live Content entry with no identity takes the explicit
-    // Home floor in `return_from_player`, preserving `return_page`'s old anti-strand contract.
-    return_from_player(pages);
-    *refresh_hubs_at = clock::now().wrapping_add(800).max(1);
 }
 
 /// The episode is OVER — drained to EOS, or the user skipped a `final` credits marker.
@@ -1236,14 +1249,7 @@ pub(crate) unsafe fn activate_player_row(
         // Recheck at activation: a queued press must not navigate an outgoing item's neighbour.
         let current = crate::appkit::player_hud::slot(ps, bridge.metadata_view());
         if !current.is_discs() || !current.enabled(btn) { return; }
-        if forward && ps.cinema.is_some() {
-            finish_playback(ps, pa, refresh_hubs_at, pages, bridge);
-        } else if !forward && crate::player::intended_pos_ns(ps) >= 5_000_000_000 {
-            request_seek(0);
-            resume_if_paused(pa);
-        } else if let Some(u) = crate::route::adjacent_episode(ps, forward) {
-            let _ = play_queue_episode(ps, pa, HUD_LINGER_MS, pages, bridge, u);
-        }
+        step_item(ps, pa, forward, refresh_hubs_at, pages, bridge);
     } else if btn == crate::appkit::player_hud::BTN_MORE {
         // …so the discs are what row 1 holds — the complement of the arm above, and the row's only
         // other occupant. OK on a control disc PRESENTS its panel on this page's own stack.
@@ -1263,6 +1269,30 @@ pub(crate) unsafe fn activate_player_row(
             player.hud.extend(now, HUD_LINGER_MS);
         }
         player.publish();
+    }
+}
+
+/// **Next and Previous**, for the transport's buttons and for another client's commands
+/// (`PlayerReq::Step`): on to the next episode; back to the start of this item, and from its first
+/// five seconds to the previous episode. A clip before a film can only be passed over, and a live
+/// channel has no start to go back to. Nothing where there is no neighbour.
+fn step_item(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    forward: bool,
+    refresh_hubs_at: &mut u32,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+) {
+    if ps.cinema.is_some() {
+        if forward {
+            finish_playback(ps, pa, refresh_hubs_at, pages, bridge);
+        }
+    } else if !forward && !crate::route::is_live(ps) && crate::player::intended_pos_ns(ps) >= 5_000_000_000 {
+        request_seek(0);
+        resume_if_paused(pa);
+    } else if let Some(u) = crate::route::adjacent_episode(ps, forward) {
+        let _ = play_queue_episode(ps, pa, HUD_LINGER_MS, pages, bridge, u);
     }
 }
 

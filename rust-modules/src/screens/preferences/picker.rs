@@ -59,8 +59,8 @@ pub(crate) struct PickerPage {
     alert: DecisionPrompt,
     /// The pick the open alert is asking about; committed only on its affirmative answer.
     awaiting: Option<Value>,
-    /// The font-list generation the rows were last built from.
-    fonts_seen: u32,
+    /// The [`options_generation`] the rows were last built from.
+    options_seen: u32,
 }
 
 /// An audio or subtitle language picker's rows after "No preference", built on demand: the
@@ -128,7 +128,7 @@ fn language_form(prefs: Option<&AudioPreferences>, current: &Value, busy: bool, 
 fn option_form(options: Vec<(String, Value)>, current: &Value, busy: bool, retry: bool) -> Form<OptionId, PickAction, SettingsPage> {
     let mut choices = FormSection::new("");
     for (i, (label, value)) in options.into_iter().enumerate() {
-        let mut row = Row::new(&label).checked(value == *current).dim(busy);
+        let mut row = Row::new(&label).detail(option_detail(&value)).checked(value == *current).dim(busy);
         // A language's name is the server's text, not the app's.
         if matches!(&value, Value::Language(v) | Value::SubtitleFont(v) if !v.is_empty()) { row = row.server_label(); }
         choices = choices.item_keyed(OptionId::Choice(value.clone()), RowKey(i as u32), RowKind::Choice, PickAction::Pick(value), row);
@@ -149,7 +149,7 @@ impl PickerPage {
                 quality: crate::route::quality(), direct_play: crate::route::direct_play_mode(),
                 checked: u32::MAX, confirming: false, affirmative: false, alert_scroll: 0 },
             copy: String::new(), txn: Txn::new(true),
-            alert: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_playback_enable_force_c()), awaiting: None, fonts_seen: 0 };
+            alert: DecisionPrompt::new(ALERT_GROUP, ALERT, ALERT + 1, nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::settings_playback_enable_force_c()), awaiting: None, options_seen: 0 };
         s.rebuild(true);
         s
     }
@@ -169,7 +169,7 @@ impl PickerPage {
         }
     }
     fn view(&self) -> TableScreen<'_> {
-        TableScreen::new(Header::new(RouteLayout::screen(), Some(self.state.field.kind().title()),
+        TableScreen::new(Header::new(RouteLayout::screen(), Some(self.state.field.crumb()),
             self.state.field.title(), &self.copy), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
     }
     fn focus(&self, fx: &mut Effects<'_, InnerHost>, group: GroupId) {
@@ -205,7 +205,7 @@ impl PickerPage {
         self.copy = copy_text(Subject::Picker(self.state.field), &self.state.io.status, self.state.direct_play).into_owned();
         self.state.confirming = self.alert.is_open(); self.state.affirmative = self.alert.choice();
         self.state.alert_scroll = self.alert.scroll_target_bits();
-        self.fonts_seen = crate::player::sub_font::list_generation();
+        self.options_seen = options_generation(self.state.field);
         let busy = self.state.io.busy;
         let show_retry = self.account() && !busy && !self.state.io.status.is_empty();
         let (form, checked) = match self.state.field {
@@ -269,7 +269,7 @@ impl PickerPage {
     }
     fn commit(&mut self, value: Value, fx: &mut Effects<'_, InnerHost>) {
         match value {
-            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
+            Value::Quality(_) | Value::DirectPlay(_) | Value::NextEpisode(_) | Value::StillWatching(_) | Value::SkipInterval(_) | Value::RemoteControl(_) | Value::InstantDpadSeeking(_) | Value::BackHidesControls(_) | Value::EpisodeNavigation(_) | Value::DtsPassthrough(_) | Value::TruehdPassthrough(_) | Value::HbrSupport(_) | Value::SubtitleSize(_) | Value::SubtitlePosition(_) | Value::SubtitleFont(_) | Value::PlayerTitle(_) => self.txn.save_local(&mut self.state.io, value, fx),
             value => {
                 let mut update = PreferenceUpdate::default();
                 match (self.state.field, value) {
@@ -313,6 +313,10 @@ impl Machine<InnerHost> for PickerPage {
         }
         match ev {
             ScreenEvent::Enter(_) => {
+                // With Always, the program itself has said so to the app.
+                if self.state.field == PickerKind::RemoteControl && self.current() != Value::RemoteControl(RemoteControlMode::Always) {
+                    crate::stores::remote_control::door::ask_whether_possible();
+                }
                 if self.start_initial_load(fx) { self.rebuild(true); fx.invalidate(nj_machine::present::Provenance::Input); }
                 Handled::No
             }
@@ -326,8 +330,7 @@ impl Machine<InnerHost> for PickerPage {
                     self.pop(fx);
                     return Handled::Yes;
                 }
-                // The server's font names arrive after the page is up.
-                if self.state.field == PickerKind::SubtitleFont && self.fonts_seen != crate::player::sub_font::list_generation() {
+                if self.options_seen != options_generation(self.state.field) {
                     self.rebuild(false);
                     fx.invalidate(nj_machine::present::Provenance::Landing(MachineId::Session));
                 }

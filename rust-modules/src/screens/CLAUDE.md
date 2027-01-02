@@ -65,7 +65,8 @@ that mixes async content with a live cursor:
   (`LibraryScreen::provisional`). A restore is only what the reader chose: the engine remembers
   the page's own seats too, so the page keeps their provenance (`LibraryScreen::placed`). Home already has this shape (the hero seats when its action row
   arrives, while focus is still on the strip); Search seats its field, which never arrives async,
-  and Person and Detail keep no self-seat for a landing to strand.
+  and Person and Detail keep no self-seat for a landing to strand: a page that had nothing to focus
+  when it was opened is seated on its first group by the engine (`FocusEngine::reconcile`).
 - **Derive re-entry position, don't store it.** `Layout::seat_for_scroll` derives the focus seat
   from the restored SCROLL rather than a saved grid index: the server's hubs change subject
   between requests, so a stored shelf index can name a different shelf on return.

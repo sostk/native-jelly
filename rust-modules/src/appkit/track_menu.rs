@@ -960,19 +960,12 @@ impl TrackMenuState {
                     self.active_audio = pick;
                     if changed {
                         // the menu only reports the pick — native-switch vs re-transcode is
-                        // route's policy. The demuxer-facing index is the CONTAINER ordinal
-                        // (audio_ordinal), not the row.
-                        if let Some(s) = tracks(meta).and_then(|t| t.audio.get(i)) {
-                            let ord = tracks(meta)
-                                .map(|t| metadata::audio_ordinal(&t.audio, i))
-                                .unwrap_or(pick);
+                        // route's policy.
+                        if let Some(commit) = tracks(meta).and_then(|t| audio_commit(&t.audio, i)) {
                             crate::diag::event(crate::diag::schema::DiagEvent::FeatureUsed {
                                 feature: crate::diag::schema::Feature::AudioTrack,
                             });
-                            return TrackOk::Commit {
-                                commit: TrackCommit::Audio(crate::route::CarriedAudio::from_stream(s, ord)),
-                                keep_open: false,
-                            };
+                            return TrackOk::Commit { commit, keep_open: false };
                         }
                     }
                     TrackOk::Dismiss
@@ -1817,6 +1810,37 @@ fn tracks<'a>(meta: metadata::MetadataView<'a>) -> Option<&'a metadata::PlayingI
 
 fn n_audio(meta: metadata::MetadataView<'_>) -> c_int {
     tracks(meta).map(|t| t.audio.len()).unwrap_or(0) as c_int
+}
+
+/// The pick of the audio track at `index`. What the demuxer counts by is the track's place in the
+/// container (`audio_ordinal`), not the row.
+fn audio_commit(audio: &[metadata::Stream], index: usize) -> Option<TrackCommit> {
+    let stream = audio.get(index)?;
+    Some(TrackCommit::Audio(crate::route::CarriedAudio::from_stream(stream, metadata::audio_ordinal(audio, index))))
+}
+
+/// The pick OK on the row of the playing item's audio track `id` makes, for a caller that has no
+/// menu open. `None` when that track is playing already or there is none.
+pub(crate) fn audio_track_commit(ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>, id: i64) -> Option<TrackCommit> {
+    let audio = &tracks(meta)?.audio;
+    let index = audio.iter().position(|s| s.id == id)?;
+    if TrackMenuState::derive_active_audio(ps, meta) == index as c_int {
+        return None;
+    }
+    audio_commit(audio, index)
+}
+
+/// [`audio_track_commit`] for subtitles, where the `id` 0 is Off.
+pub(crate) fn subtitle_track_commit(ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>, id: i64) -> Option<TrackCommit> {
+    if crate::route::cur_sub_sid(ps) == id {
+        return None;
+    }
+    let subs = &tracks(meta)?.subs;
+    if id == 0 {
+        return Some(subtitle_commit(subs, None));
+    }
+    let index = subs.iter().position(|s| s.id == id && subtitle_is_offered(s, crate::route::is_transcoding(ps)))?;
+    Some(subtitle_commit(subs, Some(index)))
 }
 
 fn subtitle_commit(subs: &[metadata::Stream], index: Option<usize>) -> TrackCommit {
@@ -2705,6 +2729,34 @@ mod tests {
                 keep_open: false,
             }
         );
+    }
+
+    /// Another client names a track by its id, with no menu open: the pick is the one OK on that
+    /// track's row makes, and none for the track that is on already or is not there.
+    #[test]
+    fn a_track_named_by_its_id_is_the_pick_its_row_makes() {
+        let _g = nj_base::testlock::serial();
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let audio = |id, index, default| metadata::Stream { id, index, codec: "aac".into(), channels: 2, default, ..Default::default() };
+        let store = store_with_audio(vec![audio(20, 2, true), audio(10, 1, false)]);
+        let mut menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
+        menu.focus_row(1);
+        let TrackOk::Commit { commit, .. } = menu.on_ok(store.view()) else { panic!("OK on another track is a pick") };
+        assert_eq!(audio_track_commit(&ps, store.view(), 10), Some(commit));
+        assert_eq!(audio_track_commit(&ps, store.view(), 20), None, "playing already");
+        assert_eq!(audio_track_commit(&ps, store.view(), 30), None, "not on this item");
+
+        let embedded = stream(3, 2, "English", "eng", "");
+        let picture = metadata::Stream { external: true, codec: "pgssub".into(), ..stream(4, 3, "English", "eng", "") };
+        let subs = vec![embedded, picture];
+        let store = store_with(subs.clone());
+        assert_eq!(subtitle_track_commit(&ps, store.view(), 0), None, "off already");
+        assert_eq!(subtitle_track_commit(&ps, store.view(), 3), Some(subtitle_commit(&subs, Some(0))));
+        assert_eq!(subtitle_track_commit(&ps, store.view(), 4), None, "a file this route cannot draw, which the menu does not offer either");
+        crate::route::commit_subtitle_selection(&mut ps, 0, 3, true);
+        assert_eq!(subtitle_track_commit(&ps, store.view(), 3), None, "on already");
+        assert_eq!(subtitle_track_commit(&ps, store.view(), 0), Some(subtitle_commit(&subs, None)));
+        crate::route::commit_subtitle_selection(&mut ps, -1, 0, false);
     }
 
     /// Re-picking the already-active row is not a change: no commit, same as the pre-refactor

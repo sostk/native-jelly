@@ -397,3 +397,51 @@ fn an_idle_language_picker_builds_its_options_only_when_the_checked_value_moves(
     crate::route::restore_subtitle_size(size);
     crate::route::restore_subtitle_position(position);
 }
+
+/// Opening the page asks the television, also with Off, because Always may be wanted here. Where Always is
+/// chosen there is nothing to ask.
+#[test]
+fn opening_remote_control_asks_the_television_unless_always_is_chosen() {
+    use crate::catalog::session::{peek, save, Session};
+    use crate::stores::remote_control::door::QUESTIONS;
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("picker-remote-control-asks");
+    for mode in RemoteControlMode::LADDER {
+        save(&Session { remote_control: mode, ..(*peek()).clone() });
+        let mut page = PickerPage::new(EntryId(0), PickerKind::RemoteControl);
+        let before = QUESTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        drive(&mut page, ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(GroupId(0)) }), 0);
+        let asked = QUESTIONS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(asked, u32::from(mode != RemoteControlMode::Always), "{mode:?}");
+    }
+}
+
+/// The television's answer arrives while the page is up. The choice comes in below the others, so the
+/// cursor stays, also in the place the engine knows it by. Once chosen, it is there without an answer.
+#[test]
+fn always_comes_in_when_the_television_has_said_yes_and_moves_nothing() {
+    use crate::catalog::session::{peek, save, Session};
+    use crate::stores::remote_control::door::set_possible_for_test;
+    let _serial = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("picker-remote-control");
+    let choices = |page: &PickerPage| (0..page.form.table.n_rows() as usize)
+        .map(|i| page.form.binding_at(i).unwrap().id.clone()).collect::<Vec<_>>();
+    let all = RemoteControlMode::LADDER.map(|m| OptionId::Choice(Value::RemoteControl(m)));
+    set_possible_for_test(false);
+    let mut page = PickerPage::new(EntryId(0), PickerKind::RemoteControl);
+    assert_eq!(choices(&page), all[..2]);
+    let open = key_of(&page, &Value::RemoteControl(RemoteControlMode::WhileOpen));
+    form_focus(&mut page.form, open);
+    set_possible_for_test(true);
+    let emitted = drive(&mut page, tick(), open);
+    assert_eq!(choices(&page), all);
+    assert_eq!((page.form.selected_key(), key_of(&page, &Value::RemoteControl(RemoteControlMode::WhileOpen))), (Some(RowKey(open)), open));
+    assert!(!emitted.iter().any(|e| matches!(e.fx, Fx::Seat(..) | Fx::Nav(..))), "nothing is asked of the focus");
+    let always = key_of(&page, &Value::RemoteControl(RemoteControlMode::Always));
+    assert!(drive(&mut page, ScreenEvent::Activate(always), always).iter()
+        .any(|e| matches!(&e.fx, Fx::App(AppFx::Preferences(PreferenceCmd::RemoteControl { mode: RemoteControlMode::Always, .. })))));
+
+    set_possible_for_test(false);
+    save(&Session { remote_control: RemoteControlMode::Always, ..(*peek()).clone() });
+    assert_eq!(choices(&PickerPage::new(EntryId(0), PickerKind::RemoteControl)), all);
+}
